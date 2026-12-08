@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"os"
 	"strings"
 	"testing"
 
@@ -25,18 +24,17 @@ func TestAuthAddM365DryRunReportsPilotScopes(t *testing.T) {
 }
 
 func TestAuthAddM365RealFlowFailsClosedWithoutClientID(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+
 	origClientID := config.DefaultM365ClientID
-	origEnv, hadEnv := os.LookupEnv("WK_M365_CLIENT_ID")
 	t.Cleanup(func() {
 		config.DefaultM365ClientID = origClientID
-		if hadEnv {
-			_ = os.Setenv("WK_M365_CLIENT_ID", origEnv)
-		} else {
-			_ = os.Unsetenv("WK_M365_CLIENT_ID")
-		}
 	})
 	config.DefaultM365ClientID = ""
-	_ = os.Unsetenv("WK_M365_CLIENT_ID")
+	t.Setenv("WK_M365_CLIENT_ID", "")
+	t.Setenv("WK_M365_TENANT_ID", "")
 
 	_ = captureStderr(t, func() {
 		err := Execute([]string{"--json", "auth", "add", "pilot@example.com", "--services", "m365", "--readonly"})

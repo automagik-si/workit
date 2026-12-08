@@ -43,6 +43,7 @@ var (
 	randomStateFn                                     = randomURLToken
 	oauthConfigFn                                     = oauthConfig
 	graphMeURL                                        = "https://graph.microsoft.com/v1.0/me"
+	entraBaseURL                                      = "https://login.microsoftonline.com"
 )
 
 type AuthorizeOptions struct {
@@ -218,18 +219,34 @@ func FetchEmail(ctx context.Context, accessToken string) (string, error) {
 }
 
 func resolveOAuthSettings() (oauthSettings, error) {
-	clientID := strings.TrimSpace(config.DefaultM365ClientID)
+	clientID := strings.TrimSpace(os.Getenv("WK_M365_CLIENT_ID"))
+	tenantID := strings.TrimSpace(os.Getenv("WK_M365_TENANT_ID"))
+
+	if clientID == "" || tenantID == "" {
+		cfg, err := config.ReadConfig()
+		if err != nil {
+			return oauthSettings{}, fmt.Errorf("read config for m365 oauth: %w", err)
+		}
+
+		if clientID == "" {
+			clientID = strings.TrimSpace(cfg.M365ClientID)
+		}
+
+		if tenantID == "" {
+			tenantID = strings.TrimSpace(cfg.M365TenantID)
+		}
+	}
+
 	if clientID == "" {
-		clientID = strings.TrimSpace(os.Getenv("WK_M365_CLIENT_ID"))
+		clientID = strings.TrimSpace(config.DefaultM365ClientID)
 	}
 
 	if clientID == "" {
 		return oauthSettings{}, ErrMissingClientID
 	}
 
-	tenantID := strings.TrimSpace(config.DefaultM365TenantID)
 	if tenantID == "" {
-		tenantID = strings.TrimSpace(os.Getenv("WK_M365_TENANT_ID"))
+		tenantID = strings.TrimSpace(config.DefaultM365TenantID)
 	}
 
 	if tenantID == "" {
@@ -240,7 +257,7 @@ func resolveOAuthSettings() (oauthSettings, error) {
 }
 
 func oauthConfig(settings oauthSettings, redirectURI string, scopes []string) oauth2.Config {
-	base := "https://login.microsoftonline.com/" + settings.TenantID + "/oauth2/v2.0"
+	base := strings.TrimRight(entraBaseURL, "/") + "/" + settings.TenantID + "/oauth2/v2.0"
 
 	return oauth2.Config{
 		ClientID:    settings.ClientID,

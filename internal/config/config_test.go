@@ -72,3 +72,27 @@ func TestReadConfig_JSON5(t *testing.T) {
 		t.Fatalf("expected keyring_backend=file, got %q", got)
 	}
 }
+
+func TestWriteAndReadConfig_M365Fields(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
+
+	want := File{
+		M365ClientID: "m365-client-123",
+		M365TenantID: "contoso.onmicrosoft.com",
+	}
+
+	if err := WriteConfig(want); err != nil {
+		t.Fatalf("WriteConfig: %v", err)
+	}
+
+	got, err := ReadConfig()
+	if err != nil {
+		t.Fatalf("ReadConfig: %v", err)
+	}
+
+	if got.M365ClientID != want.M365ClientID || got.M365TenantID != want.M365TenantID {
+		t.Fatalf("got = %#v, want %#v", got, want)
+	}
+}
