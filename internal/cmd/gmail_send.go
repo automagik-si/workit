@@ -13,7 +13,6 @@ import (
 
 	"github.com/automagik-dev/workit/internal/config"
 	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/tracking"
 	"github.com/automagik-dev/workit/internal/ui"
 )
 
@@ -31,23 +30,19 @@ type GmailSendCmd struct {
 	ReplyTo          string   `name:"reply-to" help:"Reply-To header address"`
 	Attach           []string `name:"attach" help:"Attachment file path (repeatable)"`
 	From             string   `name:"from" help:"Send from this email address (must be a verified send-as alias)"`
-	Track            bool     `name:"track" help:"Enable open tracking (requires tracking setup)"`
-	TrackSplit       bool     `name:"track-split" help:"Send tracked messages separately per recipient"`
 	Quote            bool     `name:"quote" help:"Include quoted original message in reply (requires --reply-to-message-id or --thread-id)"`
 }
 
 type sendBatch struct {
-	To                []string
-	Cc                []string
-	Bcc               []string
-	TrackingRecipient string
+	To  []string
+	Cc  []string
+	Bcc []string
 }
 
 type sendResult struct {
-	To         string
-	MessageID  string
-	ThreadID   string
-	TrackingID string
+	To        string
+	MessageID string
+	ThreadID  string
 }
 
 type sendMessageOptions struct {
@@ -58,8 +53,6 @@ type sendMessageOptions struct {
 	BodyHTML    string
 	ReplyInfo   *replyInfo
 	Attachments []mailAttachment
-	Track       bool
-	TrackingCfg *tracking.Config
 }
 
 func (c *GmailSendCmd) Run(ctx context.Context, flags *RootFlags) error {
@@ -102,12 +95,6 @@ func (c *GmailSendCmd) Run(ctx context.Context, flags *RootFlags) error {
 	if strings.TrimSpace(body) == "" && strings.TrimSpace(c.BodyHTML) == "" {
 		return usage("required: --body, --body-file, or --body-html")
 	}
-	if c.TrackSplit && !c.Track {
-		return usage("--track-split requires --track")
-	}
-	if c.Track && strings.TrimSpace(c.BodyHTML) == "" {
-		return fmt.Errorf("--track requires --body-html (pixel must be in HTML)")
-	}
 
 	attachPaths := make([]string, 0, len(c.Attach))
 	for _, p := range c.Attach {
@@ -131,8 +118,6 @@ func (c *GmailSendCmd) Run(ctx context.Context, flags *RootFlags) error {
 		"body_len":            len(strings.TrimSpace(body)),
 		"body_html_len":       len(strings.TrimSpace(c.BodyHTML)),
 		"attachments":         attachPaths,
-		"track":               c.Track,
-		"track_split":         c.TrackSplit,
 	}); dryRunErr != nil {
 		return dryRunErr
 	}
@@ -226,15 +211,7 @@ func (c *GmailSendCmd) Run(ctx context.Context, flags *RootFlags) error {
 		atts = append(atts, mailAttachment{Path: p})
 	}
 
-	var trackingCfg *tracking.Config
-	if c.Track {
-		trackingCfg, err = c.resolveTrackingConfig(account, toRecipients, ccRecipients, bccRecipients, htmlBody)
-		if err != nil {
-			return err
-		}
-	}
-
-	batches := buildSendBatches(toRecipients, ccRecipients, bccRecipients, c.Track, c.TrackSplit)
+	batches := buildSendBatches(toRecipients, ccRecipients, bccRecipients)
 	results, err := sendGmailBatches(ctx, svc, sendMessageOptions{
 		FromAddr:    fromAddr,
 		ReplyTo:     c.ReplyTo,
@@ -243,35 +220,12 @@ func (c *GmailSendCmd) Run(ctx context.Context, flags *RootFlags) error {
 		BodyHTML:    htmlBody,
 		ReplyInfo:   replyInfo,
 		Attachments: atts,
-		Track:       c.Track,
-		TrackingCfg: trackingCfg,
 	}, batches)
 	if err != nil {
 		return err
 	}
 
 	return writeSendResults(ctx, u, fromAddr, results)
-}
-
-func (c *GmailSendCmd) resolveTrackingConfig(account string, toRecipients, ccRecipients, bccRecipients []string, htmlBody string) (*tracking.Config, error) {
-	totalRecipients := len(toRecipients) + len(ccRecipients) + len(bccRecipients)
-	if totalRecipients != 1 && !c.TrackSplit {
-		return nil, usage("--track requires exactly 1 recipient (no cc/bcc); use --track-split for per-recipient sends")
-	}
-
-	if strings.TrimSpace(htmlBody) == "" {
-		return nil, fmt.Errorf("--track requires an HTML body (use --body-html or --quote)")
-	}
-
-	trackingCfg, err := tracking.LoadConfig(account)
-	if err != nil {
-		return nil, fmt.Errorf("load tracking config: %w", err)
-	}
-	if !trackingCfg.IsConfigured() {
-		return nil, fmt.Errorf("tracking not configured; run 'wk gmail track setup' first")
-	}
-
-	return trackingCfg, nil
 }
 
 func listSendAs(ctx context.Context, svc *gmail.Service) ([]*gmail.SendAs, error) {
@@ -325,29 +279,11 @@ func primaryDisplayNameFromSendAsList(sendAs []*gmail.SendAs, account string) st
 	return ""
 }
 
-func buildSendBatches(toRecipients, ccRecipients, bccRecipients []string, track, trackSplit bool) []sendBatch {
-	totalRecipients := len(toRecipients) + len(ccRecipients) + len(bccRecipients)
-	if track && trackSplit && totalRecipients > 1 {
-		recipients := append(append(append([]string{}, toRecipients...), ccRecipients...), bccRecipients...)
-		recipients = deduplicateAddresses(recipients)
-
-		batches := make([]sendBatch, 0, len(recipients))
-		for _, recipient := range recipients {
-			batches = append(batches, sendBatch{
-				To:                []string{recipient},
-				TrackingRecipient: recipient,
-			})
-		}
-
-		return batches
-	}
-
-	trackingRecipient := firstRecipient(toRecipients, ccRecipients, bccRecipients)
+func buildSendBatches(toRecipients, ccRecipients, bccRecipients []string) []sendBatch {
 	return []sendBatch{{
-		To:                toRecipients,
-		Cc:                ccRecipients,
-		Bcc:               bccRecipients,
-		TrackingRecipient: trackingRecipient,
+		To:  toRecipients,
+		Cc:  ccRecipients,
+		Bcc: bccRecipients,
 	}}
 }
 
@@ -359,24 +295,6 @@ func sendGmailBatches(ctx context.Context, svc *gmail.Service, opts sendMessageO
 
 	results := make([]sendResult, 0, len(batches))
 	for _, batch := range batches {
-		htmlBody := opts.BodyHTML
-		trackingID := ""
-		if opts.Track {
-			recipient := strings.TrimSpace(batch.TrackingRecipient)
-			if recipient == "" {
-				recipient = strings.TrimSpace(firstRecipient(batch.To, batch.Cc, batch.Bcc))
-			}
-			pixelURL, blob, pixelErr := tracking.GeneratePixelURL(opts.TrackingCfg, recipient, opts.Subject)
-			if pixelErr != nil {
-				return nil, fmt.Errorf("generate tracking pixel: %w", pixelErr)
-			}
-			trackingID = blob
-
-			// Inject pixel into HTML body (prefer before </body> / </html>)
-			pixelHTML := tracking.GeneratePixelHTML(pixelURL)
-			htmlBody = injectTrackingPixelHTML(htmlBody, pixelHTML)
-		}
-
 		raw, err := buildRFC822(mailOptions{
 			From:        opts.FromAddr,
 			To:          batch.To,
@@ -385,7 +303,7 @@ func sendGmailBatches(ctx context.Context, svc *gmail.Service, opts sendMessageO
 			ReplyTo:     opts.ReplyTo,
 			Subject:     opts.Subject,
 			Body:        opts.Body,
-			BodyHTML:    htmlBody,
+			BodyHTML:    opts.BodyHTML,
 			InReplyTo:   reply.InReplyTo,
 			References:  reply.References,
 			Attachments: opts.Attachments,
@@ -406,15 +324,11 @@ func sendGmailBatches(ctx context.Context, svc *gmail.Service, opts sendMessageO
 			return nil, err
 		}
 
-		resultRecipient := strings.TrimSpace(batch.TrackingRecipient)
-		if resultRecipient == "" {
-			resultRecipient = strings.TrimSpace(firstRecipient(batch.To, batch.Cc, batch.Bcc))
-		}
+		resultRecipient := strings.TrimSpace(firstRecipient(batch.To, batch.Cc, batch.Bcc))
 		results = append(results, sendResult{
-			To:         resultRecipient,
-			MessageID:  sent.Id,
-			ThreadID:   sent.ThreadId,
-			TrackingID: trackingID,
+			To:        resultRecipient,
+			MessageID: sent.Id,
+			ThreadID:  sent.ThreadId,
 		})
 	}
 
@@ -429,9 +343,6 @@ func writeSendResults(ctx context.Context, u *ui.UI, fromAddr string, results []
 				"threadId":  results[0].ThreadID,
 				"from":      fromAddr,
 			}
-			if results[0].TrackingID != "" {
-				resp["tracking_id"] = results[0].TrackingID
-			}
 			return outfmt.WriteJSON(ctx, os.Stdout, resp)
 		}
 
@@ -445,9 +356,6 @@ func writeSendResults(ctx context.Context, u *ui.UI, fromAddr string, results []
 			if r.To != "" {
 				item["to"] = r.To
 			}
-			if r.TrackingID != "" {
-				item["tracking_id"] = r.TrackingID
-			}
 			items = append(items, item)
 		}
 		return outfmt.WriteJSON(ctx, os.Stdout, map[string]any{"messages": items})
@@ -457,9 +365,6 @@ func writeSendResults(ctx context.Context, u *ui.UI, fromAddr string, results []
 		u.Out().Printf("message_id\t%s", results[0].MessageID)
 		if results[0].ThreadID != "" {
 			u.Out().Printf("thread_id\t%s", results[0].ThreadID)
-		}
-		if results[0].TrackingID != "" {
-			u.Out().Printf("tracking_id\t%s", results[0].TrackingID)
 		}
 		return nil
 	}
@@ -474,9 +379,6 @@ func writeSendResults(ctx context.Context, u *ui.UI, fromAddr string, results []
 		u.Out().Printf("message_id\t%s", r.MessageID)
 		if r.ThreadID != "" {
 			u.Out().Printf("thread_id\t%s", r.ThreadID)
-		}
-		if r.TrackingID != "" {
-			u.Out().Printf("tracking_id\t%s", r.TrackingID)
 		}
 	}
 
@@ -494,17 +396,6 @@ func firstRecipient(toRecipients, ccRecipients, bccRecipients []string) string {
 		return bccRecipients[0]
 	}
 	return ""
-}
-
-func injectTrackingPixelHTML(htmlBody, pixelHTML string) string {
-	lower := strings.ToLower(htmlBody)
-	if i := strings.LastIndex(lower, "</body>"); i != -1 {
-		return htmlBody[:i] + pixelHTML + htmlBody[i:]
-	}
-	if i := strings.LastIndex(lower, "</html>"); i != -1 {
-		return htmlBody[:i] + pixelHTML + htmlBody[i:]
-	}
-	return htmlBody + pixelHTML
 }
 
 // buildReplyAllRecipients constructs To and Cc lists for a reply-all.

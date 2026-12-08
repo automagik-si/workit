@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"context"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -82,23 +81,6 @@ func TestVersionCmdJSON(t *testing.T) {
 	})
 	if !strings.Contains(out, "\"version\"") || !strings.Contains(out, "\"branch\"") || !strings.Contains(out, "\"commit\"") {
 		t.Fatalf("unexpected json output: %q", out)
-	}
-}
-
-func TestLoadTrackingConfigForAccount(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
-	t.Setenv("WK_KEYRING_BACKEND", "file")
-	t.Setenv("WK_KEYRING_PASSWORD", "testpass")
-
-	flags := &RootFlags{Account: "a@b.com"}
-	account, cfg, err := loadTrackingConfigForAccount(flags)
-	if err != nil {
-		t.Fatalf("loadTrackingConfigForAccount: %v", err)
-	}
-	if account != "a@b.com" || cfg == nil {
-		t.Fatalf("unexpected result: %q %#v", account, cfg)
 	}
 }
 

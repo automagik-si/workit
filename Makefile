@@ -3,14 +3,12 @@ SHELL := /bin/bash
 # `make` should build the binary by default.
 .DEFAULT_GOAL := build
 
-.PHONY: build build-gog wk workit gog wk-help workit-help help fmt fmt-check lint lint-full test ci tools
-.PHONY: worker-ci build-internal build-automagik build-auth-server docker-auth-server deadcode race coverage
+.PHONY: build wk workit wk-help workit-help help fmt fmt-check lint lint-full test ci tools
+.PHONY: build-internal build-automagik deadcode race coverage
 
 BIN_DIR := $(CURDIR)/bin
 BIN := $(BIN_DIR)/wk
-BIN_GOG := $(BIN_DIR)/gog
 CMD := ./cmd/wk
-CMD_GOG := ./cmd/gog
 
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 BRANCH := $(shell git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
@@ -40,7 +38,7 @@ WK_M365_TENANT_ID ?= $(GOG_M365_TENANT_ID)
 # Allow passing CLI args as extra "targets":
 #   make workit -- --help
 #   make workit -- gmail --help
-ifneq ($(filter workit wk gog,$(MAKECMDGOALS)),)
+ifneq ($(filter workit wk,$(MAKECMDGOALS)),)
 RUN_ARGS := $(wordlist 2,$(words $(MAKECMDGOALS)),$(MAKECMDGOALS))
 $(eval $(RUN_ARGS):;@:)
 endif
@@ -48,18 +46,6 @@ endif
 build:
 	@mkdir -p $(BIN_DIR)
 	@go build -ldflags "$(LDFLAGS)" -o $(BIN) $(CMD)
-
-build-auth-server:
-	@mkdir -p $(BIN_DIR)
-	@cd auth-server && go build -o $(BIN_DIR)/workit-auth-server .
-
-docker-auth-server:
-	@docker build -t workit-auth-server:local auth-server
-
-# Build the deprecated "gog" backward-compat alias binary.
-build-gog:
-	@mkdir -p $(BIN_DIR)
-	@go build -ldflags "$(LDFLAGS)" -o $(BIN_GOG) $(CMD_GOG)
 
 # Build with internal defaults for headless OAuth (credentials baked in).
 # Usage: make build-internal WK_CLIENT_ID=... WK_CLIENT_SECRET=... WK_CALLBACK_SERVER=...
@@ -129,15 +115,6 @@ workit: build
 		$(BIN) --help; \
 	else \
 		$(BIN) $(ARGS); \
-	fi
-
-gog: build-gog
-	@if [ -n "$(RUN_ARGS)" ]; then \
-		$(BIN_GOG) $(RUN_ARGS); \
-	elif [ -z "$(ARGS)" ]; then \
-		$(BIN_GOG) --help; \
-	else \
-		$(BIN_GOG) $(ARGS); \
 	fi
 
 wk-help: build
@@ -210,8 +187,3 @@ coverage:
 	}'
 
 ci: pnpm-gate fmt-check lint test deadcode race coverage
-
-worker-ci:
-	@pnpm -C internal/tracking/worker lint
-	@pnpm -C internal/tracking/worker build
-	@pnpm -C internal/tracking/worker test

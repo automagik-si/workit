@@ -110,7 +110,7 @@ func TestWriteSendResults_JSON(t *testing.T) {
 
 	out := captureStdout(t, func() {
 		if err := writeSendResults(ctx, u, "from@example.com", []sendResult{
-			{MessageID: "m1", ThreadID: "t1", TrackingID: "trk"},
+			{MessageID: "m1", ThreadID: "t1"},
 		}); err != nil {
 			t.Fatalf("writeSendResults: %v", err)
 		}
@@ -119,7 +119,7 @@ func TestWriteSendResults_JSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &payload); err != nil {
 		t.Fatalf("decode json: %v", err)
 	}
-	if payload["messageId"] != "m1" || payload["threadId"] != "t1" || payload["tracking_id"] != "trk" {
+	if payload["messageId"] != "m1" || payload["threadId"] != "t1" {
 		t.Fatalf("unexpected json payload: %#v", payload)
 	}
 }

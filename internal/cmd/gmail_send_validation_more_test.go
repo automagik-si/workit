@@ -29,7 +29,6 @@ func TestGmailSendCmd_ValidationErrors(t *testing.T) {
 		{Subject: "S", Body: "B"},
 		{To: "a@b.com", Body: "B"},
 		{To: "a@b.com", Subject: "S"},
-		{To: "a@b.com", Subject: "S", Body: "B", TrackSplit: true},
 	}
 
 	for _, cmd := range cases {
