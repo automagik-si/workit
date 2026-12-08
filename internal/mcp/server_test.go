@@ -1,0 +1,326 @@
+package mcp
+
+import (
+	"bufio"
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func newTestServerWithDirectKeys(t *testing.T, readOnly bool, allowedOrigins ...string) (*Server, ed25519.PrivateKey) {
+	t.Helper()
+
+	pub, priv, _ := generateTestEdDSAKey(t, "test-k1")
+
+	store, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatalf("NewMemoryTokenStore: %v", err)
+	}
+
+	srv, err := NewServer(Config{
+		BaseURL:           "https://workit.automagik.si",
+		ResourceURL:       "https://workit.automagik.si",
+		UpstreamIssuer:    DefaultUpstreamIssuer,
+		MasterKey:         testMasterKey(t),
+		TokenStore:        store,
+		ReadOnly:          readOnly,
+		AllowedOrigins:    allowedOrigins,
+		HeartbeatInterval: 20 * time.Millisecond,
+		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+			StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	return srv, priv
+}
+
+func mintTestDirectToken(t *testing.T, priv ed25519.PrivateKey, sub, aud, scopes string) string {
+	t.Helper()
+
+	now := time.Now().UTC()
+
+	tok, err := signEdDSAJWT(priv, map[string]string{
+		"alg": "EdDSA",
+		"typ": "at+jwt",
+		"kid": "test-k1",
+	}, map[string]any{
+		"iss":   DefaultUpstreamIssuer,
+		"sub":   sub,
+		"aud":   aud,
+		"scope": scopes,
+		"iat":   now.Unix(),
+		"exp":   now.Add(5 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("sign token: %v", err)
+	}
+
+	return tok
+}
+
+func TestServer_HealthzAndOfficialLegalPages(t *testing.T) {
+	t.Parallel()
+
+	store, _ := NewMemoryTokenStore(nil)
+
+	srv, err := NewServer(Config{
+		BaseURL:      "https://workit.automagik.si",
+		MasterKey:    testMasterKey(t),
+		TokenStore:   store,
+		AppName:      "Workit Cloud",
+		SupportEmail: "help@automagik.dev",
+		OperatorName: "Automagik",
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// /healthz
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok"`) {
+		t.Fatalf("unexpected /healthz: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// /
+	recRoot := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recRoot, httptest.NewRequest(http.MethodGet, "/", nil))
+
+	if recRoot.Code != http.StatusOK ||
+		!strings.Contains(recRoot.Body.String(), "Workit Cloud") ||
+		!strings.Contains(recRoot.Body.String(), "/privacy") ||
+		!strings.Contains(recRoot.Body.String(), "/terms") {
+		t.Fatalf("unexpected / response: %d %s", recRoot.Code, recRoot.Body.String())
+	}
+
+	// /privacy must include Google API Services User Data Policy & Limited Use disclosure
+	recPrivacy := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPrivacy, httptest.NewRequest(http.MethodGet, "/privacy", nil))
+
+	if recPrivacy.Code != http.StatusOK ||
+		!strings.Contains(recPrivacy.Body.String(), "Google API Services User Data Policy") ||
+		!strings.Contains(recPrivacy.Body.String(), "Limited Use") ||
+		!strings.Contains(recPrivacy.Body.String(), "help@automagik.dev") {
+		t.Fatalf("unexpected /privacy response: %d %s", recPrivacy.Code, recPrivacy.Body.String())
+	}
+
+	// /terms
+	recTerms := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recTerms, httptest.NewRequest(http.MethodGet, "/terms", nil))
+
+	if recTerms.Code != http.StatusOK || !strings.Contains(recTerms.Body.String(), "Terms of Service") {
+		t.Fatalf("unexpected /terms response: %d", recTerms.Code)
+	}
+}
+
+func TestServer_MCPAuthOriginAndStreamableHTTPSessionIsolation(t *testing.T) {
+	t.Parallel()
+
+	srv, priv := newTestServerWithDirectKeys(t, false, "https://allowed.example")
+
+	tokAlice := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+	tokBob := mintTestDirectToken(t, priv, "bob", DefaultResourceURL, "workit:read")
+	tokWrongAud := mintTestDirectToken(t, priv, "alice", "https://wrong.example", "workit:read")
+
+	// 1. Missing bearer -> 401 + WWW-Authenticate
+	unauthReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+	unauthRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(unauthRec, unauthReq)
+
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", unauthRec.Code)
+	}
+
+	wwwAuth := unauthRec.Header().Get("WWW-Authenticate")
+	if !strings.Contains(wwwAuth, `resource_metadata="https://workit.automagik.si/.well-known/oauth-protected-resource"`) {
+		t.Fatalf("unexpected WWW-Authenticate header: %q", wwwAuth)
+	}
+
+	// 2. Wrong audience -> 401
+	wrongAudReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+	wrongAudReq.Header.Set("Authorization", "Bearer "+tokWrongAud)
+	wrongAudRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(wrongAudRec, wrongAudReq)
+
+	if wrongAudRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on wrong aud, got %d", wrongAudRec.Code)
+	}
+
+	// 3. Disallowed Origin -> 403; Allowed Origin -> 200
+	badOrigReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+	badOrigReq.Header.Set("Authorization", "Bearer "+tokAlice)
+	badOrigReq.Header.Set("Origin", "https://evil.example")
+	badOrigRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(badOrigRec, badOrigReq)
+
+	if badOrigRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on disallowed Origin, got %d", badOrigRec.Code)
+	}
+
+	// 4. Initialize with allowed Origin returns 200 + Mcp-Session-Id
+	initReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`))
+	initReq.Header.Set("Authorization", "Bearer "+tokAlice)
+	initReq.Header.Set("Origin", "https://allowed.example")
+	initRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(initRec, initReq)
+
+	if initRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 initialize, got %d (%s)", initRec.Code, initRec.Body.String())
+	}
+
+	sessionID := initRec.Header().Get(headerMCPSessionID)
+	if sessionID == "" {
+		t.Fatalf("expected non-empty Mcp-Session-Id header")
+	}
+
+	// 5. Non-initialize missing Mcp-Session-Id -> 400 Bad Request
+	missingSessReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"ping"}`))
+	missingSessReq.Header.Set("Authorization", "Bearer "+tokAlice)
+	missingSessRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(missingSessRec, missingSessReq)
+
+	if missingSessRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing Mcp-Session-Id, got %d", missingSessRec.Code)
+	}
+
+	// 6. Unknown Mcp-Session-Id -> 404 Not Found
+	unknownSessReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"ping"}`))
+	unknownSessReq.Header.Set("Authorization", "Bearer "+tokAlice)
+	unknownSessReq.Header.Set(headerMCPSessionID, "nonexistent-session")
+	unknownSessRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(unknownSessRec, unknownSessReq)
+
+	if unknownSessRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown session, got %d", unknownSessRec.Code)
+	}
+
+	// 7. Cross-tenant Mcp-Session-Id (Bob using Alice's session) -> strictly 404 Not Found on POST, GET, DELETE
+	for _, method := range []string{http.MethodPost, http.MethodGet, http.MethodDelete} {
+		var body *strings.Reader
+		if method == http.MethodPost {
+			body = strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"ping"}`)
+		} else {
+			body = strings.NewReader("")
+		}
+
+		crossReq := httptest.NewRequest(method, "/mcp", body)
+		crossReq.Header.Set("Authorization", "Bearer "+tokBob)
+		crossReq.Header.Set(headerMCPSessionID, sessionID)
+		crossRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(crossRec, crossReq)
+
+		if crossRec.Code != http.StatusNotFound {
+			t.Fatalf("cross-tenant %s /mcp expected strictly 404, got %d", method, crossRec.Code)
+		}
+	}
+
+	// 8. Notification (notifications/initialized, no id) -> 202 Accepted with empty body
+	notifReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
+	notifReq.Header.Set("Authorization", "Bearer "+tokAlice)
+	notifReq.Header.Set(headerMCPSessionID, sessionID)
+	notifRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(notifRec, notifReq)
+
+	if notifRec.Code != http.StatusAccepted || notifRec.Body.Len() != 0 {
+		t.Fatalf("expected 202 empty body for notification, got %d body=%q", notifRec.Code, notifRec.Body.String())
+	}
+
+	// 9. Accept: text/event-stream on POST /mcp returns SSE response
+	ssePostReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"ping"}`))
+	ssePostReq.Header.Set("Authorization", "Bearer "+tokAlice)
+	ssePostReq.Header.Set(headerMCPSessionID, sessionID)
+	ssePostReq.Header.Set("Accept", "text/event-stream")
+	ssePostRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(ssePostRec, ssePostReq)
+
+	if ssePostRec.Code != http.StatusOK ||
+		!strings.Contains(ssePostRec.Header().Get("Content-Type"), "text/event-stream") ||
+		!strings.Contains(ssePostRec.Body.String(), "event: message\ndata: ") {
+		t.Fatalf("unexpected SSE POST response: %d ct=%q body=%q",
+			ssePostRec.Code, ssePostRec.Header().Get("Content-Type"), ssePostRec.Body.String())
+	}
+
+	// 10. Request body > 1 MiB -> 413 Request Entity Too Large
+	oversized := strings.Repeat("a", maxMCPRequestBodySize+64)
+	bigReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(oversized))
+	bigReq.Header.Set("Authorization", "Bearer "+tokAlice)
+	bigReq.Header.Set(headerMCPSessionID, sessionID)
+	bigRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(bigRec, bigReq)
+
+	if bigRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for >1MiB request, got %d", bigRec.Code)
+	}
+
+	// 11. Live GET /mcp SSE stream & DELETE /mcp 204 termination
+	liveSrv := httptest.NewServer(srv.Handler())
+	defer liveSrv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	getReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, liveSrv.URL+"/mcp", nil)
+	getReq.Header.Set("Authorization", "Bearer "+tokAlice)
+	getReq.Header.Set(headerMCPSessionID, sessionID)
+
+	resp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatalf("GET /mcp: %v", err)
+	}
+
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("unexpected GET /mcp status=%d ct=%q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+
+	reader := bufio.NewReader(resp.Body)
+	line, err := reader.ReadString('\n')
+
+	if err != nil || !strings.Contains(line, ": connected") {
+		t.Fatalf("expected SSE connected comment, got %q (err=%v)", line, err)
+	}
+
+	delReq, _ := http.NewRequestWithContext(context.Background(), http.MethodDelete, liveSrv.URL+"/mcp", nil)
+	delReq.Header.Set("Authorization", "Bearer "+tokAlice)
+	delReq.Header.Set(headerMCPSessionID, sessionID)
+
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatalf("DELETE /mcp: %v", err)
+	}
+
+	_ = delResp.Body.Close()
+
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 on DELETE /mcp, got %d", delResp.StatusCode)
+	}
+
+	// Subsequent use of deleted session returns 404
+	afterDelReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":4,"method":"ping"}`))
+	afterDelReq.Header.Set("Authorization", "Bearer "+tokAlice)
+	afterDelReq.Header.Set(headerMCPSessionID, sessionID)
+	afterDelRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(afterDelRec, afterDelReq)
+
+	if afterDelRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after DELETE /mcp, got %d", afterDelRec.Code)
+	}
+
+	// Sanity check JSON response on tools/list if new session initialized
+	var listCheck map[string]any
+
+	_ = json.Unmarshal(initRec.Body.Bytes(), &listCheck)
+	if listCheck["result"] == nil {
+		t.Fatalf("missing initialize result")
+	}
+}

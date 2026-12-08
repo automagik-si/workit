@@ -1,0 +1,818 @@
+package mcp
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"io"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/automagik-si/workit/internal/googleauth"
+	"github.com/automagik-si/workit/internal/msauth"
+)
+
+const (
+	defaultConnStateTTL      = 10 * time.Minute
+	defaultGoogleAuthURL     = "https://accounts.google.com/o/oauth2/v2/auth"
+	defaultGoogleTokenURL    = "https://oauth2.googleapis.com/token" //nolint:gosec // Public OAuth2 endpoint URL.
+	defaultGoogleUserinfoURL = "https://www.googleapis.com/oauth2/v2/userinfo"
+	defaultM365AuthBaseURL   = "https://login.microsoftonline.com"
+	defaultM365GraphMeURL    = "https://graph.microsoft.com/v1.0/me"
+	defaultM365TenantID      = "organizations"
+	googleDriveFileScope     = "https://www.googleapis.com/auth/drive.file"
+	connStateAADPrefix       = "mcp-conn-state-v1:"
+)
+
+var (
+	errDriveFileReadonlyConflict = errors.New("mcp: drive_file scope is write-capable and cannot be combined with readonly=true")
+	errProviderNotConfigured     = errors.New("mcp: provider oauth credentials are not configured on server")
+	errConnExchangeFailed        = errors.New("mcp: provider oauth code exchange failed")
+	errConnMissingRefreshToken   = errors.New("mcp: provider did not return a refresh_token")
+	errConnMissingAccountEmail   = errors.New("mcp: unable to resolve account email from provider")
+	errM365ReadOnlyRequired      = errors.New("mcp: m365 connections only support read-only pilot scopes")
+)
+
+type connectionManagerConfig struct {
+	BaseURL            string
+	MasterKey          []byte
+	TokenStore         ProviderTokenStore
+	GoogleClientID     string
+	GoogleClientSecret string
+	GoogleAuthURL      string
+	GoogleTokenURL     string
+	GoogleUserinfoURL  string
+	M365ClientID       string
+	M365TenantID       string
+	M365AuthBaseURL    string
+	M365GraphMeURL     string
+	HTTPClient         *http.Client
+	Now                func() time.Time
+}
+
+type connectionManager struct {
+	baseURL            string
+	masterKey          []byte
+	store              ProviderTokenStore
+	googleClientID     string
+	googleClientSecret string
+	googleAuthURL      string
+	googleTokenURL     string
+	googleUserinfoURL  string
+	m365ClientID       string
+	m365TenantID       string
+	m365AuthBaseURL    string
+	m365GraphMeURL     string
+	httpClient         *http.Client
+	nowFn              func() time.Time
+
+	mu         sync.Mutex
+	usedNonces map[string]time.Time
+}
+
+type connectionPendingState struct {
+	Tenant       TenantKey `json:"tenant"`
+	Provider     Provider  `json:"provider"`
+	PKCEVerifier string    `json:"pkce_verifier"`
+	Scopes       []string  `json:"scopes"`
+	Nonce        string    `json:"nonce"`
+	ExpiresAt    time.Time `json:"expires_at"`
+}
+
+type startConnectionRequest struct {
+	Services []string `json:"services,omitempty"`
+	Readonly *bool    `json:"readonly,omitempty"`
+}
+
+type startConnectionResponse struct {
+	AuthURL   string    `json:"auth_url"`
+	ExpiresAt time.Time `json:"expires_at"`
+	Scopes    []string  `json:"scopes,omitempty"`
+}
+
+type redactedConnection struct {
+	Provider  Provider  `json:"provider"`
+	Account   string    `json:"account"`
+	Scopes    []string  `json:"scopes,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func newConnectionManager(cfg connectionManagerConfig) (*connectionManager, error) {
+	if len(cfg.MasterKey) != masterKeyLen {
+		return nil, ErrInvalidMasterKey
+	}
+
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: defaultJWKSHTTPTime}
+	}
+
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	googleAuthURL := strings.TrimSpace(cfg.GoogleAuthURL)
+	if googleAuthURL == "" {
+		googleAuthURL = defaultGoogleAuthURL
+	}
+
+	googleTokenURL := strings.TrimSpace(cfg.GoogleTokenURL)
+	if googleTokenURL == "" {
+		googleTokenURL = defaultGoogleTokenURL
+	}
+
+	googleUserinfoURL := strings.TrimSpace(cfg.GoogleUserinfoURL)
+	if googleUserinfoURL == "" {
+		googleUserinfoURL = defaultGoogleUserinfoURL
+	}
+
+	m365TenantID := strings.TrimSpace(cfg.M365TenantID)
+	if m365TenantID == "" {
+		m365TenantID = defaultM365TenantID
+	}
+
+	m365AuthBaseURL := strings.TrimRight(strings.TrimSpace(cfg.M365AuthBaseURL), "/")
+	if m365AuthBaseURL == "" {
+		m365AuthBaseURL = defaultM365AuthBaseURL
+	}
+
+	m365GraphMeURL := strings.TrimSpace(cfg.M365GraphMeURL)
+	if m365GraphMeURL == "" {
+		m365GraphMeURL = defaultM365GraphMeURL
+	}
+
+	keyCopy := make([]byte, masterKeyLen)
+	copy(keyCopy, cfg.MasterKey)
+
+	return &connectionManager{
+		baseURL:            strings.TrimRight(cfg.BaseURL, "/"),
+		masterKey:          keyCopy,
+		store:              cfg.TokenStore,
+		googleClientID:     strings.TrimSpace(cfg.GoogleClientID),
+		googleClientSecret: strings.TrimSpace(cfg.GoogleClientSecret),
+		googleAuthURL:      googleAuthURL,
+		googleTokenURL:     googleTokenURL,
+		googleUserinfoURL:  googleUserinfoURL,
+		m365ClientID:       strings.TrimSpace(cfg.M365ClientID),
+		m365TenantID:       m365TenantID,
+		m365AuthBaseURL:    m365AuthBaseURL,
+		m365GraphMeURL:     m365GraphMeURL,
+		httpClient:         httpClient,
+		nowFn:              nowFn,
+		usedNonces:         make(map[string]time.Time),
+	}, nil
+}
+
+func (m *connectionManager) listConnections(ctx context.Context, tenant TenantKey) ([]redactedConnection, error) {
+	creds, err := m.store.List(ctx, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("list tenant connections: %w", err)
+	}
+
+	out := make([]redactedConnection, 0, len(creds))
+	for _, c := range creds {
+		out = append(out, redactedConnection{
+			Provider:  c.Provider,
+			Account:   c.Account,
+			Scopes:    append([]string(nil), c.Scopes...),
+			UpdatedAt: c.UpdatedAt,
+		})
+	}
+
+	return out, nil
+}
+
+func (m *connectionManager) startConnection(
+	tenant TenantKey,
+	provider Provider,
+	req startConnectionRequest,
+) (startConnectionResponse, error) {
+	if err := tenant.normalized().Validate(); err != nil {
+		return startConnectionResponse{}, err
+	}
+
+	if err := provider.Validate(); err != nil {
+		return startConnectionResponse{}, err
+	}
+
+	verifier, challenge, err := newPKCEPair()
+	if err != nil {
+		return startConnectionResponse{}, err
+	}
+
+	nonce, err := randomURLToken(16)
+	if err != nil {
+		return startConnectionResponse{}, err
+	}
+
+	expiresAt := m.nowFn().UTC().Add(defaultConnStateTTL)
+
+	var scopes []string
+
+	switch provider {
+	case ProviderGoogle:
+		if m.googleClientID == "" || m.googleClientSecret == "" {
+			return startConnectionResponse{}, errProviderNotConfigured
+		}
+
+		scopes, err = resolveGoogleConnectionScopes(req.Services, req.Readonly)
+		if err != nil {
+			return startConnectionResponse{}, err
+		}
+	case ProviderM365:
+		if m.m365ClientID == "" {
+			return startConnectionResponse{}, errProviderNotConfigured
+		}
+
+		if req.Readonly != nil && !*req.Readonly {
+			return startConnectionResponse{}, errM365ReadOnlyRequired
+		}
+
+		scopes, err = msauth.OAuthScopes(true)
+		if err != nil {
+			return startConnectionResponse{}, fmt.Errorf("resolve m365 scopes: %w", err)
+		}
+	}
+
+	pending := connectionPendingState{
+		Tenant:       tenant.normalized(),
+		Provider:     provider,
+		PKCEVerifier: verifier,
+		Scopes:       scopes,
+		Nonce:        nonce,
+		ExpiresAt:    expiresAt,
+	}
+
+	sealedState, err := m.sealState(pending)
+	if err != nil {
+		return startConnectionResponse{}, err
+	}
+
+	authURL := m.buildProviderAuthURL(provider, scopes, sealedState, challenge)
+
+	return startConnectionResponse{
+		AuthURL:   authURL,
+		ExpiresAt: expiresAt,
+		Scopes:    scopes,
+	}, nil
+}
+
+func resolveGoogleConnectionScopes(services []string, readonly *bool) ([]string, error) {
+	if len(services) == 0 {
+		services = []string{"drive_file"}
+	}
+
+	scopeSet := map[string]struct{}{
+		"openid": {},
+		"email":  {},
+		"https://www.googleapis.com/auth/userinfo.email": {},
+	}
+
+	for _, rawSvc := range services {
+		trimmed := strings.ToLower(strings.TrimSpace(rawSvc))
+		if trimmed == "" {
+			continue
+		}
+
+		if trimmed == "drive_file" {
+			if readonly != nil && *readonly {
+				return nil, errDriveFileReadonlyConflict
+			}
+
+			scopeSet[googleDriveFileScope] = struct{}{}
+
+			continue
+		}
+
+		svc, err := googleauth.ParseService(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("parse google service %q: %w", trimmed, err)
+		}
+
+		effectiveReadonly := true
+		if readonly != nil {
+			effectiveReadonly = *readonly
+		}
+
+		svcScopes, err := googleauth.ScopesForManageWithOptions(
+			[]googleauth.Service{svc},
+			googleauth.ScopeOptions{Readonly: effectiveReadonly},
+		)
+		if err != nil {
+			return nil, fmt.Errorf("resolve google scopes for %s: %w", svc, err)
+		}
+
+		for _, s := range svcScopes {
+			scopeSet[s] = struct{}{}
+		}
+	}
+
+	out := make([]string, 0, len(scopeSet))
+	for s := range scopeSet {
+		out = append(out, s)
+	}
+
+	sort.Strings(out)
+
+	return out, nil
+}
+
+func (m *connectionManager) buildProviderAuthURL(
+	provider Provider,
+	scopes []string,
+	state string,
+	challenge string,
+) string {
+	params := url.Values{}
+	params.Set("response_type", "code")
+	params.Set("state", state)
+	params.Set("code_challenge", challenge)
+	params.Set("code_challenge_method", "S256")
+	params.Set("scope", strings.Join(scopes, " "))
+
+	switch provider {
+	case ProviderGoogle:
+		params.Set("client_id", m.googleClientID)
+		params.Set("redirect_uri", m.baseURL+"/connections/google/callback")
+		params.Set("access_type", "offline")
+		params.Set("include_granted_scopes", "true")
+		params.Set("prompt", "consent")
+
+		return m.googleAuthURL + "?" + params.Encode()
+	case ProviderM365:
+		params.Set("client_id", m.m365ClientID)
+		params.Set("redirect_uri", m.baseURL+"/connections/m365/callback")
+		params.Set("prompt", "consent")
+
+		return m.m365AuthBaseURL + "/" + url.PathEscape(m.m365TenantID) + "/oauth2/v2.0/authorize?" + params.Encode()
+	default:
+		return ""
+	}
+}
+
+func (m *connectionManager) handleListConnections(w http.ResponseWriter, r *http.Request, claims TokenClaims) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	list, err := m.listConnections(r.Context(), claims.TenantKey())
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to list connections")
+		return
+	}
+
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"connections": list,
+	})
+}
+
+func (m *connectionManager) handleStartConnection(
+	w http.ResponseWriter,
+	r *http.Request,
+	claims TokenClaims,
+	provider Provider,
+) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req startConnectionRequest
+
+	if r.Body != nil {
+		body, err := readLimitedBody(r.Body)
+		if err != nil {
+			writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid request body")
+			return
+		}
+
+		if len(strings.TrimSpace(string(body))) > 0 {
+			if err := json.Unmarshal(body, &req); err != nil {
+				writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid JSON payload")
+				return
+			}
+		}
+	}
+
+	resp, err := m.startConnection(claims.TenantKey(), provider, req)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, errProviderNotConfigured) {
+			status = http.StatusServiceUnavailable
+		}
+
+		writeOAuthError(w, status, errCodeInvalidRequest, err.Error())
+
+		return
+	}
+
+	writeJSONResponse(w, http.StatusOK, resp)
+}
+
+func (m *connectionManager) handleCallback(w http.ResponseWriter, r *http.Request, provider Provider) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	if err := provider.Validate(); err != nil {
+		writeConnectionHTML(w, http.StatusBadRequest, "Connection Failed", "Unsupported provider.")
+		return
+	}
+
+	q := r.URL.Query()
+	if oauthErr := strings.TrimSpace(q.Get("error")); oauthErr != "" {
+		writeConnectionHTML(w, http.StatusBadRequest, "Authorization Denied", "Provider returned error: "+oauthErr)
+		return
+	}
+
+	rawState := strings.TrimSpace(q.Get("state"))
+	code := strings.TrimSpace(q.Get("code"))
+
+	if rawState == "" || code == "" {
+		writeConnectionHTML(w, http.StatusBadRequest, "Invalid Callback", "Missing state or authorization code.")
+		return
+	}
+
+	pending, err := m.openAndConsumeState(provider, rawState)
+	if err != nil {
+		writeConnectionHTML(w, http.StatusBadRequest, "Invalid or Expired State", "The authorization session expired or was already used.")
+		return
+	}
+
+	var accountEmail string
+	var refreshToken string
+
+	switch provider {
+	case ProviderGoogle:
+		accountEmail, refreshToken, err = m.exchangeGoogleCode(r.Context(), code, pending.PKCEVerifier)
+	case ProviderM365:
+		accountEmail, refreshToken, err = m.exchangeM365Code(r.Context(), code, pending.PKCEVerifier)
+	}
+
+	if err != nil {
+		writeConnectionHTML(w, http.StatusBadGateway, "Token Exchange Failed", "Could not complete provider connection.")
+		return
+	}
+
+	cred := StoredCredential{
+		Tenant:       pending.Tenant,
+		Provider:     provider,
+		Account:      accountEmail,
+		Scopes:       pending.Scopes,
+		RefreshToken: refreshToken,
+		UpdatedAt:    m.nowFn().UTC(),
+	}
+
+	if err := m.store.Put(r.Context(), cred); err != nil {
+		writeConnectionHTML(w, http.StatusInternalServerError, "Storage Failed", "Could not store encrypted credential.")
+		return
+	}
+
+	writeConnectionHTML(
+		w,
+		http.StatusOK,
+		"Account Connected",
+		fmt.Sprintf("%s account %s has been connected. You may close this tab.", strings.ToUpper(string(provider)), accountEmail),
+	)
+}
+
+func (m *connectionManager) handleDeleteConnection(
+	w http.ResponseWriter,
+	r *http.Request,
+	claims TokenClaims,
+	provider Provider,
+	account string,
+) {
+	if r.Method != http.MethodDelete {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	err := m.store.Delete(r.Context(), claims.TenantKey(), provider, account)
+	if err != nil {
+		if errors.Is(err, ErrCredentialNotFound) {
+			writeOAuthError(w, http.StatusNotFound, "not_found", "connection not found")
+			return
+		}
+
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, err.Error())
+
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (m *connectionManager) sealState(st connectionPendingState) (string, error) {
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return "", fmt.Errorf("marshal connection state: %w", err)
+	}
+
+	aad := []byte(connStateAADPrefix + string(st.Provider))
+
+	ct, err := encryptWithAAD(m.masterKey, aad, raw)
+	if err != nil {
+		return "", err
+	}
+
+	return base64.RawURLEncoding.EncodeToString(ct), nil
+}
+
+func (m *connectionManager) openAndConsumeState(provider Provider, token string) (connectionPendingState, error) {
+	ct, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil {
+		return connectionPendingState{}, errReplayState
+	}
+
+	aad := []byte(connStateAADPrefix + string(provider))
+
+	plain, err := decryptWithAAD(m.masterKey, aad, ct)
+	if err != nil {
+		return connectionPendingState{}, errReplayState
+	}
+
+	var st connectionPendingState
+	if err := json.Unmarshal(plain, &st); err != nil {
+		return connectionPendingState{}, errReplayState
+	}
+
+	now := m.nowFn().UTC()
+	if st.Provider != provider || st.Nonce == "" || now.After(st.ExpiresAt) {
+		return connectionPendingState{}, errReplayState
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for n, exp := range m.usedNonces {
+		if now.After(exp) {
+			delete(m.usedNonces, n)
+		}
+	}
+
+	if _, used := m.usedNonces[st.Nonce]; used {
+		return connectionPendingState{}, errReplayState
+	}
+
+	m.usedNonces[st.Nonce] = st.ExpiresAt
+
+	return st, nil
+}
+
+func (m *connectionManager) exchangeGoogleCode(
+	ctx context.Context,
+	code string,
+	verifier string,
+) (email string, refreshToken string, err error) {
+	if m.googleClientID == "" || m.googleClientSecret == "" {
+		return "", "", errProviderNotConfigured
+	}
+
+	form := url.Values{}
+	form.Set("grant_type", "authorization_code")
+	form.Set("code", code)
+	form.Set("client_id", m.googleClientID)
+	form.Set("client_secret", m.googleClientSecret)
+	form.Set("redirect_uri", m.baseURL+"/connections/google/callback")
+	form.Set("code_verifier", verifier)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.googleTokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", "", fmt.Errorf("%w: %w", errConnExchangeFailed, err)
+	}
+
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: %w", errConnExchangeFailed, err)
+	}
+
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := readLimitedBody(resp.Body)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: %w", errConnExchangeFailed, err)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("%w: status %d", errConnExchangeFailed, resp.StatusCode)
+	}
+
+	var tokResp struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		IDToken      string `json:"id_token"`
+	}
+
+	if unmarshalErr := json.Unmarshal(body, &tokResp); unmarshalErr != nil {
+		return "", "", fmt.Errorf("%w: decode response: %w", errConnExchangeFailed, unmarshalErr)
+	}
+
+	if strings.TrimSpace(tokResp.RefreshToken) == "" {
+		return "", "", errConnMissingRefreshToken
+	}
+
+	if strings.TrimSpace(tokResp.IDToken) != "" {
+		if idEmail, idErr := unverifiedEmailFromIDToken(tokResp.IDToken); idErr == nil && idEmail != "" {
+			return idEmail, tokResp.RefreshToken, nil
+		}
+	}
+
+	if strings.TrimSpace(tokResp.AccessToken) == "" {
+		return "", "", errConnMissingAccountEmail
+	}
+
+	email, err = m.fetchGoogleUserinfoEmail(ctx, tokResp.AccessToken)
+	if err != nil {
+		return "", "", err
+	}
+
+	return email, tokResp.RefreshToken, nil
+}
+
+func (m *connectionManager) fetchGoogleUserinfoEmail(ctx context.Context, accessToken string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.googleUserinfoURL, nil)
+	if err != nil {
+		return "", fmt.Errorf("create google userinfo request: %w", err)
+	}
+
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("fetch google userinfo: %w", err)
+	}
+
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("%w: userinfo status %d", errConnMissingAccountEmail, resp.StatusCode)
+	}
+
+	var info struct {
+		Email string `json:"email"`
+	}
+
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxOAuthRequestBodyBytes)).Decode(&info); err != nil {
+		return "", fmt.Errorf("decode google userinfo: %w", err)
+	}
+
+	email := strings.TrimSpace(info.Email)
+	if email == "" {
+		return "", errConnMissingAccountEmail
+	}
+
+	return email, nil
+}
+
+func (m *connectionManager) exchangeM365Code(
+	ctx context.Context,
+	code string,
+	verifier string,
+) (email string, refreshToken string, err error) {
+	if m.m365ClientID == "" {
+		return "", "", errProviderNotConfigured
+	}
+
+	tokenURL := m.m365AuthBaseURL + "/" + url.PathEscape(m.m365TenantID) + "/oauth2/v2.0/token"
+
+	form := url.Values{}
+	form.Set("grant_type", "authorization_code")
+	form.Set("client_id", m.m365ClientID)
+	form.Set("code", code)
+	form.Set("redirect_uri", m.baseURL+"/connections/m365/callback")
+	form.Set("code_verifier", verifier)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", "", fmt.Errorf("%w: %w", errConnExchangeFailed, err)
+	}
+
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: %w", errConnExchangeFailed, err)
+	}
+
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := readLimitedBody(resp.Body)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: %w", errConnExchangeFailed, err)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("%w: status %d", errConnExchangeFailed, resp.StatusCode)
+	}
+
+	var tokResp struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+
+	if unmarshalErr := json.Unmarshal(body, &tokResp); unmarshalErr != nil {
+		return "", "", fmt.Errorf("%w: decode response: %w", errConnExchangeFailed, unmarshalErr)
+	}
+
+	if strings.TrimSpace(tokResp.RefreshToken) == "" {
+		return "", "", errConnMissingRefreshToken
+	}
+
+	email, err = m.fetchM365ProfileEmail(ctx, tokResp.AccessToken)
+	if err != nil {
+		return "", "", err
+	}
+
+	return email, tokResp.RefreshToken, nil
+}
+
+func (m *connectionManager) fetchM365ProfileEmail(ctx context.Context, accessToken string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.m365GraphMeURL, nil)
+	if err != nil {
+		return "", fmt.Errorf("create m365 profile request: %w", err)
+	}
+
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("fetch m365 profile: %w", err)
+	}
+
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("%w: graph /me status %d", errConnMissingAccountEmail, resp.StatusCode)
+	}
+
+	var me struct {
+		Mail              string `json:"mail"`
+		UserPrincipalName string `json:"userPrincipalName"` //nolint:tagliatelle // Microsoft Graph API field.
+	}
+
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxOAuthRequestBodyBytes)).Decode(&me); err != nil {
+		return "", fmt.Errorf("decode m365 profile: %w", err)
+	}
+
+	email := strings.TrimSpace(me.Mail)
+	if email == "" {
+		email = strings.TrimSpace(me.UserPrincipalName)
+	}
+
+	if email == "" {
+		return "", errConnMissingAccountEmail
+	}
+
+	return email, nil
+}
+
+func unverifiedEmailFromIDToken(idToken string) (string, error) {
+	parts := strings.Split(idToken, ".")
+	if len(parts) < 2 {
+		return "", errConnMissingAccountEmail
+	}
+
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", fmt.Errorf("decode id_token payload: %w", err)
+	}
+
+	var claims struct {
+		Email string `json:"email"`
+	}
+
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return "", fmt.Errorf("parse id_token claims: %w", err)
+	}
+
+	return strings.TrimSpace(claims.Email), nil
+}
+
+func writeConnectionHTML(w http.ResponseWriter, status int, title, bodyText string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+
+	page := fmt.Sprintf(
+		"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>%s</title></head>"+
+			"<body><h1>%s</h1><p>%s</p></body></html>",
+		html.EscapeString(title),
+		html.EscapeString(title),
+		html.EscapeString(bodyText),
+	)
+	_, _ = w.Write([]byte(page))
+}
