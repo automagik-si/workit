@@ -2,7 +2,7 @@
 
 This document defines the exact, locked-in integration contract between **Workit** (`automagik-si/workit`) and **Automagik ID** (`id.automagik.si`, backed by `apps/id` in `automagik-si/automagik`) for both the native CLI (`wk auth id-*`) and the cloud-native Streamable HTTP MCP server (`wk mcp serve`).
 
-> **Scope & Coordination Boundary:** Changes to `apps/id` are coordinated with the `apps/id` maintainer via PR/staging proposals only. Live production deployments to `id.automagik.si` and `workit.automagik.si` remain gated on explicit release approval.
+> **Scope, Hosting & Coordination Boundary:** Changes to `apps/id` are coordinated with the `apps/id` maintainer via PR/staging proposals only. Legacy `auth.automagik.dev` on Vercel is being retired (do not invest in Vercel KV or Vercel production redeploys); both `id.automagik.si` and `https://workit.automagik.si` (`wk mcp serve`) target **Cloudflare-fronted hosting**. Live production deployments to `id.automagik.si` and `workit.automagik.si` remain gated on explicit operator approval.
 
 ---
 
@@ -16,6 +16,7 @@ All four integration parameters between Workit and `apps/id` are finalized:
    - Provider connection callbacks: `https://workit.automagik.si/connections/{provider}/callback`
    - Official verification & legal pages: `https://workit.automagik.si/`, `/privacy`, `/terms`
 2. **Scopes, Access Token TTL & Refresh Policy:**
+   - Default client scopes (`automagik-si/automagik` PR `#2490`): `openid`, `profile`, `offline_access`, `workit:read`, `workit:write` (**NO `email` scope**).
    - Resource scopes: `workit:read`, `workit:write`
    - `accessTokenTtl`: `300` seconds (5 minutes)
    - `refreshRevocationPolicy`: `rfc0032` (rotating refresh tokens with reuse detection)
@@ -56,7 +57,9 @@ Verified against `id.automagik.si` OIDC discovery and `apps/id` PR `#2422`:
 
 ---
 
-## 3. `apps/id` Registration Payload
+## 3. `apps/id` Registration Payload (`automagik-si/automagik` PR `#2490`)
+
+Tracked in `automagik-si/automagik` PR `#2490` (head `b098a54abcbdc7e0bc63811e78ff6ec8b9337503` -> `dev`, Cross-Provider Double SHIP; production deploy remains gated behind explicit operator approval):
 
 ### 3.1 API Resource (`oauthResource`)
 
@@ -73,16 +76,17 @@ Verified against `id.automagik.si` OIDC discovery and `apps/id` PR `#2422`:
 ### 3.2 Client 1 — `workit-cli` (Native Public Client)
 
 - **Client ID:** `workit-cli`
-- **Application Type:** Native / Public (`token_endpoint_auth_method: "none"`)
+- **Application Type:** `"native"` / Public (`token_endpoint_auth_method: "none"`)
 - **PKCE:** `requirePKCE: true`, `code_challenge_methods_supported: ["S256"]`
 - **Consent:** `skipConsent: false`
+- **Allowed Scopes:** `["openid", "profile", "offline_access", "workit:read", "workit:write"]` (**NO `email` scope**)
 - **Grant Types:**
   - `authorization_code`
   - `refresh_token`
   - `urn:ietf:params:oauth:grant-type:device_code`
 - **Redirect URIs:**
   - `["http://127.0.0.1:49152/callback"]`
-- **Resource Link (`enforcePerClientResources: true`):**
+- **Exclusive Resource Link (`enforcePerClientResources: true`):**
   - `https://workit.automagik.si` (`workit:read`, `workit:write`)
 
 **Device Flow Contract (RFC 8628):**
@@ -91,7 +95,7 @@ Verified against `id.automagik.si` OIDC discovery and `apps/id` PR `#2422`:
 - Poll `POST https://id.automagik.si/api/auth/oauth2/token` with `grant_type=urn:ietf:params:oauth:grant-type:device_code`.
 
 **CLI Mapping (`internal/cmd/auth_id.go`):**
-- `wk auth id-login [--device-code] [--no-browser] [--issuer ...] [--client-id ...] [--resource ...] [--scopes ...]`
+- `wk auth id-login [--device-code] [--no-browser] [--issuer ...] [--client-id ...] [--resource ...] [--scopes ...]` (defaults to `openid,profile,offline_access,workit:read,workit:write`)
 - `wk auth id-status [--subject ...]`
 - `wk auth id-logout [--subject ... | --all]`
 
@@ -99,13 +103,14 @@ Verified against `id.automagik.si` OIDC discovery and `apps/id` PR `#2422`:
 
 - **Client ID:** `workit-mcp`
 - **Application Type:** `"web"` (Confidential)
-- **Token Endpoint Auth Method:** `client_secret_basic` (or `private_key_jwt`)
+- **Token Endpoint Auth Method:** `client_secret_basic`
 - **PKCE:** **`requirePKCE: true` (mandatory `S256` PKCE even for confidential clients)**
 - **Consent:** `skipConsent: false`
+- **Allowed Scopes:** `["openid", "profile", "offline_access", "workit:read", "workit:write"]` (**NO `email` scope**)
 - **Grant Types:**
   - `authorization_code`
   - `refresh_token`
-- **Resource Link (`enforcePerClientResources: true`):**
+- **Exclusive Resource Link (`enforcePerClientResources: true`):**
   - `https://workit.automagik.si` (`workit:read`, `workit:write`)
 - **Checked-In Safe Defaults (`apps/id/clients.json`):**
   - `redirectUris: []`, `disabled: true`
@@ -134,23 +139,34 @@ Because `id.automagik.si` keeps RFC 7591 DCR permanently disabled (`allowDynamic
      "bearer_methods_supported": ["header"]
    }
    ```
-3. External MCP clients discover `GET /.well-known/oauth-authorization-server`, register via `POST /oauth/register` (RFC 7591 DCR) or HTTPS CIMD `client_id` metadata documents (SSRF-guarded), and authorize at `GET /oauth/authorize` (`S256` PKCE required).
-4. Workit redirects the browser upstream to `https://id.automagik.si/api/auth/oauth2/authorize` as confidential client `workit-mcp` with upstream `S256` PKCE and AES-256-GCM encrypted state.
+3. External MCP clients discover `GET /.well-known/oauth-authorization-server`, register via `POST /oauth/register` (RFC 7591 DCR) or HTTPS CIMD `client_id` metadata documents (SSRF-guarded), and visit `GET /oauth/authorize` (`S256` PKCE required).
+4. **Consent Interstitial & CSRF Binding (`GET`/`POST /oauth/authorize`):** `GET /oauth/authorize` sets an `HttpOnly`, `SameSite=Lax`, `Secure` CSRF cookie (`workit_oauth_csrf`) and renders an explicit consent interstitial displaying the client identity, redirect URI, and requested scopes. On user approval, `POST /oauth/authorize` verifies the CSRF cookie against the AEAD-sealed consent state (single-use nonce + `csrf_hash`) and redirects upstream to `https://id.automagik.si/api/auth/oauth2/authorize` as confidential client `workit-mcp` with upstream `S256` PKCE and AEAD-encrypted state.
 5. On `GET /oauth/callback`, Workit validates state + RFC 9207 `iss`, exchanges the upstream code at `id.automagik.si/api/auth/oauth2/token`, extracts the verified upstream `(iss, sub)` identity, and issues a short-lived downstream authorization code.
 6. On `POST /oauth/token`, Workit issues a **300s** `EdDSA` `at+jwt` (`iss: https://workit.automagik.si`, `upstream_iss: https://id.automagik.si/api/auth`, `aud: https://workit.automagik.si`, `sub`) and rotating `rfc0032` refresh tokens.
 7. `/mcp` and `/connections/*` validate both broker-issued tokens and direct `id.automagik.si` tokens via `DualBearerValidator`, normalizing `TenantKey{Issuer: "https://id.automagik.si/api/auth", Subject: claims.Subject}` so encrypted SQLite credentials (`mcp_provider_tokens`) and `Mcp-Session-Id` sessions share identical `(iss, sub)` tenant isolation.
+8. **Hardened Provider Connection Flow (`/connections/{provider}/begin`):** `POST /connections/{provider}/start` returns a sealed single-use `begin` URL (`https://workit.automagik.si/connections/{provider}/begin?ticket=...`). `GET /connections/{provider}/begin` sets an `HttpOnly`, `SameSite=Lax`, `Secure` CSRF cookie (`workit_conn_csrf`) and browser-binding cookie while rendering an identity confirmation interstitial (`issuer`, `subject`, provider scopes); `POST /connections/{provider}/begin` verifies the CSRF cookie + ticket before redirecting to Google/Microsoft OAuth, and `GET /connections/{provider}/callback` enforces the browser-binding cookie alongside the AEAD `state`.
 
 ---
 
-## 5. Production Rollout Stop-Gates & External Dependencies
+## 5. Cloudflare Hosting, Proxy Headers & Production Rollout Stop-Gates
+
+### 5.1 Cloudflare Fronting & Retirement of Legacy Vercel Relay
+
+- **Legacy Vercel Retirement:** `auth.automagik.dev` on Vercel is deprecated and being retired; do not schedule Vercel KV reprovisioning or Vercel production redeploys. Local CLI users not yet migrated to cloud MCP use BYO credentials (`wk auth credentials`) or `wk auth id-login` (`id.automagik.si`).
+- **Cloudflare Proxy / TLS Configuration for `https://workit.automagik.si`:**
+  - Terminate TLS at Cloudflare (`Full (strict)` SSL/TLS or Cloudflare Tunnel) forwarding to `wk mcp serve --addr :8080 --resource-url https://workit.automagik.si`.
+  - Ensure Cloudflare passes `X-Forwarded-Proto: https` (and preserves `Authorization` and `Mcp-Session-Id` headers). Because `wk mcp serve` derives cookie `Secure` flags, OAuth metadata URLs, and `redirect_uri` values from `--base-url` / `--resource-url` (`https://workit.automagik.si`), `Secure` cookies (`workit_oauth_csrf`, `workit_conn_csrf`, and browser-binding cookies) remain enforced even when internal origin traffic runs over local HTTP/tunnel.
+  - Disable response buffering / caching on `/mcp`, `/oauth/*`, and `/connections/*` so Streamable HTTP SSE streams (`GET /mcp` and `POST /mcp` with `Accept: text/event-stream`) flush immediately.
+
+### 5.2 Rollout Checklist & External Dependencies
 
 Before enabling live production traffic on `id.automagik.si` and `workit.automagik.si`:
 
-1. **`apps/id` PR & Staging Deployment:**
-   - Register `oauthResource` (`https://workit.automagik.si`, `workit:read`, `workit:write`, `300s`, `rfc0032`), `workit-cli`, and `workit-mcp` (`disabled: true` by default in `clients.json`).
-   - Deploy `apps/id` PR `#2422` so `https://id.automagik.si/api/auth/device/code` and `https://id.automagik.si/device` are live in production.
-2. **Workit Cloud MCP Runtime (`wk mcp serve`):**
+1. **`apps/id` PR `#2490` & Staging/Production Deployment:**
+   - `automagik-si/automagik` PR `#2490` (`b098a54abcbdc7e0bc63811e78ff6ec8b9337503` -> `dev`, Cross-Provider Double SHIP) registers `oauthResource` (`https://workit.automagik.si`, `workit:read`, `workit:write`, `300s`, `rfc0032`), `workit-cli` (`native`/`none`/`http://127.0.0.1:49152/callback`, scopes `openid profile offline_access workit:read workit:write`), and `workit-mcp` (`web`/`client_secret_basic`/`requirePKCE: true`/`disabled: true` by default in `clients.json`).
+   - Deploy `apps/id` PR `#2422` and PR `#2490` so `https://id.automagik.si/api/auth/device/code`, `https://id.automagik.si/device`, and the Workit clients/resource are live in production (behind operator stop-gate).
+2. **Workit Cloud MCP Runtime (`wk mcp serve` behind Cloudflare):**
    - Provision `WK_MCP_MASTER_KEY` (32-byte hex/base64), `WK_MCP_WORKIT_CLIENT_ID=workit-mcp`, `WK_MCP_WORKIT_CLIENT_SECRET`, and server-side Google/M365 OAuth credentials.
-   - Bind TLS & DNS for `https://workit.automagik.si` and enable `ID_CLIENT_*_WORKIT_MCP` on `id.automagik.si`.
+   - Bind Cloudflare DNS & origin routing for `https://workit.automagik.si` and enable `ID_CLIENT_*_WORKIT_MCP` on `id.automagik.si`.
 3. **Human Approval Gate:**
-   - All live deployments to `id.automagik.si`, `workit.automagik.si`, and `auth.automagik.dev` require explicit operator approval before execution.
+   - All live deployments to `id.automagik.si` and `workit.automagik.si` (and any sunset actions on `auth.automagik.dev`) require explicit operator approval before execution.

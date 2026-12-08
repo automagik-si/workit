@@ -11,8 +11,10 @@ This runbook documents the exact steps required to complete **official Google OA
 Google OAuth App Verification and CASA assessments forbid shipping embedded OAuth client secrets inside public client binaries:
 
 1. **Zero Hardcoded Secrets in Repository:** `automagik-si/workit` contains zero hardcoded OAuth client secrets in source files.
-2. **Server-Side OAuth Exchange in `wk mcp serve`:**
-   - Hosted multi-tenant Google OAuth exchanges occur strictly server-side inside `wk mcp serve` (`POST /connections/google/start` -> `GET /connections/google/callback`) using server-side environment variables (`WK_CLIENT_ID`, `WK_CLIENT_SECRET`, `WK_MCP_MASTER_KEY`).
+2. **Server-Side OAuth Exchange in `wk mcp serve` (Cloudflare-Fronted):**
+   - Hosted multi-tenant Google OAuth exchanges occur strictly server-side inside `wk mcp serve` (`POST /connections/google/start` -> `GET`/`POST /connections/google/begin` identity confirmation -> `GET /connections/google/callback`) using server-side environment variables (`WK_CLIENT_ID`, `WK_CLIENT_SECRET`, `WK_MCP_MASTER_KEY`).
+   - `https://workit.automagik.si` is targeted for **Cloudflare-fronted hosting** (aligned with `id.automagik.si`); ensure Cloudflare passes `X-Forwarded-Proto: https` and TLS `Full (strict)` so `Secure` CSRF and browser-binding cookies work reliably end to end.
+   - Legacy `auth.automagik.dev` on Vercel is being retired (no Vercel redeploys or Vercel KV investment).
    - Refresh tokens are encrypted per `(iss, sub)` tenant using AES-256-GCM bound with tenant Associated Data (`issuer\0subject\0provider\0account`).
 3. **BYO Credentials for Local CLI Users:**
    - Local CLI users configure their own OAuth client via `wk auth credentials set <credentials.json>` or `WK_CLIENT_ID` / `WK_CLIENT_SECRET`.
@@ -54,7 +56,7 @@ In **Google Cloud Console -> APIs & Services -> Credentials -> OAuth 2.0 Client 
 - **Authorized redirect URIs:**
   - `https://workit.automagik.si/connections/google/callback`
 
-*(Note: The legacy headless CLI relay `https://auth.automagik.dev/callback` uses its own dedicated deployment and consent screen if retained separately.)*
+*(Note: The legacy Vercel relay `https://auth.automagik.dev/callback` is being retired and is not part of the official `workit.automagik.si` verification scope.)*
 
 ---
 
@@ -92,7 +94,7 @@ Google reviewers reject verification videos that hide the browser URL bar, omit 
 1. **Show Application Context (`0:00–0:20`):**
    - Show `https://workit.automagik.si/` homepage, `/privacy`, and `/terms` in the browser.
 2. **Show OAuth Consent URL & Client ID (`0:20–0:50`):**
-   - Trigger `POST /connections/google/start` from an authenticated MCP session and open the returned Google OAuth URL in Chrome with the **full address bar visible** (`client_id=...`, `redirect_uri=https://workit.automagik.si/connections/google/callback`, `include_granted_scopes=true`).
+   - Trigger `POST /connections/google/start` from an authenticated MCP session, confirm identity on `/connections/google/begin`, and open the resulting Google OAuth URL in Chrome with the **full address bar visible** (`client_id=...`, `redirect_uri=https://workit.automagik.si/connections/google/callback`, `include_granted_scopes=true`).
    - Show the English consent screen naming `Workit MCP` and listing the requested scopes.
 3. **Demonstrate Incremental Consent & Callback (`0:50–1:20`):**
    - Approve consent, show redirect to `https://workit.automagik.si/connections/google/callback`, and show the connected status confirmation.
