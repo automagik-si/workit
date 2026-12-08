@@ -27,6 +27,7 @@ var graphBaseURL = "https://graph.microsoft.com/v1.0"
 
 var (
 	ErrMissingMessageID     = errors.New("msgraph message id is required")
+	ErrInvalidMessageID     = errors.New("msgraph message id is invalid")
 	ErrInvalidTimeRange     = errors.New("msgraph both from and to timestamps are required together")
 	ErrMissingScheduleUsers = errors.New("msgraph at least one user email is required for freebusy")
 	ErrResponseTooLarge     = errors.New("msgraph response exceeded maximum allowed size")

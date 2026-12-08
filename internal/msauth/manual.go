@@ -143,14 +143,19 @@ func ExchangeManualRedirect(ctx context.Context, opts ExchangeManualRedirectOpti
 		}
 	}
 
+	// Consume the single-use PKCE state before attempting exchange so failed
+	// or partial attempts cannot replay the same state/verifier indefinitely.
+	_ = os.Remove(statePath)
+
 	settings, err := resolveOAuthSettings()
 	if err != nil {
 		return AuthorizeResult{}, err
 	}
 
 	cfg := oauthConfigFn(settings, st.RedirectURI, scopes)
+	exchangeCtx := context.WithValue(ctx, oauth2.HTTPClient, m365HTTPClient)
 
-	tok, err := cfg.Exchange(ctx, code, oauth2.SetAuthURLParam("code_verifier", st.CodeVerifier))
+	tok, err := cfg.Exchange(exchangeCtx, code, oauth2.SetAuthURLParam("code_verifier", st.CodeVerifier))
 	if err != nil {
 		return AuthorizeResult{}, fmt.Errorf("exchange m365 code: %w", err)
 	}
@@ -159,7 +164,10 @@ func ExchangeManualRedirect(ctx context.Context, opts ExchangeManualRedirectOpti
 		return AuthorizeResult{}, ErrNoRefreshToken
 	}
 
-	email, err := FetchEmail(ctx, tok.AccessToken)
+	emailCtx, emailCancel := context.WithTimeout(ctx, defaultHTTPTimeout)
+	defer emailCancel()
+
+	email, err := FetchEmail(emailCtx, tok.AccessToken)
 	if err != nil {
 		return AuthorizeResult{}, err
 	}
@@ -167,8 +175,6 @@ func ExchangeManualRedirect(ctx context.Context, opts ExchangeManualRedirectOpti
 	if expected := strings.TrimSpace(opts.ExpectedEmail); expected != "" && !strings.EqualFold(strings.TrimSpace(email), expected) {
 		return AuthorizeResult{}, fmt.Errorf("%w: authorized as %s, expected %s", ErrEmailMismatch, email, expected)
 	}
-
-	_ = os.Remove(statePath)
 
 	return AuthorizeResult{
 		Email:        email,

@@ -195,3 +195,47 @@ func TestExchangeManualRedirectRejectsInvalidAndExpiredStates(t *testing.T) {
 		t.Fatalf("expected ErrManualStateExpired, got %v", err)
 	}
 }
+
+func TestExchangeManualRedirectConsumesStateOnFailedExchange(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("WK_M365_CLIENT_ID", "test-client-id")
+	t.Setenv("WK_M365_TENANT_ID", "organizations")
+
+	origEntra := entraBaseURL
+
+	t.Cleanup(func() { entraBaseURL = origEntra })
+
+	entraServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"bad code"}`))
+	}))
+	defer entraServer.Close()
+
+	entraBaseURL = entraServer.URL
+
+	step1, err := ManualAuthURLWithState(context.Background(), ManualAuthURLOptions{Readonly: true})
+	if err != nil {
+		t.Fatalf("ManualAuthURLWithState: %v", err)
+	}
+
+	redirectURL := "http://localhost:8085/oauth2/callback?code=bad-code&state=" + step1.State
+
+	if _, exchangeErr := ExchangeManualRedirect(context.Background(), ExchangeManualRedirectOptions{
+		AuthURL:  redirectURL,
+		Readonly: true,
+	}); exchangeErr == nil {
+		t.Fatal("expected exchange error")
+	}
+
+	// Second attempt must fail with ErrManualStateMissing because state was consumed on first attempt.
+	_, replayErr := ExchangeManualRedirect(context.Background(), ExchangeManualRedirectOptions{
+		AuthURL:  redirectURL,
+		Readonly: true,
+	})
+	if !errors.Is(replayErr, ErrManualStateMissing) {
+		t.Fatalf("expected ErrManualStateMissing after failed exchange, got %v", replayErr)
+	}
+}

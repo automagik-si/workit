@@ -73,7 +73,8 @@ func TokenSource(ctx context.Context, store secrets.Store, email string) (oauth2
 	}
 
 	cfg := oauthConfigFn(settings, "", scopes)
-	base := cfg.TokenSource(ctx, &oauth2.Token{RefreshToken: refreshToken})
+	refreshCtx := context.WithValue(ctx, oauth2.HTTPClient, m365HTTPClient)
+	base := cfg.TokenSource(refreshCtx, &oauth2.Token{RefreshToken: refreshToken})
 
 	services := append([]string(nil), stored.Services...)
 	if len(services) == 0 {

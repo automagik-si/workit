@@ -148,7 +148,11 @@ func AuthorizeDeviceCode(ctx context.Context, opts DeviceAuthorizeOptions) (Auth
 			return AuthorizeResult{}, ErrNoRefreshToken
 		}
 
-		email, emailErr := FetchEmail(ctx, tok.AccessToken)
+		emailCtx, emailCancel := context.WithTimeout(ctx, defaultHTTPTimeout)
+		email, emailErr := FetchEmail(emailCtx, tok.AccessToken)
+
+		emailCancel()
+
 		if emailErr != nil {
 			return AuthorizeResult{}, emailErr
 		}

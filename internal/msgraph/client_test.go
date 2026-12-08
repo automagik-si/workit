@@ -12,9 +12,9 @@ import (
 	"golang.org/x/oauth2"
 )
 
-func testTokenSource(token string) oauth2.TokenSource {
+func testTokenSource() oauth2.TokenSource {
 	return oauth2.StaticTokenSource(&oauth2.Token{
-		AccessToken: token,
+		AccessToken: "graph-token",
 		TokenType:   "Bearer",
 	})
 }
@@ -63,7 +63,7 @@ func TestSearchMessagesAndGetMessage(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClientWithTokenSource(testTokenSource("graph-token"), WithBaseURL(server.URL))
+	client := NewClientWithTokenSource(testTokenSource(), WithBaseURL(server.URL))
 
 	msgs, err := client.SearchMessages(context.Background(), "from:sam", 5)
 	if err != nil {
@@ -146,7 +146,7 @@ func TestListCalendarEventsAndGetFreeBusy(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClientWithTokenSource(testTokenSource("graph-token"), WithBaseURL(server.URL))
+	client := NewClientWithTokenSource(testTokenSource(), WithBaseURL(server.URL))
 
 	events, err := client.ListCalendarEvents(context.Background(), "2026-12-08T00:00:00Z", "2026-12-09T00:00:00Z", 15)
 	if err != nil {
@@ -204,7 +204,7 @@ func TestGraphErrorAndBoundedRead(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClientWithTokenSource(testTokenSource("graph-token"), WithBaseURL(server.URL))
+	client := NewClientWithTokenSource(testTokenSource(), WithBaseURL(server.URL))
 
 	_, err := client.GetMessage(context.Background(), "denied")
 
@@ -220,5 +220,42 @@ func TestGraphErrorAndBoundedRead(t *testing.T) {
 	_, err = client.GetMessage(context.Background(), "toolarge")
 	if !errors.Is(err, ErrResponseTooLarge) {
 		t.Fatalf("expected ErrResponseTooLarge, got %v", err)
+	}
+}
+
+func TestSearchMessagesEscapesBackslashAndQuotesAndGetMessageRejectsTraversal(t *testing.T) {
+	var gotSearch string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSearch = r.URL.Query().Get("$search")
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"value":[]}`))
+	}))
+	defer server.Close()
+
+	client := NewClientWithTokenSource(testTokenSource(), WithBaseURL(server.URL))
+
+	if _, err := client.SearchMessages(context.Background(), `foo\" OR subject:secret`, 5); err != nil {
+		t.Fatalf("SearchMessages: %v", err)
+	}
+
+	wantSearch := `"foo\\\" OR subject:secret"`
+	if gotSearch != wantSearch {
+		t.Fatalf("$search = %q, want %q", gotSearch, wantSearch)
+	}
+
+	if _, err := client.SearchMessages(context.Background(), `trailing\`, 5); err != nil {
+		t.Fatalf("SearchMessages trailing backslash: %v", err)
+	}
+
+	if gotSearch != `"trailing\\"` {
+		t.Fatalf("trailing backslash $search = %q, want %q", gotSearch, `"trailing\\"`)
+	}
+
+	for _, badID := range []string{".", "..", "../users", "a/b", `a\b`} {
+		if _, err := client.GetMessage(context.Background(), badID); !errors.Is(err, ErrInvalidMessageID) {
+			t.Fatalf("GetMessage(%q) error = %v, want ErrInvalidMessageID", badID, err)
+		}
 	}
 }

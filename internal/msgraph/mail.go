@@ -91,7 +91,8 @@ func (c *Client) SearchMessages(ctx context.Context, query string, top int) ([]M
 	var headers map[string]string
 
 	if trimmed := strings.TrimSpace(query); trimmed != "" {
-		escaped := strings.ReplaceAll(trimmed, `"`, `\"`)
+		escaped := strings.ReplaceAll(trimmed, `\`, `\\`)
+		escaped = strings.ReplaceAll(escaped, `"`, `\"`)
 		params.Set("$search", `"`+escaped+`"`)
 		headers = map[string]string{
 			"ConsistencyLevel": "eventual",
@@ -116,6 +117,10 @@ func (c *Client) GetMessage(ctx context.Context, id string) (*MailMessage, error
 	trimmedID := strings.TrimSpace(id)
 	if trimmedID == "" {
 		return nil, ErrMissingMessageID
+	}
+
+	if trimmedID == "." || trimmedID == ".." || strings.ContainsAny(trimmedID, `/\`) {
+		return nil, ErrInvalidMessageID
 	}
 
 	var msg graphMessage

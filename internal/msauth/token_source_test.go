@@ -3,15 +3,20 @@ package msauth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/99designs/keyring"
 
 	"github.com/automagik-si/workit/internal/secrets"
 )
+
+var errUnexpectedAccessToken = errors.New("unexpected access token")
 
 type memSecretsStore struct {
 	tokens   map[string]secrets.Token
@@ -187,5 +192,93 @@ func TestTokenSourceRejectsWriteScopesAndMissingInputs(t *testing.T) {
 
 	if _, err := TokenSource(context.Background(), store, "pilot@example.com"); !errors.Is(err, ErrPilotScopeNotAllowed) {
 		t.Fatalf("expected ErrPilotScopeNotAllowed for Mail.Send, got %v", err)
+	}
+}
+
+func TestTokenSourceConcurrentTokenCallsAreRaceFree(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("WK_M365_CLIENT_ID", "test-client-id")
+	t.Setenv("WK_M365_TENANT_ID", "contoso")
+
+	origEntra := entraBaseURL
+
+	t.Cleanup(func() { entraBaseURL = origEntra })
+
+	var refreshCalls atomic.Int32
+
+	entraServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		refreshCalls.Add(1)
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"access_token": "concurrent-access-token",
+			"refresh_token": "concurrent-rotated-rt",
+			"token_type": "Bearer",
+			"expires_in": 3600
+		}`))
+	}))
+	defer entraServer.Close()
+
+	entraBaseURL = entraServer.URL
+
+	store := newMemSecretsStore()
+	if err := store.SetToken(ClientName, "pilot@example.com", secrets.Token{
+		Client:       ClientName,
+		Email:        "pilot@example.com",
+		Services:     []string{"m365"},
+		Scopes:       PilotAllowedScopes(),
+		RefreshToken: "initial-rt",
+	}); err != nil {
+		t.Fatalf("SetToken: %v", err)
+	}
+
+	ts, err := TokenSource(context.Background(), store, "pilot@example.com")
+	if err != nil {
+		t.Fatalf("TokenSource: %v", err)
+	}
+
+	const workers = 8
+
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+
+	for range workers {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			tok, tokErr := ts.Token()
+			if tokErr != nil {
+				errs <- tokErr
+				return
+			}
+
+			if tok.AccessToken != "concurrent-access-token" {
+				errs <- fmt.Errorf("%w: %q", errUnexpectedAccessToken, tok.AccessToken)
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errs)
+
+	for tokErr := range errs {
+		t.Fatalf("concurrent ts.Token() error: %v", tokErr)
+	}
+
+	if refreshCalls.Load() != 1 {
+		t.Fatalf("refreshCalls = %d, want 1", refreshCalls.Load())
+	}
+
+	updated, err := store.GetToken(ClientName, "pilot@example.com")
+	if err != nil {
+		t.Fatalf("GetToken: %v", err)
+	}
+
+	if updated.RefreshToken != "concurrent-rotated-rt" {
+		t.Fatalf("RefreshToken = %q, want concurrent-rotated-rt", updated.RefreshToken)
 	}
 }
