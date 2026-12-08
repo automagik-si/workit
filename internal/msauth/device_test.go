@@ -66,8 +66,10 @@ func TestAuthorizeDeviceCodeSucceedsAfterPendingAndSlowDown(t *testing.T) {
 			gotGrantType = r.Form.Get("grant_type")
 
 			mu.Lock()
+
 			pollCount++
 			step := pollCount
+
 			mu.Unlock()
 
 			switch step {

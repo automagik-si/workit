@@ -192,6 +192,7 @@ func requestDeviceCode(ctx context.Context, deviceCodeURL string, clientID strin
 	if err != nil {
 		return deviceCodeResponse{}, fmt.Errorf("%w: %w", ErrDeviceCodeRequest, err)
 	}
+
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDeviceResponseBytes))
@@ -248,6 +249,7 @@ func pollDeviceTokenOnce(ctx context.Context, tokenURL string, clientID string, 
 	if err != nil {
 		return deviceTokenResponse{}, fmt.Errorf("poll m365 device token: %w", err)
 	}
+
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDeviceResponseBytes))

@@ -178,6 +178,7 @@ func (c *Client) doJSON(
 	if err != nil {
 		return fmt.Errorf("execute graph request: %w", err)
 	}
+
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
