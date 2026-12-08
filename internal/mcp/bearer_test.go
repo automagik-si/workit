@@ -59,7 +59,7 @@ func TestEdDSAJWKSValidator_ScalarAndArrayAudienceAndValidation(t *testing.T) {
 	opts := VerifyOptions{
 		ExpectedIssuer:   DefaultUpstreamIssuer,
 		ExpectedAudience: DefaultResourceURL,
-		AllowedTypes:     []string{"at+jwt", "application/at+jwt", "JWT"},
+		AllowedTypes:     []string{"at+jwt", "application/at+jwt"},
 	}
 
 	// 1. Scalar aud + typ "at+jwt"
@@ -167,15 +167,17 @@ func TestEdDSAJWKSValidator_ScalarAndArrayAudienceAndValidation(t *testing.T) {
 		t.Fatalf("expected ErrTokenExpired for exp=0, got %v", err)
 	}
 
-	// 6. Reject wrong typ ("id+jwt").
-	idTypTok, _ := signEdDSAJWT(priv1, map[string]string{"alg": "EdDSA", "typ": "id+jwt", "kid": "k1"}, map[string]any{
-		"iss": DefaultUpstreamIssuer,
-		"sub": "u1",
-		"aud": DefaultResourceURL,
-		"exp": now.Add(5 * time.Minute).Unix(),
-	})
-	if _, err := validator.Verify(context.Background(), idTypTok, opts); !errors.Is(err, ErrInvalidToken) {
-		t.Fatalf("expected ErrInvalidToken for id+jwt, got %v", err)
+	// 6. Reject wrong typ ("id+jwt" and plain OIDC "JWT").
+	for _, badTyp := range []string{"id+jwt", "JWT", ""} {
+		badTypTok, _ := signEdDSAJWT(priv1, map[string]string{"alg": "EdDSA", "typ": badTyp, "kid": "k1"}, map[string]any{
+			"iss": DefaultUpstreamIssuer,
+			"sub": "u1",
+			"aud": DefaultResourceURL,
+			"exp": now.Add(5 * time.Minute).Unix(),
+		})
+		if _, err := validator.Verify(context.Background(), badTypTok, opts); !errors.Is(err, ErrInvalidToken) {
+			t.Fatalf("expected ErrInvalidToken for typ=%q, got %v", badTyp, err)
+		}
 	}
 
 	// 7. Reject wrong alg ("HS256").
@@ -268,5 +270,31 @@ func TestDualBearerValidator_BrokerAndDirectShareTenantKey(t *testing.T) {
 	})
 	if _, err := dual.ValidateBearer(context.Background(), forgedBrokerTok); !errors.Is(err, ErrInvalidIssuer) {
 		t.Fatalf("expected ErrInvalidIssuer for broker token missing upstream_iss, got %v", err)
+	}
+
+	// Reject plain OIDC JWT, opaque token, and scoped token without matching aud.
+	idJWTTok, _ := signEdDSAJWT(upstreamPriv, map[string]string{"alg": "EdDSA", "typ": "JWT", "kid": "upstream-k1"}, map[string]any{
+		"iss":   DefaultUpstreamIssuer,
+		"sub":   "user-42",
+		"aud":   DefaultResourceURL,
+		"scope": "workit:read workit:write",
+		"exp":   now.Add(5 * time.Minute).Unix(),
+	})
+	if _, err := dual.ValidateBearer(context.Background(), idJWTTok); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("expected ErrInvalidToken for typ=JWT bearer, got %v", err)
+	}
+
+	if _, err := dual.ValidateBearer(context.Background(), "opaque-token-value"); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("expected ErrInvalidToken for opaque bearer, got %v", err)
+	}
+
+	missingAudTok, _ := signEdDSAJWT(upstreamPriv, map[string]string{"alg": "EdDSA", "typ": "at+jwt", "kid": "upstream-k1"}, map[string]any{
+		"iss":   DefaultUpstreamIssuer,
+		"sub":   "user-42",
+		"scope": "workit:read workit:write",
+		"exp":   now.Add(5 * time.Minute).Unix(),
+	})
+	if _, err := dual.ValidateBearer(context.Background(), missingAudTok); !errors.Is(err, ErrInvalidAudience) {
+		t.Fatalf("expected ErrInvalidAudience for scoped token missing aud, got %v", err)
 	}
 }

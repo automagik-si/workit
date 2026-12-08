@@ -282,7 +282,7 @@ func TestTools_EndToEndGoogleAndM365AndScopeAndReadOnlyEnforcement(t *testing.T)
 		want string
 	}{
 		{"workit_connection_status", map[string]any{}, "alice@gmail.com"},
-		{"workit_connect_provider", map[string]any{"provider": "google", "services": []string{"drive_file"}}, "include_granted_scopes=true"},
+		{"workit_connect_provider", map[string]any{"provider": "google", "services": []string{"drive_file"}}, "/connections/google/begin?ticket="},
 		{"drive_list", map[string]any{}, "Roadmap.txt"},
 		{"drive_search", map[string]any{"query": "Roadmap"}, "Roadmap.txt"},
 		{"drive_get", map[string]any{"file_id": "f1"}, "Roadmap.txt"},

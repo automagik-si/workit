@@ -490,12 +490,22 @@ func (s *Server) handleConnectionsRoot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !claims.HasScope(scopeRead) && !claims.HasScope(scopeWrite) {
+		writeOAuthError(w, http.StatusForbidden, "insufficient_scope", "workit:read or workit:write scope required")
+		return
+	}
+
 	s.connections.handleListConnections(w, r, claims)
 }
 
 func (s *Server) handleConnectionsSubpath(w http.ResponseWriter, r *http.Request) {
 	trimmed := strings.TrimPrefix(r.URL.Path, "/connections/")
 	parts := strings.Split(trimmed, "/")
+
+	if len(parts) == 2 && parts[1] == "begin" {
+		s.connections.handleBegin(w, r, Provider(strings.ToLower(parts[0])))
+		return
+	}
 
 	if len(parts) == 2 && parts[1] == "callback" {
 		s.connections.handleCallback(w, r, Provider(strings.ToLower(parts[0])))
@@ -508,11 +518,22 @@ func (s *Server) handleConnectionsSubpath(w http.ResponseWriter, r *http.Request
 	}
 
 	if len(parts) == 2 && parts[1] == "start" {
+		if !claims.HasScope(scopeWrite) {
+			writeOAuthError(w, http.StatusForbidden, "insufficient_scope", "workit:write scope required")
+			return
+		}
+
 		s.connections.handleStartConnection(w, r, claims, Provider(strings.ToLower(parts[0])))
+
 		return
 	}
 
 	if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
+		if !claims.HasScope(scopeWrite) {
+			writeOAuthError(w, http.StatusForbidden, "insufficient_scope", "workit:write scope required")
+			return
+		}
+
 		account, err := url.PathUnescape(parts[1])
 		if err != nil {
 			account = parts[1]

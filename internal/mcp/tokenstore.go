@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
@@ -12,6 +14,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -132,6 +136,17 @@ func ParseMasterKey(raw string) ([]byte, error) {
 	return nil, ErrInvalidMasterKey
 }
 
+func deriveSubkey(masterKey []byte, domain string) ([]byte, error) {
+	if len(masterKey) != masterKeyLen {
+		return nil, ErrInvalidMasterKey
+	}
+
+	mac := hmac.New(sha256.New, masterKey)
+	_, _ = mac.Write([]byte(domain))
+
+	return mac.Sum(nil), nil
+}
+
 func credentialAAD(tenant TenantKey, provider Provider, account string) []byte {
 	return []byte(tenant.Issuer + "\x00" + tenant.Subject + "\x00" + string(provider) + "\x00" + account)
 }
@@ -200,15 +215,17 @@ type SQLiteTokenStore struct {
 
 // NewSQLiteTokenStore opens or initializes a SQLite multi-tenant encrypted token store.
 func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (*SQLiteTokenStore, error) {
-	if strings.TrimSpace(dbPath) == "" {
+	trimmedPath := strings.TrimSpace(dbPath)
+	if trimmedPath == "" {
 		return nil, errEmptyDBPath
 	}
 
-	if len(masterKey) != masterKeyLen {
-		return nil, ErrInvalidMasterKey
+	subkey, err := deriveSubkey(masterKey, "workit-mcp:tokenstore")
+	if err != nil {
+		return nil, err
 	}
 
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", trimmedPath)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite token store: %w", err)
 	}
@@ -221,13 +238,23 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 		return nil, err
 	}
 
-	keyCopy := make([]byte, masterKeyLen)
-	copy(keyCopy, masterKey)
+	if !isMemorySQLitePath(trimmedPath) {
+		if chmodErr := os.Chmod(filepath.Clean(trimmedPath), 0o600); chmodErr != nil && !errors.Is(chmodErr, os.ErrNotExist) {
+			_ = db.Close()
+
+			return nil, fmt.Errorf("chmod sqlite token store: %w", chmodErr)
+		}
+	}
 
 	return &SQLiteTokenStore{
 		db:        db,
-		masterKey: keyCopy,
+		masterKey: subkey,
 	}, nil
+}
+
+func isMemorySQLitePath(dbPath string) bool {
+	lower := strings.ToLower(strings.TrimSpace(dbPath))
+	return lower == ":memory:" || strings.Contains(lower, "mode=memory")
 }
 
 func initSQLiteTokenSchema(ctx context.Context, db *sql.DB) error {
@@ -540,20 +567,25 @@ type MemoryTokenStore struct {
 // NewMemoryTokenStore constructs an in-memory encrypted token store.
 // If masterKey is nil, a fresh ephemeral 32-byte key is generated.
 func NewMemoryTokenStore(masterKey []byte) (*MemoryTokenStore, error) {
-	key := make([]byte, masterKeyLen)
+	rawKey := make([]byte, masterKeyLen)
 	switch len(masterKey) {
 	case 0:
-		if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		if _, err := io.ReadFull(rand.Reader, rawKey); err != nil {
 			return nil, fmt.Errorf("generate memory store key: %w", err)
 		}
 	case masterKeyLen:
-		copy(key, masterKey)
+		copy(rawKey, masterKey)
 	default:
 		return nil, ErrInvalidMasterKey
 	}
 
+	subkey, err := deriveSubkey(rawKey, "workit-mcp:tokenstore")
+	if err != nil {
+		return nil, err
+	}
+
 	return &MemoryTokenStore{
-		masterKey: key,
+		masterKey: subkey,
 		entries:   make(map[memoryCredKey]memoryCredEntry),
 	}, nil
 }

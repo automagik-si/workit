@@ -226,13 +226,8 @@ func (v *EdDSAJWKSValidator) Verify(ctx context.Context, token string, opts Veri
 func isAllowedJWTType(typ string, allowed []string) bool {
 	trimmed := strings.TrimSpace(typ)
 	if len(allowed) == 0 {
-		if trimmed == "" {
-			return true
-		}
-
 		return strings.EqualFold(trimmed, "at+jwt") ||
-			strings.EqualFold(trimmed, "application/at+jwt") ||
-			strings.EqualFold(trimmed, "JWT")
+			strings.EqualFold(trimmed, "application/at+jwt")
 	}
 
 	for _, a := range allowed {
@@ -597,7 +592,7 @@ func (d *DualBearerValidator) ValidateBearer(ctx context.Context, token string) 
 			ExpectedAudience:       d.ResourceURL,
 			ExpectedUpstreamIssuer: d.UpstreamIssuer,
 			RequireUpstreamIssuer:  true,
-			AllowedTypes:           []string{"at+jwt", "application/at+jwt", "JWT"},
+			AllowedTypes:           []string{"at+jwt", "application/at+jwt"},
 		})
 	}
 
@@ -615,7 +610,7 @@ func (d *DualBearerValidator) ValidateBearer(ctx context.Context, token string) 
 			return d.UpstreamJWKS.Verify(ctx, token, VerifyOptions{
 				ExpectedIssuer:   d.UpstreamIssuer,
 				ExpectedAudience: d.ResourceURL,
-				AllowedTypes:     []string{"at+jwt", "application/at+jwt", "JWT"},
+				AllowedTypes:     []string{"at+jwt", "application/at+jwt"},
 			})
 		}
 	}

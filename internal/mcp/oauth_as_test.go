@@ -178,7 +178,7 @@ func TestOAuthAS_DCRValidationAndCIMDSSRFGuard(t *testing.T) {
 		}
 	}
 
-	// SSRF guard IP checks
+	// SSRF guard IP checks (including expanded NAT64/6to4/Teredo/benchmark/reserved ranges)
 	for _, blocked := range []string{
 		"127.0.0.1",
 		"::1",
@@ -189,14 +189,23 @@ func TestOAuthAS_DCRValidationAndCIMDSSRFGuard(t *testing.T) {
 		"fe80::1",
 		"100.64.0.1",
 		"0.0.0.0",
+		"0.1.2.3",
+		"192.0.0.1",
+		"198.18.0.1",
+		"198.19.255.254",
+		"240.0.0.1",
+		"64:ff9b::127.0.0.1",
+		"64:ff9b:1::10.0.0.1",
+		"2001::1",
+		"2002:7f00:1::1",
 	} {
 		ip := netip.MustParseAddr(blocked)
-		if !isBlockedIP(ip) {
+		if !isDisallowedIP(ip) {
 			t.Fatalf("expected IP %s to be blocked by SSRF guard", blocked)
 		}
 	}
 
-	if isBlockedIP(netip.MustParseAddr("93.184.216.34")) {
+	if isDisallowedIP(netip.MustParseAddr("93.184.216.34")) {
 		t.Fatalf("public IP should not be blocked")
 	}
 
@@ -320,7 +329,7 @@ func TestOAuthAS_EndToEndBrokerFlowAndRFC0032Rotation(t *testing.T) {
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	// Step 1: Authorize with CIMD client_id + S256 PKCE
+	// Step 1: GET /oauth/authorize renders HTML consent interstitial (never redirects directly upstream!)
 	clientVerifier, clientChallenge, _ := newPKCEPair()
 	authQuery := url.Values{
 		"response_type":         {"code"},
@@ -332,12 +341,81 @@ func TestOAuthAS_EndToEndBrokerFlowAndRFC0032Rotation(t *testing.T) {
 		"scope":                 {"workit:read workit:write"},
 	}
 
-	authReq := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+authQuery.Encode(), nil)
-	authRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(authRec, authReq)
+	approveConsent := func() *httptest.ResponseRecorder {
+		getReq := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+authQuery.Encode(), nil)
+		getRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(getRec, getReq)
+
+		if getRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 HTML consent page on GET /oauth/authorize, got %d (%s)", getRec.Code, getRec.Body.String())
+		}
+
+		bodyHTML := getRec.Body.String()
+		if !strings.Contains(bodyHTML, "External CIMD MCP Client") ||
+			!strings.Contains(bodyHTML, "127.0.0.1:49152") ||
+			!strings.Contains(bodyHTML, "workit:read") ||
+			!strings.Contains(bodyHTML, "workit:write") {
+			t.Fatalf("consent page missing client/redirect/scopes details: %s", bodyHTML)
+		}
+
+		csrfCookie := findCookie(getRec.Result().Cookies(), oauthCSRFCookieName)
+		if csrfCookie == nil || !csrfCookie.HttpOnly || csrfCookie.SameSite != http.SameSiteLaxMode || !csrfCookie.Secure {
+			t.Fatalf("expected HttpOnly SameSite=Lax Secure CSRF cookie, got %+v", csrfCookie)
+		}
+
+		consentToken := extractHTMLInputValue(t, bodyHTML, "consent_token")
+		csrfToken := extractHTMLInputValue(t, bodyHTML, "csrf_token")
+
+		// POST without CSRF cookie MUST fail with 403 Forbidden.
+		noCookieForm := url.Values{
+			"consent_token": {consentToken},
+			"csrf_token":    {csrfToken},
+			"decision":      {"approve"},
+		}
+		noCookieReq := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(noCookieForm.Encode()))
+		noCookieReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		noCookieRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(noCookieRec, noCookieReq)
+
+		if noCookieRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 on POST /oauth/authorize without CSRF cookie, got %d", noCookieRec.Code)
+		}
+
+		// POST with matching CSRF cookie and decision=approve redirects upstream.
+		postReq := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(noCookieForm.Encode()))
+		postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		postReq.AddCookie(csrfCookie)
+		postRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(postRec, postReq)
+
+		return postRec
+	}
+
+	// Verify decision=deny redirects to client redirect_uri with error=access_denied
+	denyGetReq := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+authQuery.Encode(), nil)
+	denyGetRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(denyGetRec, denyGetReq)
+
+	denyCSRFCookie := findCookie(denyGetRec.Result().Cookies(), oauthCSRFCookieName)
+	denyForm := url.Values{
+		"consent_token": {extractHTMLInputValue(t, denyGetRec.Body.String(), "consent_token")},
+		"csrf_token":    {extractHTMLInputValue(t, denyGetRec.Body.String(), "csrf_token")},
+		"decision":      {"deny"},
+	}
+	denyPostReq := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(denyForm.Encode()))
+	denyPostReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	denyPostReq.AddCookie(denyCSRFCookie)
+	denyPostRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(denyPostRec, denyPostReq)
+
+	if denyPostRec.Code != http.StatusFound || !strings.Contains(denyPostRec.Header().Get("Location"), "error=access_denied") {
+		t.Fatalf("expected 302 access_denied redirect on deny, got %d %q", denyPostRec.Code, denyPostRec.Header().Get("Location"))
+	}
+
+	authRec := approveConsent()
 
 	if authRec.Code != http.StatusFound {
-		t.Fatalf("expected 302 redirect upstream, got %d (%s)", authRec.Code, authRec.Body.String())
+		t.Fatalf("expected 302 redirect upstream after consent approval, got %d (%s)", authRec.Code, authRec.Body.String())
 	}
 
 	upRedirect, err := url.Parse(authRec.Header().Get("Location"))
@@ -365,11 +443,8 @@ func TestOAuthAS_EndToEndBrokerFlowAndRFC0032Rotation(t *testing.T) {
 		t.Fatalf("expected 400 on wrong RFC 9207 iss, got %d", badIssRec.Code)
 	}
 
-	// Re-start authorize since state nonce was consumed on callback attempt.
-	authReq2 := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+authQuery.Encode(), nil)
-	authRec2 := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(authRec2, authReq2)
-
+	// Re-start authorize+consent since state nonce was consumed on callback attempt.
+	authRec2 := approveConsent()
 	upRedirect2, _ := url.Parse(authRec2.Header().Get("Location"))
 	lastUpstreamAuthQuery = upRedirect2.Query()
 	stateParam := lastUpstreamAuthQuery.Get("state")
@@ -619,4 +694,85 @@ func TestOAuthAS_ExchangeUpstreamCodePublicClientAccurateContentLength(t *testin
 	if sub != "user-pub" {
 		t.Fatalf("expected sub=user-pub, got %q", sub)
 	}
+}
+
+func TestOAuthAS_DeterministicSubkeysRestartContinuity(t *testing.T) {
+	t.Parallel()
+
+	masterKey := testMasterKey(t)
+	store, _ := NewMemoryTokenStore(masterKey)
+
+	srv1, err := NewServer(Config{
+		BaseURL:     "https://workit.automagik.si",
+		ResourceURL: "https://workit.automagik.si",
+		MasterKey:   masterKey,
+		TokenStore:  store,
+	})
+	if err != nil {
+		t.Fatalf("NewServer 1: %v", err)
+	}
+
+	srv2, err := NewServer(Config{
+		BaseURL:     "https://workit.automagik.si",
+		ResourceURL: "https://workit.automagik.si",
+		MasterKey:   masterKey,
+		TokenStore:  store,
+	})
+	if err != nil {
+		t.Fatalf("NewServer 2: %v", err)
+	}
+
+	jwks1 := httptest.NewRecorder()
+	srv1.Handler().ServeHTTP(jwks1, httptest.NewRequest(http.MethodGet, "/oauth/jwks", nil))
+
+	jwks2 := httptest.NewRecorder()
+	srv2.Handler().ServeHTTP(jwks2, httptest.NewRequest(http.MethodGet, "/oauth/jwks", nil))
+
+	if jwks1.Body.String() != jwks2.Body.String() {
+		t.Fatalf("expected deterministic JWKS across restarts: %s != %s", jwks1.Body.String(), jwks2.Body.String())
+	}
+
+	tok, err := srv1.oauthAS.signAccessToken("mcp-c1", "alice", DefaultUpstreamIssuer, []string{scopeRead})
+	if err != nil {
+		t.Fatalf("signAccessToken: %v", err)
+	}
+
+	claims, err := srv2.validator.ValidateBearer(context.Background(), tok)
+	if err != nil {
+		t.Fatalf("expected srv2 to validate token signed by srv1 after restart: %v", err)
+	}
+
+	if claims.TenantKey() != (TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}) {
+		t.Fatalf("unexpected tenant key after restart: %+v", claims.TenantKey())
+	}
+}
+
+func findCookie(cookies []*http.Cookie, name string) *http.Cookie {
+	for _, c := range cookies {
+		if c.Name == name {
+			return c
+		}
+	}
+
+	return nil
+}
+
+func extractHTMLInputValue(t *testing.T, body, name string) string {
+	t.Helper()
+
+	needle := `name="` + name + `" value="`
+	idx := strings.Index(body, needle)
+
+	if idx < 0 {
+		t.Fatalf("input %q not found in HTML: %s", name, body)
+	}
+
+	rest := body[idx+len(needle):]
+	end := strings.Index(rest, `"`)
+
+	if end < 0 {
+		t.Fatalf("unterminated input %q in HTML", name)
+	}
+
+	return rest[:end]
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -60,12 +61,23 @@ func TestSQLiteAndMemoryTokenStore_CRUDAndIsolation(t *testing.T) {
 	ctx := context.Background()
 	key := testMasterKey(t)
 
-	sqliteStore, err := NewSQLiteTokenStore(ctx, filepath.Join(t.TempDir(), "tokens.db"), key)
+	dbPath := filepath.Join(t.TempDir(), "tokens.db")
+
+	sqliteStore, err := NewSQLiteTokenStore(ctx, dbPath, key)
 	if err != nil {
 		t.Fatalf("NewSQLiteTokenStore: %v", err)
 	}
 
 	defer func() { _ = sqliteStore.Close() }()
+
+	info, statErr := os.Stat(dbPath)
+	if statErr != nil {
+		t.Fatalf("stat sqlite db: %v", statErr)
+	}
+
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected sqlite db file mode 0600, got %o", perm)
+	}
 
 	memStore, err := NewMemoryTokenStore(key)
 	if err != nil {

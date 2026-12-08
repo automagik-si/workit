@@ -145,14 +145,30 @@ func TestServer_MCPAuthOriginAndStreamableHTTPSessionIsolation(t *testing.T) {
 		t.Fatalf("unexpected WWW-Authenticate header: %q", wwwAuth)
 	}
 
-	// 2. Wrong audience -> 401
-	wrongAudReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
-	wrongAudReq.Header.Set("Authorization", "Bearer "+tokWrongAud)
-	wrongAudRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(wrongAudRec, wrongAudReq)
+	// 2. Wrong audience (even with workit scopes), missing aud, typ=JWT, or opaque token -> 401
+	idJWTTok, _ := signEdDSAJWT(priv, map[string]string{"alg": "EdDSA", "typ": "JWT", "kid": "test-k1"}, map[string]any{
+		"iss":   DefaultUpstreamIssuer,
+		"sub":   "alice",
+		"aud":   DefaultResourceURL,
+		"scope": "workit:read workit:write",
+		"exp":   time.Now().UTC().Add(5 * time.Minute).Unix(),
+	})
+	missingAudTok, _ := signEdDSAJWT(priv, map[string]string{"alg": "EdDSA", "typ": "at+jwt", "kid": "test-k1"}, map[string]any{
+		"iss":   DefaultUpstreamIssuer,
+		"sub":   "alice",
+		"scope": "workit:read workit:write",
+		"exp":   time.Now().UTC().Add(5 * time.Minute).Unix(),
+	})
 
-	if wrongAudRec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 on wrong aud, got %d", wrongAudRec.Code)
+	for _, badTok := range []string{tokWrongAud, idJWTTok, missingAudTok, "opaque-non-jwt-token"} {
+		badTokReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+		badTokReq.Header.Set("Authorization", "Bearer "+badTok)
+		badTokRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(badTokRec, badTokReq)
+
+		if badTokRec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 on invalid bearer token %q, got %d", badTok, badTokRec.Code)
+		}
 	}
 
 	// 3. Disallowed & spoofed Origins -> 403; Allowed Origin -> 200

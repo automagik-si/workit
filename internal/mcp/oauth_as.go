@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -29,6 +30,8 @@ const (
 	maxCIMDResponseBytes        = 64 << 10
 	cimdFetchTimeout            = 5 * time.Second
 	upstreamStateAAD            = "mcp-oauth-upstream-state-v1"
+	consentStateAAD             = "mcp-oauth-consent-v1"
+	oauthCSRFCookieName         = "workit_oauth_csrf"
 	errCodeInvalidRequest       = "invalid_request"
 	errCodeInvalidClient        = "invalid_client"
 	errCodeInvalidGrant         = "invalid_grant"
@@ -97,6 +100,18 @@ type registeredClient struct {
 	IssuedAt                int64
 }
 
+type consentPendingState struct {
+	ClientID            string    `json:"client_id"`
+	ClientName          string    `json:"client_name,omitempty"`
+	RedirectURI         string    `json:"redirect_uri"`
+	ClientState         string    `json:"client_state"`
+	ClientCodeChallenge string    `json:"client_code_challenge"`
+	Scopes              []string  `json:"scopes"`
+	CSRFHash            string    `json:"csrf_hash"`
+	Nonce               string    `json:"nonce"`
+	ExpiresAt           time.Time `json:"expires_at"`
+}
+
 type upstreamPendingState struct {
 	ClientID            string    `json:"client_id"`
 	RedirectURI         string    `json:"redirect_uri"`
@@ -136,18 +151,19 @@ type refreshTokenRecord struct {
 }
 
 func newOAuthAS(cfg oauthASConfig) (*oauthAS, error) {
-	if len(cfg.MasterKey) != masterKeyLen {
-		return nil, ErrInvalidMasterKey
+	stateKey, err := deriveSubkey(cfg.MasterKey, "workit-mcp:oauth-state")
+	if err != nil {
+		return nil, err
 	}
 
 	priv := cfg.SigningKey
 	if len(priv) == 0 {
-		var err error
-
-		_, priv, err = ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			return nil, fmt.Errorf("generate broker ed25519 key: %w", err)
+		seed, seedErr := deriveSubkey(cfg.MasterKey, "workit-mcp:broker-ed25519")
+		if seedErr != nil {
+			return nil, seedErr
 		}
+
+		priv = ed25519.NewKeyFromSeed(seed)
 	}
 
 	pub, ok := priv.Public().(ed25519.PublicKey)
@@ -173,9 +189,6 @@ func newOAuthAS(cfg oauthASConfig) (*oauthAS, error) {
 		nowFn = time.Now
 	}
 
-	keyCopy := make([]byte, masterKeyLen)
-	copy(keyCopy, cfg.MasterKey)
-
 	return &oauthAS{
 		baseURL:              strings.TrimRight(cfg.BaseURL, "/"),
 		resourceURL:          strings.TrimRight(cfg.ResourceURL, "/"),
@@ -184,7 +197,7 @@ func newOAuthAS(cfg oauthASConfig) (*oauthAS, error) {
 		upstreamTokenURL:     strings.TrimSpace(cfg.UpstreamTokenURL),
 		upstreamClientID:     strings.TrimSpace(cfg.UpstreamClientID),
 		upstreamClientSecret: strings.TrimSpace(cfg.UpstreamClientSecret),
-		masterKey:            keyCopy,
+		masterKey:            stateKey,
 		signingKey:           priv,
 		publicKey:            pub,
 		keyID:                kid,
@@ -387,11 +400,17 @@ func (a *oauthAS) handleRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *oauthAS) handleAuthorize(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	switch r.Method {
+	case http.MethodGet:
+		a.handleAuthorizeGet(w, r)
+	case http.MethodPost:
+		a.handleAuthorizePost(w, r)
+	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
 	}
+}
 
+func (a *oauthAS) handleAuthorizeGet(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	clientID := strings.TrimSpace(q.Get("client_id"))
 	redirectURI := strings.TrimSpace(q.Get("redirect_uri"))
@@ -438,6 +457,105 @@ func (a *oauthAS) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	csrfToken, err := randomURLToken(32)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to generate csrf token")
+		return
+	}
+
+	nonce, err := randomURLToken(16)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to generate consent nonce")
+		return
+	}
+
+	now := a.nowFn().UTC()
+	consent := consentPendingState{
+		ClientID:            clientID,
+		ClientName:          clientRec.ClientName,
+		RedirectURI:         redirectURI,
+		ClientState:         clientState,
+		ClientCodeChallenge: codeChallenge,
+		Scopes:              scopes,
+		CSRFHash:            sha256Base64URL(csrfToken),
+		Nonce:               nonce,
+		ExpiresAt:           now.Add(defaultUpstreamStateTTL),
+	}
+
+	sealedConsent, err := a.sealConsentState(consent)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to seal consent payload")
+		return
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     oauthCSRFCookieName,
+		Value:    csrfToken,
+		Path:     "/oauth/authorize",
+		MaxAge:   int(defaultUpstreamStateTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   strings.HasPrefix(strings.ToLower(a.baseURL), "https://"),
+		SameSite: http.SameSiteLaxMode,
+	})
+
+	a.renderOAuthConsentPage(w, consent, sealedConsent, csrfToken)
+}
+
+func (a *oauthAS) handleAuthorizePost(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxOAuthRequestBodyBytes)
+	if err := r.ParseForm(); err != nil {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid consent form submission")
+		return
+	}
+
+	csrfCookie, err := r.Cookie(oauthCSRFCookieName)
+	formCSRF := strings.TrimSpace(r.Form.Get("csrf_token"))
+
+	if err != nil || strings.TrimSpace(csrfCookie.Value) == "" || formCSRF == "" ||
+		subtle.ConstantTimeCompare([]byte(csrfCookie.Value), []byte(formCSRF)) != 1 {
+		writeOAuthError(w, http.StatusForbidden, errCodeInvalidRequest, "missing or invalid CSRF token")
+		return
+	}
+
+	rawConsent := strings.TrimSpace(r.Form.Get("consent_token"))
+	if rawConsent == "" {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "missing consent_token")
+		return
+	}
+
+	consent, err := a.openAndConsumeConsentState(rawConsent, formCSRF)
+	if err != nil {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, err.Error())
+		return
+	}
+
+	// Clear one-time CSRF cookie once consent form is processed.
+	http.SetCookie(w, &http.Cookie{
+		Name:     oauthCSRFCookieName,
+		Value:    "",
+		Path:     "/oauth/authorize",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   strings.HasPrefix(strings.ToLower(a.baseURL), "https://"),
+		SameSite: http.SameSiteLaxMode,
+	})
+
+	decision := strings.ToLower(strings.TrimSpace(r.Form.Get("decision")))
+	if decision == "deny" {
+		denyRedirect := buildRedirectWithParams(consent.RedirectURI, map[string]string{
+			"error": "access_denied",
+			"state": consent.ClientState,
+		})
+		http.Redirect(w, r, denyRedirect, http.StatusFound)
+
+		return
+	}
+
+	if decision != "approve" {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "decision must be approve or deny")
+		return
+	}
+
 	upstreamVerifier, upstreamChallenge, err := newPKCEPair()
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to generate PKCE")
@@ -452,11 +570,11 @@ func (a *oauthAS) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 
 	now := a.nowFn().UTC()
 	pending := upstreamPendingState{
-		ClientID:            clientID,
-		RedirectURI:         redirectURI,
-		ClientState:         clientState,
-		ClientCodeChallenge: codeChallenge,
-		Scopes:              scopes,
+		ClientID:            consent.ClientID,
+		RedirectURI:         consent.RedirectURI,
+		ClientState:         consent.ClientState,
+		ClientCodeChallenge: consent.ClientCodeChallenge,
+		Scopes:              consent.Scopes,
 		UpstreamVerifier:    upstreamVerifier,
 		Nonce:               nonce,
 		ExpiresAt:           now.Add(defaultUpstreamStateTTL),
@@ -468,7 +586,7 @@ func (a *oauthAS) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	upstreamScopes := append([]string{"openid", "profile"}, scopes...)
+	upstreamScopes := append([]string{"openid", "profile"}, consent.Scopes...)
 
 	authParams := url.Values{}
 	authParams.Set("response_type", "code")
@@ -482,6 +600,128 @@ func (a *oauthAS) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 
 	target := a.upstreamAuthURL + "?" + authParams.Encode()
 	http.Redirect(w, r, target, http.StatusFound)
+}
+
+func (a *oauthAS) renderOAuthConsentPage(
+	w http.ResponseWriter,
+	consent consentPendingState,
+	sealedConsent string,
+	csrfToken string,
+) {
+	clientDisplay := consent.ClientName
+	if strings.TrimSpace(clientDisplay) == "" {
+		clientDisplay = consent.ClientID
+	}
+
+	redirectHost := consent.RedirectURI
+	if parsed, err := url.Parse(consent.RedirectURI); err == nil && parsed.Host != "" {
+		redirectHost = parsed.Host
+	}
+
+	var scopeItems strings.Builder
+	for _, s := range consent.Scopes {
+		scopeItems.WriteString("<li><code>")
+		scopeItems.WriteString(html.EscapeString(s))
+		scopeItems.WriteString("</code></li>")
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+
+	page := fmt.Sprintf(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Authorize MCP Client</title></head>
+<body>
+  <main>
+    <h1>Authorize Access</h1>
+    <p><strong>Client:</strong> %s (<code>%s</code>)</p>
+    <p><strong>Redirect Host:</strong> <code>%s</code></p>
+    <p><strong>Redirect URI:</strong> <code>%s</code></p>
+    <p><strong>Requested Scopes:</strong></p>
+    <ul>%s</ul>
+    <form method="POST" action="/oauth/authorize">
+      <input type="hidden" name="consent_token" value="%s">
+      <input type="hidden" name="csrf_token" value="%s">
+      <button type="submit" name="decision" value="approve">Approve</button>
+      <button type="submit" name="decision" value="deny">Deny</button>
+    </form>
+  </main>
+</body>
+</html>`,
+		html.EscapeString(clientDisplay),
+		html.EscapeString(consent.ClientID),
+		html.EscapeString(redirectHost),
+		html.EscapeString(consent.RedirectURI),
+		scopeItems.String(),
+		html.EscapeString(sealedConsent),
+		html.EscapeString(csrfToken),
+	)
+
+	_, _ = w.Write([]byte(page))
+}
+
+func (a *oauthAS) sealConsentState(st consentPendingState) (string, error) {
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return "", fmt.Errorf("marshal consent state: %w", err)
+	}
+
+	ct, err := encryptWithAAD(a.masterKey, []byte(consentStateAAD), raw)
+	if err != nil {
+		return "", err
+	}
+
+	return base64.RawURLEncoding.EncodeToString(ct), nil
+}
+
+func (a *oauthAS) openAndConsumeConsentState(token, csrfToken string) (consentPendingState, error) {
+	ct, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil {
+		return consentPendingState{}, errReplayState
+	}
+
+	plain, err := decryptWithAAD(a.masterKey, []byte(consentStateAAD), ct)
+	if err != nil {
+		return consentPendingState{}, errReplayState
+	}
+
+	var st consentPendingState
+	if err := json.Unmarshal(plain, &st); err != nil {
+		return consentPendingState{}, errReplayState
+	}
+
+	expectedHash := sha256Base64URL(csrfToken)
+	if subtle.ConstantTimeCompare([]byte(st.CSRFHash), []byte(expectedHash)) != 1 {
+		return consentPendingState{}, errReplayState
+	}
+
+	now := a.nowFn().UTC()
+	if st.Nonce == "" || now.After(st.ExpiresAt) {
+		return consentPendingState{}, errReplayState
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	for n, exp := range a.usedNonces {
+		if now.After(exp) {
+			delete(a.usedNonces, n)
+		}
+	}
+
+	if _, used := a.usedNonces[st.Nonce]; used {
+		return consentPendingState{}, errReplayState
+	}
+
+	a.usedNonces[st.Nonce] = st.ExpiresAt
+
+	return st, nil
+}
+
+func sha256Base64URL(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
 func (a *oauthAS) handleCallback(w http.ResponseWriter, r *http.Request) {
@@ -857,7 +1097,7 @@ func (a *oauthAS) fetchCIMDClient(ctx context.Context, clientID string) (registe
 	}
 
 	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
-		if isBlockedIP(ip) {
+		if isDisallowedIP(ip) {
 			return registeredClient{}, errCIMDFetchBlocked
 		}
 	}
@@ -1035,7 +1275,7 @@ func (a *oauthAS) exchangeUpstreamCode(ctx context.Context, code, codeVerifier s
 		claims, verifyErr := a.upstreamJWKS.Verify(ctx, tokenResp.AccessToken, VerifyOptions{
 			ExpectedIssuer:   a.upstreamIssuer,
 			ExpectedAudience: a.resourceURL,
-			AllowedTypes:     []string{"at+jwt", "application/at+jwt", "JWT"},
+			AllowedTypes:     []string{"at+jwt", "application/at+jwt"},
 		})
 		if verifyErr != nil {
 			return "", fmt.Errorf("%w: verify upstream access_token: %w", errUpstreamExchange, verifyErr)
@@ -1133,7 +1373,7 @@ func newGuardedHTTPClientWithDialer(timeout time.Duration) *http.Client {
 			var safeIP netip.Addr
 
 			for _, ip := range ips {
-				if isBlockedIP(ip) {
+				if isDisallowedIP(ip) {
 					return nil, fmt.Errorf("%w: resolved ip %s is blocked", errCIMDFetchBlocked, ip)
 				}
 
@@ -1156,7 +1396,19 @@ func newGuardedHTTPClientWithDialer(timeout time.Duration) *http.Client {
 	}
 }
 
-func isBlockedIP(ip netip.Addr) bool {
+var disallowedIPPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("2001::/32"),
+	netip.MustParsePrefix("2002::/16"),
+}
+
+func isDisallowedIP(ip netip.Addr) bool {
 	if !ip.IsValid() {
 		return true
 	}
@@ -1172,9 +1424,13 @@ func isBlockedIP(ip netip.Addr) bool {
 		return true
 	}
 
-	cgnat := netip.MustParsePrefix("100.64.0.0/10")
+	for _, prefix := range disallowedIPPrefixes {
+		if prefix.Contains(unmapped) {
+			return true
+		}
+	}
 
-	return cgnat.Contains(unmapped)
+	return false
 }
 
 func newPKCEPair() (verifier, challenge string, err error) {
