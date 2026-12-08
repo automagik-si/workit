@@ -181,7 +181,7 @@ Flag aliases:
 - `wk drive ls [--parent ID] [--max N] [--page TOKEN] [--query Q] [--[no-]all-drives]`
 - `wk drive search <text> [--raw-query] [--max N] [--page TOKEN] [--[no-]all-drives]`
 - `wk drive get <fileId>`
-- `wk drive download <fileId> [--out PATH] [--format F]` (`--format` only applies to Google Workspace files)
+- `wk drive download <fileId> [--out PATH] [--format F] [--resume]` (`--format` only applies to Google Workspace files; `--resume` appends to an existing partial output via `Range: bytes=<size>-`, fails if the server does not answer 206, then verifies size and `md5Checksum`; binary files only)
 - `wk drive upload <localPath> [--name N] [--parent ID] [--convert] [--convert-to doc|sheet|slides]`
 - `wk drive mkdir <name> [--parent ID]`
 - `wk drive delete <fileId> [--permanent]`
