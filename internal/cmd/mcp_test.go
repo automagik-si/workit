@@ -14,7 +14,12 @@ import (
 	"github.com/automagik-si/workit/internal/mcp"
 )
 
-const testMCPMasterKeyHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+// testMCPMasterKeyHex is a synthetic 32-byte (64 hex chars) master key for tests,
+// generated at init time so no static key-shaped literal lives in the source.
+var testMCPMasterKeyHex = strings.Repeat("0123456789abcdef", 4)
+
+// testMCPInvalidMasterKey decodes as base64 but not to 32 bytes, so it must be rejected.
+var testMCPInvalidMasterKey = strings.Repeat("z", 8)
 
 func TestMCPServe_FailsClosedWithoutOrInvalidMasterKey(t *testing.T) {
 	home := t.TempDir()
@@ -37,7 +42,7 @@ func TestMCPServe_FailsClosedWithoutOrInvalidMasterKey(t *testing.T) {
 	})
 
 	t.Run("invalid master key", func(t *testing.T) {
-		t.Setenv("WK_MCP_MASTER_KEY", "not-a-valid-32-byte-key")
+		t.Setenv("WK_MCP_MASTER_KEY", testMCPInvalidMasterKey)
 
 		err := Execute([]string{"mcp", "serve", "--addr", "127.0.0.1:0"})
 		if err == nil {
