@@ -2,9 +2,8 @@
  * GET /callback — OAuth callback handler.
  *
  * Google redirects here with ?code=...&state=...
- * We exchange the code for tokens, store in Vercel KV, and show success/error HTML.
- *
- * Ported from auth-server/handlers.go handleCallback.
+ * Stage 1: Exchange the code for tokens at Google's token endpoint.
+ * Stage 2: Store tokens in Vercel KV keyed by state.
  */
 
 import type { VercelRequest, VercelResponse } from "@vercel/node";
@@ -13,6 +12,30 @@ import { successPage, errorPage } from "../lib/html.js";
 
 /** Google OAuth token endpoint. */
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+
+interface GoogleTokenResponse {
+  access_token?: string;
+  refresh_token?: string;
+  token_type?: string;
+  expires_in?: number;
+  error?: string;
+  error_description?: string;
+}
+
+function formatGoogleExchangeDiagnostic(status: number, bodyText: string): string {
+  try {
+    const parsed = JSON.parse(bodyText) as {
+      error?: string;
+      error_description?: string;
+    };
+    if (parsed.error) {
+      return `Google token exchange failed (HTTP ${status}: ${parsed.error})`;
+    }
+  } catch {
+    // Non-JSON body from upstream; ignore raw body to avoid leaking sensitive content.
+  }
+  return `Google token exchange failed (HTTP ${status})`;
+}
 
 export default async function handler(
   req: VercelRequest,
@@ -68,7 +91,8 @@ export default async function handler(
     return;
   }
 
-  // Exchange authorization code for tokens
+  // Stage 1: Exchange authorization code for tokens with Google
+  let entry: TokenEntry;
   try {
     const tokenResponse = await fetch(GOOGLE_TOKEN_URL, {
       method: "POST",
@@ -85,30 +109,31 @@ export default async function handler(
     if (!tokenResponse.ok) {
       const errBody = await tokenResponse.text();
       console.error(
-        `Token exchange failed (${tokenResponse.status}): ${errBody}`,
+        `Google token exchange failed (${tokenResponse.status}) for state ${state}: ${errBody}`,
       );
       res
-        .status(500)
+        .status(502)
         .setHeader("Content-Type", "text/html; charset=utf-8")
         .send(
-          errorPage("Failed to exchange authorization code for token"),
+          errorPage(formatGoogleExchangeDiagnostic(tokenResponse.status, errBody)),
         );
       return;
     }
 
-    const tokens = (await tokenResponse.json()) as {
-      access_token: string;
-      refresh_token?: string;
-      token_type: string;
-      expires_in: number;
-    };
+    const tokens = (await tokenResponse.json()) as GoogleTokenResponse;
+    if (!tokens.access_token) {
+      console.error(`Google token response missing access_token for state ${state}`);
+      res
+        .status(502)
+        .setHeader("Content-Type", "text/html; charset=utf-8")
+        .send(errorPage("Google token exchange failed (missing access_token)"));
+      return;
+    }
 
-    // Calculate expiry from expires_in
-    const expiry = new Date(
-      Date.now() + tokens.expires_in * 1000,
-    ).toISOString();
+    const expiresInSeconds = typeof tokens.expires_in === "number" ? tokens.expires_in : 3600;
+    const expiry = new Date(Date.now() + expiresInSeconds * 1000).toISOString();
 
-    const entry: TokenEntry = {
+    entry = {
       access_token: tokens.access_token,
       refresh_token: tokens.refresh_token || "",
       token_type: tokens.token_type || "Bearer",
@@ -116,19 +141,34 @@ export default async function handler(
       consumed: false,
       created_at: new Date().toISOString(),
     };
+  } catch (err) {
+    console.error(`Google token exchange error for state ${state}:`, err);
+    res
+      .status(502)
+      .setHeader("Content-Type", "text/html; charset=utf-8")
+      .send(errorPage("Google token exchange failed (upstream request error)"));
+    return;
+  }
 
+  // Stage 2: Store exchanged token in Vercel KV
+  try {
     await storeToken(state, entry);
     console.log(`Token stored for state: ${state}`);
-
-    res
-      .status(200)
-      .setHeader("Content-Type", "text/html; charset=utf-8")
-      .send(successPage(state));
   } catch (err) {
-    console.error(`Token exchange error for state ${state}:`, err);
+    console.error(`KV storage error for state ${state}:`, err);
     res
-      .status(500)
+      .status(503)
       .setHeader("Content-Type", "text/html; charset=utf-8")
-      .send(errorPage("Failed to exchange authorization code for token"));
+      .send(
+        errorPage(
+          "Relay storage unavailable (KV error) — token was exchanged by Google but could not be staged for CLI polling. Re-run with 'wk auth add <email> --no-relay' or '--manual'.",
+        ),
+      );
+    return;
   }
+
+  res
+    .status(200)
+    .setHeader("Content-Type", "text/html; charset=utf-8")
+    .send(successPage(state));
 }

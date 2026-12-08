@@ -2,8 +2,11 @@ package googleauth
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"golang.org/x/term"
@@ -97,12 +100,19 @@ func ResolveAuthMode(ctx context.Context, explicitHeadless, explicitManual, noRe
 	return AuthModeResult{Mode: AuthModeBrowser, Source: "auto"}
 }
 
-// callbackServerReachable checks if the callback server's /health endpoint responds.
+type relayHealthResponse struct {
+	Status string `json:"status"`
+}
+
+// callbackServerReachable checks if the callback server's /health endpoint responds
+// with HTTP 200 and JSON {"status": "ok"} (case-insensitive).
 func callbackServerReachable(ctx context.Context, serverURL string) bool {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, serverURL+"/health", nil)
+	healthURL := strings.TrimSuffix(serverURL, "/") + "/health"
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
 	if err != nil {
 		return false
 	}
@@ -116,5 +126,14 @@ func callbackServerReachable(ctx context.Context, serverURL string) bool {
 
 	defer func() { _ = resp.Body.Close() }()
 
-	return resp.StatusCode == http.StatusOK
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+
+	var health relayHealthResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&health); err != nil {
+		return false
+	}
+
+	return strings.EqualFold(strings.TrimSpace(health.Status), "ok")
 }

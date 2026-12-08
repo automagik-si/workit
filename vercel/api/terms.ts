@@ -33,7 +33,7 @@ const TERMS_HTML = `<!DOCTYPE html>
   <h2>1. Service Description</h2>
   <p>
     The Automagik Auth Relay (<strong>auth.automagik.dev</strong>) provides a transient OAuth
-    callback service for the <a href="https://github.com/automagik-dev/workit">workit</a> CLI tool.
+    callback service for the <a href="https://github.com/automagik-si/workit">workit</a> CLI tool.
     It facilitates Google OAuth authorization flows for headless and remote environments.
   </p>
 
@@ -59,7 +59,7 @@ const TERMS_HTML = `<!DOCTYPE html>
 
   <h2>4. Limitation of Liability</h2>
   <p>
-    Namastex and its contributors shall not be liable for any damages arising from the use
+    Automagik and its contributors shall not be liable for any damages arising from the use
     or inability to use this service, including but not limited to loss of data or unauthorized access
     resulting from factors outside our control.
   </p>
@@ -78,12 +78,12 @@ const TERMS_HTML = `<!DOCTYPE html>
 
   <h2>7. Contact</h2>
   <p>
-    Questions? Reach us at <strong>legal@namastex.io</strong> or open an issue on
-    <a href="https://github.com/automagik-dev/workit">GitHub</a>.
+    Questions? Reach us at <strong>legal@automagik.dev</strong> or open an issue on
+    <a href="https://github.com/automagik-si/workit">GitHub</a>.
   </p>
 
   <div class="brand">
-    <a href="https://automagik.dev">Automagik</a> · A <a href="https://namastex.io">Namastex</a> project
+    <a href="https://automagik.dev">Automagik</a> · <a href="https://automagik.si">automagik.si</a>
   </div>
 </body>
 </html>`;

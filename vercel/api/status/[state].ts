@@ -2,8 +2,6 @@
  * GET /status/{state} — Check token status without consuming.
  *
  * Returns: { "status": "ready" | "pending" | "consumed" | "not_found" }
- *
- * Ported from auth-server/handlers.go handleStatus.
  */
 
 import type { VercelRequest, VercelResponse } from "@vercel/node";
@@ -24,6 +22,15 @@ export default async function handler(
     return;
   }
 
-  const status = await checkTokenStatus(state);
-  res.status(200).json({ status });
+  try {
+    const status = await checkTokenStatus(state);
+    res.status(200).json({ status });
+  } catch (err) {
+    console.error(`KV status check error for state ${state}:`, err);
+    res.status(503).json({
+      error: "relay_storage_unavailable",
+      message:
+        "Relay storage (KV) is currently unavailable. Retry with --no-relay or --manual.",
+    });
+  }
 }

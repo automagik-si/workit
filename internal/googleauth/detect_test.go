@@ -191,7 +191,9 @@ func TestResolveAuthMode_FlagOverridesConfig(t *testing.T) {
 func TestCallbackServerReachable_Healthy(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/health" {
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"OK"}`))
 
 			return
 		}
@@ -202,6 +204,83 @@ func TestCallbackServerReachable_Healthy(t *testing.T) {
 
 	if !callbackServerReachable(context.Background(), srv.URL) {
 		t.Fatal("expected reachable")
+	}
+}
+
+func TestCallbackServerReachable_RejectsDegradedAndNonJSON(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{
+			name:   "503 degraded",
+			status: http.StatusServiceUnavailable,
+			body:   `{"status":"degraded","kv":"error"}`,
+		},
+		{
+			name:   "200 degraded",
+			status: http.StatusOK,
+			body:   `{"status":"degraded"}`,
+		},
+		{
+			name:   "200 empty body",
+			status: http.StatusOK,
+			body:   ``,
+		},
+		{
+			name:   "200 html non-json",
+			status: http.StatusOK,
+			body:   `<html><body>maintenance</body></html>`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/health" {
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+
+					return
+				}
+
+				http.NotFound(w, r)
+			}))
+			t.Cleanup(srv.Close)
+
+			if callbackServerReachable(context.Background(), srv.URL) {
+				t.Fatalf("expected %s to report unreachable", tc.name)
+			}
+		})
+	}
+}
+
+func TestResolveAuthMode_AutoDetect_NoTTY_DegradedRelayFallsBackToBrowser(t *testing.T) {
+	clearTestConfig(t)
+	t.Setenv("WK_CALLBACK_SERVER", "")
+
+	orig := isTerminal
+
+	t.Cleanup(func() { isTerminal = orig })
+
+	isTerminal = func() bool { return false }
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"status":"degraded","kv":"error"}`))
+
+			return
+		}
+
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	result := ResolveAuthMode(context.Background(), false, false, false, srv.URL)
+	if result.Mode != AuthModeBrowser {
+		t.Fatalf("expected fallback to browser when relay is degraded, got %s", result.Mode)
 	}
 }
 
