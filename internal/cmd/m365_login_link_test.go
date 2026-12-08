@@ -34,7 +34,7 @@ func TestAuthM365LoginLinkPrintsServerCreatedOneClickURL(t *testing.T) {
 
 	out := captureStdout(t, func() {
 		_ = captureStderr(t, func() {
-			if err := Execute([]string{"--json", "auth", "m365", "login-link", "alex@example.com", "--base-url", "https://login.workit.ai", "--callback-url", "https://login.workit.ai/m365/callback", "--broker-token", "secret-token", "--no-poll"}); err != nil {
+			if err := Execute([]string{"--json", "auth", "m365", "login-link", "alex@example.com", "--base-url", "https://login.workit.ai", "--broker-token", "secret-token", "--no-poll"}); err != nil {
 				t.Fatalf("login-link: %v", err)
 			}
 		})
@@ -82,18 +82,6 @@ func TestAuthM365LoginLinkUsesCallbackServerDefaultWhenURLsOmitted(t *testing.T)
 	if gotBaseURL != "https://auth.hv.example" {
 		t.Fatalf("base url = %q", gotBaseURL)
 	}
-}
-
-func TestAuthM365LoginLinkRejectsInvalidCallbackURL(t *testing.T) {
-	_ = captureStderr(t, func() {
-		err := Execute([]string{"auth", "m365", "login-link", "alex@example.com", "--base-url", "https://auth.hv.example", "--callback-url", "not-a-url", "--broker-token", "token"})
-		if err == nil {
-			t.Fatal("expected invalid callback URL failure")
-		}
-		if !strings.Contains(err.Error(), "callback-url") {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
 }
 
 func TestAuthM365LoginLinkRequiresBrokerToken(t *testing.T) {
