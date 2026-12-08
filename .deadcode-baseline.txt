@@ -27,7 +27,7 @@ internal/msauth/broker_store.go:28:6: unreachable func: NewMemoryBrokerStore
 internal/msauth/broker_store.go:32:29: unreachable func: MemoryBrokerStore.Save
 internal/msauth/broker_store.go:50:29: unreachable func: MemoryBrokerStore.Consume
 internal/msauth/broker_store.go:76:6: unreachable func: ValidateBrokerAuthorizedEmail
-internal/msgraph/client.go:75:6: unreachable func: WithHTTPClient
+internal/msgraph/client.go:76:6: unreachable func: WithHTTPClient
 internal/sync/conflict.go:20:6: unreachable func: NewConflictResolver
 internal/sync/conflict.go:47:28: unreachable func: ConflictResolver.DetectConflict
 internal/sync/conflict.go:100:28: unreachable func: ConflictResolver.Resolve
