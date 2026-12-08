@@ -21,6 +21,10 @@ jobs:
         run: make fmt-check
       - name: Test
         run: go test ./...
+      - name: Auth server (separate module) build/vet/test
+        run: |
+          make build-auth-server
+          cd auth-server && go vet ./... && go test ./...
       - name: Dead code (blocking, CLI binary entrypoint)
         run: make deadcode
       - name: Race tests (blocking)
