@@ -10,8 +10,8 @@ import (
 
 	"google.golang.org/api/sheets/v4"
 
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 // SheetsBatchUpdateCmd sends a raw batchUpdate request to the Sheets API.

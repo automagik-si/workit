@@ -11,7 +11,7 @@ import (
 
 	"github.com/99designs/keyring"
 
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
 )
 
 var (
@@ -145,12 +145,6 @@ func TestKeyringStoreSetTokenErrors(t *testing.T) {
 	}
 }
 
-func TestSetSecretMissingKey(t *testing.T) {
-	if err := SetSecret(" ", []byte("data")); !errors.Is(err, errMissingSecretKey) {
-		t.Fatalf("expected missing key, got %v", err)
-	}
-}
-
 func TestOpenDefaultError(t *testing.T) {
 	origOpen := openKeyringFunc
 
@@ -255,20 +249,15 @@ func TestGetTokenMigrationSetsLabel(t *testing.T) {
 	}
 }
 
-func TestSetSecretSetsLabel(t *testing.T) {
+func TestSetTokenSetsLabel(t *testing.T) {
 	ring := keyring.NewArrayKeyring(nil)
-	origOpen := openKeyringFunc
+	store := &KeyringStore{ring: ring}
 
-	t.Cleanup(func() { openKeyringFunc = origOpen })
-
-	openKeyringFunc = func() (keyring.Keyring, error) { return ring, nil }
-
-	key := "test/secret"
-	if err := SetSecret(key, []byte("value")); err != nil {
-		t.Fatalf("SetSecret: %v", err)
+	if err := store.SetToken(config.DefaultClientName, "a@b.com", Token{RefreshToken: "rt"}); err != nil {
+		t.Fatalf("SetToken: %v", err)
 	}
 
-	it, err := ring.Get(key)
+	it, err := ring.Get(TokenKey(config.DefaultClientName, "a@b.com"))
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}

@@ -290,7 +290,7 @@ exit 0
 	t.Setenv("WK_FAKE_GIT_WITH_SKILLS", "1")
 
 	dst := filepath.Join(t.TempDir(), "skills")
-	state, err := updateSkills(context.Background(), "automagik-dev/workit", dst, "v1.2.3")
+	state, err := updateSkills(context.Background(), "automagik-si/workit", dst, "v1.2.3")
 	if err != nil {
 		t.Fatalf("updateSkills first run: %v", err)
 	}
@@ -311,7 +311,7 @@ exit 0
 	if writeErr := os.WriteFile(filepath.Join(dst, "workit", "STALE.txt"), []byte("stale"), 0o644); writeErr != nil {
 		t.Fatalf("write stale marker: %v", writeErr)
 	}
-	state, err = updateSkills(context.Background(), "automagik-dev/workit", dst, "")
+	state, err = updateSkills(context.Background(), "automagik-si/workit", dst, "")
 	if err != nil {
 		t.Fatalf("updateSkills second run: %v", err)
 	}
@@ -326,7 +326,7 @@ exit 0
 func TestUpdateSkills_MissingGit(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 
-	_, err := updateSkills(context.Background(), "automagik-dev/workit", filepath.Join(t.TempDir(), "skills"), "")
+	_, err := updateSkills(context.Background(), "automagik-si/workit", filepath.Join(t.TempDir(), "skills"), "")
 	if err == nil {
 		t.Fatalf("expected error")
 	}
@@ -351,7 +351,7 @@ exit 0
 	}
 
 	t.Setenv("PATH", gitBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	_, err := updateSkills(context.Background(), "automagik-dev/workit", filepath.Join(t.TempDir(), "skills"), "")
+	_, err := updateSkills(context.Background(), "automagik-si/workit", filepath.Join(t.TempDir(), "skills"), "")
 	if err == nil {
 		t.Fatalf("expected error")
 	}
@@ -381,7 +381,7 @@ exit 0
 	cmd := &UpdateCmd{
 		Tag:        "1.2.3",
 		SkipBinary: true,
-		SkillsRepo: "automagik-dev/workit",
+		SkillsRepo: "automagik-si/workit",
 		SkillsDir:  dst,
 	}
 	if err := cmd.Run(context.Background()); err != nil {

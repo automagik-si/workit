@@ -3,7 +3,7 @@ package cmd
 import (
 	"strings"
 
-	"github.com/automagik-dev/workit/internal/googleapi"
+	"github.com/automagik-si/workit/internal/googleapi"
 )
 
 const peopleMeResource = "people/me"

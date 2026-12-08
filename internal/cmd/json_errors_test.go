@@ -13,8 +13,8 @@ import (
 	"google.golang.org/api/option"
 	"google.golang.org/api/sheets/v4"
 
-	"github.com/automagik-dev/workit/internal/config"
-	gogapi "github.com/automagik-dev/workit/internal/googleapi"
+	"github.com/automagik-si/workit/internal/config"
+	gogapi "github.com/automagik-si/workit/internal/googleapi"
 )
 
 func parseJSONErrorLine(t *testing.T, stderr string) jsonErrorBody {

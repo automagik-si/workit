@@ -15,7 +15,7 @@ import (
 
 	"golang.org/x/oauth2"
 
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
 )
 
 var errMissingRedirectState = errors.New("missing redirect/state")

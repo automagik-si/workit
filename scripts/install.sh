@@ -2,11 +2,11 @@
 # workit one-command installer
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/automagik-dev/workit/main/scripts/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/automagik-si/workit/main/scripts/install.sh | bash
 
 set -euo pipefail
 
-REPO="${WK_REPO:-automagik-dev/workit}"
+REPO="${WK_REPO:-automagik-si/workit}"
 SKILLS_REPO="${WK_SKILLS_REPO:-$REPO}"
 BIN_DIR="${WK_BIN_DIR:-$HOME/.local/bin}"
 SKILLS_DIR="${WK_SKILLS_DIR:-$HOME/.config/workit/skills}"
@@ -94,9 +94,6 @@ tar -xzf "${tmpdir}/${ASSET}" -C "$tmpdir"
 
 mkdir -p "$BIN_DIR"
 install -m 0755 "${tmpdir}/wk" "${BIN_DIR}/wk"
-if [[ -f "${tmpdir}/gog" ]]; then
-	install -m 0755 "${tmpdir}/gog" "${BIN_DIR}/gog"
-fi
 
 if [[ "$SKIP_SKILLS" == "1" ]]; then
 	echo "skipping skills install (WK_SKIP_SKILLS=1)"

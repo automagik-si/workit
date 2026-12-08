@@ -20,7 +20,7 @@ import (
 const (
 	nextTagScript   = "../../.github/scripts/next-release-tag.sh"
 	setLatestScript = "../../.github/scripts/set-latest-release.sh"
-	fakeRepo        = "automagik-dev/workit"
+	fakeRepo        = "automagik-si/workit"
 )
 
 func requireTools(t *testing.T, tools ...string) {

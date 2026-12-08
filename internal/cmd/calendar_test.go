@@ -2,8 +2,6 @@ package cmd
 
 import (
 	"testing"
-
-	"google.golang.org/api/calendar/v3"
 )
 
 func TestSplitCSV(t *testing.T) {
@@ -24,15 +22,6 @@ func TestBuildEventDateTime(t *testing.T) {
 	timed := buildEventDateTime("2025-01-01T10:00:00Z", false)
 	if timed.DateTime != "2025-01-01T10:00:00Z" || timed.Date != "" {
 		t.Fatalf("unexpected: %#v", timed)
-	}
-}
-
-func TestIsAllDayEvent(t *testing.T) {
-	if isAllDayEvent(nil) {
-		t.Fatalf("expected false")
-	}
-	if !isAllDayEvent(&calendar.Event{Start: &calendar.EventDateTime{Date: "2025-01-01"}}) {
-		t.Fatalf("expected true")
 	}
 }
 

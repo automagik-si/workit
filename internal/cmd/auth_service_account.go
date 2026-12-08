@@ -7,9 +7,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/automagik-dev/workit/internal/config"
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/config"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 type AuthServiceAccountCmd struct {

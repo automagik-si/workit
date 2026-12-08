@@ -3,8 +3,8 @@ package cmd
 import (
 	"strings"
 
-	"github.com/automagik-dev/workit/internal/googleauth"
-	"github.com/automagik-dev/workit/internal/msauth"
+	"github.com/automagik-si/workit/internal/googleauth"
+	"github.com/automagik-si/workit/internal/msauth"
 )
 
 type authServiceInfo struct {

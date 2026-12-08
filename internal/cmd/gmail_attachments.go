@@ -7,7 +7,7 @@ import (
 
 	"google.golang.org/api/gmail/v1"
 
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 type attachmentInfo struct {

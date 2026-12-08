@@ -7,10 +7,10 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/automagik-dev/workit/internal/msauth"
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/secrets"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/msauth"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/secrets"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 const (
@@ -83,12 +83,15 @@ func (c *AuthAddCmd) runM365(ctx context.Context, flags *RootFlags, u *ui.UI) er
 	authURL := strings.TrimSpace(c.AuthURL)
 	isRemote := c.Remote || c.Step != 0 || authURL != ""
 
-	if c.Headless {
+	if c.Headless || c.DeviceCode {
 		if isRemote || c.Manual {
-			return usage("cannot combine --headless with manual/remote auth flags")
+			return usage("cannot combine --headless or --device-code with manual/remote auth flags")
+		}
+		if c.Headless && c.DeviceCode {
+			return usage("cannot combine --headless with --device-code")
 		}
 		if c.NoPoll || strings.TrimSpace(c.CallbackServer) != "" {
-			return usage("m365 headless auth uses device-code flow; --no-poll and --callback-server are not supported")
+			return usage("m365 headless/device-code auth uses device-code flow; --no-poll and --callback-server are not supported")
 		}
 		if dryRunErr := dryRunExit(ctx, flags, "auth.add.m365", m365DryRunRequest(c.Email, "device_code", 0, c.Readonly)); dryRunErr != nil {
 			return dryRunErr

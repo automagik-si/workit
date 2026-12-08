@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/automagik-dev/workit/internal/docx"
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/docx"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 // DocxTrackCmd creates tracked replacements in a DOCX file.

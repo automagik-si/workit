@@ -8,7 +8,7 @@ import (
 
 	"google.golang.org/api/calendar/v3"
 
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 func TestEventStartEnd_Extra(t *testing.T) {

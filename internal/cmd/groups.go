@@ -9,10 +9,10 @@ import (
 
 	"google.golang.org/api/cloudidentity/v1"
 
-	"github.com/automagik-dev/workit/internal/errfmt"
-	"github.com/automagik-dev/workit/internal/googleapi"
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/errfmt"
+	"github.com/automagik-si/workit/internal/googleapi"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 var newCloudIdentityService = googleapi.NewCloudIdentityGroups

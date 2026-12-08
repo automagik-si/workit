@@ -3,7 +3,7 @@ package sync
 import (
 	"path/filepath"
 
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
 )
 
 const (

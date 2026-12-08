@@ -16,8 +16,8 @@ COMMIT := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo "")
 DATE := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 COVERAGE_MIN ?= 70
 CALLBACK_SERVER ?= https://auth.automagik.dev
-LDFLAGS := -X github.com/automagik-dev/workit/internal/cmd.version=$(VERSION) -X github.com/automagik-dev/workit/internal/cmd.branch=$(BRANCH) -X github.com/automagik-dev/workit/internal/cmd.commit=$(COMMIT) -X github.com/automagik-dev/workit/internal/cmd.date=$(DATE)
-LDFLAGS += -X github.com/automagik-dev/workit/internal/config.DefaultCallbackServer=$(CALLBACK_SERVER)
+LDFLAGS := -X github.com/automagik-si/workit/internal/cmd.version=$(VERSION) -X github.com/automagik-si/workit/internal/cmd.branch=$(BRANCH) -X github.com/automagik-si/workit/internal/cmd.commit=$(COMMIT) -X github.com/automagik-si/workit/internal/cmd.date=$(DATE)
+LDFLAGS += -X github.com/automagik-si/workit/internal/config.DefaultCallbackServer=$(CALLBACK_SERVER)
 
 TOOLS_DIR := $(CURDIR)/.tools
 GOFUMPT := $(TOOLS_DIR)/gofumpt
@@ -53,11 +53,11 @@ build:
 build-internal:
 	@mkdir -p $(BIN_DIR)
 	@go build -ldflags "$(LDFLAGS) \
-		-X 'github.com/automagik-dev/workit/internal/config.DefaultClientID=$(WK_CLIENT_ID)' \
-		-X 'github.com/automagik-dev/workit/internal/config.DefaultClientSecret=$(WK_CLIENT_SECRET)' \
-		-X 'github.com/automagik-dev/workit/internal/config.DefaultCallbackServer=$(WK_CALLBACK_SERVER)' \
-		-X 'github.com/automagik-dev/workit/internal/config.DefaultM365ClientID=$(WK_M365_CLIENT_ID)' \
-		-X 'github.com/automagik-dev/workit/internal/config.DefaultM365TenantID=$(WK_M365_TENANT_ID)'" \
+		-X 'github.com/automagik-si/workit/internal/config.DefaultClientID=$(WK_CLIENT_ID)' \
+		-X 'github.com/automagik-si/workit/internal/config.DefaultClientSecret=$(WK_CLIENT_SECRET)' \
+		-X 'github.com/automagik-si/workit/internal/config.DefaultCallbackServer=$(WK_CALLBACK_SERVER)' \
+		-X 'github.com/automagik-si/workit/internal/config.DefaultM365ClientID=$(WK_M365_CLIENT_ID)' \
+		-X 'github.com/automagik-si/workit/internal/config.DefaultM365TenantID=$(WK_M365_TENANT_ID)'" \
 		-o $(BIN) $(CMD)
 
 # Build with credentials from ~/.config/workit/credentials.env (WK_* primary contract).
@@ -73,11 +73,11 @@ build-automagik:
 		wk_m365_client_id="$${WK_M365_CLIENT_ID:-$${GOG_M365_CLIENT_ID}}" && \
 		wk_m365_tenant_id="$${WK_M365_TENANT_ID:-$${GOG_M365_TENANT_ID}}" && \
 		go build -ldflags "$(LDFLAGS) \
-			-X 'github.com/automagik-dev/workit/internal/config.DefaultClientID=$$wk_client_id' \
-			-X 'github.com/automagik-dev/workit/internal/config.DefaultClientSecret=$$wk_client_secret' \
-			-X 'github.com/automagik-dev/workit/internal/config.DefaultCallbackServer=$$wk_callback_server' \
-			-X 'github.com/automagik-dev/workit/internal/config.DefaultM365ClientID=$$wk_m365_client_id' \
-			-X 'github.com/automagik-dev/workit/internal/config.DefaultM365TenantID=$$wk_m365_tenant_id'" \
+			-X 'github.com/automagik-si/workit/internal/config.DefaultClientID=$$wk_client_id' \
+			-X 'github.com/automagik-si/workit/internal/config.DefaultClientSecret=$$wk_client_secret' \
+			-X 'github.com/automagik-si/workit/internal/config.DefaultCallbackServer=$$wk_callback_server' \
+			-X 'github.com/automagik-si/workit/internal/config.DefaultM365ClientID=$$wk_m365_client_id' \
+			-X 'github.com/automagik-si/workit/internal/config.DefaultM365TenantID=$$wk_m365_tenant_id'" \
 			-o $(BIN) $(CMD); \
 	elif [ -f "$(HOME)/.config/gog/credentials.env" ]; then \
 		. $(HOME)/.config/gog/credentials.env && \
@@ -87,11 +87,11 @@ build-automagik:
 		wk_m365_client_id="$${WK_M365_CLIENT_ID:-$${GOG_M365_CLIENT_ID}}" && \
 		wk_m365_tenant_id="$${WK_M365_TENANT_ID:-$${GOG_M365_TENANT_ID}}" && \
 		go build -ldflags "$(LDFLAGS) \
-			-X 'github.com/automagik-dev/workit/internal/config.DefaultClientID=$$wk_client_id' \
-			-X 'github.com/automagik-dev/workit/internal/config.DefaultClientSecret=$$wk_client_secret' \
-			-X 'github.com/automagik-dev/workit/internal/config.DefaultCallbackServer=$$wk_callback_server' \
-			-X 'github.com/automagik-dev/workit/internal/config.DefaultM365ClientID=$$wk_m365_client_id' \
-			-X 'github.com/automagik-dev/workit/internal/config.DefaultM365TenantID=$$wk_m365_tenant_id'" \
+			-X 'github.com/automagik-si/workit/internal/config.DefaultClientID=$$wk_client_id' \
+			-X 'github.com/automagik-si/workit/internal/config.DefaultClientSecret=$$wk_client_secret' \
+			-X 'github.com/automagik-si/workit/internal/config.DefaultCallbackServer=$$wk_callback_server' \
+			-X 'github.com/automagik-si/workit/internal/config.DefaultM365ClientID=$$wk_m365_client_id' \
+			-X 'github.com/automagik-si/workit/internal/config.DefaultM365TenantID=$$wk_m365_tenant_id'" \
 			-o $(BIN) $(CMD); \
 	else \
 		echo "Missing credentials file: $(HOME)/.config/workit/credentials.env"; \
@@ -133,11 +133,11 @@ tools:
 	@GOBIN=$(TOOLS_DIR) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.8.0
 
 fmt: tools
-	@$(GOIMPORTS) -local github.com/automagik-dev/workit -w .
+	@$(GOIMPORTS) -local github.com/automagik-si/workit -w .
 	@$(GOFUMPT) -w .
 
 fmt-check: tools
-	@$(GOIMPORTS) -local github.com/automagik-dev/workit -w .
+	@$(GOIMPORTS) -local github.com/automagik-si/workit -w .
 	@$(GOFUMPT) -w .
 	@git diff --exit-code -- '*.go' go.mod go.sum
 

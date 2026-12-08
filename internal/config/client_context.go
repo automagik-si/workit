@@ -1,14 +1,12 @@
-package authclient
+package config
 
 import (
 	"context"
 	"fmt"
 	"strings"
-
-	"github.com/automagik-dev/workit/internal/config"
 )
 
-type contextKey struct{}
+type clientContextKey struct{}
 
 func WithClient(ctx context.Context, client string) context.Context {
 	client = strings.TrimSpace(client)
@@ -16,7 +14,7 @@ func WithClient(ctx context.Context, client string) context.Context {
 		return ctx
 	}
 
-	return context.WithValue(ctx, contextKey{}, client)
+	return context.WithValue(ctx, clientContextKey{}, client)
 }
 
 func ClientOverrideFromContext(ctx context.Context) string {
@@ -24,7 +22,7 @@ func ClientOverrideFromContext(ctx context.Context) string {
 		return ""
 	}
 
-	if v := ctx.Value(contextKey{}); v != nil {
+	if v := ctx.Value(clientContextKey{}); v != nil {
 		if s, ok := v.(string); ok {
 			return s
 		}
@@ -34,13 +32,14 @@ func ClientOverrideFromContext(ctx context.Context) string {
 }
 
 func ResolveClient(ctx context.Context, email string) (string, error) {
-	cfg, err := config.ReadConfig()
+	cfg, err := ReadConfig()
 	if err != nil {
 		return "", fmt.Errorf("read config: %w", err)
 	}
+
 	override := ClientOverrideFromContext(ctx)
 
-	client, err := config.ResolveClientForAccount(cfg, email, override)
+	client, err := ResolveClientForAccount(cfg, email, override)
 	if err != nil {
 		return "", fmt.Errorf("resolve client: %w", err)
 	}
@@ -49,12 +48,12 @@ func ResolveClient(ctx context.Context, email string) (string, error) {
 }
 
 func ResolveClientWithOverride(email string, override string) (string, error) {
-	cfg, err := config.ReadConfig()
+	cfg, err := ReadConfig()
 	if err != nil {
 		return "", fmt.Errorf("read config: %w", err)
 	}
 
-	client, err := config.ResolveClientForAccount(cfg, email, override)
+	client, err := ResolveClientForAccount(cfg, email, override)
 	if err != nil {
 		return "", fmt.Errorf("resolve client: %w", err)
 	}

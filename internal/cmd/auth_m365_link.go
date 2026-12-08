@@ -12,10 +12,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/automagik-dev/workit/internal/googleauth"
-	"github.com/automagik-dev/workit/internal/msauth"
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/googleauth"
+	"github.com/automagik-si/workit/internal/msauth"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 var createM365BrokerSessionOnServer = createRemoteM365BrokerSession

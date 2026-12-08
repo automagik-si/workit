@@ -16,12 +16,12 @@ builds:
     binary: wk
     ldflags: >-
       -s -w
-      -X github.com/automagik-dev/workit/internal/cmd.version={{ .Tag }}
-      -X github.com/automagik-dev/workit/internal/cmd.branch={{ .Branch }}
-      -X github.com/automagik-dev/workit/internal/cmd.commit={{ .ShortCommit }}
-      -X github.com/automagik-dev/workit/internal/cmd.date={{ .Date }}
-      -X github.com/automagik-dev/workit/internal/config.DefaultClientID={{ .Env.WK_CLIENT_ID }}
-      -X github.com/automagik-dev/workit/internal/config.DefaultClientSecret={{ .Env.WK_CLIENT_SECRET }}
+      -X github.com/automagik-si/workit/internal/cmd.version={{ .Tag }}
+      -X github.com/automagik-si/workit/internal/cmd.branch={{ .Branch }}
+      -X github.com/automagik-si/workit/internal/cmd.commit={{ .ShortCommit }}
+      -X github.com/automagik-si/workit/internal/cmd.date={{ .Date }}
+      -X github.com/automagik-si/workit/internal/config.DefaultClientID={{ .Env.WK_CLIENT_ID }}
+      -X github.com/automagik-si/workit/internal/config.DefaultClientSecret={{ .Env.WK_CLIENT_SECRET }}
     env:
       - CGO_ENABLED=0
     targets:
@@ -34,12 +34,12 @@ builds:
     binary: wk
     ldflags: >-
       -s -w
-      -X github.com/automagik-dev/workit/internal/cmd.version={{ .Tag }}
-      -X github.com/automagik-dev/workit/internal/cmd.branch={{ .Branch }}
-      -X github.com/automagik-dev/workit/internal/cmd.commit={{ .ShortCommit }}
-      -X github.com/automagik-dev/workit/internal/cmd.date={{ .Date }}
-      -X github.com/automagik-dev/workit/internal/config.DefaultClientID={{ .Env.WK_CLIENT_ID }}
-      -X github.com/automagik-dev/workit/internal/config.DefaultClientSecret={{ .Env.WK_CLIENT_SECRET }}
+      -X github.com/automagik-si/workit/internal/cmd.version={{ .Tag }}
+      -X github.com/automagik-si/workit/internal/cmd.branch={{ .Branch }}
+      -X github.com/automagik-si/workit/internal/cmd.commit={{ .ShortCommit }}
+      -X github.com/automagik-si/workit/internal/cmd.date={{ .Date }}
+      -X github.com/automagik-si/workit/internal/config.DefaultClientID={{ .Env.WK_CLIENT_ID }}
+      -X github.com/automagik-si/workit/internal/config.DefaultClientSecret={{ .Env.WK_CLIENT_SECRET }}
     env:
       - CGO_ENABLED=1
     targets:

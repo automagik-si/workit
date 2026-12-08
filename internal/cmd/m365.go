@@ -6,11 +6,11 @@ import (
 	"os"
 	"strings"
 
-	"github.com/automagik-dev/workit/internal/msauth"
-	"github.com/automagik-dev/workit/internal/msgraph"
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/secrets"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/msauth"
+	"github.com/automagik-si/workit/internal/msgraph"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/secrets"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 var newM365GraphClient = func(ctx context.Context, store secrets.Store, email string) (*msgraph.Client, error) {

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
 )
 
 func TestManualAuthURLRequiresClientIDFailClosed(t *testing.T) {

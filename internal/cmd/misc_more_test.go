@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/automagik-dev/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/outfmt"
 )
 
 func TestCompletionCmdRun(t *testing.T) {

@@ -1,10 +1,10 @@
-# ---------------------------------------------------------------------------
+﻿# ---------------------------------------------------------------------------
 # workit installer for Windows
 #
 # Downloads and installs the wk binary and workit plugin from GitHub Releases.
 #
 # Usage:
-#   irm https://raw.githubusercontent.com/automagik-dev/workit/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/automagik-si/workit/main/install.ps1 | iex
 #   .\install.ps1 [-Force] [-Version VERSION] [-SkipPrereqs] [-Help]
 #
 # ---------------------------------------------------------------------------
@@ -48,7 +48,7 @@ Examples:
   .\install.ps1
   .\install.ps1 -Force
   .\install.ps1 -Version 2.260227.5
-  irm https://raw.githubusercontent.com/automagik-dev/workit/main/install.ps1 | iex
+  irm https://raw.githubusercontent.com/automagik-si/workit/main/install.ps1 | iex
 "@
     exit 0
 }
@@ -64,7 +64,7 @@ if ($PSVersionTable.PSVersion.Major -lt 5) {
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-$GitHubRepo   = "automagik-dev/workit"
+$GitHubRepo   = "automagik-si/workit"
 $GitHubAPI    = "https://api.github.com/repos/$GitHubRepo/releases/latest"
 $ReleaseBase  = "https://github.com/$GitHubRepo/releases/download"
 $InstallDir   = Join-Path $env:LOCALAPPDATA "workit\bin"
@@ -275,7 +275,7 @@ if (Get-Command tar -ErrorAction SilentlyContinue) {
 # ---------------------------------------------------------------------------
 if (Get-Command claude -ErrorAction SilentlyContinue) {
     # Register workit repo as a marketplace and install the plugin
-    & claude plugin marketplace add https://github.com/automagik-dev/workit.git 2>$null
+    & claude plugin marketplace add https://github.com/automagik-si/workit.git 2>$null
     try {
         & claude plugin install "workit@automagik-workit" 2>$null
         if ($LASTEXITCODE -eq 0) {
@@ -431,7 +431,7 @@ Write-Host "  wk auth manage        -> connect your Google account" -ForegroundC
 Write-Host "  wk --help             -> see all commands" -ForegroundColor White
 Write-Host "  wk gmail search '...' -> try your first query" -ForegroundColor White
 Write-Host ""
-Write-Host "Docs: https://github.com/automagik-dev/workit"
+Write-Host "Docs: https://github.com/automagik-si/workit"
 Write-Host ""
 
 } finally {

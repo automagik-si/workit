@@ -124,25 +124,6 @@ func SetAccountClient(cfg *File, email string, client string) error {
 	return nil
 }
 
-func AccountClient(cfg File, email string) (string, bool) {
-	email = strings.ToLower(strings.TrimSpace(email))
-	if email == "" {
-		return "", false
-	}
-
-	client, ok := cfg.AccountClients[email]
-	if !ok || strings.TrimSpace(client) == "" {
-		return "", false
-	}
-
-	normalized, err := NormalizeClientNameOrDefault(client)
-	if err != nil {
-		return "", false
-	}
-
-	return normalized, true
-}
-
 func SetClientDomain(cfg *File, domain string, client string) error {
 	normalizedDomain, err := NormalizeDomain(domain)
 	if err != nil {
@@ -160,25 +141,6 @@ func SetClientDomain(cfg *File, domain string, client string) error {
 	cfg.ClientDomains[normalizedDomain] = normalizedClient
 
 	return nil
-}
-
-func ClientForDomain(cfg File, domain string) (string, bool) {
-	normalizedDomain, err := NormalizeDomain(domain)
-	if err != nil {
-		return "", false
-	}
-
-	client, ok := cfg.ClientDomains[normalizedDomain]
-	if !ok || strings.TrimSpace(client) == "" {
-		return "", false
-	}
-
-	normalizedClient, err := NormalizeClientNameOrDefault(client)
-	if err != nil {
-		return "", false
-	}
-
-	return normalizedClient, true
 }
 
 type ClientCredentialsInfo struct {

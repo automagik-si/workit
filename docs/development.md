@@ -5,7 +5,7 @@
 ## Build from Source
 
 ```bash
-git clone https://github.com/automagik-dev/workit.git
+git clone https://github.com/automagik-si/workit.git
 cd workit
 make
 ```
@@ -30,7 +30,7 @@ Run:
 ### One command
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/automagik-dev/workit/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/automagik-si/workit/main/scripts/install.sh | bash
 ```
 
 ### Update
@@ -145,7 +145,6 @@ CI runs format checks, tests, lint, deadcode, race, and coverage gates on push/P
 Required checks for protected branches (`main`, `dev`) should include at least:
 
 - `ci / test`
-- `ci / worker`
 - `ci / darwin-cgo-build`
 - `version / version-artifact`
 

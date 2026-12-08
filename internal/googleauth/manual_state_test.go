@@ -5,7 +5,7 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
 )
 
 func TestManualAuthURL_ReusesState(t *testing.T) {

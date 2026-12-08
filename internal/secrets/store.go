@@ -14,7 +14,7 @@ import (
 	"github.com/99designs/keyring"
 	"golang.org/x/term"
 
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
 )
 
 type Store interface {
@@ -57,7 +57,6 @@ const (
 var (
 	errMissingEmail          = errors.New("missing email")
 	errMissingRefreshToken   = errors.New("missing refresh token")
-	errMissingSecretKey      = errors.New("missing secret key")
 	errNoTTY                 = errors.New("no TTY available for keyring file backend password prompt")
 	errInvalidKeyringBackend = errors.New("invalid keyring backend")
 	errKeyringTimeout        = errors.New("keyring connection timed out")
@@ -209,7 +208,7 @@ func openKeyring() (keyring.Keyring, error) {
 		// Homebrew upgrades install a new binary with a different hash, causing the
 		// new binary to lose access to existing keychain items. With false, users may
 		// see a one-time keychain prompt after upgrade (click "Always Allow"), but
-		// tokens survive across upgrades. See: https://github.com/automagik-dev/workit/issues/86
+		// tokens survive across upgrades. See: https://github.com/automagik-si/workit/issues/86
 		KeychainTrustApplication: false,
 		AllowedBackends:          backends,
 		FileDir:                  keyringDir,
@@ -273,43 +272,6 @@ func OpenDefault() (Store, error) {
 	}
 
 	return &KeyringStore{ring: ring}, nil
-}
-
-func SetSecret(key string, value []byte) error {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return errMissingSecretKey
-	}
-
-	ring, err := openKeyringFunc()
-	if err != nil {
-		return err
-	}
-
-	if err := ring.Set(keyringItem(key, value)); err != nil {
-		return wrapKeychainError(fmt.Errorf("store secret: %w", err))
-	}
-
-	return nil
-}
-
-func GetSecret(key string) ([]byte, error) {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return nil, errMissingSecretKey
-	}
-
-	ring, err := openKeyringFunc()
-	if err != nil {
-		return nil, err
-	}
-
-	item, err := ring.Get(key)
-	if err != nil {
-		return nil, fmt.Errorf("read secret: %w", err)
-	}
-
-	return item.Data, nil
 }
 
 func (s *KeyringStore) Keys() ([]string, error) {

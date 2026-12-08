@@ -11,9 +11,9 @@ import (
 
 	"golang.org/x/oauth2"
 
-	"github.com/automagik-dev/workit/internal/msauth"
-	"github.com/automagik-dev/workit/internal/msgraph"
-	"github.com/automagik-dev/workit/internal/secrets"
+	"github.com/automagik-si/workit/internal/msauth"
+	"github.com/automagik-si/workit/internal/msgraph"
+	"github.com/automagik-si/workit/internal/secrets"
 )
 
 func TestM365ReadOnlyPilotCommandsDryRunPreview(t *testing.T) {

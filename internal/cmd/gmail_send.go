@@ -11,9 +11,9 @@ import (
 
 	"google.golang.org/api/gmail/v1"
 
-	"github.com/automagik-dev/workit/internal/config"
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/config"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 type GmailSendCmd struct {
@@ -453,14 +453,6 @@ type replyInfo struct {
 	Date        string   // Original message date (for quoting)
 	Body        string   // Original message plain text body (for quoting)
 	BodyHTML    string   // Original message HTML body (for quoting with formatting)
-}
-
-func replyHeaders(ctx context.Context, svc *gmail.Service, replyToMessageID string) (inReplyTo string, references string, threadID string, err error) {
-	info, err := fetchReplyInfo(ctx, svc, replyToMessageID, "", false)
-	if err != nil {
-		return "", "", "", err
-	}
-	return info.InReplyTo, info.References, info.ThreadID, nil
 }
 
 func fetchReplyInfo(ctx context.Context, svc *gmail.Service, replyToMessageID string, threadID string, includeQuoteBodies bool) (*replyInfo, error) {

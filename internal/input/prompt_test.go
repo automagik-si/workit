@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 func TestPromptLineFrom(t *testing.T) {

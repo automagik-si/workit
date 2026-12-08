@@ -13,9 +13,9 @@ import (
 	"github.com/99designs/keyring"
 	"golang.org/x/oauth2"
 
-	"github.com/automagik-dev/workit/internal/config"
-	"github.com/automagik-dev/workit/internal/googleauth"
-	"github.com/automagik-dev/workit/internal/secrets"
+	"github.com/automagik-si/workit/internal/config"
+	"github.com/automagik-si/workit/internal/googleauth"
+	"github.com/automagik-si/workit/internal/secrets"
 )
 
 var (
@@ -125,7 +125,7 @@ func TestTokenSourceForAccountScopes_HappyPath(t *testing.T) {
 	}
 }
 
-func TestTokenSourceForAccount_ReadCredsError(t *testing.T) {
+func TestHTTPClientForScopes_ReadCredsError(t *testing.T) {
 	origRead := readClientCredentials
 
 	t.Cleanup(func() { readClientCredentials = origRead })
@@ -134,7 +134,7 @@ func TestTokenSourceForAccount_ReadCredsError(t *testing.T) {
 		return config.ClientCredentials{}, errMissingCreds
 	}
 
-	_, err := tokenSourceForAccount(context.Background(), googleauth.ServiceGmail, "a@b.com")
+	_, err := httpClientForScopes(context.Background(), "gmail", "a@b.com", []string{"s1"})
 	if err == nil || !errors.Is(err, errMissingCreds) {
 		t.Fatalf("expected missing creds, got: %v", err)
 	}

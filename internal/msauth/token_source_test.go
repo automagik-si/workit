@@ -10,7 +10,7 @@ import (
 
 	"github.com/99designs/keyring"
 
-	"github.com/automagik-dev/workit/internal/secrets"
+	"github.com/automagik-si/workit/internal/secrets"
 )
 
 type memSecretsStore struct {

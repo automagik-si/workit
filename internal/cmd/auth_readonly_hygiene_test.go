@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/automagik-dev/workit/internal/googleauth"
-	"github.com/automagik-dev/workit/internal/secrets"
+	"github.com/automagik-si/workit/internal/googleauth"
+	"github.com/automagik-si/workit/internal/secrets"
 )
 
 var writeScopedToken = secrets.Token{

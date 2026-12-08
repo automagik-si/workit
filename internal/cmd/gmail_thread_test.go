@@ -68,22 +68,22 @@ func TestBestBodyText_MimeTypeWithParams(t *testing.T) {
 	}
 }
 
-func TestDecodeBase64URL(t *testing.T) {
-	got, err := decodeBase64URL(base64.RawURLEncoding.EncodeToString([]byte("ok")))
+func TestDecodeBase64URLBytes(t *testing.T) {
+	got, err := decodeBase64URLBytes(base64.RawURLEncoding.EncodeToString([]byte("ok")))
 	if err != nil {
 		t.Fatalf("err: %v", err)
 	}
-	if got != "ok" {
+	if string(got) != "ok" {
 		t.Fatalf("unexpected: %q", got)
 	}
-	got, err = decodeBase64URL(base64.URLEncoding.EncodeToString([]byte("ok")))
+	got, err = decodeBase64URLBytes(base64.URLEncoding.EncodeToString([]byte("ok")))
 	if err != nil {
 		t.Fatalf("err padded: %v", err)
 	}
-	if got != "ok" {
+	if string(got) != "ok" {
 		t.Fatalf("unexpected padded: %q", got)
 	}
-	if _, err := decodeBase64URL("!!!"); err == nil {
+	if _, err := decodeBase64URLBytes("!!!"); err == nil {
 		t.Fatalf("expected error")
 	}
 }

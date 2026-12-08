@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/automagik-dev/workit/internal/msauth"
-	"github.com/automagik-dev/workit/internal/secrets"
+	"github.com/automagik-si/workit/internal/msauth"
+	"github.com/automagik-si/workit/internal/secrets"
 )
 
 func TestAuthAddM365HeadlessDeviceCodeFlow(t *testing.T) {

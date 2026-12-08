@@ -11,13 +11,12 @@ import (
 
 	"github.com/alecthomas/kong"
 
-	"github.com/automagik-dev/workit/internal/authclient"
-	"github.com/automagik-dev/workit/internal/config"
-	"github.com/automagik-dev/workit/internal/errfmt"
-	"github.com/automagik-dev/workit/internal/googleauth"
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/secrets"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/config"
+	"github.com/automagik-si/workit/internal/errfmt"
+	"github.com/automagik-si/workit/internal/googleauth"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/secrets"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 const (
@@ -213,7 +212,7 @@ func Execute(args []string) (err error) {
 		SelectExplicit:       selectExplicit,
 		FieldDiscoveryWriter: os.Stderr,
 	})
-	ctx = authclient.WithClient(ctx, cli.Client)
+	ctx = config.WithClient(ctx, cli.Client)
 
 	uiColor := cli.Color
 	if outfmt.IsJSON(ctx) || outfmt.IsPlain(ctx) {

@@ -4,8 +4,7 @@ import (
 	"context"
 	"strings"
 
-	"github.com/automagik-dev/workit/internal/authclient"
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
 )
 
 func resolveClientOverride(flags *RootFlags, cmdClient string) string {
@@ -20,7 +19,7 @@ func resolveClientOverride(flags *RootFlags, cmdClient string) string {
 
 func resolveClientForEmail(email string, flags *RootFlags, cmdClient string) (string, error) {
 	override := resolveClientOverride(flags, cmdClient)
-	return authclient.ResolveClientWithOverride(email, override)
+	return config.ResolveClientWithOverride(email, override)
 }
 
 func normalizeClientForFlag(raw string) (string, error) {
@@ -30,7 +29,7 @@ func normalizeClientForFlag(raw string) (string, error) {
 func resolveClientForEmailWithContext(ctx context.Context, email string, cmdClient string) (string, error) {
 	override := strings.TrimSpace(cmdClient)
 	if override == "" {
-		override = authclient.ClientOverrideFromContext(ctx)
+		override = config.ClientOverrideFromContext(ctx)
 	}
-	return authclient.ResolveClientWithOverride(email, override)
+	return config.ResolveClientWithOverride(email, override)
 }

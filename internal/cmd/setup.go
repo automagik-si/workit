@@ -8,9 +8,9 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/automagik-dev/workit/internal/docx"
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/docx"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 // SetupCmd validates environment dependencies.

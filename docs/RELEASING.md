@@ -13,7 +13,7 @@ scripts/verify-release.sh X.Y.Z
 ```
 
 Assumptions:
-- Repo: `automagik-dev/workit`
+- Repo: `automagik-si/workit`
 - Installer script: `scripts/install.sh`
 
 ## Branch model and protections
@@ -27,7 +27,6 @@ Use a `dev` -> `main` promotion flow:
 Recommended required checks:
 
 - `ci / test`
-- `ci / worker`
 - `ci / darwin-cgo-build`
 - `version / version-artifact`
 
@@ -118,13 +117,13 @@ commit wants a release, and every `latest` job recomputes the same target from
 
 To check or repair Latest by hand:
 ```sh
-gh api repos/automagik-dev/workit/releases/latest --jq .tag_name
+gh api repos/automagik-si/workit/releases/latest --jq .tag_name
 gh release edit vX.Y.Z --latest   # only for the newest published release on main
 ```
 
 ## 5) Sanity-check installer and update flow
 ```sh
-curl -fsSL https://raw.githubusercontent.com/automagik-dev/workit/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/automagik-si/workit/main/scripts/install.sh | bash
 wk --version
 wk update
 

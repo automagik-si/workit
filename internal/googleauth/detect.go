@@ -11,7 +11,7 @@ import (
 
 	"golang.org/x/term"
 
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
 )
 
 // Auth mode constants.

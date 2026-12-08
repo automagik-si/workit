@@ -6,7 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"html/template"
+	"html"
 	"net"
 	"net/http"
 	"os"
@@ -16,7 +16,7 @@ import (
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
 )
 
 type AuthorizeOptions struct {
@@ -45,17 +45,11 @@ type ManualAuthURLResult struct {
 // Google Cloud Console for Web application OAuth clients.
 const DefaultLocalAuthPort = 8085
 
-// postSuccessDisplaySeconds is the number of seconds the success page remains
-// visible before the local OAuth server shuts down.
-const postSuccessDisplaySeconds = 30
-
-// successTemplateData holds data passed to the success page template.
-type successTemplateData struct {
-	Email            string
-	Services         []string
-	AllServices      []string
-	CountdownSeconds int
-}
+const (
+	successPageHTML   = `<!doctype html><html><head><meta charset="utf-8"><title>Authorized</title></head><body><h1>Authorization complete</h1><p>You can close this window and return to the CLI.</p></body></html>`
+	cancelledPageHTML = `<!doctype html><html><head><meta charset="utf-8"><title>Cancelled</title></head><body><h1>Authorization cancelled</h1><p>You can close this window and return to the CLI.</p></body></html>`
+	errorPageHTMLFmt  = `<!doctype html><html><head><meta charset="utf-8"><title>Error</title></head><body><h1>Authorization error</h1><p>%s</p></body></html>`
+)
 
 var (
 	readClientCredentials = config.ReadClientCredentialsFor
@@ -278,44 +272,17 @@ func randomState() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-// renderSuccessPage renders the success HTML template
+// renderSuccessPage renders the minimal success HTML page.
 func renderSuccessPage(w http.ResponseWriter) {
-	tmpl, err := template.New("success").Parse(successTemplate)
-	if err != nil {
-		_, _ = w.Write([]byte("Success! You can close this window."))
-		return
-	}
-	data := successTemplateData{
-		CountdownSeconds: postSuccessDisplaySeconds,
-	}
-	_ = tmpl.Execute(w, data)
+	_, _ = w.Write([]byte(successPageHTML))
 }
 
-// renderErrorPage renders the error HTML template with the given message
+// renderErrorPage renders the minimal error HTML page with the escaped message.
 func renderErrorPage(w http.ResponseWriter, errorMsg string) {
-	tmpl, err := template.New("error").Parse(errorTemplate)
-	if err != nil {
-		_, _ = w.Write([]byte("Error: " + errorMsg))
-		return
-	}
-	_ = tmpl.Execute(w, struct{ Error string }{Error: errorMsg})
+	_, _ = fmt.Fprintf(w, errorPageHTMLFmt, html.EscapeString(errorMsg))
 }
 
-// renderCancelledPage renders the cancelled HTML template
+// renderCancelledPage renders the minimal cancelled HTML page.
 func renderCancelledPage(w http.ResponseWriter) {
-	tmpl, err := template.New("cancelled").Parse(cancelledTemplate)
-	if err != nil {
-		_, _ = w.Write([]byte("Authorization cancelled. You can close this window."))
-		return
-	}
-	_ = tmpl.Execute(w, nil)
-}
-
-// waitPostSuccess waits for the specified duration or until the context is
-// cancelled (e.g., via Ctrl+C). Kept for tests and potential future UX tweaks.
-func waitPostSuccess(ctx context.Context, d time.Duration) {
-	select {
-	case <-time.After(d):
-	case <-ctx.Done():
-	}
+	_, _ = w.Write([]byte(cancelledPageHTML))
 }

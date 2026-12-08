@@ -15,10 +15,9 @@ import (
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/option"
 
-	"github.com/automagik-dev/workit/internal/authclient"
-	"github.com/automagik-dev/workit/internal/config"
-	"github.com/automagik-dev/workit/internal/googleauth"
-	"github.com/automagik-dev/workit/internal/secrets"
+	"github.com/automagik-si/workit/internal/config"
+	"github.com/automagik-si/workit/internal/googleauth"
+	"github.com/automagik-si/workit/internal/secrets"
 )
 
 const defaultHTTPTimeout = 30 * time.Second
@@ -30,28 +29,6 @@ var (
 	readClientCredentials = config.ReadClientCredentialsFor
 	openSecretsStore      = secrets.OpenDefault
 )
-
-func tokenSourceForAccount(ctx context.Context, service googleauth.Service, email string) (oauth2.TokenSource, error) {
-	client, err := authclient.ResolveClient(ctx, email)
-	if err != nil {
-		return nil, fmt.Errorf("resolve client: %w", err)
-	}
-
-	creds, err := readClientCredentials(client)
-	if err != nil {
-		return nil, fmt.Errorf("read credentials: %w", err)
-	}
-
-	var requiredScopes []string
-
-	if scopes, err := googleauth.Scopes(service); err != nil {
-		return nil, fmt.Errorf("resolve scopes: %w", err)
-	} else {
-		requiredScopes = scopes
-	}
-
-	return tokenSourceForAccountScopes(ctx, string(service), email, client, creds.ClientID, creds.ClientSecret, requiredScopes)
-}
 
 func tokenSourceForAccountScopes(ctx context.Context, serviceLabel string, email string, client string, clientID string, clientSecret string, requiredScopes []string) (oauth2.TokenSource, error) {
 	var store secrets.Store
@@ -120,7 +97,7 @@ func httpClientForScopes(ctx context.Context, serviceLabel string, email string,
 		slog.Debug("using service account credentials", "email", email, "path", saPath)
 		ts = serviceAccountTS
 	} else {
-		client, err := authclient.ResolveClient(ctx, email)
+		client, err := config.ResolveClient(ctx, email)
 		if err != nil {
 			return nil, fmt.Errorf("resolve client: %w", err)
 		}

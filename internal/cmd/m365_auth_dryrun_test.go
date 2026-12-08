@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
 )
 
 func TestAuthAddM365DryRunReportsPilotScopes(t *testing.T) {

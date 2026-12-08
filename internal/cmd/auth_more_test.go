@@ -7,11 +7,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/automagik-dev/workit/internal/config"
-	"github.com/automagik-dev/workit/internal/googleauth"
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/config"
+	"github.com/automagik-si/workit/internal/googleauth"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/secrets"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 func TestAuthKeepCmd_JSON(t *testing.T) {
@@ -53,21 +55,57 @@ func TestAuthKeepCmd_JSON(t *testing.T) {
 }
 
 func TestAuthManageCmd(t *testing.T) {
-	orig := startManageServer
-	t.Cleanup(func() { startManageServer = orig })
+	t.Setenv("WK_KEYRING_BACKEND", "file")
+	t.Setenv("WK_KEYRING_PASSWORD", "testpass")
 
-	var captured googleauth.ManageServerOptions
-	startManageServer = func(_ context.Context, opts googleauth.ManageServerOptions) error {
+	origAuth := authorizeGoogle
+	origFetch := fetchAuthorizedEmail
+	origOpen := openSecretsStore
+	origKeychain := ensureKeychainAccess
+	t.Cleanup(func() {
+		authorizeGoogle = origAuth
+		fetchAuthorizedEmail = origFetch
+		openSecretsStore = origOpen
+		ensureKeychainAccess = origKeychain
+	})
+
+	store := newMemSecretsStore()
+	openSecretsStore = func() (secrets.Store, error) { return store, nil }
+	ensureKeychainAccess = func() error { return nil }
+
+	var captured googleauth.AuthorizeOptions
+	authorizeGoogle = func(_ context.Context, opts googleauth.AuthorizeOptions) (string, error) {
 		captured = opts
-		return nil
+		return "rt-manage", nil
+	}
+	fetchAuthorizedEmail = func(context.Context, string, string, []string, time.Duration) (string, error) {
+		return "manage@example.com", nil
 	}
 
-	cmd := AuthManageCmd{ServicesCSV: "gmail,calendar", ForceConsent: true}
-	if err := cmd.Run(context.Background(), &RootFlags{}); err != nil {
-		t.Fatalf("AuthManageCmd: %v", err)
-	}
+	out := captureStdout(t, func() {
+		u, uErr := ui.New(ui.Options{Stdout: os.Stdout, Stderr: os.Stderr, Color: "never"})
+		if uErr != nil {
+			t.Fatalf("ui.New: %v", uErr)
+		}
+		ctx := outfmt.WithMode(ui.WithUI(context.Background(), u), outfmt.Mode{JSON: true})
+		cmd := AuthManageCmd{ServicesCSV: "gmail,calendar", ForceConsent: true}
+		if runErr := cmd.Run(ctx, &RootFlags{}); runErr != nil {
+			t.Fatalf("AuthManageCmd: %v", runErr)
+		}
+	})
 	if !captured.ForceConsent || len(captured.Services) != 2 {
 		t.Fatalf("unexpected manage options: %#v", captured)
+	}
+
+	var payload struct {
+		Stored bool   `json:"stored"`
+		Email  string `json:"email"`
+	}
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("decode output: %v\nout=%q", err, out)
+	}
+	if !payload.Stored || payload.Email != "manage@example.com" {
+		t.Fatalf("unexpected output: %#v", payload)
 	}
 }
 

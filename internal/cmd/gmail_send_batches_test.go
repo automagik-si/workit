@@ -13,8 +13,8 @@ import (
 	"google.golang.org/api/gmail/v1"
 	"google.golang.org/api/option"
 
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 func TestReplyHeaders_Message(t *testing.T) {
@@ -50,12 +50,12 @@ func TestReplyHeaders_Message(t *testing.T) {
 		t.Fatalf("NewService: %v", err)
 	}
 
-	inReplyTo, references, threadID, err := replyHeaders(context.Background(), svc, "m1")
+	info, err := fetchReplyInfo(context.Background(), svc, "m1", "", false)
 	if err != nil {
-		t.Fatalf("replyHeaders: %v", err)
+		t.Fatalf("fetchReplyInfo: %v", err)
 	}
-	if inReplyTo != "<m1>" || references == "" || threadID != "t1" {
-		t.Fatalf("unexpected reply headers: %q %q %q", inReplyTo, references, threadID)
+	if info.InReplyTo != "<m1>" || info.References == "" || info.ThreadID != "t1" {
+		t.Fatalf("unexpected reply headers: %q %q %q", info.InReplyTo, info.References, info.ThreadID)
 	}
 }
 

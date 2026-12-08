@@ -15,8 +15,8 @@ import (
 	"google.golang.org/api/gmail/v1"
 	"google.golang.org/api/option"
 
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 func TestReplyHeaders(t *testing.T) {
@@ -66,26 +66,26 @@ func TestReplyHeaders(t *testing.T) {
 
 	ctx := context.Background()
 
-	inReplyTo, refs, threadID, err := replyHeaders(ctx, svc, "m1")
+	info1, err := fetchReplyInfo(ctx, svc, "m1", "", false)
 	if err != nil {
-		t.Fatalf("replyHeaders: %v", err)
+		t.Fatalf("fetchReplyInfo m1: %v", err)
 	}
-	if inReplyTo != "<id1@example.com>" || refs != "<id1@example.com>" || threadID != "t1" {
-		t.Fatalf("unexpected: inReplyTo=%q refs=%q thread=%q", inReplyTo, refs, threadID)
+	if info1.InReplyTo != "<id1@example.com>" || info1.References != "<id1@example.com>" || info1.ThreadID != "t1" {
+		t.Fatalf("unexpected: inReplyTo=%q refs=%q thread=%q", info1.InReplyTo, info1.References, info1.ThreadID)
 	}
 
-	inReplyTo, refs, threadID, err = replyHeaders(ctx, svc, "m2")
+	info2, err := fetchReplyInfo(ctx, svc, "m2", "", false)
 	if err != nil {
-		t.Fatalf("replyHeaders: %v", err)
+		t.Fatalf("fetchReplyInfo m2: %v", err)
 	}
-	if inReplyTo != "<id2@example.com>" {
-		t.Fatalf("unexpected inReplyTo: %q", inReplyTo)
+	if info2.InReplyTo != "<id2@example.com>" {
+		t.Fatalf("unexpected inReplyTo: %q", info2.InReplyTo)
 	}
-	if !strings.Contains(refs, "<ref@example.com>") || !strings.Contains(refs, "<id2@example.com>") {
-		t.Fatalf("unexpected refs: %q", refs)
+	if !strings.Contains(info2.References, "<ref@example.com>") || !strings.Contains(info2.References, "<id2@example.com>") {
+		t.Fatalf("unexpected refs: %q", info2.References)
 	}
-	if threadID != "t2" {
-		t.Fatalf("unexpected thread: %q", threadID)
+	if info2.ThreadID != "t2" {
+		t.Fatalf("unexpected thread: %q", info2.ThreadID)
 	}
 }
 

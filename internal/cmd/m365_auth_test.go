@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/automagik-dev/workit/internal/msauth"
-	"github.com/automagik-dev/workit/internal/secrets"
+	"github.com/automagik-si/workit/internal/msauth"
+	"github.com/automagik-si/workit/internal/secrets"
 )
 
 func TestAuthAddM365UsesOAuthAndStoresToken(t *testing.T) {
@@ -140,6 +140,57 @@ func TestAuthAddM365RemoteStep1AndStep2(t *testing.T) {
 		t.Fatalf("stored m365 token: %v", err)
 	}
 	if tok.RefreshToken != "remote-refresh-token" {
+		t.Fatalf("refresh token = %q", tok.RefreshToken)
+	}
+}
+
+func TestAuthAddM365DeviceCodeFlag(t *testing.T) {
+	origDevice := authorizeM365DeviceCode
+	origOpen := openSecretsStore
+	origKeychain := ensureKeychainAccess
+	t.Cleanup(func() {
+		authorizeM365DeviceCode = origDevice
+		openSecretsStore = origOpen
+		ensureKeychainAccess = origKeychain
+	})
+
+	store := newMemSecretsStore()
+	openSecretsStore = func() (secrets.Store, error) { return store, nil }
+	ensureKeychainAccess = func() error { return nil }
+
+	var gotOpts msauth.DeviceAuthorizeOptions
+	authorizeM365DeviceCode = func(_ context.Context, opts msauth.DeviceAuthorizeOptions) (msauth.AuthorizeResult, error) {
+		gotOpts = opts
+		return msauth.AuthorizeResult{
+			Email:        "pilot@example.com",
+			RefreshToken: "m365-device-flag-rt",
+		}, nil
+	}
+
+	out := captureStdout(t, func() {
+		_ = captureStderr(t, func() {
+			if err := Execute([]string{"--json", "auth", "add", "pilot@example.com", "--services", "m365", "--readonly", "--device-code"}); err != nil {
+				t.Fatalf("device-code m365 auth: %v", err)
+			}
+		})
+	})
+
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("json output: %v\n%s", err, out)
+	}
+	if payload["stored"] != true || payload["provider"] != "microsoft_graph" {
+		t.Fatalf("unexpected output: %#v", payload)
+	}
+	if !gotOpts.Readonly || gotOpts.ExpectedEmail != "pilot@example.com" {
+		t.Fatalf("unexpected device opts: %#v", gotOpts)
+	}
+
+	tok, err := store.GetToken(msauth.ClientName, "pilot@example.com")
+	if err != nil {
+		t.Fatalf("stored m365 token: %v", err)
+	}
+	if tok.RefreshToken != "m365-device-flag-rt" {
 		t.Fatalf("refresh token = %q", tok.RefreshToken)
 	}
 }
