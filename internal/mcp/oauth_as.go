@@ -973,6 +973,10 @@ func (a *oauthAS) exchangeUpstreamCode(ctx context.Context, code, codeVerifier s
 	form.Set("redirect_uri", a.baseURL+"/oauth/callback")
 	form.Set("code_verifier", codeVerifier)
 
+	if a.upstreamClientSecret == "" {
+		form.Set("client_id", a.upstreamClientID)
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.upstreamTokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", errUpstreamExchange, err)
@@ -983,9 +987,6 @@ func (a *oauthAS) exchangeUpstreamCode(ctx context.Context, code, codeVerifier s
 
 	if a.upstreamClientSecret != "" {
 		req.SetBasicAuth(a.upstreamClientID, a.upstreamClientSecret)
-	} else {
-		form.Set("client_id", a.upstreamClientID)
-		req.Body = io.NopCloser(strings.NewReader(form.Encode()))
 	}
 
 	resp, err := a.httpClient.Do(req)

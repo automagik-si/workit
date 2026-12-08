@@ -155,15 +155,37 @@ func TestServer_MCPAuthOriginAndStreamableHTTPSessionIsolation(t *testing.T) {
 		t.Fatalf("expected 401 on wrong aud, got %d", wrongAudRec.Code)
 	}
 
-	// 3. Disallowed Origin -> 403; Allowed Origin -> 200
-	badOrigReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
-	badOrigReq.Header.Set("Authorization", "Bearer "+tokAlice)
-	badOrigReq.Header.Set("Origin", "https://evil.example")
-	badOrigRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(badOrigRec, badOrigReq)
+	// 3. Disallowed & spoofed Origins -> 403; Allowed Origin -> 200
+	for _, badOrigin := range []string{
+		"https://evil.example",
+		"https://evil.com@workit.automagik.si",
+		"https://workit.automagik.si/evil",
+		"https://workit.automagik.si?foo=bar",
+		"https://workit.automagik.si#frag",
+		"https://allowed.example/path",
+		"",
+	} {
+		badOrigReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+		badOrigReq.Header.Set("Authorization", "Bearer "+tokAlice)
+		badOrigReq.Header.Set("Origin", badOrigin)
+		badOrigRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(badOrigRec, badOrigReq)
 
-	if badOrigRec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 on disallowed Origin, got %d", badOrigRec.Code)
+		if badOrigRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 on spoofed/disallowed Origin %q, got %d", badOrigin, badOrigRec.Code)
+		}
+	}
+
+	// Duplicate Origin headers -> 403
+	dupOrigReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+	dupOrigReq.Header.Set("Authorization", "Bearer "+tokAlice)
+	dupOrigReq.Header.Add("Origin", "https://allowed.example")
+	dupOrigReq.Header.Add("Origin", "https://evil.example")
+	dupOrigRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(dupOrigRec, dupOrigReq)
+
+	if dupOrigRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on duplicate Origin headers, got %d", dupOrigRec.Code)
 	}
 
 	// 4. Initialize with allowed Origin returns 200 + Mcp-Session-Id

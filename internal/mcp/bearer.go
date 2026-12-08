@@ -280,7 +280,12 @@ func validateClaims(raw map[string]any, opts VerifyOptions, defaultNow func() ti
 		return TokenClaims{}, ErrTokenExpired
 	}
 
-	if nbfUnix, hasNBF := numericClaim(raw, "nbf"); hasNBF {
+	if rawNBF, exists := raw["nbf"]; exists && rawNBF != nil {
+		nbfUnix, hasNBF := numericClaim(raw, "nbf")
+		if !hasNBF {
+			return TokenClaims{}, ErrInvalidToken
+		}
+
 		nbfTime := time.Unix(nbfUnix, 0).UTC()
 		if now.Add(defaultClockSkew).Before(nbfTime) {
 			return TokenClaims{}, ErrInvalidToken

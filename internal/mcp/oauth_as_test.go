@@ -543,3 +543,80 @@ func TestPKCES256Helper(t *testing.T) {
 		t.Fatalf("expected verifyPKCES256 true")
 	}
 }
+
+func TestOAuthAS_ExchangeUpstreamCodePublicClientAccurateContentLength(t *testing.T) {
+	t.Parallel()
+
+	upstreamPub, upstreamPriv, upstreamJWK := generateTestEdDSAKey(t, "up-pub-k1")
+
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/jwks":
+			_ = json.NewEncoder(w).Encode(jwksDocument{Keys: []jwkEntry{upstreamJWK}})
+		case "/oauth2/token":
+			bodyBytes, readErr := io.ReadAll(r.Body)
+			if readErr != nil {
+				t.Fatalf("read upstream token body: %v", readErr)
+			}
+
+			if r.ContentLength != int64(len(bodyBytes)) {
+				t.Fatalf("ContentLength mismatch: header=%d actual=%d", r.ContentLength, len(bodyBytes))
+			}
+
+			vals, parseErr := url.ParseQuery(string(bodyBytes))
+			if parseErr != nil {
+				t.Fatalf("parse form body: %v", parseErr)
+			}
+
+			if vals.Get("client_id") != "workit-public" {
+				t.Fatalf("expected client_id=workit-public in form body, got %q", vals.Get("client_id"))
+			}
+
+			now := time.Now().UTC()
+			idTok, _ := signEdDSAJWT(upstreamPriv, map[string]string{
+				"alg": "EdDSA",
+				"typ": "JWT",
+				"kid": "up-pub-k1",
+			}, map[string]any{
+				"iss": DefaultUpstreamIssuer,
+				"sub": "user-pub",
+				"aud": "workit-public",
+				"iat": now.Unix(),
+				"exp": now.Add(5 * time.Minute).Unix(),
+			})
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "up-at",
+				"id_token":     idTok,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstreamSrv.Close()
+
+	as, err := newOAuthAS(oauthASConfig{
+		BaseURL:          "https://workit.automagik.si",
+		ResourceURL:      "https://workit.automagik.si",
+		UpstreamIssuer:   DefaultUpstreamIssuer,
+		UpstreamTokenURL: upstreamSrv.URL + "/oauth2/token",
+		UpstreamClientID: "workit-public",
+		MasterKey:        testMasterKey(t),
+		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+			StaticKeys: map[string]ed25519.PublicKey{"up-pub-k1": upstreamPub},
+		}),
+	})
+	if err != nil {
+		t.Fatalf("newOAuthAS: %v", err)
+	}
+
+	sub, err := as.exchangeUpstreamCode(context.Background(), "auth-code-1", "verifier-1")
+	if err != nil {
+		t.Fatalf("exchangeUpstreamCode: %v", err)
+	}
+
+	if sub != "user-pub" {
+		t.Fatalf("expected sub=user-pub, got %q", sub)
+	}
+}

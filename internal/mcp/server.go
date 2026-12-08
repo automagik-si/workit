@@ -208,7 +208,7 @@ func NewServer(cfg Config) (*Server, error) {
 
 	srv := &Server{
 		cfg:           cfg,
-		baseOrigin:    normalizeOrigin(cfg.BaseURL),
+		baseOrigin:    originFromBaseURL(cfg.BaseURL),
 		allowedOrigin: allowedOrigin,
 		validator:     validator,
 		oauthAS:       as,
@@ -549,12 +549,17 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) validateOrigin(w http.ResponseWriter, r *http.Request) bool {
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	if origin == "" {
+	origins := r.Header.Values("Origin")
+	if len(origins) == 0 {
 		return true
 	}
 
-	norm := normalizeOrigin(origin)
+	if len(origins) > 1 {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return false
+	}
+
+	norm := normalizeOrigin(origins[0])
 	if norm == "" {
 		http.Error(w, "forbidden origin", http.StatusForbidden)
 		return false
@@ -963,14 +968,27 @@ func prefersSSE(accept string) bool {
 	return !strings.Contains(lower, "application/json")
 }
 
+func originFromBaseURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+}
+
 func normalizeOrigin(raw string) string {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if trimmed == "" || strings.ContainsAny(trimmed, "?#") {
 		return ""
 	}
 
 	u, err := url.Parse(trimmed)
 	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+
+	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
 		return ""
 	}
 

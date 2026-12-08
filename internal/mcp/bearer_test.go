@@ -188,6 +188,20 @@ func TestEdDSAJWKSValidator_ScalarAndArrayAudienceAndValidation(t *testing.T) {
 	if _, err := validator.Verify(context.Background(), hsTok, opts); !errors.Is(err, ErrInvalidToken) {
 		t.Fatalf("expected ErrInvalidToken for HS256, got %v", err)
 	}
+
+	// 8. Reject non-numeric or future nbf claim.
+	for _, badNBF := range []any{"not-a-number", true, now.Add(5 * time.Minute).Unix()} {
+		badNBFTok, _ := signEdDSAJWT(priv1, map[string]string{"alg": "EdDSA", "typ": "at+jwt", "kid": "k1"}, map[string]any{
+			"iss": DefaultUpstreamIssuer,
+			"sub": "u1",
+			"aud": DefaultResourceURL,
+			"nbf": badNBF,
+			"exp": now.Add(10 * time.Minute).Unix(),
+		})
+		if _, err := validator.Verify(context.Background(), badNBFTok, opts); !errors.Is(err, ErrInvalidToken) {
+			t.Fatalf("expected ErrInvalidToken for nbf=%v, got %v", badNBF, err)
+		}
+	}
 }
 
 func TestDualBearerValidator_BrokerAndDirectShareTenantKey(t *testing.T) {
