@@ -70,6 +70,9 @@ type AuthCmd struct {
 	Tokens      AuthTokensCmd         `cmd:"" name:"tokens" help:"Manage stored refresh tokens"`
 	Manage      AuthManageCmd         `cmd:"" name:"manage" help:"Authorize Google Workspace or M365 services" aliases:"login"`
 	M365        AuthM365Cmd           `cmd:"" name:"m365" help:"Microsoft 365 authentication helpers"`
+	IDLogin     AuthIDLoginCmd        `cmd:"" name:"id-login" help:"Authenticate with Automagik ID (id.automagik.si)"`
+	IDStatus    AuthIDStatusCmd       `cmd:"" name:"id-status" help:"Show stored Automagik ID sessions"`
+	IDLogout    AuthIDLogoutCmd       `cmd:"" name:"id-logout" help:"Remove stored Automagik ID session(s)"`
 	ServiceAcct AuthServiceAccountCmd `cmd:"" name:"service-account" help:"Configure service account (Workspace only; domain-wide delegation)"`
 	Keep        AuthKeepCmd           `cmd:"" name:"keep" help:"Configure service account for Google Keep (Workspace only)"`
 }

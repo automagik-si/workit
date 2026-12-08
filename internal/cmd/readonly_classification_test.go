@@ -43,6 +43,9 @@ var readOnlyClassification = map[string]readOnlyClass{
 	"auth alias unset":                      roWrite, // local credential state; blocked by the nested-verb rule
 	"auth credentials list":                 roRead,
 	"auth credentials set":                  roWrite, // local credential state; blocked by the nested-verb rule
+	"auth id-login":                         roLocal,
+	"auth id-logout":                        roLocal,
+	"auth id-status":                        roRead,
 	"auth keep":                             roLocal,
 	"auth keyring":                          roLocal,
 	"auth list":                             roRead,
@@ -328,6 +331,7 @@ var readOnlyClassification = map[string]readOnlyClass{
 	"m365 calendar freebusy":                roRead,
 	"m365 outlook message get":              roRead,
 	"m365 outlook search":                   roRead,
+	"mcp serve":                             roRead,
 	"me":                                    roRead,
 	"open":                                  roRead,
 	"people get":                            roRead,
@@ -528,6 +532,9 @@ func TestEnforceReadOnly_NamedGaps(t *testing.T) {
 		{"docs", "footer", "d1"},
 		{"calendar", "propose-time", "primary", "e1"},
 		{"drive", "get", "f1"},
+		{"mcp", "serve"},
+		{"auth", "id-status"},
+		{"auth", "id-login"},
 	}
 	for _, args := range allowed {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
