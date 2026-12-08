@@ -14,7 +14,7 @@ import (
 	"github.com/automagik-si/workit/internal/ui"
 )
 
-const defaultIDScopesCSV = "openid,profile,email,offline_access,workit:read,workit:write"
+const defaultIDScopesCSV = "openid,profile,offline_access,workit:read,workit:write"
 
 var (
 	idOpenBrowser    func(context.Context, string) error
@@ -27,7 +27,7 @@ type AuthIDLoginCmd struct {
 	Issuer     string        `name:"issuer" help:"Automagik ID OIDC issuer URL" default:"https://id.automagik.si/api/auth"`
 	ClientID   string        `name:"client-id" help:"OAuth client ID" default:"workit-cli"`
 	Resource   string        `name:"resource" help:"RFC 8707 resource URI" default:"https://workit.automagik.si"`
-	Scopes     string        `name:"scopes" help:"Comma-separated OAuth scopes" default:"openid,profile,email,offline_access,workit:read,workit:write"`
+	Scopes     string        `name:"scopes" help:"Comma-separated OAuth scopes" default:"openid,profile,offline_access,workit:read,workit:write"`
 	NoBrowser  bool          `name:"no-browser" help:"Do not open browser automatically in loopback mode"`
 	Timeout    time.Duration `name:"timeout" help:"Authentication timeout" default:"5m"`
 }

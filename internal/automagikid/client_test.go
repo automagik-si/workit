@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,7 @@ func TestLoginLoopback_SuccessPKCEAnd127001Redirect(t *testing.T) {
 
 	var mu sync.Mutex
 	var gotRedirectURI string
+	var gotScopeAuth string
 	var gotResourceAuth string
 	var gotCodeChallenge string
 	var gotChallengeMethod string
@@ -109,6 +111,7 @@ func TestLoginLoopback_SuccessPKCEAnd127001Redirect(t *testing.T) {
 
 			mu.Lock()
 			gotRedirectURI = q.Get("redirect_uri")
+			gotScopeAuth = q.Get("scope")
 			gotResourceAuth = q.Get("resource")
 			gotCodeChallenge = q.Get("code_challenge")
 			gotChallengeMethod = q.Get("code_challenge_method")
@@ -155,6 +158,13 @@ func TestLoginLoopback_SuccessPKCEAnd127001Redirect(t *testing.T) {
 
 	if gotResourceAuth != DefaultResourceURL || gotResourceToken != DefaultResourceURL {
 		t.Fatalf("unexpected resource auth=%q token=%q", gotResourceAuth, gotResourceToken)
+	}
+
+	wantDefaultScopes := []string{"openid", "profile", "offline_access", DefaultScopeRead, DefaultScopeWrite}
+	gotAuthScopes := strings.Fields(gotScopeAuth)
+
+	if !slices.Equal(gotAuthScopes, wantDefaultScopes) || slices.Contains(gotAuthScopes, "email") {
+		t.Fatalf("unexpected default loopback scopes %v, want %v (without email)", gotAuthScopes, wantDefaultScopes)
 	}
 
 	if gotGrantType != "authorization_code" || gotChallengeMethod != "S256" {
@@ -251,6 +261,7 @@ func TestLoginDeviceCode_SuccessOmitsUserIDAndHandlesSlowDown(t *testing.T) {
 	var pollTimes []time.Time
 	var pollCount atomic.Int32
 	var hadUserID bool
+	var gotDeviceScope string
 
 	var srv *httptest.Server
 
@@ -274,6 +285,7 @@ func TestLoginDeviceCode_SuccessOmitsUserIDAndHandlesSlowDown(t *testing.T) {
 
 			mu.Lock()
 			hadUserID = r.Form.Has("user_id")
+			gotDeviceScope = r.Form.Get("scope")
 
 			mu.Unlock()
 
@@ -356,6 +368,13 @@ func TestLoginDeviceCode_SuccessOmitsUserIDAndHandlesSlowDown(t *testing.T) {
 
 	if hadUserID {
 		t.Fatalf("POST /api/auth/device/code MUST NOT send user_id")
+	}
+
+	wantDeviceScopes := []string{"openid", "profile", "offline_access", DefaultScopeRead, DefaultScopeWrite}
+	gotDeviceScopes := strings.Fields(gotDeviceScope)
+
+	if !slices.Equal(gotDeviceScopes, wantDeviceScopes) || slices.Contains(gotDeviceScopes, "email") {
+		t.Fatalf("unexpected default device scopes %v, want %v (without email)", gotDeviceScopes, wantDeviceScopes)
 	}
 
 	out := promptBuf.String()

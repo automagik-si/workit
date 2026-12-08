@@ -337,7 +337,7 @@ func resolveResource(raw string) string {
 
 func resolveScopes(raw []string) []string {
 	if len(raw) == 0 {
-		return []string{"openid", "profile", "email", "offline_access", DefaultScopeRead, DefaultScopeWrite}
+		return []string{"openid", "profile", "offline_access", DefaultScopeRead, DefaultScopeWrite}
 	}
 
 	out := make([]string, 0, len(raw))
@@ -348,7 +348,7 @@ func resolveScopes(raw []string) []string {
 	}
 
 	if len(out) == 0 {
-		return []string{"openid", "profile", "email", "offline_access", DefaultScopeRead, DefaultScopeWrite}
+		return []string{"openid", "profile", "offline_access", DefaultScopeRead, DefaultScopeWrite}
 	}
 
 	return out

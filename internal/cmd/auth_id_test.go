@@ -91,6 +91,7 @@ func TestAuthIDLogin_Loopback_AndStatusLogout(t *testing.T) {
 	kp := newTestEdDSAKeyPair(t, "kid-cmd-loopback")
 
 	var gotRedirectURI string
+	var gotAuthScope string
 	var rawAccessJWT string
 	var srv *httptest.Server
 
@@ -147,6 +148,7 @@ func TestAuthIDLogin_Loopback_AndStatusLogout(t *testing.T) {
 		}
 		q := parsed.Query()
 		gotRedirectURI = q.Get("redirect_uri")
+		gotAuthScope = q.Get("scope")
 
 		cbURL, err := url.Parse(gotRedirectURI)
 		if err != nil {
@@ -187,6 +189,9 @@ func TestAuthIDLogin_Loopback_AndStatusLogout(t *testing.T) {
 	}
 	if strings.Contains(gotRedirectURI, "localhost") {
 		t.Fatalf("redirect URI must not use localhost: %q", gotRedirectURI)
+	}
+	if gotAuthScope != "openid profile offline_access workit:read workit:write" {
+		t.Fatalf("unexpected default auth scope %q (must omit email scope)", gotAuthScope)
 	}
 
 	if strings.Contains(loginOut, "secret-refresh-token-loopback") || strings.Contains(loginOut, rawAccessJWT) {
