@@ -37,6 +37,29 @@ function formatGoogleExchangeDiagnostic(status: number, bodyText: string): strin
   return `Google token exchange failed (HTTP ${status})`;
 }
 
+function readSingleQueryParam(
+  raw: string | string[] | undefined,
+): { ok: true; value: string | undefined } | { ok: false } {
+  if (raw === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (typeof raw !== "string") {
+    return { ok: false };
+  }
+  return { ok: true, value: raw };
+}
+
+function sendHtmlError(
+  res: VercelResponse,
+  status: number,
+  message: string,
+): void {
+  res
+    .status(status)
+    .setHeader("Content-Type", "text/html; charset=utf-8")
+    .send(errorPage(message));
+}
+
 export default async function handler(
   req: VercelRequest,
   res: VercelResponse,
@@ -46,33 +69,48 @@ export default async function handler(
     return;
   }
 
-  const code = req.query.code as string | undefined;
-  const state = req.query.state as string | undefined;
-  const oauthError = req.query.error as string | undefined;
+  const codeParam = readSingleQueryParam(req.query.code);
+  if (!codeParam.ok) {
+    sendHtmlError(res, 400, "Invalid authorization code parameter");
+    return;
+  }
+
+  const stateParam = readSingleQueryParam(req.query.state);
+  if (!stateParam.ok) {
+    sendHtmlError(res, 400, "Invalid state parameter");
+    return;
+  }
+
+  const oauthErrorParam = readSingleQueryParam(req.query.error);
+  if (!oauthErrorParam.ok) {
+    sendHtmlError(res, 400, "Invalid error parameter");
+    return;
+  }
+
+  const errorDescParam = readSingleQueryParam(req.query.error_description);
+  if (!errorDescParam.ok) {
+    sendHtmlError(res, 400, "Invalid error_description parameter");
+    return;
+  }
+
+  const code = codeParam.value;
+  const state = stateParam.value;
+  const oauthError = oauthErrorParam.value;
 
   // Check for OAuth error response from Google
   if (oauthError) {
-    const desc = (req.query.error_description as string) || "";
-    res
-      .status(400)
-      .setHeader("Content-Type", "text/html; charset=utf-8")
-      .send(errorPage(`OAuth error: ${oauthError} — ${desc}`));
+    const desc = errorDescParam.value || "";
+    sendHtmlError(res, 400, `OAuth error: ${oauthError} — ${desc}`);
     return;
   }
 
   if (!code) {
-    res
-      .status(400)
-      .setHeader("Content-Type", "text/html; charset=utf-8")
-      .send(errorPage("Missing authorization code"));
+    sendHtmlError(res, 400, "Missing authorization code");
     return;
   }
 
   if (!state) {
-    res
-      .status(400)
-      .setHeader("Content-Type", "text/html; charset=utf-8")
-      .send(errorPage("Missing state parameter"));
+    sendHtmlError(res, 400, "Missing state parameter");
     return;
   }
 

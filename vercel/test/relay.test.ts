@@ -426,6 +426,66 @@ test("/status/[state] handles 200 statuses and 503 KV error", async () => {
   }
 });
 
+test("/callback rejects duplicate array query params with 400 without calling fetch or KV", async () => {
+  resetMocks();
+  const origFetch = globalThis.fetch;
+  let fetchCalled = false;
+  globalThis.fetch = async () => {
+    fetchCalled = true;
+    throw new Error("should not call fetch");
+  };
+
+  try {
+    const cases: Array<{ query: Record<string, string | string[]>; expected: RegExp }> = [
+      {
+        query: { code: "c1", state: ["s1", "s2"] },
+        expected: /Invalid state parameter/,
+      },
+      {
+        query: { code: ["c1", "c2"], state: "s1" },
+        expected: /Invalid authorization code parameter/,
+      },
+      {
+        query: { error: ["access_denied", "server_error"] },
+        expected: /Invalid error parameter/,
+      },
+      {
+        query: { error: "access_denied", error_description: ["a", "b"] },
+        expected: /Invalid error_description parameter/,
+      },
+    ];
+
+    for (const tc of cases) {
+      const { res, state } = createMockRes();
+      await callbackHandler(createMockReq({ query: tc.query }), res);
+      assert.equal(state.statusCode, 400);
+      assert.match(String(state.body), tc.expected);
+      assert.equal(fetchCalled, false);
+      assert.equal(kvStore.size, 0);
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("/status/[state] and /token/[state] reject duplicate array state with 400 JSON", async () => {
+  resetMocks();
+
+  {
+    const { res, state } = createMockRes();
+    await statusHandler(createMockReq({ query: { state: ["s1", "s2"] } }), res);
+    assert.equal(state.statusCode, 400);
+    assert.equal(state.jsonBody?.error, "Invalid state parameter");
+  }
+
+  {
+    const { res, state } = createMockRes();
+    await tokenHandler(createMockReq({ query: { state: ["s1", "s2"] } }), res);
+    assert.equal(state.statusCode, 400);
+    assert.equal(state.jsonBody?.error, "Invalid state parameter");
+  }
+});
+
 test("/privacy and /terms use public automagik-si/workit and automagik.dev/.si domains", async () => {
   for (const h of [privacyHandler, termsHandler]) {
     const { res, state } = createMockRes();

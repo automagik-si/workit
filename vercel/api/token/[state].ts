@@ -21,11 +21,16 @@ export default async function handler(
     return;
   }
 
-  const state = req.query.state as string | undefined;
-  if (!state) {
+  const rawState = req.query.state;
+  if (Array.isArray(rawState)) {
+    res.status(400).json({ error: "Invalid state parameter" });
+    return;
+  }
+  if (typeof rawState !== "string" || !rawState) {
     res.status(400).json({ error: "Missing state parameter" });
     return;
   }
+  const state = rawState;
 
   try {
     const { entry, status } = await consumeToken(state);
