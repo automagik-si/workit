@@ -350,6 +350,9 @@ func TestOAuthAS_EndToEndBrokerFlowAndRFC0032Rotation(t *testing.T) {
 			t.Fatalf("expected 200 HTML consent page on GET /oauth/authorize, got %d (%s)", getRec.Code, getRec.Body.String())
 		}
 
+		assertFramingDenied(t, "GET /oauth/authorize consent page", getRec.Header())
+		assertNoStoreUnbuffered(t, "GET /oauth/authorize consent page", getRec.Header())
+
 		bodyHTML := getRec.Body.String()
 		if !strings.Contains(bodyHTML, "External CIMD MCP Client") ||
 			!strings.Contains(bodyHTML, "127.0.0.1:49152") ||

@@ -1,0 +1,149 @@
+name: oci
+
+# Builds the Workit MCP server image from the root Dockerfile.
+#   - pull requests: build both platforms and smoke-test the image, never push.
+#   - main, v* tags, manual runs: build and push a multi-arch image to GHCR.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/automagik-si/workit
+  PLATFORMS: linux/amd64,linux/arm64
+
+jobs:
+  verify:
+    name: Build and smoke-test (no push)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build multi-arch image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ env.PLATFORMS }}
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Load linux/amd64 image for smoke tests
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.IMAGE }}:verify
+          cache-from: type=gha
+
+      - name: Check image user and state directory
+        run: |
+          set -euo pipefail
+          user="$(docker inspect -f '{{.Config.User}}' "${IMAGE}:verify")"
+          if [ "${user}" != "10001:10001" ]; then
+            echo "image user is '${user}', want 10001:10001" >&2
+            exit 1
+          fi
+          cid="$(docker create "${IMAGE}:verify")"
+          docker export "${cid}" | tar --numeric-owner -tvf - > rootfs.txt
+          docker rm "${cid}" > /dev/null
+          cat rootfs.txt
+          grep -Eq '^drwx------ 10001/10001 .* var/lib/workit/$' rootfs.txt
+          grep -Eq ' usr/local/bin/wk$' rootfs.txt
+          grep -Eq ' etc/ssl/certs/ca-certificates\.crt$' rootfs.txt
+
+      - name: Serve on a read-only root filesystem with file secrets
+        run: |
+          set -euo pipefail
+          secrets="$(mktemp -d)"
+          openssl rand -hex 32 > "${secrets}/WK_MCP_MASTER_KEY"
+          chmod 0755 "${secrets}"
+          chmod 0444 "${secrets}/WK_MCP_MASTER_KEY"
+          docker run -d --name workit-smoke --read-only \
+            -v workit-smoke-state:/var/lib/workit \
+            -v "${secrets}:/run/arca-secrets:ro" \
+            -p 127.0.0.1:8080:8080 \
+            "${IMAGE}:verify"
+          if ! curl -fsS --retry 15 --retry-delay 1 --retry-all-errors \
+            http://127.0.0.1:8080/healthz; then
+            docker logs workit-smoke >&2
+            exit 1
+          fi
+          docker rm -f workit-smoke > /dev/null
+          rm -rf "${secrets}"
+
+  publish:
+    name: Build and push to GHCR
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute build metadata
+        id: build
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            version="${GITHUB_REF_NAME}"
+          else
+            version="$(git describe --tags --always)"
+          fi
+          {
+            echo "version=${version}"
+            echo "commit=$(git rev-parse --short=12 HEAD)"
+            echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "${GITHUB_OUTPUT}"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=sha,format=long
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ env.PLATFORMS }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.build.outputs.version }}
+            COMMIT=${{ steps.build.outputs.commit }}
+            DATE=${{ steps.build.outputs.date }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

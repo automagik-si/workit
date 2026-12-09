@@ -73,13 +73,14 @@ func newToolRegistry(readOnly bool, conns *connectionManager, providers *provide
 		},
 		{
 			Name:        "workit_connect_provider",
-			Description: "Start a per-user OAuth connection flow for Google Workspace or Microsoft 365.",
+			Description: "Start a per-user OAuth connection flow for Google Workspace or Microsoft 365. Requires workit:write.",
 			InputSchema: objectSchema(map[string]any{
 				"provider": map[string]any{"type": "string", "enum": []string{"google", "m365"}},
 				"services": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"readonly": map[string]any{"type": "boolean"},
 			}, "provider"),
-			Requires: scopeRead,
+			// Same scope as POST /connections/{provider}/start, which this tool mirrors.
+			Requires: scopeWrite,
 		},
 		{
 			Name:        "drive_list",
@@ -273,11 +274,14 @@ func (r *toolRegistry) call(
 		return mcpToolResult{}, -32601, fmt.Errorf("%w: %s", errUnknownTool, name)
 	}
 
-	if def.IsWrite {
-		if r.readOnly {
-			return mcpToolResult{}, -32003, errServerReadOnly
-		}
+	// IsWrite marks tools that mutate workspace data and is what --read-only
+	// blocks; Requires is the bearer scope, which can be workit:write for a
+	// tool that is not a workspace write (linking an account).
+	if def.IsWrite && r.readOnly {
+		return mcpToolResult{}, -32003, errServerReadOnly
+	}
 
+	if def.IsWrite || def.Requires == scopeWrite {
 		if !claims.HasScope(scopeWrite) {
 			return mcpToolResult{}, -32003, fmt.Errorf("%w: %s requires %s", errInsufficientScope, name, scopeWrite)
 		}

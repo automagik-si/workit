@@ -1,0 +1,11 @@
+# Keep the image build context small and free of local state and secrets.
+.git
+.tools/
+bin/
+_plugin_dist/
+node_modules/
+.env
+.env.*
+*.test
+*.out
+coverage.*
