@@ -211,3 +211,127 @@ func TestSQLiteTokenStore_AEADNonTransplantableAcrossTenants(t *testing.T) {
 		t.Fatalf("expected ErrDecryptFailed on transplanted ciphertext, got %v", getErr)
 	}
 }
+
+func assertFileMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", filepath.Base(path), err)
+	}
+
+	if got := info.Mode().Perm(); got != want {
+		t.Fatalf("%s mode = %o, want %o", filepath.Base(path), got, want)
+	}
+}
+
+func TestSQLiteTokenStore_DatabaseAndSidecarsAreOwnerOnly(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	key := testMasterKey(t)
+
+	cred := StoredCredential{
+		Tenant:       TenantKey{Issuer: "https://id.example.com", Subject: "alice"},
+		Provider:     ProviderGoogle,
+		Account:      "alice@example.com",
+		RefreshToken: "synthetic-refresh-token",
+	}
+
+	t.Run("new database and its sidecars are created 0600", func(t *testing.T) {
+		t.Parallel()
+
+		dbPath := filepath.Join(t.TempDir(), "tokens.db")
+
+		store, err := NewSQLiteTokenStore(ctx, dbPath, key)
+		if err != nil {
+			t.Fatalf("NewSQLiteTokenStore: %v", err)
+		}
+
+		defer func() { _ = store.Close() }()
+
+		if putErr := store.Put(ctx, cred); putErr != nil {
+			t.Fatalf("Put: %v", putErr)
+		}
+
+		// A committed write in WAL mode leaves both sidecars on disk while the
+		// connection is open; they must have inherited the restricted mode.
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			assertFileMode(t, dbPath+suffix, 0o600)
+		}
+	})
+
+	t.Run("existing wide-open database and sidecars are tightened", func(t *testing.T) {
+		t.Parallel()
+
+		dbPath := filepath.Join(t.TempDir(), "tokens.db")
+
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			if err := os.WriteFile(dbPath+suffix, nil, 0o600); err != nil {
+				t.Fatalf("seed %s: %v", suffix, err)
+			}
+
+			// Chmod explicitly: WriteFile's mode is filtered by the process umask.
+			if err := os.Chmod(dbPath+suffix, 0o666); err != nil {
+				t.Fatalf("chmod %s: %v", suffix, err)
+			}
+		}
+
+		store, err := NewSQLiteTokenStore(ctx, dbPath, key)
+		if err != nil {
+			t.Fatalf("NewSQLiteTokenStore: %v", err)
+		}
+
+		defer func() { _ = store.Close() }()
+
+		if putErr := store.Put(ctx, cred); putErr != nil {
+			t.Fatalf("Put: %v", putErr)
+		}
+
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			assertFileMode(t, dbPath+suffix, 0o600)
+		}
+
+		got, err := store.Get(ctx, cred.Tenant, cred.Provider, cred.Account)
+		if err != nil || got.RefreshToken != cred.RefreshToken {
+			t.Fatalf("Get after tightening: token mismatch or error %v", err)
+		}
+	})
+
+	t.Run("uncreatable database path fails before opening", func(t *testing.T) {
+		t.Parallel()
+
+		dbPath := filepath.Join(t.TempDir(), "missing-dir", "tokens.db")
+
+		if _, err := NewSQLiteTokenStore(ctx, dbPath, key); err == nil {
+			t.Fatal("expected an error when the database file cannot be created")
+		}
+	})
+}
+
+func TestSQLiteDiskPath(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		dsn    string
+		want   string
+		onDisk bool
+	}{
+		{dsn: "/var/lib/workit/mcp_tokens.db", want: "/var/lib/workit/mcp_tokens.db", onDisk: true},
+		{dsn: "data/tokens.db?_pragma=busy_timeout(5000)", want: "data/tokens.db", onDisk: true},
+		{dsn: "file:tokens.db", want: "tokens.db", onDisk: true},
+		{dsn: "file:/data/tokens.db?cache=shared", want: "/data/tokens.db", onDisk: true},
+		{dsn: "file:///data/tokens.db", want: "/data/tokens.db", onDisk: true},
+		{dsn: "file://localhost/data/tokens.db", want: "/data/tokens.db", onDisk: true},
+		{dsn: ":memory:"},
+		{dsn: "file::memory:?cache=shared"},
+		{dsn: "file:tokens.db?mode=memory&cache=shared"},
+		{dsn: "file:"},
+		{dsn: "file://localhost"},
+	} {
+		got, onDisk := sqliteDiskPath(tc.dsn)
+		if got != tc.want || onDisk != tc.onDisk {
+			t.Fatalf("sqliteDiskPath(%q) = (%q, %t), want (%q, %t)", tc.dsn, got, onDisk, tc.want, tc.onDisk)
+		}
+	}
+}
