@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,13 +11,17 @@ import (
 
 	keepapi "google.golang.org/api/keep/v1"
 
+	"github.com/automagik-si/workit/internal/automagikid"
 	"github.com/automagik-si/workit/internal/config"
 	"github.com/automagik-si/workit/internal/googleapi"
 	"github.com/automagik-si/workit/internal/outfmt"
 	"github.com/automagik-si/workit/internal/ui"
 )
 
-var newKeepServiceWithSA = googleapi.NewKeepWithServiceAccount
+var (
+	newKeepServiceWithSA = googleapi.NewKeepWithServiceAccount
+	newKeepService       = googleapi.NewKeep
+)
 
 type KeepCmd struct {
 	ServiceAccount string `name:"service-account" help:"Path to service account JSON file"`
@@ -364,7 +369,17 @@ func getKeepService(ctx context.Context, flags *RootFlags, keepCmd *KeepCmd) (*k
 		}
 	}
 
-	return nil, usage("Keep is Workspace-only and requires a service account. Configure it with: wk auth service-account set <email> --key <service-account.json> (or legacy: wk auth keep <email> --key <service-account.json>)")
+	if store, openErr := openSecretsStore(); openErr == nil {
+		_, sessionErr := automagikid.SelectSession(ctx, store, os.Getenv("WK_ID_SUBJECT"))
+		if sessionErr == nil {
+			return newKeepService(ctx, account)
+		}
+		if !errors.Is(sessionErr, automagikid.ErrNoSession) {
+			return nil, sessionErr
+		}
+	}
+
+	return nil, usage("Keep requires Workspace delegation. Connect with 'wk auth connect google --services keep' or configure a service account with 'wk auth service-account set'.")
 }
 
 // ---------------------------------------------------------------------------

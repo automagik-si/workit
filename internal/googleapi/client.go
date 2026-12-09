@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/99designs/keyring"
@@ -15,6 +16,8 @@ import (
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/option"
 
+	"github.com/automagik-si/workit/internal/automagikid"
+	"github.com/automagik-si/workit/internal/cloudconn"
 	"github.com/automagik-si/workit/internal/config"
 	"github.com/automagik-si/workit/internal/googleauth"
 	"github.com/automagik-si/workit/internal/secrets"
@@ -39,16 +42,16 @@ func tokenSourceForAccountScopes(ctx context.Context, serviceLabel string, email
 		store = s
 	}
 
-	var tok secrets.Token
+	if email == "" {
+		return cloudGoogleTokenSource(ctx, store, email, &AuthRequiredError{Service: serviceLabel, Client: client})
+	}
 
-	if t, err := store.GetToken(client, email); err != nil {
-		if errors.Is(err, keyring.ErrKeyNotFound) {
-			return nil, &AuthRequiredError{Service: serviceLabel, Email: email, Client: client, Cause: err}
-		}
-
+	tok, err := store.GetToken(client, email)
+	switch {
+	case errors.Is(err, keyring.ErrKeyNotFound), err == nil && strings.TrimSpace(tok.RefreshToken) == "":
+		return cloudGoogleTokenSource(ctx, store, email, &AuthRequiredError{Service: serviceLabel, Email: email, Client: client, Cause: err})
+	case err != nil:
 		return nil, fmt.Errorf("get token for %s: %w", email, err)
-	} else {
-		tok = t
 	}
 
 	cfg := oauth2.Config{
@@ -62,6 +65,44 @@ func tokenSourceForAccountScopes(ctx context.Context, serviceLabel string, email
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, &http.Client{Timeout: defaultHTTPTimeout})
 
 	return cfg.TokenSource(ctx, &oauth2.Token{RefreshToken: tok.RefreshToken}), nil
+}
+
+func cloudGoogleTokenSource(ctx context.Context, store secrets.Store, email string, localErr error) (oauth2.TokenSource, error) {
+	cloud, err := cloudconn.New(ctx, store, "", nil)
+	if errors.Is(err, automagikid.ErrNoSession) {
+		return nil, localErr
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("initialize cloud connection: %w", err)
+	}
+
+	return cloud.TokenSource(ctx, cloudconn.Google, email), nil
+}
+
+func googleOAuthTokenSource(ctx context.Context, serviceLabel, email string, scopes []string) (oauth2.TokenSource, error) {
+	client, err := config.ResolveClient(ctx, email)
+	if err != nil {
+		return nil, fmt.Errorf("resolve client: %w", err)
+	}
+
+	creds, err := readClientCredentials(client)
+	if err == nil {
+		return tokenSourceForAccountScopes(ctx, serviceLabel, email, client, creds.ClientID, creds.ClientSecret, scopes)
+	}
+	localErr := fmt.Errorf("read credentials: %w", err)
+
+	var missing *config.CredentialsMissingError
+	if !errors.As(err, &missing) {
+		return nil, localErr
+	}
+
+	store, err := openSecretsStore()
+	if err != nil {
+		return nil, fmt.Errorf("open secrets store: %w", err)
+	}
+
+	return cloudGoogleTokenSource(ctx, store, email, localErr)
 }
 
 func optionsForAccount(ctx context.Context, service googleauth.Service, email string) ([]option.ClientOption, error) {
@@ -87,33 +128,20 @@ func optionsForAccountScopes(ctx context.Context, serviceLabel string, email str
 func httpClientForScopes(ctx context.Context, serviceLabel string, email string, scopes []string) (*http.Client, error) {
 	slog.Debug("creating HTTP client with custom scopes", "serviceLabel", serviceLabel, "email", email)
 
-	var creds config.ClientCredentials
-
-	var ts oauth2.TokenSource
-
-	if serviceAccountTS, saPath, ok, err := tokenSourceForServiceAccountScopes(ctx, email, scopes); err != nil {
+	ts, saPath, ok, err := tokenSourceForServiceAccountScopes(ctx, email, scopes)
+	if err != nil {
 		return nil, fmt.Errorf("service account token source: %w", err)
-	} else if ok {
+	}
+
+	if ok {
 		slog.Debug("using service account credentials", "email", email, "path", saPath)
-		ts = serviceAccountTS
 	} else {
-		client, err := config.ResolveClient(ctx, email)
+		ts, err = googleOAuthTokenSource(ctx, serviceLabel, email, scopes)
 		if err != nil {
-			return nil, fmt.Errorf("resolve client: %w", err)
-		}
-
-		if c, err := readClientCredentials(client); err != nil {
-			return nil, fmt.Errorf("read credentials: %w", err)
-		} else {
-			creds = c
-		}
-
-		if tokenSource, err := tokenSourceForAccountScopes(ctx, serviceLabel, email, client, creds.ClientID, creds.ClientSecret, scopes); err != nil {
 			return nil, fmt.Errorf("token source: %w", err)
-		} else {
-			ts = tokenSource
 		}
 	}
+
 	baseTransport := newBaseTransport()
 	// Wrap with retry logic for 429 and 5xx errors
 	retryTransport := NewRetryTransport(&oauth2.Transport{

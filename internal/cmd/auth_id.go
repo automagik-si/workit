@@ -125,6 +125,7 @@ func (c *AuthIDLoginCmd) Run(ctx context.Context, flags *RootFlags) error {
 		return err
 	}
 
+	u.Err().Println("Next, run 'wk auth connect google' or 'wk auth connect m365'.")
 	expiresAt := ""
 	if !res.ExpiresAt.IsZero() {
 		expiresAt = res.ExpiresAt.UTC().Format(time.RFC3339)

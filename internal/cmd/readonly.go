@@ -80,6 +80,7 @@ var readOnlyAllowedLeaves = map[string]map[string]bool{
 // writeCommandPaths are full command paths that write although no token in
 // them is a write verb.
 var writeCommandPaths = map[string]bool{
+	"auth connections disconnect":       true,
 	"chat dm space":                     true, // finds or creates a DM space
 	"classroom announcements assignees": true,
 	"classroom coursework assignees":    true,

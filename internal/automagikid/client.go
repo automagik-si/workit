@@ -193,7 +193,7 @@ func (c *CLIAuthClient) LoginLoopback(ctx context.Context, cfg LoopbackConfig) (
 
 	openFn := cfg.OpenBrowser
 	if openFn == nil {
-		openFn = openBrowser
+		openFn = OpenBrowser
 	}
 
 	_ = openFn(ctx, authURL)
@@ -962,7 +962,8 @@ func quoteWindowsStartURL(rawURL string) string {
 	return `"` + strings.ReplaceAll(rawURL, `"`, `%22`) + `"`
 }
 
-func openBrowser(ctx context.Context, rawURL string) error {
+// OpenBrowser launches an OAuth URL in the system browser.
+func OpenBrowser(ctx context.Context, rawURL string) error {
 	var cmd *exec.Cmd
 
 	switch runtime.GOOS {

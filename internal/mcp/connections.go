@@ -16,6 +16,9 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/oauth2"
+
+	"github.com/automagik-si/workit/internal/googleapi"
 	"github.com/automagik-si/workit/internal/googleauth"
 	"github.com/automagik-si/workit/internal/msauth"
 )
@@ -65,6 +68,7 @@ type connectionManager struct {
 	baseURL            string
 	masterKey          []byte
 	store              ProviderTokenStore
+	providers          *providerFactory
 	googleClientID     string
 	googleClientSecret string
 	googleAuthURL      string
@@ -309,6 +313,11 @@ func resolveGoogleConnectionScopes(services []string, readonly *bool) ([]string,
 		effectiveReadonly := true
 		if readonly != nil {
 			effectiveReadonly = *readonly
+		}
+
+		if svc == googleauth.ServiceKeep && effectiveReadonly {
+			scopeSet["https://www.googleapis.com/auth/keep.readonly"] = struct{}{}
+			continue
 		}
 
 		svcScopes, err := googleauth.ScopesForManageWithOptions(
@@ -704,7 +713,13 @@ func (m *connectionManager) handleCallback(w http.ResponseWriter, r *http.Reques
 		UpdatedAt:    m.nowFn().UTC(),
 	}
 
-	if err := m.store.Put(r.Context(), cred); err != nil {
+	lock := m.providers.credentialLock(cred.Tenant, provider, cred.Account)
+	lock.Lock()
+	err = m.store.Put(r.Context(), cred)
+
+	lock.Unlock()
+
+	if err != nil {
 		writeConnectionHTML(w, http.StatusInternalServerError, "Storage Failed", "Could not store encrypted credential.")
 		return
 	}
@@ -729,7 +744,11 @@ func (m *connectionManager) handleDeleteConnection(
 		return
 	}
 
+	lock := m.providers.credentialLock(claims.TenantKey(), provider, account)
+	lock.Lock()
 	err := m.store.Delete(r.Context(), claims.TenantKey(), provider, account)
+
+	lock.Unlock()
 	if err != nil {
 		if errors.Is(err, ErrCredentialNotFound) {
 			writeOAuthError(w, http.StatusNotFound, "not_found", "connection not found")
@@ -742,6 +761,147 @@ func (m *connectionManager) handleDeleteConnection(
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+type connectionTokenResponse struct {
+	Provider    Provider  `json:"provider"`
+	Account     string    `json:"account"`
+	AccessToken string    `json:"access_token"`
+	TokenType   string    `json:"token_type"`
+	ExpiresAt   time.Time `json:"expires_at"`
+	Scopes      []string  `json:"scopes"`
+}
+
+var errWriteGrant = errors.New("provider grant requires workit:write and a write-enabled server")
+
+func (m *connectionManager) handleConnectionToken(
+	w http.ResponseWriter, r *http.Request, claims TokenClaims, provider Provider, account string, readOnly bool,
+) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+
+		return
+	}
+
+	if !claims.HasScope(scopeRead) && !claims.HasScope(scopeWrite) {
+		writeOAuthError(w, http.StatusForbidden, "insufficient_scope", "workit:read or workit:write scope required")
+		return
+	}
+
+	if err := provider.Validate(); err != nil {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "unsupported provider")
+		return
+	}
+
+	resp, err := m.connectionToken(r.Context(), claims.TenantKey(), provider, account, !readOnly && claims.HasScope(scopeWrite))
+	var conflict *ambiguousConnectionError
+
+	switch {
+	case err == nil:
+		writeJSONResponse(w, http.StatusOK, resp)
+	case errors.As(err, &conflict):
+		writeJSONResponse(w, http.StatusConflict, map[string]any{
+			"error": "account_required", "accounts": conflict.accounts,
+		})
+	case errors.Is(err, errNoConnectedAccount), errors.Is(err, ErrCredentialNotFound):
+		writeOAuthError(w, http.StatusNotFound, "not_found", "connection not found")
+	case errors.Is(err, errWriteGrant):
+		writeOAuthError(w, http.StatusForbidden, "insufficient_scope", errWriteGrant.Error())
+	case errors.Is(err, errProviderNotConfigured):
+		writeOAuthError(w, http.StatusServiceUnavailable, errCodeServerError, "provider is not configured")
+	default:
+		writeOAuthError(w, http.StatusBadGateway, errCodeServerError, "unable to mint a provider access token")
+	}
+}
+
+func (m *connectionManager) connectionToken(
+	ctx context.Context, tenant TenantKey, provider Provider, account string, allowWrite bool,
+) (connectionTokenResponse, error) {
+	cred, err := m.providers.resolveCredential(ctx, tenant, provider, account)
+	if err != nil {
+		return connectionTokenResponse{}, err
+	}
+
+	var tok *oauth2.Token
+	if provider == ProviderM365 {
+		cred, tok, err = m.providers.refreshM365(ctx, tenant, cred.Account)
+	} else {
+		if m.googleClientID == "" || m.googleClientSecret == "" {
+			return connectionTokenResponse{}, errProviderNotConfigured
+		}
+
+		if !allowWrite && !googleReadOnlyGrant(cred.Scopes) {
+			return connectionTokenResponse{}, errWriteGrant
+		}
+		var source oauth2.TokenSource
+
+		source, err = googleapi.NewRefreshTokenSource(
+			ctx, m.googleClientID, m.googleClientSecret, cred.RefreshToken, cred.Scopes, googleapi.WithMCPTokenURL(m.googleTokenURL),
+		)
+		if err == nil {
+			tok, err = source.Token()
+		}
+	}
+
+	if err != nil {
+		return connectionTokenResponse{}, fmt.Errorf("refresh provider access token: %w", err)
+	}
+
+	if strings.TrimSpace(tok.AccessToken) == "" || !strings.EqualFold(tok.Type(), "Bearer") || !tok.Expiry.After(m.nowFn()) {
+		return connectionTokenResponse{}, errConnExchangeFailed
+	}
+	rawScope, _ := tok.Extra("scope").(string)
+
+	scopes := strings.Fields(rawScope)
+	if provider == ProviderM365 {
+		if len(scopes) == 0 {
+			scopes = cred.Scopes
+		}
+
+		scopes, err = m365GrantScopes(scopes)
+		if err != nil {
+			return connectionTokenResponse{}, err
+		}
+	} else {
+		// Incremental consent can grant more than the stored request. Require
+		// an explicit read-only response before exporting a token to read callers.
+		if !allowWrite && !googleReadOnlyGrant(scopes) {
+			return connectionTokenResponse{}, errWriteGrant
+		}
+
+		if len(scopes) == 0 {
+			scopes = cred.Scopes
+		}
+	}
+
+	if scopes == nil {
+		scopes = []string{}
+	}
+
+	return connectionTokenResponse{
+		Provider: provider, Account: cred.Account, AccessToken: tok.AccessToken, TokenType: "Bearer",
+		ExpiresAt: tok.Expiry.UTC(), Scopes: scopes,
+	}, nil
+}
+
+func googleReadOnlyGrant(scopes []string) bool {
+	if len(scopes) == 0 {
+		return false
+	}
+
+	for _, scope := range scopes {
+		switch scope {
+		case "https://www.googleapis.com/auth/classroom.profile.emails", "https://www.googleapis.com/auth/classroom.profile.photos":
+			continue // These scopes only read Classroom profiles.
+		}
+
+		if !googleauth.IsReadOnlyScope(scope) {
+			return false
+		}
+	}
+
+	return true
 }
 
 func (m *connectionManager) sealTicket(t connectionStartTicket) (string, error) {

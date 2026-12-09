@@ -90,9 +90,10 @@ type JWKSValidatorConfig struct {
 
 // ValidateOptions allows per-call validation overrides (for example checking id_token aud == client_id).
 type ValidateOptions struct {
-	ExpectedIssuer    string
-	ExpectedAudience  string
-	SkipAudienceCheck bool
+	ExpectedIssuer     string
+	ExpectedAudience   string
+	SkipAudienceCheck  bool
+	RequireAccessToken bool
 }
 
 type jwksRefresh struct {
@@ -212,6 +213,11 @@ func (v *JWKSValidator) ValidateTokenWithOptions(ctx context.Context, rawToken s
 
 	if header.Alg != jwtAlgEdDSA {
 		return VerifiedClaims{}, fmt.Errorf("%w: %q", ErrUnsupportedAlg, header.Alg)
+	}
+
+	if opts.RequireAccessToken && !strings.EqualFold(header.Typ, "at+jwt") &&
+		!strings.EqualFold(header.Typ, "application/at+jwt") {
+		return VerifiedClaims{}, ErrInvalidTokenType
 	}
 
 	if err = validateTokenTyp(header.Typ); err != nil {

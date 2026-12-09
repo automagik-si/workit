@@ -2,8 +2,10 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"net/http"
 	"net/url"
 	"strings"
@@ -17,6 +19,7 @@ import (
 	"google.golang.org/api/option"
 
 	"github.com/automagik-si/workit/internal/googleapi"
+	"github.com/automagik-si/workit/internal/msauth"
 	"github.com/automagik-si/workit/internal/msgraph"
 )
 
@@ -47,6 +50,8 @@ type providerFactory struct {
 	m365TenantID       string
 	m365AuthBaseURL    string
 	m365GraphBaseURL   string
+	lockSeed           maphash.Seed
+	credentialLocks    [64]sync.Mutex
 }
 
 func newProviderFactory(cfg providerFactoryConfig) *providerFactory {
@@ -62,6 +67,7 @@ func newProviderFactory(cfg providerFactoryConfig) *providerFactory {
 
 	return &providerFactory{
 		store:              cfg.TokenStore,
+		lockSeed:           maphash.MakeSeed(),
 		googleClientID:     strings.TrimSpace(cfg.GoogleClientID),
 		googleClientSecret: strings.TrimSpace(cfg.GoogleClientSecret),
 		googleTokenURL:     strings.TrimSpace(cfg.GoogleTokenURL),
@@ -108,8 +114,26 @@ func (f *providerFactory) resolveCredential(
 	case 1:
 		return matched[0], nil
 	default:
-		return StoredCredential{}, fmt.Errorf("%w (%s)", errMultipleConnectedAccounts, provider)
+		accounts := make([]string, 0, len(matched))
+		for _, cred := range matched {
+			accounts = append(accounts, cred.Account)
+		}
+
+		return StoredCredential{}, &ambiguousConnectionError{accounts: accounts}
 	}
+}
+
+type ambiguousConnectionError struct {
+	accounts []string
+}
+
+func (e *ambiguousConnectionError) Error() string { return errMultipleConnectedAccounts.Error() }
+
+func (e *ambiguousConnectionError) Unwrap() error { return errMultipleConnectedAccounts }
+
+func (f *providerFactory) credentialLock(tenant TenantKey, provider Provider, account string) *sync.Mutex {
+	key := credentialAAD(tenant.normalized(), provider, strings.ToLower(strings.TrimSpace(account)))
+	return &f.credentialLocks[maphash.Bytes(f.lockSeed, key)%uint64(len(f.credentialLocks))]
 }
 
 func (f *providerFactory) googleHTTPClient(
@@ -213,61 +237,132 @@ func (f *providerFactory) m365Client(ctx context.Context, tenant TenantKey, acco
 		return nil, StoredCredential{}, err
 	}
 
-	base := f.m365AuthBaseURL + "/" + url.PathEscape(f.m365TenantID) + "/oauth2/v2.0"
-	oauthCfg := oauth2.Config{
-		ClientID: f.m365ClientID,
-		Endpoint: oauth2.Endpoint{
-			AuthURL:  base + "/authorize",
-			TokenURL: base + "/token",
-		},
-		Scopes: append([]string(nil), cred.Scopes...),
-	}
-
-	tokenCtx := context.WithValue(ctx, oauth2.HTTPClient, &http.Client{Timeout: defaultJWKSHTTPTime})
-	baseTS := oauthCfg.TokenSource(tokenCtx, &oauth2.Token{RefreshToken: cred.RefreshToken})
-	ts := &persistingM365TokenSource{
-		base:  baseTS,
-		store: f.store,
-		cred:  cred,
-	}
-
+	ts := oauth2.ReuseTokenSource(nil, m365ConnectionSource(func() (*oauth2.Token, error) {
+		_, token, err := f.refreshM365(ctx, cred.Tenant, cred.Account)
+		return token, err
+	}))
 	var opts []msgraph.Option
 	if f.m365GraphBaseURL != "" {
 		opts = append(opts, msgraph.WithBaseURL(f.m365GraphBaseURL))
 	}
-
 	return msgraph.NewClientWithTokenSource(ts, opts...), cred, nil
 }
 
-type persistingM365TokenSource struct {
-	base  oauth2.TokenSource
-	store ProviderTokenStore
-	mu    sync.Mutex
-	cred  StoredCredential
+type m365ConnectionSource func() (*oauth2.Token, error)
+
+func (s m365ConnectionSource) Token() (*oauth2.Token, error) { return s() }
+
+func (f *providerFactory) refreshM365(ctx context.Context, tenant TenantKey, account string) (StoredCredential, *oauth2.Token, error) {
+	if f.m365ClientID == "" {
+		return StoredCredential{}, nil, errProviderNotConfigured
+	}
+
+	lock := f.credentialLock(tenant, ProviderM365, account)
+
+	lock.Lock()
+	defer lock.Unlock()
+
+	cred, err := f.store.Get(ctx, tenant, ProviderM365, account)
+	if err != nil {
+		return StoredCredential{}, nil, fmt.Errorf("load m365 connection for refresh: %w", err)
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return StoredCredential{}, nil, fmt.Errorf("refresh cancelled: %w", ctxErr)
+	}
+
+	scopes, err := m365GrantScopes(cred.Scopes)
+	if err != nil {
+		return StoredCredential{}, nil, err
+	}
+	// Persist rotation even if the caller disconnects while Entra is responding.
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultJWKSHTTPTime)
+	defer cancel()
+
+	tok, err := f.requestM365Refresh(refreshCtx, cred.RefreshToken, scopes)
+	if err != nil {
+		return StoredCredential{}, nil, err
+	}
+
+	if rotated := strings.TrimSpace(tok.RefreshToken); rotated != "" && rotated != cred.RefreshToken {
+		cred.RefreshToken = rotated
+		if err := f.store.Put(refreshCtx, cred); err != nil {
+			return StoredCredential{}, nil, fmt.Errorf("persist rotated m365 refresh token: %w", err)
+		}
+	}
+
+	return cred, tok, nil
 }
 
-func (p *persistingM365TokenSource) Token() (*oauth2.Token, error) {
-	tok, err := p.base.Token()
+func (f *providerFactory) requestM365Refresh(ctx context.Context, refreshToken string, scopes []string) (*oauth2.Token, error) {
+	tokenURL := f.m365AuthBaseURL + "/" + url.PathEscape(f.m365TenantID) + "/oauth2/v2.0/token"
+	form := url.Values{
+		"client_id":     {f.m365ClientID},
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refreshToken},
+		"scope":         {strings.Join(append([]string{"offline_access"}, scopes...), " ")},
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("build m365 refresh request: %w", err)
+	}
+
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("refresh m365 token: %w", err)
 	}
 
-	if trimmed := strings.TrimSpace(tok.RefreshToken); trimmed != "" {
-		p.mu.Lock()
+	defer func() { _ = resp.Body.Close() }()
 
-		changed := trimmed != p.cred.RefreshToken
-		if changed {
-			updated := p.cred
-			updated.RefreshToken = trimmed
-			updated.UpdatedAt = time.Now().UTC()
-
-			if putErr := p.store.Put(context.Background(), updated); putErr == nil {
-				p.cred = updated
-			}
-		}
-
-		p.mu.Unlock()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%w: m365 refresh returned HTTP %d", errConnExchangeFailed, resp.StatusCode)
 	}
 
-	return tok, nil
+	body, err := readLimitedBody(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read m365 refresh response: %w", err)
+	}
+
+	var raw struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		TokenType    string `json:"token_type"`
+		ExpiresIn    int    `json:"expires_in"`
+		Scope        string `json:"scope"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, fmt.Errorf("decode m365 refresh response: %w", err)
+	}
+
+	tok := &oauth2.Token{AccessToken: raw.AccessToken, RefreshToken: raw.RefreshToken, TokenType: raw.TokenType}
+	if raw.ExpiresIn > 0 {
+		tok.Expiry = time.Now().Add(time.Duration(raw.ExpiresIn) * time.Second)
+	}
+
+	return tok.WithExtra(map[string]any{"scope": raw.Scope}), nil
+}
+
+func m365GrantScopes(scopes []string) ([]string, error) {
+	var requested []string
+
+	for _, scope := range scopes {
+		if !strings.EqualFold(scope, "offline_access") {
+			requested = append(requested, strings.TrimPrefix(scope, "https://graph.microsoft.com/"))
+		}
+	}
+
+	granted, err := msauth.GuardPilotScopes(requested)
+	if err != nil {
+		return nil, fmt.Errorf("invalid m365 grant: %w", err)
+	}
+
+	return granted, nil
 }

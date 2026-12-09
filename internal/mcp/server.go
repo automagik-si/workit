@@ -197,6 +197,8 @@ func NewServer(cfg Config) (*Server, error) {
 		M365GraphBaseURL:   cfg.M365GraphBaseURL,
 	})
 
+	conns.providers = providers
+
 	tools := newToolRegistry(cfg.ReadOnly, conns, providers)
 
 	allowedOrigin := make(map[string]struct{}, len(cfg.AllowedOrigins))
@@ -320,6 +322,7 @@ func (s *Server) registerRoutes() {
 func noStoreUnbuffered(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Pragma", "no-cache")
 		w.Header().Set("X-Accel-Buffering", "no")
 		next(w, r)
 	}
@@ -516,7 +519,7 @@ func (s *Server) handleConnectionsRoot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleConnectionsSubpath(w http.ResponseWriter, r *http.Request) {
-	trimmed := strings.TrimPrefix(r.URL.Path, "/connections/")
+	trimmed := strings.TrimPrefix(r.URL.EscapedPath(), "/connections/")
 	parts := strings.Split(trimmed, "/")
 
 	if len(parts) == 2 && parts[1] == "begin" {
@@ -541,6 +544,22 @@ func (s *Server) handleConnectionsSubpath(w http.ResponseWriter, r *http.Request
 		}
 
 		s.connections.handleStartConnection(w, r, claims, Provider(strings.ToLower(parts[0])))
+
+		return
+	}
+
+	if (len(parts) == 2 && parts[1] == "token" && r.Method != http.MethodDelete) ||
+		(len(parts) == 3 && parts[2] == "token") {
+		var account string
+		if len(parts) == 3 {
+			account, _ = url.PathUnescape(parts[1])
+			if strings.TrimSpace(account) == "" {
+				writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "account is required")
+				return
+			}
+		}
+
+		s.connections.handleConnectionToken(w, r, claims, Provider(strings.ToLower(parts[0])), account, s.cfg.ReadOnly)
 
 		return
 	}

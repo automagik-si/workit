@@ -597,25 +597,38 @@ func (d *DualBearerValidator) ValidateBearer(ctx context.Context, token string) 
 	}
 
 	if d.UpstreamIssuer != "" && iss == d.UpstreamIssuer {
-		if d.DirectValidator != nil {
-			claims, directErr := d.DirectValidator.ValidateBearer(ctx, token)
-			if directErr != nil {
-				return TokenClaims{}, fmt.Errorf("validate direct bearer: %w", directErr)
-			}
-
-			return claims, nil
-		}
-
-		if d.UpstreamJWKS != nil {
-			return d.UpstreamJWKS.Verify(ctx, token, VerifyOptions{
-				ExpectedIssuer:   d.UpstreamIssuer,
-				ExpectedAudience: d.ResourceURL,
-				AllowedTypes:     []string{"at+jwt", "application/at+jwt"},
-			})
-		}
+		return d.validateDirect(ctx, token)
 	}
 
 	return TokenClaims{}, ErrInvalidIssuer
+}
+
+func (d *DualBearerValidator) validateDirect(ctx context.Context, token string) (TokenClaims, error) {
+	var claims TokenClaims
+	var err error
+
+	switch {
+	case d.DirectValidator != nil:
+		claims, err = d.DirectValidator.ValidateBearer(ctx, token)
+	case d.UpstreamJWKS != nil:
+		claims, err = d.UpstreamJWKS.Verify(ctx, token, VerifyOptions{
+			ExpectedIssuer:   d.UpstreamIssuer,
+			ExpectedAudience: d.ResourceURL,
+			AllowedTypes:     []string{"at+jwt", "application/at+jwt"},
+		})
+	default:
+		return TokenClaims{}, ErrInvalidIssuer
+	}
+
+	if err != nil {
+		return TokenClaims{}, fmt.Errorf("validate direct bearer: %w", err)
+	}
+
+	// Only Workit broker tokens can assert an upstream issuer. Direct tokens
+	// select a tenant using their own verified issuer and subject.
+	claims.UpstreamIssuer = ""
+
+	return claims, nil
 }
 
 func unverifiedIssuer(token string) (string, error) {

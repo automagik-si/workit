@@ -57,6 +57,8 @@ const (
 )
 
 type AuthCmd struct {
+	Connect     AuthConnectCmd        `cmd:"" help:"Connect a Google or Microsoft 365 account through Workit"`
+	Connections AuthConnectionsCmd    `cmd:"" help:"Manage cloud provider connections"`
 	Credentials AuthCredentialsCmd    `cmd:"" name:"credentials" help:"Manage OAuth client credentials"`
 	Add         AuthAddCmd            `cmd:"" name:"add" help:"Authorize and store a refresh token"`
 	Poll        AuthPollCmd           `cmd:"" name:"poll" help:"Poll for headless OAuth token"`

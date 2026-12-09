@@ -1,10 +1,15 @@
 package cmd
 
 import (
+	"context"
+	"errors"
 	"os"
 	"strings"
 
+	"github.com/automagik-si/workit/internal/automagikid"
+	"github.com/automagik-si/workit/internal/cloudconn"
 	"github.com/automagik-si/workit/internal/config"
+	"github.com/automagik-si/workit/internal/msauth"
 	"github.com/automagik-si/workit/internal/secrets"
 )
 
@@ -19,7 +24,11 @@ func requireAccount(flags *RootFlags) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if v := strings.TrimSpace(flags.Account); v != "" {
+	var flagAccount string
+	if flags != nil {
+		flagAccount = flags.Account
+	}
+	if v := strings.TrimSpace(flagAccount); v != "" {
 		if resolved, ok, err := resolveAccountAlias(v); err != nil {
 			return "", err
 		} else if ok {
@@ -55,10 +64,12 @@ func requireAccount(flags *RootFlags) (string, error) {
 		}
 		if toks, err := store.ListTokens(); err == nil {
 			filtered := make([]secrets.Token, 0, len(toks))
+			var oauthAccounts []string
 			for _, tok := range toks {
-				if strings.TrimSpace(tok.Email) == "" {
+				if strings.TrimSpace(tok.Email) == "" || tok.Client == automagikid.ClientName || tok.Client == msauth.ClientName {
 					continue
 				}
+				oauthAccounts = append(oauthAccounts, strings.TrimSpace(tok.Email))
 				if tok.Client == client {
 					filtered = append(filtered, tok)
 				}
@@ -68,11 +79,15 @@ func requireAccount(flags *RootFlags) (string, error) {
 					return v, nil
 				}
 			}
-			if len(filtered) == 0 && len(toks) == 1 {
-				if v := strings.TrimSpace(toks[0].Email); v != "" {
-					return v, nil
-				}
+			if len(filtered) == 0 && len(oauthAccounts) == 1 {
+				return oauthAccounts[0], nil
 			}
+			if len(oauthAccounts) != 0 {
+				return "", usage("multiple local accounts. Specify --account or WK_ACCOUNT")
+			}
+		}
+		if email, err := cloudconn.ResolveAccount(context.Background(), store, cloudconn.Google); !errors.Is(err, automagikid.ErrNoSession) {
+			return email, err
 		}
 	}
 

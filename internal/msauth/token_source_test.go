@@ -10,9 +10,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/99designs/keyring"
 
+	"github.com/automagik-si/workit/internal/automagikid"
 	"github.com/automagik-si/workit/internal/secrets"
 )
 
@@ -280,5 +282,88 @@ func TestTokenSourceConcurrentTokenCallsAreRaceFree(t *testing.T) {
 
 	if updated.RefreshToken != "concurrent-rotated-rt" {
 		t.Fatalf("RefreshToken = %q, want concurrent-rotated-rt", updated.RefreshToken)
+	}
+}
+
+func TestM365CloudTokenSourceAndLocalPrecedence(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("WK_ID_SUBJECT", "")
+	t.Setenv("WK_M365_CLIENT_ID", "")
+	t.Setenv("WK_M365_TENANT_ID", "")
+	const account = "WorkSpace@example.test"
+	var cloudCalls atomic.Int32
+
+	workit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cloudCalls.Add(1)
+
+		if r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer fixture-id-access" ||
+			(r.URL.Path != "/connections/m365/"+account+"/token" && r.URL.Path != "/connections/m365/token") {
+			t.Errorf("unexpected cloud request: %s %s", r.Method, r.URL.Path)
+			http.Error(w, "wrong request", http.StatusBadRequest)
+
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"access_token":"fixture-cloud-m365","token_type":"Bearer","expires_at":%q}`, time.Now().Add(time.Minute).Format(time.RFC3339Nano))
+	}))
+	defer workit.Close()
+
+	store := newMemSecretsStore()
+	if _, err := automagikid.SaveSession(store, automagikid.LoginResult{
+		Subject: "subject-1", Resource: workit.URL, AccessToken: "fixture-id-access", ExpiresAt: time.Now().Add(time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	for _, email := range []string{"  " + account + "  ", ""} {
+		source, err := TokenSource(ctx, store, email)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for range 2 {
+			tok, err := source.Token()
+			if err != nil || tok.AccessToken != "fixture-cloud-m365" || tok.RefreshToken != "" {
+				t.Fatalf("unexpected cloud token or error: %v", err)
+			}
+		}
+	}
+
+	if cloudCalls.Load() != 2 {
+		t.Fatalf("expected one call per source, got %d", cloudCalls.Load())
+	}
+
+	t.Setenv("WK_M365_CLIENT_ID", "fixture-entra-client")
+	t.Setenv("WK_M365_TENANT_ID", "organizations")
+	original := entraBaseURL
+
+	t.Cleanup(func() { entraBaseURL = original })
+
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil || r.Form.Get("refresh_token") != "fixture-local-m365-refresh" {
+			t.Errorf("unexpected local refresh request: %v (%v)", r.Form, err)
+			http.Error(w, "wrong request", http.StatusBadRequest)
+
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"access_token":"fixture-local-m365","token_type":"Bearer","expires_in":120}`)
+	}))
+	defer local.Close()
+	entraBaseURL = local.URL
+
+	if err := store.SetToken(ClientName, strings.ToLower(account), secrets.Token{RefreshToken: "fixture-local-m365-refresh"}); err != nil {
+		t.Fatal(err)
+	}
+
+	source, err := TokenSource(ctx, store, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tok, err := source.Token()
+	if err != nil || tok.AccessToken != "fixture-local-m365" || cloudCalls.Load() != 2 {
+		t.Fatalf("local grant did not take precedence, calls=%d, err=%v", cloudCalls.Load(), err)
 	}
 }
