@@ -27,6 +27,10 @@ func TestMain(m *testing.M) {
 	_ = os.Setenv("HOME", home)
 	_ = os.Setenv("XDG_CONFIG_HOME", xdg)
 
+	// Keep `wk mcp serve` tests off any secrets mounted on the host: point the
+	// file-first secrets directory at a path that never exists.
+	_ = os.Setenv("WK_MCP_SECRETS_DIR", filepath.Join(root, "no-secrets"))
+
 	// Force browser auth mode so ResolveAuthMode never auto-detects headless.
 	// Tests that need headless explicitly pass --headless flag.
 	wkConfigDir := filepath.Join(xdg, "workit")
