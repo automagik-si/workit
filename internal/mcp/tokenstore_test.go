@@ -298,6 +298,50 @@ func TestSQLiteTokenStore_DatabaseAndSidecarsAreOwnerOnly(t *testing.T) {
 		}
 	})
 
+	t.Run("percent-encoded file URI path is decoded like SQLite does", func(t *testing.T) {
+		t.Parallel()
+
+		dir := filepath.Join(t.TempDir(), "state dir")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+
+		dbPath := filepath.Join(dir, "tokens db.db")
+		dsn := "file:" + strings.ReplaceAll(dbPath, " ", "%20")
+
+		store, err := NewSQLiteTokenStore(ctx, dsn, key)
+		if err != nil {
+			t.Fatalf("NewSQLiteTokenStore(%q): %v", dsn, err)
+		}
+
+		defer func() { _ = store.Close() }()
+
+		if putErr := store.Put(ctx, cred); putErr != nil {
+			t.Fatalf("Put: %v", putErr)
+		}
+
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			assertFileMode(t, dbPath+suffix, 0o600)
+		}
+	})
+
+	t.Run("mode=rw does not create a missing database", func(t *testing.T) {
+		t.Parallel()
+
+		dbPath := filepath.Join(t.TempDir(), "tokens.db")
+
+		store, err := NewSQLiteTokenStore(ctx, "file:"+dbPath+"?mode=rw", key)
+		if err == nil {
+			_ = store.Close()
+
+			t.Fatal("expected an error opening a missing database with mode=rw")
+		}
+
+		if _, statErr := os.Stat(dbPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected no database file to be created, stat err = %v", statErr)
+		}
+	})
+
 	t.Run("uncreatable database path fails before opening", func(t *testing.T) {
 		t.Parallel()
 
@@ -307,6 +351,26 @@ func TestSQLiteTokenStore_DatabaseAndSidecarsAreOwnerOnly(t *testing.T) {
 			t.Fatal("expected an error when the database file cannot be created")
 		}
 	})
+}
+
+func TestSQLiteCreatesFile(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		dsn  string
+		want bool
+	}{
+		{dsn: "/var/lib/workit/mcp_tokens.db", want: true},
+		{dsn: "data/tokens.db?mode=rw", want: true},
+		{dsn: "file:/data/tokens.db", want: true},
+		{dsn: "file:/data/tokens.db?mode=rwc", want: true},
+		{dsn: "file:/data/tokens.db?cache=shared&mode=rw", want: false},
+		{dsn: "file:/data/tokens.db?mode=RO", want: false},
+	} {
+		if got := sqliteCreatesFile(tc.dsn); got != tc.want {
+			t.Fatalf("sqliteCreatesFile(%q) = %t, want %t", tc.dsn, got, tc.want)
+		}
+	}
 }
 
 func TestSQLiteDiskPath(t *testing.T) {
@@ -323,6 +387,8 @@ func TestSQLiteDiskPath(t *testing.T) {
 		{dsn: "file:/data/tokens.db?cache=shared", want: "/data/tokens.db", onDisk: true},
 		{dsn: "file:///data/tokens.db", want: "/data/tokens.db", onDisk: true},
 		{dsn: "file://localhost/data/tokens.db", want: "/data/tokens.db", onDisk: true},
+		{dsn: "file:/data/state%20dir/tokens%20db.db", want: "/data/state dir/tokens db.db", onDisk: true},
+		{dsn: "/data/state%20dir/tokens.db", want: "/data/state%20dir/tokens.db", onDisk: true},
 		{dsn: ":memory:"},
 		{dsn: "file::memory:?cache=shared"},
 		{dsn: "file:tokens.db?mode=memory&cache=shared"},

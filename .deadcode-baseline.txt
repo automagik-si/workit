@@ -16,11 +16,11 @@ internal/googleauth/headless.go:61:6: unreachable func: NewPollTimeoutError
 internal/mcp/server.go:340:18: unreachable func: Server.BrokerJWKSURL
 internal/mcp/server.go:345:18: unreachable func: Server.ListenAndServe
 internal/mcp/server.go:364:18: unreachable func: Server.Shutdown
-internal/mcp/tokenstore.go:634:6: unreachable func: NewMemoryTokenStore
-internal/mcp/tokenstore.go:659:28: unreachable func: MemoryTokenStore.Put
-internal/mcp/tokenstore.go:696:28: unreachable func: MemoryTokenStore.Get
-internal/mcp/tokenstore.go:753:28: unreachable func: MemoryTokenStore.List
-internal/mcp/tokenstore.go:804:28: unreachable func: MemoryTokenStore.Delete
+internal/mcp/tokenstore.go:659:6: unreachable func: NewMemoryTokenStore
+internal/mcp/tokenstore.go:684:28: unreachable func: MemoryTokenStore.Put
+internal/mcp/tokenstore.go:721:28: unreachable func: MemoryTokenStore.Get
+internal/mcp/tokenstore.go:778:28: unreachable func: MemoryTokenStore.List
+internal/mcp/tokenstore.go:829:28: unreachable func: MemoryTokenStore.Delete
 internal/msauth/broker.go:38:6: unreachable func: CreateBrokerSession
 internal/msauth/broker.go:92:6: unreachable func: parseHTTPSURL
 internal/msauth/broker_store.go:28:6: unreachable func: NewMemoryBrokerStore
