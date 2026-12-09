@@ -42,6 +42,65 @@ func newTestServerWithDirectKeys(t *testing.T, readOnly bool, allowedOrigins ...
 	return srv, priv
 }
 
+// assertNoStoreUnbuffered checks the headers every dynamic route must send so
+// caches never keep a response and buffering proxies flush SSE immediately.
+func assertNoStoreUnbuffered(t *testing.T, where string, h http.Header) {
+	t.Helper()
+
+	if got := h.Values("Cache-Control"); len(got) != 1 || got[0] != "no-store" {
+		t.Fatalf("%s: Cache-Control = %q, want exactly no-store", where, got)
+	}
+
+	if got := h.Get("X-Accel-Buffering"); got != "no" {
+		t.Fatalf("%s: X-Accel-Buffering = %q, want no", where, got)
+	}
+}
+
+// assertFramingDenied checks the anti-clickjacking headers of an approval page.
+func assertFramingDenied(t *testing.T, where string, h http.Header) {
+	t.Helper()
+
+	if got := h.Get("X-Frame-Options"); got != "DENY" {
+		t.Fatalf("%s: X-Frame-Options = %q, want DENY", where, got)
+	}
+
+	if got := h.Get("Content-Security-Policy"); got != "frame-ancestors 'none'" {
+		t.Fatalf("%s: Content-Security-Policy = %q, want frame-ancestors 'none'", where, got)
+	}
+}
+
+func TestServer_DynamicRoutesAreNoStoreAndUnbuffered(t *testing.T) {
+	t.Parallel()
+
+	srv, _ := newTestServerWithDirectKeys(t, false)
+
+	// Every dynamic route sends the headers on any outcome, including the
+	// unauthenticated and malformed requests used here.
+	for _, tc := range []struct {
+		method string
+		target string
+	}{
+		{http.MethodPost, "/mcp"},
+		{http.MethodGet, "/mcp"},
+		{http.MethodPost, "/oauth/register"},
+		{http.MethodGet, "/oauth/authorize"},
+		{http.MethodGet, "/oauth/callback"},
+		{http.MethodPost, "/oauth/token"},
+		{http.MethodGet, "/oauth/jwks"},
+		{http.MethodGet, "/connections"},
+		{http.MethodPost, "/connections/google/start"},
+		{http.MethodGet, "/connections/google/begin"},
+		{http.MethodGet, "/connections/google/callback"},
+		{http.MethodDelete, "/connections/google/alice@example.com"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.target, strings.NewReader(""))
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+
+		assertNoStoreUnbuffered(t, tc.method+" "+tc.target, rec.Header())
+	}
+}
+
 func mintTestDirectToken(t *testing.T, priv ed25519.PrivateKey, sub, aud, scopes string) string {
 	t.Helper()
 
@@ -140,6 +199,8 @@ func TestServer_MCPAuthOriginAndStreamableHTTPSessionIsolation(t *testing.T) {
 		t.Fatalf("expected 401, got %d", unauthRec.Code)
 	}
 
+	assertNoStoreUnbuffered(t, "POST /mcp without bearer", unauthRec.Header())
+
 	wwwAuth := unauthRec.Header().Get("WWW-Authenticate")
 	if !strings.Contains(wwwAuth, `resource_metadata="https://workit.automagik.si/.well-known/oauth-protected-resource"`) {
 		t.Fatalf("unexpected WWW-Authenticate header: %q", wwwAuth)
@@ -215,6 +276,8 @@ func TestServer_MCPAuthOriginAndStreamableHTTPSessionIsolation(t *testing.T) {
 		t.Fatalf("expected 200 initialize, got %d (%s)", initRec.Code, initRec.Body.String())
 	}
 
+	assertNoStoreUnbuffered(t, "POST /mcp initialize", initRec.Header())
+
 	sessionID := initRec.Header().Get(headerMCPSessionID)
 	if sessionID == "" {
 		t.Fatalf("expected non-empty Mcp-Session-Id header")
@@ -287,6 +350,8 @@ func TestServer_MCPAuthOriginAndStreamableHTTPSessionIsolation(t *testing.T) {
 			ssePostRec.Code, ssePostRec.Header().Get("Content-Type"), ssePostRec.Body.String())
 	}
 
+	assertNoStoreUnbuffered(t, "POST /mcp SSE response", ssePostRec.Header())
+
 	// 10. Request body > 1 MiB -> 413 Request Entity Too Large
 	oversized := strings.Repeat("a", maxMCPRequestBodySize+64)
 	bigReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(oversized))
@@ -320,6 +385,8 @@ func TestServer_MCPAuthOriginAndStreamableHTTPSessionIsolation(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
 		t.Fatalf("unexpected GET /mcp status=%d ct=%q", resp.StatusCode, resp.Header.Get("Content-Type"))
 	}
+
+	assertNoStoreUnbuffered(t, "GET /mcp SSE stream", resp.Header)
 
 	reader := bufio.NewReader(resp.Body)
 	line, err := reader.ReadString('\n')

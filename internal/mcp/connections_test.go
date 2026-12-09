@@ -35,6 +35,9 @@ func completeBeginFlow(
 		t.Fatalf("expected 200 HTML confirmation page on GET %s, got %d (%s)", parsedBegin.Path, getRec.Code, getRec.Body.String())
 	}
 
+	assertFramingDenied(t, "GET "+parsedBegin.Path+" confirmation page", getRec.Header())
+	assertNoStoreUnbuffered(t, "GET "+parsedBegin.Path+" confirmation page", getRec.Header())
+
 	bodyHTML := getRec.Body.String()
 	if !strings.Contains(bodyHTML, expectedSubject) || !strings.Contains(bodyHTML, expectedIssuer) {
 		t.Fatalf("begin page did not display target tenant identity %q / %q: %s", expectedSubject, expectedIssuer, bodyHTML)
