@@ -21,12 +21,6 @@ internal/mcp/tokenstore.go:684:28: unreachable func: MemoryTokenStore.Put
 internal/mcp/tokenstore.go:721:28: unreachable func: MemoryTokenStore.Get
 internal/mcp/tokenstore.go:778:28: unreachable func: MemoryTokenStore.List
 internal/mcp/tokenstore.go:829:28: unreachable func: MemoryTokenStore.Delete
-internal/msauth/broker.go:38:6: unreachable func: CreateBrokerSession
-internal/msauth/broker.go:92:6: unreachable func: parseHTTPSURL
-internal/msauth/broker_store.go:28:6: unreachable func: NewMemoryBrokerStore
-internal/msauth/broker_store.go:32:29: unreachable func: MemoryBrokerStore.Save
-internal/msauth/broker_store.go:50:29: unreachable func: MemoryBrokerStore.Consume
-internal/msauth/broker_store.go:76:6: unreachable func: ValidateBrokerAuthorizedEmail
 internal/msgraph/client.go:76:6: unreachable func: WithHTTPClient
 internal/sync/conflict.go:20:6: unreachable func: NewConflictResolver
 internal/sync/conflict.go:47:28: unreachable func: ConflictResolver.DetectConflict

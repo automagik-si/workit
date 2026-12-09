@@ -32,13 +32,11 @@ type AuthM365Cmd struct {
 }
 
 type AuthM365LoginLinkCmd struct {
-	Email        string        `arg:"" name:"email" help:"Expected Microsoft 365 account email"`
-	BaseURL      string        `name:"base-url" help:"Public HTTPS broker base URL, e.g. https://login.workit.ai"`
-	CallbackURL  string        `name:"callback-url" help:"Public HTTPS Microsoft OAuth callback URL"`
-	BrokerToken  string        `name:"broker-token" help:"Bearer token allowed to create sessions on the M365 broker"`
-	TTL          time.Duration `name:"ttl" help:"Login link validity duration" default:"10m"`
-	ForceConsent bool          `name:"force-consent" help:"Force Microsoft consent screen"`
-	NoPoll       bool          `name:"no-poll" help:"Print the link and exit without waiting; the token is then never collected"`
+	Email        string `arg:"" name:"email" help:"Expected Microsoft 365 account email"`
+	BaseURL      string `name:"base-url" help:"Public HTTPS broker base URL, e.g. https://login.workit.ai"`
+	BrokerToken  string `name:"broker-token" help:"Bearer token allowed to create sessions on the M365 broker"`
+	ForceConsent bool   `name:"force-consent" help:"Force Microsoft consent screen"`
+	NoPoll       bool   `name:"no-poll" help:"Print the link and exit without waiting; the token is then never collected"`
 }
 
 type remoteM365BrokerSessionRequest struct {
@@ -83,30 +81,22 @@ func createRemoteM365BrokerSession(ctx context.Context, baseURL string, brokerTo
 	return session, nil
 }
 
-func (c *AuthM365LoginLinkCmd) resolveBrokerURLs() (string, string, error) {
+func (c *AuthM365LoginLinkCmd) resolveBrokerBaseURL() (string, error) {
 	baseURL := strings.TrimSpace(c.BaseURL)
-	callbackURL := strings.TrimSpace(c.CallbackURL)
 	if baseURL == "" {
 		callbackServer, err := googleauth.CallbackServerURL("")
 		if err != nil {
-			return "", "", err
+			return "", err
 		}
 		baseURL = strings.TrimRight(callbackServer, "/")
-	}
-	if callbackURL == "" {
-		callbackURL = strings.TrimRight(baseURL, "/") + "/m365/callback"
 	}
 
 	parsed, err := url.Parse(baseURL)
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return "", "", usage("invalid m365 broker --base-url")
-	}
-	parsedCallback, err := url.Parse(callbackURL)
-	if err != nil || parsedCallback.Scheme == "" || parsedCallback.Host == "" {
-		return "", "", usage("invalid m365 broker --callback-url")
+		return "", usage("invalid m365 broker --base-url")
 	}
 
-	return baseURL, callbackURL, nil
+	return baseURL, nil
 }
 
 func (c *AuthM365LoginLinkCmd) resolveBrokerToken() (string, error) {
@@ -129,11 +119,10 @@ func (c *AuthM365LoginLinkCmd) Run(ctx context.Context, _ *RootFlags) error {
 	if email == "" {
 		return usage("empty email")
 	}
-	baseURL, callbackURL, err := c.resolveBrokerURLs()
+	baseURL, err := c.resolveBrokerBaseURL()
 	if err != nil {
 		return err
 	}
-	_ = callbackURL // Validated for Entra redirect configuration parity; server derives it from base URL.
 	brokerToken, err := c.resolveBrokerToken()
 	if err != nil {
 		return err
