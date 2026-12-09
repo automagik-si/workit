@@ -14,6 +14,13 @@ import (
 )
 
 func TestAuthM365LoginLinkPrintsServerCreatedOneClickURL(t *testing.T) {
+	const (
+		email     = "user@example.com"
+		brokerURL = "https://login.example.com"
+		loginURL  = brokerURL + "/m365/start/state"
+		token     = "test-token"
+	)
+
 	origCreate := createM365BrokerSessionOnServer
 	t.Cleanup(func() { createM365BrokerSessionOnServer = origCreate })
 
@@ -26,32 +33,35 @@ func TestAuthM365LoginLinkPrintsServerCreatedOneClickURL(t *testing.T) {
 		gotPayload = payload
 		return msauth.BrokerSession{
 			State:         "state",
-			ExpectedEmail: "alex@example.com",
-			LoginURL:      "https://login.workit.ai/m365/start/state",
+			ExpectedEmail: email,
+			LoginURL:      loginURL,
 			ExpiresAt:     time.Unix(1893456000, 0).UTC(),
 		}, nil
 	}
 
 	out := captureStdout(t, func() {
 		_ = captureStderr(t, func() {
-			if err := Execute([]string{"--json", "auth", "m365", "login-link", "alex@example.com", "--base-url", "https://login.workit.ai", "--callback-url", "https://login.workit.ai/m365/callback", "--broker-token", "secret-token", "--no-poll"}); err != nil {
+			if err := Execute([]string{
+				"--json", "auth", "m365", "login-link", email,
+				"--base-url", brokerURL, "--broker-token", token, "--no-poll",
+			}); err != nil {
 				t.Fatalf("login-link: %v", err)
 			}
 		})
 	})
 
-	if gotPayload.ExpectedEmail != "alex@example.com" || gotPayload.ForceConsent {
+	if gotPayload.ExpectedEmail != email || gotPayload.ForceConsent {
 		t.Fatalf("payload = %#v", gotPayload)
 	}
-	if gotBaseURL != "https://login.workit.ai" || gotToken != "secret-token" {
+	if gotBaseURL != brokerURL || gotToken != token {
 		t.Fatalf("remote args = base %q token %q", gotBaseURL, gotToken)
 	}
-	if !strings.Contains(out, "https://login.workit.ai/m365/start/state") {
+	if !strings.Contains(out, loginURL) {
 		t.Fatalf("missing login link: %s", out)
 	}
 }
 
-func TestAuthM365LoginLinkUsesCallbackServerDefaultWhenURLsOmitted(t *testing.T) {
+func TestAuthM365LoginLinkUsesCallbackServerDefaultWhenBaseURLOmitted(t *testing.T) {
 	origCreate := createM365BrokerSessionOnServer
 	t.Cleanup(func() { createM365BrokerSessionOnServer = origCreate })
 	t.Setenv("WK_CALLBACK_SERVER", "https://auth.hv.example")
@@ -84,16 +94,28 @@ func TestAuthM365LoginLinkUsesCallbackServerDefaultWhenURLsOmitted(t *testing.T)
 	}
 }
 
-func TestAuthM365LoginLinkRejectsInvalidCallbackURL(t *testing.T) {
-	_ = captureStderr(t, func() {
-		err := Execute([]string{"auth", "m365", "login-link", "alex@example.com", "--base-url", "https://auth.hv.example", "--callback-url", "not-a-url", "--broker-token", "token"})
-		if err == nil {
-			t.Fatal("expected invalid callback URL failure")
-		}
-		if !strings.Contains(err.Error(), "callback-url") {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
+func TestAuthM365LoginLinkRejectsRemovedFlags(t *testing.T) {
+	t.Setenv("WK_M365_BROKER_TOKEN", "")
+	t.Setenv("WK_BROKER_ADMIN_TOKEN", "")
+
+	for _, flag := range []struct {
+		name  string
+		value string
+	}{
+		{name: "--callback-url", value: "https://login.example.com/m365/callback"},
+		{name: "--ttl", value: "10m"},
+	} {
+		t.Run(flag.name, func(t *testing.T) {
+			_ = captureStderr(t, func() {
+				err := Execute([]string{
+					"auth", "m365", "login-link", "user@example.com", "--no-poll", flag.name, flag.value,
+				})
+				if err == nil || !strings.Contains(err.Error(), "unknown flag "+flag.name) {
+					t.Fatalf("expected unknown flag error for %s, got %v", flag.name, err)
+				}
+			})
+		})
+	}
 }
 
 func TestAuthM365LoginLinkRequiresBrokerToken(t *testing.T) {
