@@ -6,7 +6,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/automagik-dev/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/outfmt"
 )
 
 // AgentHelpCmd displays help topics for agent integration.

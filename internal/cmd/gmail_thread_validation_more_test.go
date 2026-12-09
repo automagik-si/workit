@@ -12,8 +12,8 @@ import (
 	"google.golang.org/api/gmail/v1"
 	"google.golang.org/api/option"
 
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 func TestGmailThreadGet_ValidationErrors(t *testing.T) {

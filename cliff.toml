@@ -6,7 +6,7 @@ body = """
 {%- if found | length > 0 %}
 ### {{ name }}
 {% for commit in found -%}
-- **{{ commit.scope | default(value="core") }}:** {{ commit.message | split(pat="\n") | first | trim }} ([`{{ commit.id | truncate(length=7, end="") }}`](https://github.com/automagik-dev/workit/commit/{{ commit.id }}))
+- **{{ commit.scope | default(value="core") }}:** {{ commit.message | split(pat="\n") | first | trim }} ([`{{ commit.id | truncate(length=7, end="") }}`](https://github.com/automagik-si/workit/commit/{{ commit.id }}))
 {% endfor %}
 {%- endif -%}
 {%- endmacro -%}
@@ -33,16 +33,8 @@ body = """
 {%- if contributors | length > 0 %}
 ### 👥 Contributors
 {% for name in contributors -%}
-{%- if name == "Cezar Vasconcelos" -%}
-- [@vasconceloscezar](https://github.com/vasconceloscezar)
-{% elif name == "Felipe Rosa" -%}
-- [@namastex888](https://github.com/namastex888)
-{% elif name == "Automagik Genie" -%}
-- [@automagik-genie](https://github.com/automagik-genie) 🤖
-{% else -%}
 - {{ name }}
-{% endif -%}
-{%- endfor -%}
+{% endfor -%}
 {%- endif -%}
 """
 trim = true

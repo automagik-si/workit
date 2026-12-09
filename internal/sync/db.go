@@ -10,7 +10,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
 )
 
 // DB provides sync state persistence using SQLite.

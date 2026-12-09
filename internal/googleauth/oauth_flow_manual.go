@@ -11,8 +11,8 @@ import (
 
 	"golang.org/x/oauth2"
 
-	"github.com/automagik-dev/workit/internal/config"
-	"github.com/automagik-dev/workit/internal/input"
+	"github.com/automagik-si/workit/internal/config"
+	"github.com/automagik-si/workit/internal/input"
 )
 
 func authorizeManual(ctx context.Context, opts AuthorizeOptions, creds config.ClientCredentials) (string, error) {

@@ -14,7 +14,7 @@ import (
 	"google.golang.org/api/idtoken"
 	"google.golang.org/api/option"
 
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 func TestGmailWatchStartCmd_MissingTopic(t *testing.T) {

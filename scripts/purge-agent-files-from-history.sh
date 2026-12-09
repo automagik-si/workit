@@ -9,7 +9,7 @@
 #
 # Usage:
 #   1. Create a FRESH clone (do NOT run on your working copy):
-#        git clone --mirror https://github.com/automagik-dev/workit.git /tmp/workit-mirror.git
+#        git clone --mirror https://github.com/automagik-si/workit.git /tmp/workit-mirror.git
 #
 #   2. Run this script:
 #        bash scripts/purge-agent-files-from-history.sh /tmp/workit-mirror.git
@@ -27,7 +27,7 @@ if [ -z "$MIRROR" ]; then
     echo "Usage: $0 /path/to/mirror.git"
     echo ""
     echo "Create a mirror first:"
-    echo "  git clone --mirror https://github.com/automagik-dev/workit.git /tmp/workit-mirror.git"
+    echo "  git clone --mirror https://github.com/automagik-si/workit.git /tmp/workit-mirror.git"
     exit 1
 fi
 
@@ -91,7 +91,7 @@ if [ "$count" -eq 0 ]; then
     echo ""
     echo "Next steps:"
     echo "  cd $MIRROR"
-    echo "  git remote add origin https://github.com/automagik-dev/workit.git  # if needed"
+    echo "  git remote add origin https://github.com/automagik-si/workit.git  # if needed"
     echo "  git push --force"
 else
     echo "WARNING: $count agent file references still found in history."

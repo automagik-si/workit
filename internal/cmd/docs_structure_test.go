@@ -14,8 +14,8 @@ import (
 	"google.golang.org/api/docs/v1"
 	"google.golang.org/api/option"
 
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 func TestExtractDocStructure_Paragraphs(t *testing.T) {

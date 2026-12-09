@@ -12,29 +12,27 @@ import (
 	"strings"
 	"time"
 
-	"github.com/automagik-dev/workit/internal/authclient"
-	"github.com/automagik-dev/workit/internal/config"
-	"github.com/automagik-dev/workit/internal/googleauth"
-	"github.com/automagik-dev/workit/internal/msauth"
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/secrets"
-	"github.com/automagik-dev/workit/internal/setup"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/config"
+	"github.com/automagik-si/workit/internal/googleauth"
+	"github.com/automagik-si/workit/internal/msauth"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/secrets"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 var (
-	openSecretsStore     = secrets.OpenDefault
-	authorizeGoogle      = googleauth.Authorize
-	startManageServer    = googleauth.StartManageServer
-	checkRefreshToken    = googleauth.CheckRefreshToken
-	ensureKeychainAccess = secrets.EnsureKeychainAccess
-	fetchAuthorizedEmail = googleauth.EmailForRefreshToken
-	authorizeM365        = msauth.Authorize
-	m365ManualAuthURL    = msauth.ManualAuthURL
-	headlessAuthorize    = googleauth.HeadlessAuthorize
-	pollForToken         = googleauth.PollForToken
-	callbackServerURLFn  = googleauth.CallbackServerURL
-	manualAuthURL        = googleauth.ManualAuthURL
+	openSecretsStore          = secrets.OpenDefault
+	authorizeGoogle           = googleauth.Authorize
+	authorizeGoogleDeviceCode = googleauth.AuthorizeDeviceCode
+	checkRefreshToken         = googleauth.CheckRefreshToken
+	ensureKeychainAccess      = secrets.EnsureKeychainAccess
+	fetchAuthorizedEmail      = googleauth.EmailForRefreshToken
+	authorizeM365             = msauth.Authorize
+	m365ManualAuthURL         = msauth.ManualAuthURL
+	headlessAuthorize         = googleauth.HeadlessAuthorize
+	pollForToken              = googleauth.PollForToken
+	callbackServerURLFn       = googleauth.CallbackServerURL
+	manualAuthURL             = googleauth.ManualAuthURL
 )
 
 func ensureKeychainAccessIfNeeded() error {
@@ -70,8 +68,11 @@ type AuthCmd struct {
 	Keyring     AuthKeyringCmd        `cmd:"" name:"keyring" help:"Configure keyring backend"`
 	Remove      AuthRemoveCmd         `cmd:"" name:"remove" help:"Remove a stored refresh token"`
 	Tokens      AuthTokensCmd         `cmd:"" name:"tokens" help:"Manage stored refresh tokens"`
-	Manage      AuthManageCmd         `cmd:"" name:"manage" help:"Open accounts manager in browser" aliases:"login"`
+	Manage      AuthManageCmd         `cmd:"" name:"manage" help:"Authorize Google Workspace or M365 services" aliases:"login"`
 	M365        AuthM365Cmd           `cmd:"" name:"m365" help:"Microsoft 365 authentication helpers"`
+	IDLogin     AuthIDLoginCmd        `cmd:"" name:"id-login" help:"Authenticate with Automagik ID (id.automagik.si)"`
+	IDStatus    AuthIDStatusCmd       `cmd:"" name:"id-status" help:"Show stored Automagik ID sessions"`
+	IDLogout    AuthIDLogoutCmd       `cmd:"" name:"id-logout" help:"Remove stored Automagik ID session(s)"`
 	ServiceAcct AuthServiceAccountCmd `cmd:"" name:"service-account" help:"Configure service account (Workspace only; domain-wide delegation)"`
 	Keep        AuthKeepCmd           `cmd:"" name:"keep" help:"Configure service account for Google Keep (Workspace only)"`
 }
@@ -88,7 +89,7 @@ type AuthCredentialsSetCmd struct {
 
 func (c *AuthCredentialsSetCmd) Run(ctx context.Context, _ *RootFlags) error {
 	u := ui.FromContext(ctx)
-	client, err := normalizeClientForFlag(authclient.ClientOverrideFromContext(ctx))
+	client, err := normalizeClientForFlag(config.ClientOverrideFromContext(ctx))
 	if err != nil {
 		return err
 	}
@@ -432,7 +433,7 @@ func (c *AuthTokensImportCmd) Run(ctx context.Context, _ *RootFlags) error {
 	if strings.TrimSpace(ex.RefreshToken) == "" {
 		return usage("missing refresh_token in token file")
 	}
-	clientOverride := authclient.ClientOverrideFromContext(ctx)
+	clientOverride := config.ClientOverrideFromContext(ctx)
 	if strings.TrimSpace(clientOverride) == "" {
 		clientOverride = strings.TrimSpace(ex.Client)
 	}
@@ -497,6 +498,7 @@ type AuthAddCmd struct {
 
 	// Headless auth.
 	Headless       bool          `name:"headless" help:"Headless auth flow for agents (outputs URL, polls callback server)"`
+	DeviceCode     bool          `name:"device-code" help:"Use RFC 8628 OAuth 2.0 device code flow (for headless/TV/limited-input clients)"`
 	CallbackServer string        `name:"callback-server" help:"Callback server URL for headless auth"`
 	PollTimeout    time.Duration `name:"poll-timeout" help:"Timeout for polling callback server" default:"5m"`
 	NoPoll         bool          `name:"no-poll" help:"In headless mode, output URL without polling (use 'wk auth poll' later)"`
@@ -515,8 +517,8 @@ func (c *AuthAddCmd) Run(ctx context.Context, flags *RootFlags) error {
 		return c.runM365(ctx, flags, u)
 	}
 
-	override := authclient.ClientOverrideFromContext(ctx)
-	client, err := authclient.ResolveClientWithOverride(c.Email, override)
+	override := config.ClientOverrideFromContext(ctx)
+	client, err := config.ResolveClientWithOverride(c.Email, override)
 	if err != nil {
 		return err
 	}
@@ -558,28 +560,34 @@ func (c *AuthAddCmd) Run(ctx context.Context, flags *RootFlags) error {
 		return usage("cannot combine --no-relay with --headless, --no-poll or --callback-server")
 	}
 
-	// Resolve auth mode: explicit flags > config > auto-detect
-	resolved := googleauth.ResolveAuthMode(ctx, c.Headless, manual, c.NoRelay, c.CallbackServer)
-	if resolved.Mode == googleauth.AuthModeHeadless {
-		if manual || c.Step != 0 || c.Timeout != 0 {
-			return usage("cannot combine --headless with manual/remote auth flags")
+	if c.DeviceCode {
+		if manual || c.Step != 0 || c.Headless || c.NoPoll || strings.TrimSpace(c.CallbackServer) != "" {
+			return usage("cannot combine --device-code with manual, remote, or headless relay flags")
 		}
-		// Auto-apply force-consent in headless mode (always needs refresh token)
-		c.ForceConsent = true
-		if resolved.CallbackServer != "" {
-			c.CallbackServer = resolved.CallbackServer
+	} else {
+		// Resolve auth mode: explicit flags > config > auto-detect
+		resolved := googleauth.ResolveAuthMode(ctx, c.Headless, manual, c.NoRelay, c.CallbackServer)
+		if resolved.Mode == googleauth.AuthModeHeadless {
+			if manual || c.Step != 0 || c.Timeout != 0 {
+				return usage("cannot combine --headless with manual/remote auth flags")
+			}
+			// Auto-apply force-consent in headless mode (always needs refresh token)
+			c.ForceConsent = true
+			if resolved.CallbackServer != "" {
+				c.CallbackServer = resolved.CallbackServer
+			}
+			return c.runHeadless(ctx, client, services, scopes)
 		}
-		return c.runHeadless(ctx, client, services, scopes)
-	}
-	if resolved.Mode == googleauth.AuthModeManual && !manual {
-		// Config or auto resolved to manual; set the flag
-		manual = true
-	}
+		if resolved.Mode == googleauth.AuthModeManual && !manual {
+			// Config or auto resolved to manual; set the flag
+			manual = true
+		}
 
-	if shouldContinue, remoteErr := c.handleRemoteAuthStep(ctx, client, services, scopes, authURL, authCode, u); remoteErr != nil {
-		return remoteErr
-	} else if !shouldContinue {
-		return nil
+		if shouldContinue, remoteErr := c.handleRemoteAuthStep(ctx, client, services, scopes, authURL, authCode, u); remoteErr != nil {
+			return remoteErr
+		} else if !shouldContinue {
+			return nil
+		}
 	}
 
 	timeout := c.Timeout
@@ -595,11 +603,18 @@ func (c *AuthAddCmd) Run(ctx context.Context, flags *RootFlags) error {
 		"manual":        c.Manual,
 		"remote":        c.Remote,
 		"step":          c.Step,
+		"device_code":   c.DeviceCode,
 		"force_consent": c.ForceConsent,
 		"readonly":      c.Readonly,
 		"drive_scope":   c.DriveScope,
 	}); dryRunErr != nil {
 		return dryRunErr
+	}
+
+	if c.DeviceCode {
+		if setupErr := secrets.SetupKeyringIfNeeded(os.Stderr); setupErr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: keyring auto-setup failed: %v\n", setupErr)
+		}
 	}
 
 	// Pre-flight: ensure keychain is accessible before starting OAuth
@@ -611,18 +626,30 @@ func (c *AuthAddCmd) Run(ctx context.Context, flags *RootFlags) error {
 		return mergeErr
 	}
 
-	refreshToken, err := authorizeGoogle(ctx, googleauth.AuthorizeOptions{
-		Services:     services,
-		Scopes:       scopes,
-		Manual:       manual,
-		ForceConsent: c.ForceConsent,
-		Readonly:     c.Readonly,
-		Timeout:      timeout,
-		Client:       client,
-		AuthURL:      authURL,
-		AuthCode:     authCode,
-		RequireState: c.Remote,
-	})
+	var refreshToken string
+	if c.DeviceCode {
+		refreshToken, err = authorizeGoogleDeviceCode(ctx, googleauth.AuthorizeOptions{
+			Services:     services,
+			Scopes:       scopes,
+			ForceConsent: c.ForceConsent,
+			Readonly:     c.Readonly,
+			Timeout:      timeout,
+			Client:       client,
+		})
+	} else {
+		refreshToken, err = authorizeGoogle(ctx, googleauth.AuthorizeOptions{
+			Services:     services,
+			Scopes:       scopes,
+			Manual:       manual,
+			ForceConsent: c.ForceConsent,
+			Readonly:     c.Readonly,
+			Timeout:      timeout,
+			Client:       client,
+			AuthURL:      authURL,
+			AuthCode:     authCode,
+			RequireState: c.Remote,
+		})
+	}
 	if err != nil {
 		return googleauth.WrapOAuthError(err)
 	}
@@ -757,8 +784,8 @@ func (c *AuthAddCmd) runHeadless(ctx context.Context, client string, services []
 	u := ui.FromContext(ctx)
 
 	// Auto-setup keyring password for Linux headless environments.
-	if err := setup.SetupKeyringIfNeeded(os.Stderr); err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: keyring auto-setup failed: %v\n", err)
+	if setupErr := secrets.SetupKeyringIfNeeded(os.Stderr); setupErr != nil {
+		fmt.Fprintf(os.Stderr, "Warning: keyring auto-setup failed: %v\n", setupErr)
 	}
 
 	// Pre-flight: ensure keychain is accessible before starting headless OAuth.
@@ -874,7 +901,7 @@ func (c *AuthAddCmd) runHeadless(ctx context.Context, client string, services []
 		return err
 	}
 
-	override := authclient.ClientOverrideFromContext(ctx)
+	override := config.ClientOverrideFromContext(ctx)
 	if override != "" {
 		cfg, err := config.ReadConfig()
 		if err != nil {
@@ -917,8 +944,8 @@ func (c *AuthPollCmd) Run(ctx context.Context) error {
 	u := ui.FromContext(ctx)
 
 	// Auto-setup keyring password for Linux headless environments.
-	if err := setup.SetupKeyringIfNeeded(os.Stderr); err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: keyring auto-setup failed: %v\n", err)
+	if setupErr := secrets.SetupKeyringIfNeeded(os.Stderr); setupErr != nil {
+		fmt.Fprintf(os.Stderr, "Warning: keyring auto-setup failed: %v\n", setupErr)
 	}
 
 	if strings.TrimSpace(c.State) == "" {
@@ -930,7 +957,7 @@ func (c *AuthPollCmd) Run(ctx context.Context) error {
 	// --email the address is only known after the poll, so the refusal happens
 	// at store time instead.
 	if c.Readonly && strings.TrimSpace(c.Email) != "" {
-		client, err := authclient.ResolveClientWithOverride(c.Email, authclient.ClientOverrideFromContext(ctx))
+		client, err := config.ResolveClientWithOverride(c.Email, config.ClientOverrideFromContext(ctx))
 		if err != nil {
 			return err
 		}
@@ -1005,8 +1032,8 @@ func (c *AuthPollCmd) Run(ctx context.Context) error {
 func (c *AuthPollCmd) storeToken(ctx context.Context, refreshToken string) error {
 	u := ui.FromContext(ctx)
 
-	override := authclient.ClientOverrideFromContext(ctx)
-	client, err := authclient.ResolveClientWithOverride(c.Email, override)
+	override := config.ClientOverrideFromContext(ctx)
+	client, err := config.ResolveClientWithOverride(c.Email, override)
 	if err != nil {
 		return err
 	}
@@ -1478,27 +1505,158 @@ func (c *AuthRemoveCmd) Run(ctx context.Context, flags *RootFlags) error {
 type AuthManageCmd struct {
 	ForceConsent bool          `name:"force-consent" help:"Force consent screen when adding accounts"`
 	ServicesCSV  string        `name:"services" help:"Services to authorize: user|all or comma-separated ${auth_services} (Keep uses service account: wk auth service-account set)" default:"all"`
-	Timeout      time.Duration `name:"timeout" help:"Server timeout duration" default:"10m"`
-	PrintURL     bool          `name:"print-url" help:"Print {\"url\":\"http://IP:PORT\",\"port\":PORT} to stdout and wait (no browser; headless/agent mode)"`
+	Timeout      time.Duration `name:"timeout" help:"Authorization timeout duration" default:"10m"`
+	PrintURL     bool          `name:"print-url" help:"Print authorization URL and state without launching a browser (headless/agent mode)"`
 }
 
-func (c *AuthManageCmd) Run(ctx context.Context, _ *RootFlags) error {
+func (c *AuthManageCmd) Run(ctx context.Context, flags *RootFlags) error {
 	if isM365ServicesCSV(c.ServicesCSV) {
 		return c.runM365(ctx)
 	}
+
+	u := ui.FromContext(ctx)
 
 	services, err := parseAuthServices(c.ServicesCSV)
 	if err != nil {
 		return err
 	}
+	if len(services) == 0 {
+		return fmt.Errorf("no services selected")
+	}
 
-	return startManageServer(ctx, googleauth.ManageServerOptions{
-		Timeout:      c.Timeout,
-		Services:     services,
-		ForceConsent: c.ForceConsent,
-		Client:       authclient.ClientOverrideFromContext(ctx),
-		JSON:         c.PrintURL,
+	readonly := flags != nil && flags.ReadOnly
+	scopes, err := googleauth.ScopesForManageWithOptions(services, googleauth.ScopeOptions{
+		Readonly: readonly,
 	})
+	if err != nil {
+		return err
+	}
+
+	client, err := normalizeClientForFlag(config.ClientOverrideFromContext(ctx))
+	if err != nil {
+		return err
+	}
+
+	if c.PrintURL {
+		if dryRunErr := dryRunExit(ctx, flags, "auth.manage", map[string]any{
+			"client":        client,
+			"services":      services,
+			"scopes":        scopes,
+			"force_consent": c.ForceConsent,
+			"readonly":      readonly,
+			"print_url":     true,
+		}); dryRunErr != nil {
+			return dryRunErr
+		}
+
+		if setupErr := secrets.SetupKeyringIfNeeded(os.Stderr); setupErr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: keyring auto-setup failed: %v\n", setupErr)
+		}
+
+		callbackServer, cbErr := callbackServerURLFn("")
+		if cbErr != nil {
+			return cbErr
+		}
+
+		info, authErr := headlessAuthorize(ctx, googleauth.HeadlessOptions{
+			Services:       services,
+			Scopes:         scopes,
+			ForceConsent:   c.ForceConsent,
+			Readonly:       readonly,
+			Client:         client,
+			CallbackServer: callbackServer,
+		})
+		if authErr != nil {
+			return authErr
+		}
+
+		if writeErr := outfmt.WriteJSON(ctx, os.Stdout, map[string]any{
+			"auth_url":   info.AuthURL,
+			"state":      info.State,
+			"poll_url":   info.PollURL,
+			"expires_in": info.ExpiresIn,
+		}); writeErr != nil {
+			return writeErr
+		}
+
+		servicesHint := strings.TrimSpace(c.ServicesCSV)
+		if servicesHint == "" {
+			servicesHint = literalAll
+		}
+		if u != nil {
+			u.Err().Printf("Run: wk auth poll %s --services %s", info.State, servicesHint)
+		} else {
+			fmt.Fprintf(os.Stderr, "Run: wk auth poll %s --services %s\n", info.State, servicesHint)
+		}
+		return nil
+	}
+
+	if dryRunErr := dryRunExit(ctx, flags, "auth.manage", map[string]any{
+		"client":        client,
+		"services":      services,
+		"scopes":        scopes,
+		"force_consent": c.ForceConsent,
+		"readonly":      readonly,
+	}); dryRunErr != nil {
+		return dryRunErr
+	}
+
+	if setupErr := secrets.SetupKeyringIfNeeded(os.Stderr); setupErr != nil {
+		fmt.Fprintf(os.Stderr, "Warning: keyring auto-setup failed: %v\n", setupErr)
+	}
+
+	if keychainErr := ensureKeychainAccessIfNeeded(); keychainErr != nil {
+		return fmt.Errorf("keychain access: %w", keychainErr)
+	}
+
+	refreshToken, err := authorizeGoogle(ctx, googleauth.AuthorizeOptions{
+		Services:     services,
+		Scopes:       scopes,
+		ForceConsent: c.ForceConsent,
+		Readonly:     readonly,
+		Timeout:      c.Timeout,
+		Client:       client,
+	})
+	if err != nil {
+		return googleauth.WrapOAuthError(err)
+	}
+
+	authorizedEmail, err := fetchAuthorizedEmail(ctx, client, refreshToken, scopes, 15*time.Second)
+	if err != nil {
+		return fmt.Errorf("fetch authorized email: %w", err)
+	}
+
+	if mergeErr := refuseReadOnlyMerge(readonly, client, authorizedEmail); mergeErr != nil {
+		return mergeErr
+	}
+
+	store, err := openSecretsStore()
+	if err != nil {
+		return err
+	}
+
+	serviceNames := make([]string, 0, len(services))
+	for _, svc := range services {
+		serviceNames = append(serviceNames, string(svc))
+	}
+	sort.Strings(serviceNames)
+
+	if err := storeAuthorizedToken(store, readonly, client, authorizedEmail, secrets.Token{
+		Client:       client,
+		Email:        authorizedEmail,
+		Services:     serviceNames,
+		Scopes:       scopes,
+		RefreshToken: refreshToken,
+	}); err != nil {
+		return err
+	}
+
+	return writeResult(ctx, u,
+		kv("stored", true),
+		kv("email", authorizedEmail),
+		kv("services", serviceNames),
+		kv("client", client),
+	)
 }
 
 type AuthKeepCmd struct {

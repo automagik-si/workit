@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/automagik-dev/workit/internal/timeparse"
+	"github.com/automagik-si/workit/internal/timeparse"
 )
 
 type repeatUnit int

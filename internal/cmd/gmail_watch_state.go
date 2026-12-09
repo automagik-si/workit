@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
 )
 
 type gmailWatchStore struct {

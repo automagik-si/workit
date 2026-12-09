@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/automagik-dev/workit/internal/googleauth"
+	"github.com/automagik-si/workit/internal/googleauth"
 )
 
 func TestMain(m *testing.M) {

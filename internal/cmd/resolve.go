@@ -3,7 +3,7 @@ package cmd
 import (
 	"fmt"
 
-	"github.com/automagik-dev/workit/internal/input"
+	"github.com/automagik-si/workit/internal/input"
 )
 
 // resolveFileFlag resolves a file:// or fileb:// prefix on a flag value in-place.

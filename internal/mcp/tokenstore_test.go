@@ -1,0 +1,213 @@
+package mcp
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func testMasterKey(t *testing.T) []byte {
+	t.Helper()
+
+	key := make([]byte, masterKeyLen)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatalf("read random key: %v", err)
+	}
+
+	return key
+}
+
+func TestParseMasterKey(t *testing.T) {
+	t.Parallel()
+
+	raw := testMasterKey(t)
+
+	for _, tc := range []struct {
+		name string
+		in   string
+	}{
+		{name: "hex", in: hex.EncodeToString(raw)},
+		{name: "base64_std", in: base64.StdEncoding.EncodeToString(raw)},
+		{name: "base64_raw", in: base64.RawStdEncoding.EncodeToString(raw)},
+		{name: "base64_raw_url", in: base64.RawURLEncoding.EncodeToString(raw)},
+	} {
+		got, err := ParseMasterKey(tc.in)
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+
+		if string(got) != string(raw) {
+			t.Fatalf("%s: decoded key mismatch", tc.name)
+		}
+	}
+
+	for _, bad := range []string{"", "short", hex.EncodeToString(raw[:16])} {
+		if _, err := ParseMasterKey(bad); !errors.Is(err, ErrInvalidMasterKey) {
+			t.Fatalf("expected ErrInvalidMasterKey for %q, got %v", bad, err)
+		}
+	}
+}
+
+func TestSQLiteAndMemoryTokenStore_CRUDAndIsolation(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	key := testMasterKey(t)
+
+	dbPath := filepath.Join(t.TempDir(), "tokens.db")
+
+	sqliteStore, err := NewSQLiteTokenStore(ctx, dbPath, key)
+	if err != nil {
+		t.Fatalf("NewSQLiteTokenStore: %v", err)
+	}
+
+	defer func() { _ = sqliteStore.Close() }()
+
+	info, statErr := os.Stat(dbPath)
+	if statErr != nil {
+		t.Fatalf("stat sqlite db: %v", statErr)
+	}
+
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected sqlite db file mode 0600, got %o", perm)
+	}
+
+	memStore, err := NewMemoryTokenStore(key)
+	if err != nil {
+		t.Fatalf("NewMemoryTokenStore: %v", err)
+	}
+
+	stores := []struct {
+		name  string
+		store ProviderTokenStore
+	}{
+		{name: "sqlite", store: sqliteStore},
+		{name: "memory", store: memStore},
+	}
+
+	tenantA := TenantKey{Issuer: "https://id.automagik.si/api/auth", Subject: "user-a"}
+	tenantB := TenantKey{Issuer: "https://id.automagik.si/api/auth", Subject: "user-b"}
+
+	for _, st := range stores {
+		credA := StoredCredential{
+			Tenant:       tenantA,
+			Provider:     ProviderGoogle,
+			Account:      "alice@example.com",
+			Scopes:       []string{"https://www.googleapis.com/auth/drive.file"},
+			RefreshToken: "refresh-token-alice-secret",
+			UpdatedAt:    time.Now().UTC().Truncate(time.Second),
+		}
+
+		if putErr := st.store.Put(ctx, credA); putErr != nil {
+			t.Fatalf("%s put: %v", st.name, putErr)
+		}
+
+		got, getErr := st.store.Get(ctx, tenantA, ProviderGoogle, "alice@example.com")
+		if getErr != nil {
+			t.Fatalf("%s get: %v", st.name, getErr)
+		}
+
+		if got.RefreshToken != credA.RefreshToken || got.Account != credA.Account {
+			t.Fatalf("%s unexpected credential: %+v", st.name, got)
+		}
+
+		// Tenant B cannot read or delete Tenant A's credential.
+		if _, crossErr := st.store.Get(ctx, tenantB, ProviderGoogle, "alice@example.com"); !errors.Is(crossErr, ErrCredentialNotFound) {
+			t.Fatalf("%s expected ErrCredentialNotFound for cross-tenant get, got %v", st.name, crossErr)
+		}
+
+		if delErr := st.store.Delete(ctx, tenantB, ProviderGoogle, "alice@example.com"); !errors.Is(delErr, ErrCredentialNotFound) {
+			t.Fatalf("%s expected ErrCredentialNotFound for cross-tenant delete, got %v", st.name, delErr)
+		}
+
+		listB, listBErr := st.store.List(ctx, tenantB)
+		if listBErr != nil || len(listB) != 0 {
+			t.Fatalf("%s expected empty list for tenantB, got %v (err=%v)", st.name, listB, listBErr)
+		}
+
+		// Empty issuer or subject must fail validation.
+		if badErr := st.store.Put(ctx, StoredCredential{
+			Tenant:       TenantKey{Issuer: "", Subject: "user-a"},
+			Provider:     ProviderGoogle,
+			Account:      "alice@example.com",
+			RefreshToken: "x",
+		}); !errors.Is(badErr, ErrInvalidTenantKey) {
+			t.Fatalf("%s expected ErrInvalidTenantKey, got %v", st.name, badErr)
+		}
+	}
+}
+
+func TestSQLiteTokenStore_AEADNonTransplantableAcrossTenants(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	key := testMasterKey(t)
+
+	store, err := NewSQLiteTokenStore(ctx, filepath.Join(t.TempDir(), "aead.db"), key)
+	if err != nil {
+		t.Fatalf("NewSQLiteTokenStore: %v", err)
+	}
+
+	defer func() { _ = store.Close() }()
+
+	tenantA := TenantKey{Issuer: "https://id.automagik.si/api/auth", Subject: "alice"}
+	tenantB := TenantKey{Issuer: "https://id.automagik.si/api/auth", Subject: "bob"}
+
+	const secretRT = "super-secret-refresh-token-12345"
+
+	if putErr := store.Put(ctx, StoredCredential{
+		Tenant:       tenantA,
+		Provider:     ProviderGoogle,
+		Account:      "shared@example.com",
+		Scopes:       []string{"drive.file"},
+		RefreshToken: secretRT,
+	}); putErr != nil {
+		t.Fatalf("Put: %v", putErr)
+	}
+
+	// Verify ciphertext stored in SQLite is not plaintext.
+	var ct []byte
+
+	rowErr := store.DB().QueryRowContext(
+		ctx,
+		`SELECT refresh_token_ct FROM mcp_provider_tokens WHERE issuer = ? AND subject = ?`,
+		tenantA.Issuer,
+		tenantA.Subject,
+	).Scan(&ct)
+	if rowErr != nil {
+		t.Fatalf("scan ciphertext: %v", rowErr)
+	}
+
+	if strings.Contains(string(ct), secretRT) {
+		t.Fatalf("ciphertext contains plaintext refresh token")
+	}
+
+	// Transplant Tenant A's ciphertext directly into Tenant B's row in SQLite.
+	_, execErr := store.DB().ExecContext(
+		ctx,
+		`INSERT INTO mcp_provider_tokens (issuer, subject, provider, account, scopes_json, refresh_token_ct, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		tenantB.Issuer,
+		tenantB.Subject,
+		string(ProviderGoogle),
+		"shared@example.com",
+		`["drive.file"]`,
+		ct,
+		time.Now().UTC().Format(time.RFC3339Nano),
+	)
+	if execErr != nil {
+		t.Fatalf("transplant ciphertext: %v", execErr)
+	}
+
+	// Decryption for Tenant B MUST fail due to AAD mismatch.
+	if _, getErr := store.Get(ctx, tenantB, ProviderGoogle, "shared@example.com"); !errors.Is(getErr, ErrDecryptFailed) {
+		t.Fatalf("expected ErrDecryptFailed on transplanted ciphertext, got %v", getErr)
+	}
+}

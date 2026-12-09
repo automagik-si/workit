@@ -7,10 +7,10 @@ import (
 
 	"golang.org/x/term"
 
-	"github.com/automagik-dev/workit/internal/config"
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/secrets"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/config"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/secrets"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 type AuthKeyringCmd struct {

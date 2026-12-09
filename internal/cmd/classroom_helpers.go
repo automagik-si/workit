@@ -9,8 +9,8 @@ import (
 
 	"google.golang.org/api/classroom/v1"
 
-	"github.com/automagik-dev/workit/internal/googleapi"
-	"github.com/automagik-dev/workit/internal/timeparse"
+	"github.com/automagik-si/workit/internal/googleapi"
+	"github.com/automagik-si/workit/internal/timeparse"
 )
 
 func wrapClassroomError(err error) error {

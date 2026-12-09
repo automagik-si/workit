@@ -8,9 +8,9 @@ The `wk` binary ships with a shared OAuth client via `auth.automagik.dev`.
 Install:
 ```bash
 # Linux amd64
-curl -sSL https://github.com/automagik-dev/workit/releases/latest/download/workit_linux_amd64.tar.gz | tar xz -C ~/.local/bin
+curl -sSL https://github.com/automagik-si/workit/releases/latest/download/workit_linux_amd64.tar.gz | tar xz -C ~/.local/bin
 # macOS arm64
-curl -sSL https://github.com/automagik-dev/workit/releases/latest/download/workit_darwin_arm64.tar.gz | tar xz -C ~/.local/bin
+curl -sSL https://github.com/automagik-si/workit/releases/latest/download/workit_darwin_arm64.tar.gz | tar xz -C ~/.local/bin
 ```
 
 Check: `wk version` and `wk auth status`
@@ -37,7 +37,7 @@ wk auth poll <state>
 
 ### Desktop / laptop
 ```bash
-wk auth manage   # opens browser, auto-closes after login
+wk auth manage   # runs browser OAuth (or --print-url for headless)
 ```
 
 **Linux headless keyring:** auto-configured. No manual setup or `source` needed after v2.260303.2+.
@@ -53,7 +53,7 @@ wk auth services        # services enabled per account
 
 ## 2) Add / remove accounts
 ```bash
-wk auth manage                              # recommended: interactive account manager
+wk auth manage                              # interactive OAuth authorization
 wk auth add user@example.com               # direct add (browser opens)
 wk auth add user@example.com --headless    # headless: prints URL, polls until done
 wk auth remove user@example.com

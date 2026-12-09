@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/automagik-dev/workit/internal/msauth"
-	"github.com/automagik-dev/workit/internal/secrets"
+	"github.com/automagik-si/workit/internal/msauth"
+	"github.com/automagik-si/workit/internal/secrets"
 )
 
 func TestAuthM365LoginLinkPrintsServerCreatedOneClickURL(t *testing.T) {

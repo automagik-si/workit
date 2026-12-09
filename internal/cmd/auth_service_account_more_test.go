@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/automagik-dev/workit/internal/config"
-	"github.com/automagik-dev/workit/internal/secrets"
+	"github.com/automagik-si/workit/internal/config"
+	"github.com/automagik-si/workit/internal/secrets"
 )
 
 func TestAuthServiceAccountSet_AndList_Text(t *testing.T) {

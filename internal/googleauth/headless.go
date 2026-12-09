@@ -1,26 +1,55 @@
 package googleauth
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
 	"time"
+	"unicode"
 
 	"golang.org/x/oauth2"
 
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
+)
+
+const (
+	maxConsecutivePollErrors = 3
+	maxPollBodyBytes         = 64 * 1024
+	maxPollSnippetBytes      = 512
+	defaultPollInterval      = 2 * time.Second
+)
+
+// Exported sentinel errors for headless relay polling.
+var (
+	ErrRelayUnavailable     = errors.New("relay unavailable")
+	ErrRelayInvalidResponse = errors.New("unexpected non-JSON relay response")
+	ErrTokenConsumed        = errors.New("token has already been retrieved")
+	ErrTokenNotFound        = errors.New("token not found or expired")
 )
 
 var (
 	errMissingCallbackServer = errors.New("callback server URL required for headless auth")
 	errPollTimeout           = errors.New("timeout waiting for token")
-	errTokenConsumed         = errors.New("token has already been retrieved")
-	errTokenNotFound         = errors.New("token not found or expired")
+	pollInterval             = defaultPollInterval
 )
+
+type retryablePollError struct {
+	err error
+}
+
+func (e *retryablePollError) Error() string {
+	return e.err.Error()
+}
+
+func (e *retryablePollError) Unwrap() error {
+	return e.err
+}
 
 // IsPollTimeout reports whether err is a poll timeout error.
 // This is needed because errPollTimeout is unexported.
@@ -149,8 +178,15 @@ func PollForToken(ctx context.Context, callbackServer, state string, timeout tim
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	ticker := time.NewTicker(2 * time.Second)
+	interval := pollInterval
+	if interval <= 0 {
+		interval = defaultPollInterval
+	}
+
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+
+	consecutiveErrors := 0
 
 	for {
 		select {
@@ -158,13 +194,27 @@ func PollForToken(ctx context.Context, callbackServer, state string, timeout tim
 			return "", errPollTimeout
 		case <-ticker.C:
 			refreshToken, done, err := pollOnce(ctx, client, pollURL)
-			if err != nil {
-				return "", err
+			if err == nil {
+				consecutiveErrors = 0
+
+				if done {
+					return refreshToken, nil
+				}
+
+				continue
 			}
 
-			if done {
-				return refreshToken, nil
+			var retryErr *retryablePollError
+			if errors.As(err, &retryErr) {
+				consecutiveErrors++
+				if consecutiveErrors >= maxConsecutivePollErrors {
+					return "", retryErr.err
+				}
+
+				continue
 			}
+
+			return "", err
 		}
 	}
 }
@@ -177,41 +227,149 @@ func pollOnce(ctx context.Context, client *http.Client, pollURL string) (refresh
 
 	resp, err := client.Do(req)
 	if err != nil {
-		// Network error, keep trying
-		return "", false, nil
+		return "", false, &retryablePollError{
+			err: fmt.Errorf("%w (request failed: %w) — retry with 'wk auth add <email> --no-relay' or '--manual'", ErrRelayUnavailable, err),
+		}
 	}
 
 	defer func() { _ = resp.Body.Close() }()
 
-	var pollResp PollResponse
-	if err := json.NewDecoder(resp.Body).Decode(&pollResp); err != nil {
-		// Parse error, keep trying
-		return "", false, nil
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxPollBodyBytes))
+	if readErr != nil {
+		return "", false, &retryablePollError{
+			err: fmt.Errorf("%w (read response failed: %w) — retry with 'wk auth add <email> --no-relay' or '--manual'", ErrRelayUnavailable, readErr),
+		}
 	}
 
 	switch resp.StatusCode {
+	case http.StatusAccepted, http.StatusNotFound:
+		// Token pending or not yet staged, continue polling.
+		return "", false, nil
+
+	case http.StatusGone:
+		// Token already consumed.
+		return "", false, ErrTokenConsumed
+
 	case http.StatusOK:
-		// Token is ready
+		var pollResp PollResponse
+		if err := json.Unmarshal(body, &pollResp); err != nil {
+			snippet := sanitizeBodySnippet(body)
+
+			return "", false, &retryablePollError{
+				err: fmt.Errorf("%w: %w (HTTP %d: %s) — retry with 'wk auth add <email> --no-relay' or '--manual'", ErrRelayUnavailable, ErrRelayInvalidResponse, resp.StatusCode, snippet),
+			}
+		}
+
 		if pollResp.RefreshToken == "" {
 			return "", false, errNoRefreshToken
 		}
 
 		return pollResp.RefreshToken, true, nil
 
-	case http.StatusAccepted:
-		// Token pending, continue polling
-		return "", false, nil
+	case http.StatusTooManyRequests:
+		detail, isJSON := extractRelayErrorDetail(body)
+		if !isJSON {
+			return "", false, &retryablePollError{
+				err: fmt.Errorf("%w: %w (HTTP %d: %s) — retry with 'wk auth add <email> --no-relay' or '--manual'", ErrRelayUnavailable, ErrRelayInvalidResponse, resp.StatusCode, detail),
+			}
+		}
 
-	case http.StatusGone:
-		// Token already consumed
-		return "", false, errTokenConsumed
-
-	case http.StatusNotFound:
-		// Token not yet available (user hasn't logged in yet) — keep polling
-		return "", false, nil
+		return "", false, &retryablePollError{
+			err: fmt.Errorf("%w (HTTP %d: %s) — retry with 'wk auth add <email> --no-relay' or '--manual'", ErrRelayUnavailable, resp.StatusCode, detail),
+		}
 
 	default:
-		// Unexpected status, keep trying
-		return "", false, nil
+		detail, isJSON := extractRelayErrorDetail(body)
+
+		// Other 4xx client errors (400, 401, 403, etc.) fail fast immediately.
+		if resp.StatusCode >= http.StatusBadRequest && resp.StatusCode < http.StatusInternalServerError {
+			if !isJSON {
+				return "", false, fmt.Errorf("%w: %w (HTTP %d: %s) — retry with 'wk auth add <email> --no-relay' or '--manual'", ErrRelayUnavailable, ErrRelayInvalidResponse, resp.StatusCode, detail)
+			}
+
+			return "", false, fmt.Errorf("%w (HTTP %d: %s) — retry with 'wk auth add <email> --no-relay' or '--manual'", ErrRelayUnavailable, resp.StatusCode, detail)
+		}
+
+		// 5xx or unexpected non-JSON status codes retry up to maxConsecutivePollErrors.
+		if !isJSON {
+			return "", false, &retryablePollError{
+				err: fmt.Errorf("%w: %w (HTTP %d: %s) — retry with 'wk auth add <email> --no-relay' or '--manual'", ErrRelayUnavailable, ErrRelayInvalidResponse, resp.StatusCode, detail),
+			}
+		}
+
+		return "", false, &retryablePollError{
+			err: fmt.Errorf("%w (HTTP %d: %s) — retry with 'wk auth add <email> --no-relay' or '--manual'", ErrRelayUnavailable, resp.StatusCode, detail),
+		}
 	}
+}
+
+func extractRelayErrorDetail(body []byte) (string, bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return "empty response body", false
+	}
+
+	var pollResp PollResponse
+	if err := json.Unmarshal(trimmed, &pollResp); err != nil {
+		return sanitizeBodySnippet(trimmed), false
+	}
+
+	switch {
+	case pollResp.Error != "" && pollResp.Message != "" && pollResp.Error != pollResp.Message:
+		return sanitizeText(pollResp.Error + ": " + pollResp.Message), true
+	case pollResp.Message != "":
+		return sanitizeText(pollResp.Message), true
+	case pollResp.Error != "":
+		return sanitizeText(pollResp.Error), true
+	case pollResp.Status != "":
+		return sanitizeText(pollResp.Status), true
+	default:
+		return sanitizeBodySnippet(trimmed), true
+	}
+}
+
+func sanitizeBodySnippet(body []byte) string {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return "empty response body"
+	}
+
+	if len(trimmed) > maxPollSnippetBytes {
+		trimmed = trimmed[:maxPollSnippetBytes]
+	}
+
+	return sanitizeText(string(trimmed))
+}
+
+func sanitizeText(s string) string {
+	var b strings.Builder
+
+	lastSpace := false
+
+	for _, r := range s {
+		if b.Len() >= maxPollSnippetBytes {
+			break
+		}
+
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			if !lastSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+
+				lastSpace = true
+			}
+
+			continue
+		}
+
+		b.WriteRune(r)
+
+		lastSpace = false
+	}
+
+	out := strings.TrimSpace(b.String())
+	if out == "" {
+		return "empty response body"
+	}
+
+	return out
 }

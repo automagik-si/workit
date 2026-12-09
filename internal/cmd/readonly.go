@@ -84,7 +84,6 @@ var writeCommandPaths = map[string]bool{
 	"classroom announcements assignees": true,
 	"classroom coursework assignees":    true,
 	"gmail labels modify-label":         true, // patches label name/color/visibility
-	"gmail track setup":                 true, // stores tracking keys; --deploy provisions a worker
 }
 
 // readOnlyWriteFlags maps commands that read by default to the flags that make

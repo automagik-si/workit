@@ -94,19 +94,6 @@ func TestParseTimeExprMore(t *testing.T) {
 	}
 }
 
-func TestParseWeekday(t *testing.T) {
-	now := time.Date(2025, 1, 10, 12, 0, 0, 0, time.UTC)
-	parsed, ok := parseWeekday("monday", now)
-	if !ok || parsed.Weekday() != time.Monday {
-		t.Fatalf("unexpected weekday: %v ok=%v", parsed, ok)
-	}
-
-	next, ok := parseWeekday("next monday", now)
-	if !ok || next.Weekday() != time.Monday || !next.After(startOfDay(now)) {
-		t.Fatalf("unexpected next weekday: %v ok=%v", next, ok)
-	}
-}
-
 func TestResolveWeekStart(t *testing.T) {
 	day, err := resolveWeekStart("sun")
 	if err != nil || day != time.Sunday {
@@ -126,10 +113,6 @@ func TestTimeRangeFormatting(t *testing.T) {
 	from, to := tr.FormatRFC3339()
 	if from == "" || to == "" {
 		t.Fatalf("expected formatted range")
-	}
-
-	if tr.FormatHuman() == "" {
-		t.Fatalf("expected human format")
 	}
 }
 

@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/automagik-dev/workit/internal/docx"
+	"github.com/automagik-si/workit/internal/docx"
 )
 
 func TestValidateGoodFile(t *testing.T) {

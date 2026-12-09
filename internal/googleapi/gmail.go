@@ -6,7 +6,7 @@ import (
 
 	"google.golang.org/api/gmail/v1"
 
-	"github.com/automagik-dev/workit/internal/googleauth"
+	"github.com/automagik-si/workit/internal/googleauth"
 )
 
 func NewGmail(ctx context.Context, email string) (*gmail.Service, error) {

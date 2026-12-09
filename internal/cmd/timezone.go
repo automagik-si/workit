@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
 )
 
 type timezoneResolveMode int

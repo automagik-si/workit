@@ -6,7 +6,7 @@
 
 MARKER="${CLAUDE_PLUGIN_ROOT:-.}/.install-version"
 BIN_DIR="${WK_BIN_DIR:-$HOME/.local/bin}"
-REPO="${WK_REPO:-automagik-dev/workit}"
+REPO="${WK_REPO:-automagik-si/workit}"
 
 log() { echo "[wk-setup] $*" >&2; }
 
@@ -126,11 +126,6 @@ install_wk() {
     rm -rf "$tmpdir"
     return 1
   }
-
-  # Install gog if present in the release
-  if [ -f "${tmpdir}/gog" ]; then
-    install -m 0755 "${tmpdir}/gog" "${BIN_DIR}/gog" 2>/dev/null || true
-  fi
 
   rm -rf "$tmpdir"
   log "installed wk to ${BIN_DIR}/wk"

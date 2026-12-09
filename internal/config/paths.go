@@ -60,10 +60,6 @@ func EnsureKeyringDir() (string, error) {
 	return dir, nil
 }
 
-func ClientCredentialsPath() (string, error) {
-	return ClientCredentialsPathFor(DefaultClientName)
-}
-
 func ClientCredentialsPathFor(client string) (string, error) {
 	dir, err := Dir()
 	if err != nil {

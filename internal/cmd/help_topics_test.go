@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/automagik-dev/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/outfmt"
 )
 
 func TestHelpTopics_ListTopics_NoArg(t *testing.T) {

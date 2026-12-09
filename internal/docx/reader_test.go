@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/automagik-dev/workit/internal/docx"
+	"github.com/automagik-si/workit/internal/docx"
 )
 
 func TestReadAsMarkdown(t *testing.T) {

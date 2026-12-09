@@ -6,7 +6,7 @@ import (
 
 	"google.golang.org/api/calendar/v3"
 
-	"github.com/automagik-dev/workit/internal/googleauth"
+	"github.com/automagik-si/workit/internal/googleauth"
 )
 
 func NewCalendar(ctx context.Context, email string) (*calendar.Service, error) {

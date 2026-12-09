@@ -6,16 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"time"
 
-	"github.com/automagik-dev/workit/internal/googleauth"
-	"github.com/automagik-dev/workit/internal/msauth"
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/googleauth"
+	"github.com/automagik-si/workit/internal/msauth"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 var createM365BrokerSessionOnServer = createRemoteM365BrokerSession
@@ -59,7 +60,9 @@ func createRemoteM365BrokerSession(ctx context.Context, baseURL string, brokerTo
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+brokerToken)
 
-	resp, err := http.DefaultClient.Do(req)
+	client := &http.Client{Timeout: 30 * time.Second}
+
+	resp, err := client.Do(req)
 	if err != nil {
 		return msauth.BrokerSession{}, fmt.Errorf("create m365 broker session: %w", err)
 	}
@@ -70,7 +73,7 @@ func createRemoteM365BrokerSession(ctx context.Context, baseURL string, brokerTo
 	}
 
 	var session msauth.BrokerSession
-	if err := json.NewDecoder(resp.Body).Decode(&session); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&session); err != nil {
 		return msauth.BrokerSession{}, fmt.Errorf("decode m365 broker session: %w", err)
 	}
 	if strings.TrimSpace(session.LoginURL) == "" {

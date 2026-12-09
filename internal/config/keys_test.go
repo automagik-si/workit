@@ -123,7 +123,7 @@ func TestKeyOrder_IncludesNewKeys(t *testing.T) {
 		found[k] = true
 	}
 
-	for _, want := range []Key{KeyCallbackServer, KeyAuthMode} {
+	for _, want := range []Key{KeyCallbackServer, KeyAuthMode, KeyM365ClientID, KeyM365TenantID} {
 		if !found[want] {
 			t.Errorf("KeyList missing %s", want)
 		}
@@ -131,9 +131,71 @@ func TestKeyOrder_IncludesNewKeys(t *testing.T) {
 }
 
 func TestParseKey_NewKeys(t *testing.T) {
-	for _, raw := range []string{"callback_server", "auth_mode"} {
+	for _, raw := range []string{"callback_server", "auth_mode", "m365_client_id", "m365_tenant_id"} {
 		if _, err := ParseKey(raw); err != nil {
 			t.Errorf("ParseKey(%q) unexpected error: %v", raw, err)
 		}
+	}
+}
+
+func TestM365Keys_SetGetUnsetAndValidation(t *testing.T) {
+	var cfg File
+
+	if err := SetValue(&cfg, KeyM365ClientID, "  client-abc  "); err != nil {
+		t.Fatalf("SetValue(m365_client_id): %v", err)
+	}
+
+	if got := GetValue(cfg, KeyM365ClientID); got != "client-abc" {
+		t.Fatalf("m365_client_id = %q, want client-abc", got)
+	}
+
+	if err := SetValue(&cfg, KeyM365ClientID, "   "); err == nil {
+		t.Fatal("expected empty m365_client_id to fail")
+	}
+
+	if err := UnsetValue(&cfg, KeyM365ClientID); err != nil {
+		t.Fatalf("UnsetValue(m365_client_id): %v", err)
+	}
+
+	if got := GetValue(cfg, KeyM365ClientID); got != "" {
+		t.Fatalf("expected empty m365_client_id after unset, got %q", got)
+	}
+
+	if err := SetValue(&cfg, KeyM365TenantID, "  tenant-xyz  "); err != nil {
+		t.Fatalf("SetValue(m365_tenant_id): %v", err)
+	}
+
+	if got := GetValue(cfg, KeyM365TenantID); got != "tenant-xyz" {
+		t.Fatalf("m365_tenant_id = %q, want tenant-xyz", got)
+	}
+
+	if err := SetValue(&cfg, KeyM365TenantID, ""); err == nil {
+		t.Fatal("expected empty m365_tenant_id to fail")
+	}
+
+	if err := UnsetValue(&cfg, KeyM365TenantID); err != nil {
+		t.Fatalf("UnsetValue(m365_tenant_id): %v", err)
+	}
+
+	if got := GetValue(cfg, KeyM365TenantID); got != "" {
+		t.Fatalf("expected empty m365_tenant_id after unset, got %q", got)
+	}
+
+	specClient, err := KeySpecFor(KeyM365ClientID)
+	if err != nil {
+		t.Fatalf("KeySpecFor(KeyM365ClientID): %v", err)
+	}
+
+	if specClient.EmptyHint() != "(not set)" {
+		t.Fatalf("unexpected m365_client_id EmptyHint: %q", specClient.EmptyHint())
+	}
+
+	specTenant, err := KeySpecFor(KeyM365TenantID)
+	if err != nil {
+		t.Fatalf("KeySpecFor(KeyM365TenantID): %v", err)
+	}
+
+	if specTenant.EmptyHint() != "(not set, using organizations)" {
+		t.Fatalf("unexpected m365_tenant_id EmptyHint: %q", specTenant.EmptyHint())
 	}
 }

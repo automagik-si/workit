@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
 )
 
 func TestExecute_AuthCredentials_JSON(t *testing.T) {
@@ -36,9 +36,9 @@ func TestExecute_AuthCredentials_JSON(t *testing.T) {
 	if !parsed.Saved || parsed.Path == "" {
 		t.Fatalf("unexpected: %#v", parsed)
 	}
-	outPath, err := config.ClientCredentialsPath()
+	outPath, err := config.ClientCredentialsPathFor(config.DefaultClientName)
 	if err != nil {
-		t.Fatalf("ClientCredentialsPath: %v", err)
+		t.Fatalf("ClientCredentialsPathFor: %v", err)
 	}
 	if parsed.Path != outPath {
 		t.Fatalf("expected %q, got %q", outPath, parsed.Path)

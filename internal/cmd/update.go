@@ -17,13 +17,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/automagik-dev/workit/internal/config"
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/config"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 const (
-	defaultUpdateRepo  = "automagik-dev/workit"
+	defaultUpdateRepo  = "automagik-si/workit"
 	defaultSkillsRepo  = defaultUpdateRepo
 	githubAPIBase      = "https://api.github.com"
 	githubReadmeHeader = "application/vnd.github+json"

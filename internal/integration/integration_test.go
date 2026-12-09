@@ -11,11 +11,10 @@ import (
 
 	"google.golang.org/api/calendar/v3"
 
-	"github.com/automagik-dev/workit/internal/authclient"
-	"github.com/automagik-dev/workit/internal/config"
-	"github.com/automagik-dev/workit/internal/googleapi"
-	"github.com/automagik-dev/workit/internal/googleauth"
-	"github.com/automagik-dev/workit/internal/secrets"
+	"github.com/automagik-si/workit/internal/config"
+	"github.com/automagik-si/workit/internal/googleapi"
+	"github.com/automagik-si/workit/internal/googleauth"
+	"github.com/automagik-si/workit/internal/secrets"
 )
 
 func integrationAccount(t *testing.T) string {
@@ -42,7 +41,7 @@ func integrationAccount(t *testing.T) string {
 		return tokens[0].Email
 	}
 
-	t.Skip("set WK_IT_ACCOUNT (or set a default account via `wk auth manage`, or store exactly one token)")
+	t.Skip("set WK_IT_ACCOUNT (or set a default account, or store exactly one token)")
 	return ""
 }
 
@@ -110,7 +109,7 @@ func TestAuthRefreshTokenSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenDefault: %v", err)
 	}
-	client, err := authclient.ResolveClientWithOverride(account, "")
+	client, err := config.ResolveClientWithOverride(account, "")
 	if err != nil {
 		t.Fatalf("ResolveClient: %v", err)
 	}

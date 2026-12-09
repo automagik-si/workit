@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
 )
 
 func TestCreateBrokerSessionBuildsOneClickLoginLinkWithoutWriteScopes(t *testing.T) {

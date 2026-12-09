@@ -5,7 +5,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/automagik-dev/workit/internal/googleauth"
+	"github.com/automagik-si/workit/internal/googleauth"
 )
 
 const (

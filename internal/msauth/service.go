@@ -15,7 +15,7 @@ func ServicesInfo() []ServiceInfo {
 			User:    true,
 			Scopes:  PilotAllowedScopes(),
 			APIs:    []string{"Microsoft Graph"},
-			Note:    "Read-only Microsoft 365 pilot; writes remain KHAW-gated/disabled",
+			Note:    "Read-only Microsoft 365 pilot; write operations disabled",
 		},
 	}
 }

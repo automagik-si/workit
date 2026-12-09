@@ -3,8 +3,8 @@ package main
 import (
 	"os"
 
-	"github.com/automagik-dev/workit/internal/cmd"
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/cmd"
+	"github.com/automagik-si/workit/internal/config"
 )
 
 func main() {

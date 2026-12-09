@@ -130,21 +130,16 @@ func TestAccountAndDomainMappings(t *testing.T) {
 		t.Fatalf("SetAccountClient: %v", err)
 	}
 
-	if got, ok := AccountClient(cfg, "user@example.com"); !ok || got != "work" {
-		t.Fatalf("AccountClient = %q,%v", got, ok)
-	}
-
-	cfg.AccountClients["bad@example.com"] = "bad!"
-	if _, ok := AccountClient(cfg, "bad@example.com"); ok {
-		t.Fatalf("expected invalid account client to be ignored")
+	if got := cfg.AccountClients["user@example.com"]; got != "work" {
+		t.Fatalf("AccountClients = %q, want work", got)
 	}
 
 	if err := SetClientDomain(&cfg, "example.com", "Org"); err != nil {
 		t.Fatalf("SetClientDomain: %v", err)
 	}
 
-	if got, ok := ClientForDomain(cfg, "EXAMPLE.COM"); !ok || got != "org" {
-		t.Fatalf("ClientForDomain = %q,%v", got, ok)
+	if got := cfg.ClientDomains["example.com"]; got != "org" {
+		t.Fatalf("ClientDomains = %q, want org", got)
 	}
 
 	if err := SetClientDomain(&cfg, "invalid", "org"); err == nil {

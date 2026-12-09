@@ -7,7 +7,7 @@ import (
 
 	"github.com/beevik/etree"
 
-	"github.com/automagik-dev/workit/internal/docx"
+	"github.com/automagik-si/workit/internal/docx"
 )
 
 func TestTrackReplace(t *testing.T) {

@@ -3,6 +3,7 @@ package googleauth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -10,8 +11,10 @@ import (
 
 	"golang.org/x/oauth2"
 
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
 )
+
+var errCheckCredsBoom = errors.New("boom")
 
 func TestCheckRefreshTokenSuccess(t *testing.T) {
 	origRead := readClientCredentials
@@ -84,7 +87,7 @@ func TestCheckRefreshTokenReadCredentialsError(t *testing.T) {
 	t.Cleanup(func() { readClientCredentials = origRead })
 
 	readClientCredentials = func(string) (config.ClientCredentials, error) {
-		return config.ClientCredentials{}, errBoom
+		return config.ClientCredentials{}, errCheckCredsBoom
 	}
 
 	err := CheckRefreshToken(context.Background(), "default", "good", []string{"scope"}, time.Second)

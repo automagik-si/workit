@@ -48,8 +48,6 @@ This installs:
 - The `wk` binary to `~/.local/bin/wk`
 - The Claude Code plugin (28 skill files) to `~/.workit/plugin/` with a symlink at `~/.claude/plugins/workit`
 
-The release also includes `gog`, a git operations companion tool, installed alongside `wk`.
-
 ### Update
 
 ```bash
@@ -90,7 +88,7 @@ wk auth status
 wk auth manage
 ```
 
-This opens the account manager UI. On headless or remote servers it prints a URL — open it on any device to complete authorization. See [docs/headless-auth.md](docs/headless-auth.md).
+This runs browser OAuth. On headless or remote servers, use `--print-url` or `wk auth add <email> --headless` — open the printed URL on any device to complete authorization. See [docs/headless-auth.md](docs/headless-auth.md).
 
 For fully non-interactive agent environments:
 

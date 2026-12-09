@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/automagik-dev/workit/internal/msauth"
+	"github.com/automagik-si/workit/internal/msauth"
 )
 
 func TestAuthManageM365PrintURLPropagatesForceConsent(t *testing.T) {

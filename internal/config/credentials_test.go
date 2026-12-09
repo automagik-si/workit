@@ -50,13 +50,13 @@ func TestClientCredentials_Roundtrip(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
 
 	in := ClientCredentials{ClientID: "id", ClientSecret: "secret"}
-	if err := WriteClientCredentials(in); err != nil {
-		t.Fatalf("WriteClientCredentials: %v", err)
+	if err := WriteClientCredentialsFor(DefaultClientName, in); err != nil {
+		t.Fatalf("WriteClientCredentialsFor: %v", err)
 	}
 
-	p, err := ClientCredentialsPath()
+	p, err := ClientCredentialsPathFor(DefaultClientName)
 	if err != nil {
-		t.Fatalf("ClientCredentialsPath: %v", err)
+		t.Fatalf("ClientCredentialsPathFor: %v", err)
 	}
 
 	if filepath.Base(p) != "credentials.json" {
@@ -67,9 +67,9 @@ func TestClientCredentials_Roundtrip(t *testing.T) {
 		t.Fatalf("stat credentials: %v", statErr)
 	}
 
-	out, err := ReadClientCredentials()
+	out, err := ReadClientCredentialsFor(DefaultClientName)
 	if err != nil {
-		t.Fatalf("ReadClientCredentials: %v", err)
+		t.Fatalf("ReadClientCredentialsFor: %v", err)
 	}
 
 	if out.ClientID != in.ClientID || out.ClientSecret != in.ClientSecret {
@@ -84,7 +84,7 @@ func TestReadClientCredentials_Errors(t *testing.T) {
 	t.Setenv("WK_CLIENT_ID", "")
 	t.Setenv("WK_CLIENT_SECRET", "")
 
-	_, err := ReadClientCredentials()
+	_, err := ReadClientCredentialsFor(DefaultClientName)
 	if err == nil {
 		t.Fatalf("expected error")
 	}
@@ -94,9 +94,9 @@ func TestReadClientCredentials_Errors(t *testing.T) {
 		t.Fatalf("expected CredentialsMissingError, got %T", err)
 	}
 
-	path, pathErr := ClientCredentialsPath()
+	path, pathErr := ClientCredentialsPathFor(DefaultClientName)
 	if pathErr != nil {
-		t.Fatalf("ClientCredentialsPath: %v", pathErr)
+		t.Fatalf("ClientCredentialsPathFor: %v", pathErr)
 	}
 
 	if _, dirErr := EnsureDir(); dirErr != nil {
@@ -107,7 +107,7 @@ func TestReadClientCredentials_Errors(t *testing.T) {
 		t.Fatalf("write: %v", writeErr)
 	}
 
-	if _, err := ReadClientCredentials(); err == nil {
+	if _, err := ReadClientCredentialsFor(DefaultClientName); err == nil {
 		t.Fatalf("expected missing field error")
 	}
 }

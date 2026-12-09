@@ -263,7 +263,8 @@ func TestRetryTransport_CircuitBreakerOpen(t *testing.T) {
 		t.Fatal("expected error when circuit breaker is open")
 	}
 
-	if !IsCircuitBreakerError(err) {
+	var cbErr *CircuitBreakerError
+	if !errors.As(err, &cbErr) {
 		t.Errorf("expected CircuitBreakerError, got %T", err)
 	}
 

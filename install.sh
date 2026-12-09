@@ -5,16 +5,16 @@
 # Downloads and installs the wk binary and workit plugin from GitHub Releases.
 #
 # Usage:
-#   curl -sSL https://raw.githubusercontent.com/automagik-dev/workit/main/install.sh | sh
+#   curl -sSL https://raw.githubusercontent.com/automagik-si/workit/main/install.sh | sh
 #   sh install.sh [--force] [--version VERSION] [--help]
 #
 # Environment overrides:
-#   WK_RELEASE_URL  Base URL for downloads (default: https://github.com/automagik-dev/workit/releases/download)
+#   WK_RELEASE_URL  Base URL for downloads (default: https://github.com/automagik-si/workit/releases/download)
 #                   Useful for offline/local testing with file:// URLs.
 # ---------------------------------------------------------------------------
 
 # Windows users: use install.ps1 instead:
-#   irm https://raw.githubusercontent.com/automagik-dev/workit/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/automagik-si/workit/main/install.ps1 | iex
 
 set -e
 
@@ -50,7 +50,7 @@ fail()  { printf "${RED}[ERROR]${NC} %s\n" "$*" >&2; exit 1; }
 # ---------------------------------------------------------------------------
 FORCE=false
 VERSION=""
-GITHUB_REPO="automagik-dev/workit"
+GITHUB_REPO="automagik-si/workit"
 GITHUB_API="https://api.github.com/repos/${GITHUB_REPO}/releases/latest"
 RELEASE_BASE_URL="${WK_RELEASE_URL:-https://github.com/${GITHUB_REPO}/releases/download}"
 INSTALL_DIR="${HOME}/.local/bin"
@@ -186,7 +186,7 @@ case "$OS_RAW" in
     MINGW*|MSYS*|CYGWIN*)
         warn "Detected Windows shell environment (MSYS/Git Bash)."
         warn "For native Windows install, use PowerShell:"
-        warn "  irm https://raw.githubusercontent.com/automagik-dev/workit/main/install.ps1 | iex"
+        warn "  irm https://raw.githubusercontent.com/automagik-si/workit/main/install.ps1 | iex"
         warn "Continuing with Unix-style install..."
         OS="linux" ;;
     *)      fail "Unsupported OS: ${OS_RAW}. Only linux and darwin are supported." ;;
@@ -330,7 +330,7 @@ ok "Plugin installed: ${PLUGIN_DIR}"
 # ---------------------------------------------------------------------------
 if command -v claude > /dev/null 2>&1; then
     # Register workit repo as a marketplace and install the plugin
-    claude plugin marketplace add https://github.com/automagik-dev/workit.git 2>/dev/null || true
+    claude plugin marketplace add https://github.com/automagik-si/workit.git 2>/dev/null || true
     if claude plugin install workit@automagik-workit 2>/dev/null; then
         ok "Claude Code plugin installed: workit@automagik-workit"
     else
@@ -444,6 +444,6 @@ else
     printf "  ${BOLD}wk --help${NC}             → see all commands\n"
     printf "  ${BOLD}wk gmail search '...'${NC} → try your first query\n"
     printf "\n"
-    printf "Docs: https://github.com/automagik-dev/workit\n"
+    printf "Docs: https://github.com/automagik-si/workit\n"
 fi
 printf "\n"
