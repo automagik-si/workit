@@ -10,8 +10,8 @@ import (
 	"github.com/alecthomas/kong"
 	ggoogleapi "google.golang.org/api/googleapi"
 
-	"github.com/automagik-dev/workit/internal/config"
-	gogapi "github.com/automagik-dev/workit/internal/googleapi"
+	"github.com/automagik-si/workit/internal/config"
+	gogapi "github.com/automagik-si/workit/internal/googleapi"
 )
 
 func Format(err error) string {

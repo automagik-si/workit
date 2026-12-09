@@ -11,9 +11,9 @@ import (
 
 	"google.golang.org/api/gmail/v1"
 
-	"github.com/automagik-dev/workit/internal/googleapi"
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/googleapi"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 var newGmailService = googleapi.NewGmail
@@ -31,7 +31,6 @@ type GmailCmd struct {
 	Batch  GmailBatchCmd  `cmd:"" name:"batch" group:"Organize" help:"Batch operations"`
 
 	Send   GmailSendCmd   `cmd:"" name:"send" group:"Write" help:"Send an email"`
-	Track  GmailTrackCmd  `cmd:"" name:"track" group:"Write" help:"Email open tracking"`
 	Drafts GmailDraftsCmd `cmd:"" name:"drafts" aliases:"draft" group:"Write" help:"Draft operations"`
 
 	Settings GmailSettingsCmd `cmd:"" name:"settings" group:"Admin" help:"Settings and admin"`

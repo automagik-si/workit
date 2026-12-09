@@ -61,9 +61,9 @@ func TestPaths_CreateDirs(t *testing.T) {
 		t.Fatalf("expected watch dir: %v", statErr)
 	}
 
-	credsPath, err := ClientCredentialsPath()
+	credsPath, err := ClientCredentialsPathFor(DefaultClientName)
 	if err != nil {
-		t.Fatalf("ClientCredentialsPath: %v", err)
+		t.Fatalf("ClientCredentialsPathFor: %v", err)
 	}
 
 	if filepath.Base(credsPath) != "credentials.json" {

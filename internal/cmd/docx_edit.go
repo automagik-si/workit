@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/automagik-dev/workit/internal/docx"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/docx"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 // DocxReplaceCmd replaces text in a DOCX file.

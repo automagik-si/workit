@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/automagik-dev/workit/internal/config"
-	"github.com/automagik-dev/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/config"
+	"github.com/automagik-si/workit/internal/outfmt"
 )
 
 type ConfigCmd struct {

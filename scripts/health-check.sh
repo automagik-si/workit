@@ -13,7 +13,7 @@ find_wk() {
 WK="$(find_wk)" || true
 
 if [ -z "$WK" ]; then
-  echo "[workit] wk not installed — run: curl -fsSL https://raw.githubusercontent.com/automagik-dev/workit/main/scripts/install.sh | bash" >&2
+  echo "[workit] wk not installed — run: curl -fsSL https://raw.githubusercontent.com/automagik-si/workit/main/scripts/install.sh | bash" >&2
   exit 0
 fi
 

@@ -8,7 +8,7 @@ import (
 
 	"google.golang.org/api/calendar/v3"
 
-	"github.com/automagik-dev/workit/internal/timeparse"
+	"github.com/automagik-si/workit/internal/timeparse"
 )
 
 // TimeRangeFlags provides common time range options for calendar commands.
@@ -215,49 +215,6 @@ func parseTimeExpr(expr string, now time.Time, loc *time.Location) (time.Time, e
 	return timeparse.ParseRangeExpr(expr, now, loc)
 }
 
-// parseWeekday parses weekday expressions like "monday", "next tuesday"
-func parseWeekday(expr string, now time.Time) (time.Time, bool) {
-	expr = strings.TrimSpace(expr)
-	next := false
-	if strings.HasPrefix(expr, "next ") {
-		next = true
-		expr = strings.TrimPrefix(expr, "next ")
-	}
-
-	weekdays := map[string]time.Weekday{
-		"sunday":    time.Sunday,
-		"sun":       time.Sunday,
-		"monday":    time.Monday,
-		"mon":       time.Monday,
-		"tuesday":   time.Tuesday,
-		"tue":       time.Tuesday,
-		"wednesday": time.Wednesday,
-		"wed":       time.Wednesday,
-		"thursday":  time.Thursday,
-		"thu":       time.Thursday,
-		"friday":    time.Friday,
-		"fri":       time.Friday,
-		"saturday":  time.Saturday,
-		"sat":       time.Saturday,
-	}
-
-	targetDay, ok := weekdays[expr]
-	if !ok {
-		return time.Time{}, false
-	}
-
-	currentDay := now.Weekday()
-	daysUntil := int(targetDay) - int(currentDay)
-	if daysUntil < 0 || (daysUntil == 0 && next) {
-		daysUntil += 7 // Next week
-	}
-
-	if daysUntil == 0 {
-		return startOfDay(now), true
-	}
-	return startOfDay(now.AddDate(0, 0, daysUntil)), true
-}
-
 // startOfDay returns the start of the day (00:00:00) in the given time's location.
 func startOfDay(t time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
@@ -288,17 +245,6 @@ func endOfWeek(t time.Time, weekStart time.Weekday) time.Time {
 // FormatRFC3339 formats a time as RFC3339 for API calls.
 func (tr *TimeRange) FormatRFC3339() (from, to string) {
 	return tr.From.Format(time.RFC3339), tr.To.Format(time.RFC3339)
-}
-
-// FormatHuman returns a human-readable description of the time range.
-func (tr *TimeRange) FormatHuman() string {
-	fromDate := tr.From.Format("Mon Jan 2")
-	toDate := tr.To.Format("Mon Jan 2")
-
-	if fromDate == toDate {
-		return fromDate
-	}
-	return fmt.Sprintf("%s to %s", fromDate, toDate)
 }
 
 func resolveWeekStart(value string) (time.Weekday, error) {

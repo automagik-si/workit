@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -16,15 +17,20 @@ import (
 
 	"golang.org/x/oauth2"
 
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
 )
 
 const (
 	ClientName           = "m365"
 	DefaultLocalAuthPort = 8085
+	defaultHTTPTimeout   = 30 * time.Second
+	maxProfileBodyBytes  = 1 << 20
 )
 
-var localAuthPort = DefaultLocalAuthPort
+var (
+	localAuthPort  = DefaultLocalAuthPort
+	m365HTTPClient = &http.Client{Timeout: defaultHTTPTimeout}
+)
 
 var (
 	ErrMissingClientID     = errors.New("m365 oauth client id missing")
@@ -43,6 +49,7 @@ var (
 	randomStateFn                                     = randomURLToken
 	oauthConfigFn                                     = oauthConfig
 	graphMeURL                                        = "https://graph.microsoft.com/v1.0/me"
+	entraBaseURL                                      = "https://login.microsoftonline.com"
 )
 
 type AuthorizeOptions struct {
@@ -186,7 +193,7 @@ func FetchEmail(ctx context.Context, accessToken string) (string, error) {
 
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := m365HTTPClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("fetch m365 profile: %w", err)
 	}
@@ -201,7 +208,7 @@ func FetchEmail(ctx context.Context, accessToken string) (string, error) {
 		Mail              string `json:"mail"`
 		UserPrincipalName string `json:"userPrincipalName"` //nolint:tagliatelle // Microsoft Graph field name.
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&me); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxProfileBodyBytes)).Decode(&me); err != nil {
 		return "", fmt.Errorf("decode m365 profile: %w", err)
 	}
 
@@ -218,18 +225,34 @@ func FetchEmail(ctx context.Context, accessToken string) (string, error) {
 }
 
 func resolveOAuthSettings() (oauthSettings, error) {
-	clientID := strings.TrimSpace(config.DefaultM365ClientID)
+	clientID := strings.TrimSpace(os.Getenv("WK_M365_CLIENT_ID"))
+	tenantID := strings.TrimSpace(os.Getenv("WK_M365_TENANT_ID"))
+
+	if clientID == "" || tenantID == "" {
+		cfg, err := config.ReadConfig()
+		if err != nil {
+			return oauthSettings{}, fmt.Errorf("read config for m365 oauth: %w", err)
+		}
+
+		if clientID == "" {
+			clientID = strings.TrimSpace(cfg.M365ClientID)
+		}
+
+		if tenantID == "" {
+			tenantID = strings.TrimSpace(cfg.M365TenantID)
+		}
+	}
+
 	if clientID == "" {
-		clientID = strings.TrimSpace(os.Getenv("WK_M365_CLIENT_ID"))
+		clientID = strings.TrimSpace(config.DefaultM365ClientID)
 	}
 
 	if clientID == "" {
 		return oauthSettings{}, ErrMissingClientID
 	}
 
-	tenantID := strings.TrimSpace(config.DefaultM365TenantID)
 	if tenantID == "" {
-		tenantID = strings.TrimSpace(os.Getenv("WK_M365_TENANT_ID"))
+		tenantID = strings.TrimSpace(config.DefaultM365TenantID)
 	}
 
 	if tenantID == "" {
@@ -240,7 +263,7 @@ func resolveOAuthSettings() (oauthSettings, error) {
 }
 
 func oauthConfig(settings oauthSettings, redirectURI string, scopes []string) oauth2.Config {
-	base := "https://login.microsoftonline.com/" + settings.TenantID + "/oauth2/v2.0"
+	base := strings.TrimRight(entraBaseURL, "/") + "/" + settings.TenantID + "/oauth2/v2.0"
 
 	return oauth2.Config{
 		ClientID:    settings.ClientID,
@@ -360,7 +383,9 @@ func handleM365OAuthCallback(w http.ResponseWriter, r *http.Request, state strin
 }
 
 func exchangeCodeAndProfile(ctx context.Context, srv *http.Server, cfg oauth2.Config, code string, verifier string) (AuthorizeResult, error) {
-	tok, err := cfg.Exchange(ctx, code, oauth2.SetAuthURLParam("code_verifier", verifier))
+	exchangeCtx := context.WithValue(ctx, oauth2.HTTPClient, m365HTTPClient)
+
+	tok, err := cfg.Exchange(exchangeCtx, code, oauth2.SetAuthURLParam("code_verifier", verifier))
 	if err != nil {
 		_ = srv.Close()
 		return AuthorizeResult{}, fmt.Errorf("exchange m365 code: %w", err)

@@ -1,0 +1,1519 @@
+package mcp
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultBrokerTokenTTL       = 300 * time.Second
+	defaultRefreshTokenTTL      = 30 * 24 * time.Hour
+	defaultAuthCodeTTL          = 2 * time.Minute
+	defaultUpstreamStateTTL     = 10 * time.Minute
+	maxOAuthRequestBodyBytes    = 64 << 10
+	maxCIMDResponseBytes        = 64 << 10
+	cimdFetchTimeout            = 5 * time.Second
+	upstreamStateAAD            = "mcp-oauth-upstream-state-v1"
+	consentStateAAD             = "mcp-oauth-consent-v1"
+	oauthCSRFCookieName         = "workit_oauth_csrf"
+	errCodeInvalidRequest       = "invalid_request"
+	errCodeInvalidClient        = "invalid_client"
+	errCodeInvalidGrant         = "invalid_grant"
+	errCodeInvalidScope         = "invalid_scope"
+	errCodeUnsupportedGrantType = "unsupported_grant_type"
+	errCodeServerError          = "server_error"
+	authMethodNone              = "none"
+)
+
+var (
+	errInvalidRedirectURI  = errors.New("mcp: invalid redirect_uri")
+	errCIMDFetchBlocked    = errors.New("mcp: cimd url blocked by ssrf policy")
+	errCIMDInvalidDocument = errors.New("mcp: invalid client id metadata document")
+	errReplayState         = errors.New("mcp: oauth state already used or expired")
+	errUpstreamExchange    = errors.New("mcp: upstream oauth token exchange failed")
+)
+
+type oauthASConfig struct {
+	BaseURL              string
+	ResourceURL          string
+	UpstreamIssuer       string
+	UpstreamAuthURL      string
+	UpstreamTokenURL     string
+	UpstreamClientID     string
+	UpstreamClientSecret string
+	MasterKey            []byte
+	SigningKey           ed25519.PrivateKey
+	UpstreamJWKS         *EdDSAJWKSValidator
+	HTTPClient           *http.Client
+	CIMDClient           *http.Client
+	Now                  func() time.Time
+}
+
+type oauthAS struct {
+	baseURL              string
+	resourceURL          string
+	upstreamIssuer       string
+	upstreamAuthURL      string
+	upstreamTokenURL     string
+	upstreamClientID     string
+	upstreamClientSecret string
+	masterKey            []byte
+	signingKey           ed25519.PrivateKey
+	publicKey            ed25519.PublicKey
+	keyID                string
+	upstreamJWKS         *EdDSAJWKSValidator
+	httpClient           *http.Client
+	cimdClient           *http.Client
+	nowFn                func() time.Time
+
+	mu            sync.Mutex
+	dcrClients    map[string]registeredClient
+	usedNonces    map[string]time.Time
+	authCodes     map[string]authCodeRecord
+	refreshTokens map[string]*refreshTokenRecord
+	families      map[string]*refreshFamily
+}
+
+type registeredClient struct {
+	ClientID                string
+	ClientSecret            string
+	ClientName              string
+	RedirectURIs            []string
+	TokenEndpointAuthMethod string
+	Scopes                  []string
+	IssuedAt                int64
+}
+
+type consentPendingState struct {
+	ClientID            string    `json:"client_id"`
+	ClientName          string    `json:"client_name,omitempty"`
+	RedirectURI         string    `json:"redirect_uri"`
+	ClientState         string    `json:"client_state"`
+	ClientCodeChallenge string    `json:"client_code_challenge"`
+	Scopes              []string  `json:"scopes"`
+	CSRFHash            string    `json:"csrf_hash"`
+	Nonce               string    `json:"nonce"`
+	ExpiresAt           time.Time `json:"expires_at"`
+}
+
+type upstreamPendingState struct {
+	ClientID            string    `json:"client_id"`
+	RedirectURI         string    `json:"redirect_uri"`
+	ClientState         string    `json:"client_state"`
+	ClientCodeChallenge string    `json:"client_code_challenge"`
+	Scopes              []string  `json:"scopes"`
+	UpstreamVerifier    string    `json:"upstream_verifier"`
+	Nonce               string    `json:"nonce"`
+	ExpiresAt           time.Time `json:"expires_at"`
+}
+
+type authCodeRecord struct {
+	ClientID       string
+	RedirectURI    string
+	CodeChallenge  string
+	Scopes         []string
+	Subject        string
+	UpstreamIssuer string
+	ExpiresAt      time.Time
+	Used           bool
+}
+
+type refreshFamily struct {
+	ID      string
+	Revoked bool
+}
+
+type refreshTokenRecord struct {
+	Token          string
+	FamilyID       string
+	ClientID       string
+	Subject        string
+	UpstreamIssuer string
+	Scopes         []string
+	ExpiresAt      time.Time
+	Used           bool
+}
+
+func newOAuthAS(cfg oauthASConfig) (*oauthAS, error) {
+	stateKey, err := deriveSubkey(cfg.MasterKey, "workit-mcp:oauth-state")
+	if err != nil {
+		return nil, err
+	}
+
+	priv := cfg.SigningKey
+	if len(priv) == 0 {
+		seed, seedErr := deriveSubkey(cfg.MasterKey, "workit-mcp:broker-ed25519")
+		if seedErr != nil {
+			return nil, seedErr
+		}
+
+		priv = ed25519.NewKeyFromSeed(seed)
+	}
+
+	pub, ok := priv.Public().(ed25519.PublicKey)
+	if !ok {
+		return nil, ErrInvalidMasterKey
+	}
+
+	thumb := sha256.Sum256(pub)
+	kid := base64.RawURLEncoding.EncodeToString(thumb[:8])
+
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: defaultJWKSHTTPTime}
+	}
+
+	cimdClient := cfg.CIMDClient
+	if cimdClient == nil {
+		cimdClient = newSSRFGuardedHTTPClient(cimdFetchTimeout)
+	}
+
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	return &oauthAS{
+		baseURL:              strings.TrimRight(cfg.BaseURL, "/"),
+		resourceURL:          strings.TrimRight(cfg.ResourceURL, "/"),
+		upstreamIssuer:       strings.TrimRight(cfg.UpstreamIssuer, "/"),
+		upstreamAuthURL:      strings.TrimSpace(cfg.UpstreamAuthURL),
+		upstreamTokenURL:     strings.TrimSpace(cfg.UpstreamTokenURL),
+		upstreamClientID:     strings.TrimSpace(cfg.UpstreamClientID),
+		upstreamClientSecret: strings.TrimSpace(cfg.UpstreamClientSecret),
+		masterKey:            stateKey,
+		signingKey:           priv,
+		publicKey:            pub,
+		keyID:                kid,
+		upstreamJWKS:         cfg.UpstreamJWKS,
+		httpClient:           httpClient,
+		cimdClient:           cimdClient,
+		nowFn:                nowFn,
+		dcrClients:           make(map[string]registeredClient),
+		usedNonces:           make(map[string]time.Time),
+		authCodes:            make(map[string]authCodeRecord),
+		refreshTokens:        make(map[string]*refreshTokenRecord),
+		families:             make(map[string]*refreshFamily),
+	}, nil
+}
+
+func (a *oauthAS) brokerValidator() *EdDSAJWKSValidator {
+	return NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+		StaticKeys: map[string]ed25519.PublicKey{
+			a.keyID: a.publicKey,
+		},
+		Now: a.nowFn,
+	})
+}
+
+func (a *oauthAS) handleProtectedResourceMetadata(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	payload := map[string]any{
+		"resource":                 a.resourceURL,
+		"authorization_servers":    []string{a.baseURL, a.upstreamIssuer},
+		"scopes_supported":         []string{scopeRead, scopeWrite},
+		"bearer_methods_supported": []string{"header"},
+	}
+
+	writeJSONResponse(w, http.StatusOK, payload)
+}
+
+func (a *oauthAS) handleAuthorizationServerMetadata(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	payload := map[string]any{
+		"issuer":                                a.baseURL,
+		"authorization_endpoint":                a.baseURL + "/oauth/authorize",
+		"token_endpoint":                        a.baseURL + "/oauth/token",
+		"registration_endpoint":                 a.baseURL + "/oauth/register",
+		"jwks_uri":                              a.baseURL + "/oauth/jwks",
+		"response_types_supported":              []string{"code"},
+		"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
+		"token_endpoint_auth_methods_supported": []string{"none", "client_secret_post"},
+		"code_challenge_methods_supported":      []string{"S256"},
+		"scopes_supported":                      []string{scopeRead, scopeWrite},
+		"client_id_metadata_document_supported": true,
+	}
+
+	writeJSONResponse(w, http.StatusOK, payload)
+}
+
+func (a *oauthAS) handleJWKS(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	doc := jwksDocument{
+		Keys: []jwkEntry{
+			{
+				Kty: "OKP",
+				Crv: "Ed25519",
+				Kid: a.keyID,
+				Use: "sig",
+				Alg: "EdDSA",
+				X:   base64.RawURLEncoding.EncodeToString(a.publicKey),
+			},
+		},
+	}
+
+	writeJSONResponse(w, http.StatusOK, doc)
+}
+
+type dcrRequest struct {
+	ClientName              string   `json:"client_name"`
+	RedirectURIs            []string `json:"redirect_uris"`
+	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+	GrantTypes              []string `json:"grant_types"`
+	ResponseTypes           []string `json:"response_types"`
+	Scope                   string   `json:"scope"`
+}
+
+func (a *oauthAS) handleRegister(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	body, err := readLimitedBody(r.Body)
+	if err != nil {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "request body too large or unreadable")
+		return
+	}
+
+	var req dcrRequest
+	if unmarshalErr := json.Unmarshal(body, &req); unmarshalErr != nil {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid JSON registration payload")
+		return
+	}
+
+	if len(req.RedirectURIs) == 0 {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "redirect_uris must be non-empty")
+		return
+	}
+
+	cleanRedirects := make([]string, 0, len(req.RedirectURIs))
+	for _, rawURI := range req.RedirectURIs {
+		if validateErr := validateClientRedirectURI(rawURI); validateErr != nil {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", validateErr.Error())
+			return
+		}
+
+		cleanRedirects = append(cleanRedirects, strings.TrimSpace(rawURI))
+	}
+
+	authMethod := strings.TrimSpace(req.TokenEndpointAuthMethod)
+	if authMethod == "" {
+		authMethod = authMethodNone
+	}
+
+	switch authMethod {
+	case authMethodNone, "client_secret_post", "client_secret_basic":
+	default:
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "unsupported token_endpoint_auth_method")
+		return
+	}
+
+	scopes, scopeErr := parseAndValidateMCPScopes(req.Scope, true)
+	if scopeErr != nil {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidScope, "unsupported scope requested")
+		return
+	}
+
+	clientIDSuffix, err := randomURLToken(16)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to generate client_id")
+		return
+	}
+
+	clientID := "mcp_" + clientIDSuffix
+
+	var clientSecret string
+
+	if authMethod != authMethodNone {
+		sec, secErr := randomURLToken(24)
+		if secErr != nil {
+			writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to generate client_secret")
+			return
+		}
+
+		clientSecret = "mcs_" + sec
+	}
+
+	issuedAt := a.nowFn().Unix()
+	rec := registeredClient{
+		ClientID:                clientID,
+		ClientSecret:            clientSecret,
+		ClientName:              strings.TrimSpace(req.ClientName),
+		RedirectURIs:            cleanRedirects,
+		TokenEndpointAuthMethod: authMethod,
+		Scopes:                  scopes,
+		IssuedAt:                issuedAt,
+	}
+
+	a.mu.Lock()
+	a.dcrClients[clientID] = rec
+	a.mu.Unlock()
+
+	resp := map[string]any{
+		"client_id":                  rec.ClientID,
+		"client_id_issued_at":        rec.IssuedAt,
+		"redirect_uris":              rec.RedirectURIs,
+		"grant_types":                []string{"authorization_code", "refresh_token"},
+		"response_types":             []string{"code"},
+		"token_endpoint_auth_method": rec.TokenEndpointAuthMethod,
+		"scope":                      strings.Join(rec.Scopes, " "),
+	}
+
+	if rec.ClientName != "" {
+		resp["client_name"] = rec.ClientName
+	}
+
+	if rec.ClientSecret != "" {
+		resp["client_secret"] = rec.ClientSecret
+	}
+
+	writeJSONResponse(w, http.StatusCreated, resp)
+}
+
+func (a *oauthAS) handleAuthorize(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		a.handleAuthorizeGet(w, r)
+	case http.MethodPost:
+		a.handleAuthorizePost(w, r)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (a *oauthAS) handleAuthorizeGet(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	clientID := strings.TrimSpace(q.Get("client_id"))
+	redirectURI := strings.TrimSpace(q.Get("redirect_uri"))
+	responseType := strings.TrimSpace(q.Get("response_type"))
+	codeChallenge := strings.TrimSpace(q.Get("code_challenge"))
+	codeChallengeMethod := strings.TrimSpace(q.Get("code_challenge_method"))
+	clientState := strings.TrimSpace(q.Get("state"))
+	rawScope := strings.TrimSpace(q.Get("scope"))
+
+	if clientID == "" || redirectURI == "" {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "client_id and redirect_uri are required")
+		return
+	}
+
+	clientRec, err := a.resolveClientForAuthorize(r.Context(), clientID)
+	if err != nil {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidClient, err.Error())
+		return
+	}
+
+	if !containsString(clientRec.RedirectURIs, redirectURI) {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "redirect_uri is not registered for client")
+		return
+	}
+
+	if responseType != "code" {
+		writeOAuthError(w, http.StatusBadRequest, "unsupported_response_type", "response_type must be code")
+		return
+	}
+
+	if codeChallenge == "" || codeChallengeMethod != "S256" {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "PKCE code_challenge with S256 is required")
+		return
+	}
+
+	if clientState == "" {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "state is required")
+		return
+	}
+
+	scopes, err := parseAndValidateMCPScopes(rawScope, false)
+	if err != nil {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidScope, "requested scope exceeds allowed scopes")
+		return
+	}
+
+	csrfToken, err := randomURLToken(32)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to generate csrf token")
+		return
+	}
+
+	nonce, err := randomURLToken(16)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to generate consent nonce")
+		return
+	}
+
+	now := a.nowFn().UTC()
+	consent := consentPendingState{
+		ClientID:            clientID,
+		ClientName:          clientRec.ClientName,
+		RedirectURI:         redirectURI,
+		ClientState:         clientState,
+		ClientCodeChallenge: codeChallenge,
+		Scopes:              scopes,
+		CSRFHash:            sha256Base64URL(csrfToken),
+		Nonce:               nonce,
+		ExpiresAt:           now.Add(defaultUpstreamStateTTL),
+	}
+
+	sealedConsent, err := a.sealConsentState(consent)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to seal consent payload")
+		return
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     oauthCSRFCookieName,
+		Value:    csrfToken,
+		Path:     "/oauth/authorize",
+		MaxAge:   int(defaultUpstreamStateTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   strings.HasPrefix(strings.ToLower(a.baseURL), "https://"),
+		SameSite: http.SameSiteLaxMode,
+	})
+
+	a.renderOAuthConsentPage(w, consent, sealedConsent, csrfToken)
+}
+
+func (a *oauthAS) handleAuthorizePost(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxOAuthRequestBodyBytes)
+	if err := r.ParseForm(); err != nil {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid consent form submission")
+		return
+	}
+
+	csrfCookie, err := r.Cookie(oauthCSRFCookieName)
+	formCSRF := strings.TrimSpace(r.Form.Get("csrf_token"))
+
+	if err != nil || strings.TrimSpace(csrfCookie.Value) == "" || formCSRF == "" ||
+		subtle.ConstantTimeCompare([]byte(csrfCookie.Value), []byte(formCSRF)) != 1 {
+		writeOAuthError(w, http.StatusForbidden, errCodeInvalidRequest, "missing or invalid CSRF token")
+		return
+	}
+
+	rawConsent := strings.TrimSpace(r.Form.Get("consent_token"))
+	if rawConsent == "" {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "missing consent_token")
+		return
+	}
+
+	consent, err := a.openAndConsumeConsentState(rawConsent, formCSRF)
+	if err != nil {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, err.Error())
+		return
+	}
+
+	// Clear one-time CSRF cookie once consent form is processed.
+	http.SetCookie(w, &http.Cookie{
+		Name:     oauthCSRFCookieName,
+		Value:    "",
+		Path:     "/oauth/authorize",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   strings.HasPrefix(strings.ToLower(a.baseURL), "https://"),
+		SameSite: http.SameSiteLaxMode,
+	})
+
+	decision := strings.ToLower(strings.TrimSpace(r.Form.Get("decision")))
+	if decision == "deny" {
+		denyRedirect := buildRedirectWithParams(consent.RedirectURI, map[string]string{
+			"error": "access_denied",
+			"state": consent.ClientState,
+		})
+		http.Redirect(w, r, denyRedirect, http.StatusFound)
+
+		return
+	}
+
+	if decision != "approve" {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "decision must be approve or deny")
+		return
+	}
+
+	upstreamVerifier, upstreamChallenge, err := newPKCEPair()
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to generate PKCE")
+		return
+	}
+
+	nonce, err := randomURLToken(16)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to generate state nonce")
+		return
+	}
+
+	now := a.nowFn().UTC()
+	pending := upstreamPendingState{
+		ClientID:            consent.ClientID,
+		RedirectURI:         consent.RedirectURI,
+		ClientState:         consent.ClientState,
+		ClientCodeChallenge: consent.ClientCodeChallenge,
+		Scopes:              consent.Scopes,
+		UpstreamVerifier:    upstreamVerifier,
+		Nonce:               nonce,
+		ExpiresAt:           now.Add(defaultUpstreamStateTTL),
+	}
+
+	sealedState, err := a.sealUpstreamState(pending)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to seal upstream state")
+		return
+	}
+
+	upstreamScopes := append([]string{"openid", "profile"}, consent.Scopes...)
+
+	authParams := url.Values{}
+	authParams.Set("response_type", "code")
+	authParams.Set("client_id", a.upstreamClientID)
+	authParams.Set("redirect_uri", a.baseURL+"/oauth/callback")
+	authParams.Set("scope", strings.Join(upstreamScopes, " "))
+	authParams.Set("state", sealedState)
+	authParams.Set("code_challenge", upstreamChallenge)
+	authParams.Set("code_challenge_method", "S256")
+	authParams.Set("resource", a.resourceURL)
+
+	target := a.upstreamAuthURL + "?" + authParams.Encode()
+	http.Redirect(w, r, target, http.StatusFound)
+}
+
+func (a *oauthAS) renderOAuthConsentPage(
+	w http.ResponseWriter,
+	consent consentPendingState,
+	sealedConsent string,
+	csrfToken string,
+) {
+	clientDisplay := consent.ClientName
+	if strings.TrimSpace(clientDisplay) == "" {
+		clientDisplay = consent.ClientID
+	}
+
+	redirectHost := consent.RedirectURI
+	if parsed, err := url.Parse(consent.RedirectURI); err == nil && parsed.Host != "" {
+		redirectHost = parsed.Host
+	}
+
+	var scopeItems strings.Builder
+	for _, s := range consent.Scopes {
+		scopeItems.WriteString("<li><code>")
+		scopeItems.WriteString(html.EscapeString(s))
+		scopeItems.WriteString("</code></li>")
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+
+	page := fmt.Sprintf(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Authorize MCP Client</title></head>
+<body>
+  <main>
+    <h1>Authorize Access</h1>
+    <p><strong>Client:</strong> %s (<code>%s</code>)</p>
+    <p><strong>Redirect Host:</strong> <code>%s</code></p>
+    <p><strong>Redirect URI:</strong> <code>%s</code></p>
+    <p><strong>Requested Scopes:</strong></p>
+    <ul>%s</ul>
+    <form method="POST" action="/oauth/authorize">
+      <input type="hidden" name="consent_token" value="%s">
+      <input type="hidden" name="csrf_token" value="%s">
+      <button type="submit" name="decision" value="approve">Approve</button>
+      <button type="submit" name="decision" value="deny">Deny</button>
+    </form>
+  </main>
+</body>
+</html>`,
+		html.EscapeString(clientDisplay),
+		html.EscapeString(consent.ClientID),
+		html.EscapeString(redirectHost),
+		html.EscapeString(consent.RedirectURI),
+		scopeItems.String(),
+		html.EscapeString(sealedConsent),
+		html.EscapeString(csrfToken),
+	)
+
+	_, _ = w.Write([]byte(page))
+}
+
+func (a *oauthAS) sealConsentState(st consentPendingState) (string, error) {
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return "", fmt.Errorf("marshal consent state: %w", err)
+	}
+
+	ct, err := encryptWithAAD(a.masterKey, []byte(consentStateAAD), raw)
+	if err != nil {
+		return "", err
+	}
+
+	return base64.RawURLEncoding.EncodeToString(ct), nil
+}
+
+func (a *oauthAS) openAndConsumeConsentState(token, csrfToken string) (consentPendingState, error) {
+	ct, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil {
+		return consentPendingState{}, errReplayState
+	}
+
+	plain, err := decryptWithAAD(a.masterKey, []byte(consentStateAAD), ct)
+	if err != nil {
+		return consentPendingState{}, errReplayState
+	}
+
+	var st consentPendingState
+	if err := json.Unmarshal(plain, &st); err != nil {
+		return consentPendingState{}, errReplayState
+	}
+
+	expectedHash := sha256Base64URL(csrfToken)
+	if subtle.ConstantTimeCompare([]byte(st.CSRFHash), []byte(expectedHash)) != 1 {
+		return consentPendingState{}, errReplayState
+	}
+
+	now := a.nowFn().UTC()
+	if st.Nonce == "" || now.After(st.ExpiresAt) {
+		return consentPendingState{}, errReplayState
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	for n, exp := range a.usedNonces {
+		if now.After(exp) {
+			delete(a.usedNonces, n)
+		}
+	}
+
+	if _, used := a.usedNonces[st.Nonce]; used {
+		return consentPendingState{}, errReplayState
+	}
+
+	a.usedNonces[st.Nonce] = st.ExpiresAt
+
+	return st, nil
+}
+
+func sha256Base64URL(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func (a *oauthAS) handleCallback(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	q := r.URL.Query()
+	rawState := strings.TrimSpace(q.Get("state"))
+
+	if rawState == "" {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "missing state")
+		return
+	}
+
+	pending, err := a.openAndConsumeUpstreamState(rawState)
+	if err != nil {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, err.Error())
+		return
+	}
+
+	if errParam := strings.TrimSpace(q.Get("error")); errParam != "" {
+		redirectErr := buildRedirectWithParams(pending.RedirectURI, map[string]string{
+			"error":             errParam,
+			"error_description": strings.TrimSpace(q.Get("error_description")),
+			"state":             pending.ClientState,
+		})
+		http.Redirect(w, r, redirectErr, http.StatusFound)
+
+		return
+	}
+
+	issParam := strings.TrimSpace(q.Get("iss"))
+	if issParam == "" || issParam != a.upstreamIssuer {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid or missing RFC 9207 iss parameter")
+		return
+	}
+
+	code := strings.TrimSpace(q.Get("code"))
+	if code == "" {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "missing authorization code")
+		return
+	}
+
+	subject, err := a.exchangeUpstreamCode(r.Context(), code, pending.UpstreamVerifier)
+	if err != nil {
+		writeOAuthError(w, http.StatusBadGateway, errCodeServerError, err.Error())
+		return
+	}
+
+	downstreamCode, err := randomURLToken(24)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to issue authorization code")
+		return
+	}
+
+	now := a.nowFn().UTC()
+
+	a.mu.Lock()
+	a.authCodes[downstreamCode] = authCodeRecord{
+		ClientID:       pending.ClientID,
+		RedirectURI:    pending.RedirectURI,
+		CodeChallenge:  pending.ClientCodeChallenge,
+		Scopes:         pending.Scopes,
+		Subject:        subject,
+		UpstreamIssuer: a.upstreamIssuer,
+		ExpiresAt:      now.Add(defaultAuthCodeTTL),
+	}
+	a.mu.Unlock()
+
+	redirectOK := buildRedirectWithParams(pending.RedirectURI, map[string]string{
+		"code":  downstreamCode,
+		"state": pending.ClientState,
+		"iss":   a.baseURL,
+	})
+	http.Redirect(w, r, redirectOK, http.StatusFound)
+}
+
+func (a *oauthAS) handleToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxOAuthRequestBodyBytes)
+	if err := r.ParseForm(); err != nil {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid form-encoded token request")
+		return
+	}
+
+	clientID, clientSecret := extractClientCredentials(r)
+	if clientID == "" {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidClient, "client_id is required")
+		return
+	}
+
+	if err := a.authenticateTokenClient(clientID, clientSecret); err != nil {
+		writeOAuthError(w, http.StatusUnauthorized, errCodeInvalidClient, err.Error())
+		return
+	}
+
+	grantType := strings.TrimSpace(r.Form.Get("grant_type"))
+	switch grantType {
+	case "authorization_code":
+		a.handleAuthorizationCodeGrant(w, r, clientID)
+	case "refresh_token":
+		a.handleRefreshTokenGrant(w, r, clientID)
+	default:
+		writeOAuthError(w, http.StatusBadRequest, errCodeUnsupportedGrantType, "unsupported grant_type")
+	}
+}
+
+func (a *oauthAS) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Request, clientID string) {
+	code := strings.TrimSpace(r.Form.Get("code"))
+	redirectURI := strings.TrimSpace(r.Form.Get("redirect_uri"))
+	codeVerifier := strings.TrimSpace(r.Form.Get("code_verifier"))
+
+	if code == "" || redirectURI == "" || codeVerifier == "" {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "code, redirect_uri, and code_verifier are required")
+		return
+	}
+
+	now := a.nowFn().UTC()
+
+	a.mu.Lock()
+
+	rec, ok := a.authCodes[code]
+	if ok {
+		delete(a.authCodes, code)
+	}
+
+	a.mu.Unlock()
+
+	if !ok || rec.Used || now.After(rec.ExpiresAt) {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidGrant, "invalid or expired authorization code")
+		return
+	}
+
+	if rec.ClientID != clientID || rec.RedirectURI != redirectURI {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidGrant, "client_id or redirect_uri mismatch")
+		return
+	}
+
+	if !verifyPKCES256(codeVerifier, rec.CodeChallenge) {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidGrant, "PKCE code_verifier mismatch")
+		return
+	}
+
+	a.issueBrokerTokenPair(w, clientID, rec.Subject, rec.UpstreamIssuer, rec.Scopes, "")
+}
+
+func (a *oauthAS) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request, clientID string) {
+	rawRefresh := strings.TrimSpace(r.Form.Get("refresh_token"))
+	if rawRefresh == "" {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "refresh_token is required")
+		return
+	}
+
+	now := a.nowFn().UTC()
+
+	a.mu.Lock()
+
+	rec, ok := a.refreshTokens[rawRefresh]
+	if !ok {
+		a.mu.Unlock()
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidGrant, "invalid refresh_token")
+
+		return
+	}
+
+	fam := a.families[rec.FamilyID]
+	if rec.Used || (fam != nil && fam.Revoked) {
+		if fam != nil {
+			fam.Revoked = true
+		}
+
+		a.mu.Unlock()
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidGrant, "refresh_token reuse detected; family revoked")
+
+		return
+	}
+
+	if rec.ClientID != clientID || now.After(rec.ExpiresAt) {
+		a.mu.Unlock()
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidGrant, "refresh_token expired or client mismatch")
+
+		return
+	}
+
+	rec.Used = true
+	subject := rec.Subject
+	upstreamIss := rec.UpstreamIssuer
+	scopes := append([]string(nil), rec.Scopes...)
+	familyID := rec.FamilyID
+
+	a.mu.Unlock()
+
+	a.issueBrokerTokenPair(w, clientID, subject, upstreamIss, scopes, familyID)
+}
+
+func (a *oauthAS) issueBrokerTokenPair(
+	w http.ResponseWriter,
+	clientID string,
+	subject string,
+	upstreamIssuer string,
+	scopes []string,
+	existingFamilyID string,
+) {
+	accessToken, err := a.signAccessToken(clientID, subject, upstreamIssuer, scopes)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to sign access token")
+		return
+	}
+
+	newRefresh, err := randomURLToken(32)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to generate refresh token")
+		return
+	}
+
+	now := a.nowFn().UTC()
+
+	a.mu.Lock()
+
+	familyID := existingFamilyID
+	if familyID == "" {
+		var famErr error
+
+		familyID, famErr = randomURLToken(16)
+		if famErr != nil {
+			a.mu.Unlock()
+			writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to create token family")
+
+			return
+		}
+
+		a.families[familyID] = &refreshFamily{ID: familyID}
+	}
+
+	a.refreshTokens[newRefresh] = &refreshTokenRecord{
+		Token:          newRefresh,
+		FamilyID:       familyID,
+		ClientID:       clientID,
+		Subject:        subject,
+		UpstreamIssuer: upstreamIssuer,
+		Scopes:         append([]string(nil), scopes...),
+		ExpiresAt:      now.Add(defaultRefreshTokenTTL),
+	}
+
+	a.mu.Unlock()
+
+	resp := map[string]any{
+		"access_token":  accessToken,
+		"token_type":    "Bearer",
+		"expires_in":    int(defaultBrokerTokenTTL.Seconds()),
+		"refresh_token": newRefresh,
+		"scope":         strings.Join(scopes, " "),
+	}
+
+	writeJSONResponse(w, http.StatusOK, resp)
+}
+
+func (a *oauthAS) signAccessToken(clientID, subject, upstreamIssuer string, scopes []string) (string, error) {
+	now := a.nowFn().UTC()
+
+	jti, err := randomURLToken(16)
+	if err != nil {
+		return "", err
+	}
+
+	header := map[string]string{
+		"alg": "EdDSA",
+		"typ": "at+jwt",
+		"kid": a.keyID,
+	}
+
+	claims := map[string]any{
+		"iss":          a.baseURL,
+		"upstream_iss": upstreamIssuer,
+		"sub":          subject,
+		"aud":          a.resourceURL,
+		"scope":        strings.Join(scopes, " "),
+		"client_id":    clientID,
+		"iat":          now.Unix(),
+		"exp":          now.Add(defaultBrokerTokenTTL).Unix(),
+		"jti":          jti,
+	}
+
+	return signEdDSAJWT(a.signingKey, header, claims)
+}
+
+func signEdDSAJWT(priv ed25519.PrivateKey, header any, claims any) (string, error) {
+	hdrBytes, err := json.Marshal(header)
+	if err != nil {
+		return "", fmt.Errorf("marshal jwt header: %w", err)
+	}
+
+	claimsBytes, err := json.Marshal(claims)
+	if err != nil {
+		return "", fmt.Errorf("marshal jwt claims: %w", err)
+	}
+
+	signingInput := base64.RawURLEncoding.EncodeToString(hdrBytes) + "." +
+		base64.RawURLEncoding.EncodeToString(claimsBytes)
+
+	sig := ed25519.Sign(priv, []byte(signingInput))
+
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+func (a *oauthAS) resolveClientForAuthorize(ctx context.Context, clientID string) (registeredClient, error) {
+	if strings.HasPrefix(clientID, "https://") {
+		return a.fetchCIMDClient(ctx, clientID)
+	}
+
+	a.mu.Lock()
+	rec, ok := a.dcrClients[clientID]
+	a.mu.Unlock()
+
+	if !ok {
+		return registeredClient{}, errCIMDInvalidDocument
+	}
+
+	return rec, nil
+}
+
+func (a *oauthAS) authenticateTokenClient(clientID, clientSecret string) error {
+	if strings.HasPrefix(clientID, "https://") {
+		// CIMD clients are public clients authenticated via PKCE.
+		return nil
+	}
+
+	a.mu.Lock()
+	rec, ok := a.dcrClients[clientID]
+	a.mu.Unlock()
+
+	if !ok {
+		return errCIMDInvalidDocument
+	}
+
+	if rec.TokenEndpointAuthMethod == authMethodNone {
+		return nil
+	}
+
+	if subtle.ConstantTimeCompare([]byte(rec.ClientSecret), []byte(clientSecret)) != 1 {
+		return ErrInvalidToken
+	}
+
+	return nil
+}
+
+type cimdDocument struct {
+	ClientID                string   `json:"client_id"`
+	ClientName              string   `json:"client_name"`
+	RedirectURIs            []string `json:"redirect_uris"`
+	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+	Scope                   string   `json:"scope"`
+}
+
+func (a *oauthAS) fetchCIMDClient(ctx context.Context, clientID string) (registeredClient, error) {
+	parsed, err := url.Parse(clientID)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.Fragment != "" {
+		return registeredClient{}, errCIMDInvalidDocument
+	}
+
+	host := parsed.Hostname()
+	if host == "" {
+		return registeredClient{}, errCIMDInvalidDocument
+	}
+
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if isDisallowedIP(ip) {
+			return registeredClient{}, errCIMDFetchBlocked
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, clientID, nil)
+	if err != nil {
+		return registeredClient{}, fmt.Errorf("%w: %w", errCIMDInvalidDocument, err)
+	}
+
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := a.cimdClient.Do(req)
+	if err != nil {
+		return registeredClient{}, fmt.Errorf("%w: %w", errCIMDFetchBlocked, err)
+	}
+
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return registeredClient{}, fmt.Errorf("%w: status %d", errCIMDInvalidDocument, resp.StatusCode)
+	}
+
+	body, err := readLimitedBody(resp.Body)
+	if err != nil {
+		return registeredClient{}, fmt.Errorf("%w: %w", errCIMDInvalidDocument, err)
+	}
+
+	var doc cimdDocument
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return registeredClient{}, fmt.Errorf("%w: %w", errCIMDInvalidDocument, err)
+	}
+
+	if doc.ClientID != clientID || len(doc.RedirectURIs) == 0 {
+		return registeredClient{}, errCIMDInvalidDocument
+	}
+
+	for _, uri := range doc.RedirectURIs {
+		if err := validateClientRedirectURI(uri); err != nil {
+			return registeredClient{}, err
+		}
+	}
+
+	authMethod := strings.TrimSpace(doc.TokenEndpointAuthMethod)
+	if authMethod == "" {
+		authMethod = authMethodNone
+	}
+
+	return registeredClient{
+		ClientID:                doc.ClientID,
+		ClientName:              strings.TrimSpace(doc.ClientName),
+		RedirectURIs:            doc.RedirectURIs,
+		TokenEndpointAuthMethod: authMethod,
+	}, nil
+}
+
+func (a *oauthAS) sealUpstreamState(st upstreamPendingState) (string, error) {
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return "", fmt.Errorf("marshal upstream state: %w", err)
+	}
+
+	ct, err := encryptWithAAD(a.masterKey, []byte(upstreamStateAAD), raw)
+	if err != nil {
+		return "", err
+	}
+
+	return base64.RawURLEncoding.EncodeToString(ct), nil
+}
+
+func (a *oauthAS) openAndConsumeUpstreamState(token string) (upstreamPendingState, error) {
+	ct, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil {
+		return upstreamPendingState{}, errReplayState
+	}
+
+	plain, err := decryptWithAAD(a.masterKey, []byte(upstreamStateAAD), ct)
+	if err != nil {
+		return upstreamPendingState{}, errReplayState
+	}
+
+	var st upstreamPendingState
+	if err := json.Unmarshal(plain, &st); err != nil {
+		return upstreamPendingState{}, errReplayState
+	}
+
+	now := a.nowFn().UTC()
+	if st.Nonce == "" || now.After(st.ExpiresAt) {
+		return upstreamPendingState{}, errReplayState
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	for n, exp := range a.usedNonces {
+		if now.After(exp) {
+			delete(a.usedNonces, n)
+		}
+	}
+
+	if _, used := a.usedNonces[st.Nonce]; used {
+		return upstreamPendingState{}, errReplayState
+	}
+
+	a.usedNonces[st.Nonce] = st.ExpiresAt
+
+	return st, nil
+}
+
+func (a *oauthAS) exchangeUpstreamCode(ctx context.Context, code, codeVerifier string) (string, error) {
+	form := url.Values{}
+	form.Set("grant_type", "authorization_code")
+	form.Set("code", code)
+	form.Set("redirect_uri", a.baseURL+"/oauth/callback")
+	form.Set("code_verifier", codeVerifier)
+
+	if a.upstreamClientSecret == "" {
+		form.Set("client_id", a.upstreamClientID)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.upstreamTokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", errUpstreamExchange, err)
+	}
+
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	if a.upstreamClientSecret != "" {
+		req.SetBasicAuth(a.upstreamClientID, a.upstreamClientSecret)
+	}
+
+	resp, err := a.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", errUpstreamExchange, err)
+	}
+
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := readLimitedBody(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", errUpstreamExchange, err)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("%w: status %d", errUpstreamExchange, resp.StatusCode)
+	}
+
+	var tokenResp struct {
+		AccessToken string `json:"access_token"`
+		IDToken     string `json:"id_token"`
+	}
+
+	if err := json.Unmarshal(body, &tokenResp); err != nil {
+		return "", fmt.Errorf("%w: decode response: %w", errUpstreamExchange, err)
+	}
+
+	if a.upstreamJWKS == nil {
+		return "", fmt.Errorf("%w: upstream jwks validator unavailable", errUpstreamExchange)
+	}
+
+	if strings.TrimSpace(tokenResp.IDToken) != "" {
+		claims, verifyErr := a.upstreamJWKS.Verify(ctx, tokenResp.IDToken, VerifyOptions{
+			ExpectedIssuer:   a.upstreamIssuer,
+			ExpectedAudience: a.upstreamClientID,
+			AllowedTypes:     []string{"JWT", ""},
+		})
+		if verifyErr != nil {
+			return "", fmt.Errorf("%w: verify upstream id_token: %w", errUpstreamExchange, verifyErr)
+		}
+
+		return claims.Subject, nil
+	}
+
+	if strings.TrimSpace(tokenResp.AccessToken) != "" {
+		claims, verifyErr := a.upstreamJWKS.Verify(ctx, tokenResp.AccessToken, VerifyOptions{
+			ExpectedIssuer:   a.upstreamIssuer,
+			ExpectedAudience: a.resourceURL,
+			AllowedTypes:     []string{"at+jwt", "application/at+jwt"},
+		})
+		if verifyErr != nil {
+			return "", fmt.Errorf("%w: verify upstream access_token: %w", errUpstreamExchange, verifyErr)
+		}
+
+		return claims.Subject, nil
+	}
+
+	return "", fmt.Errorf("%w: missing upstream tokens", errUpstreamExchange)
+}
+
+func validateClientRedirectURI(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.Contains(trimmed, "#") {
+		return fmt.Errorf("%w: empty or contains fragment", errInvalidRedirectURI)
+	}
+
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errInvalidRedirectURI, err)
+	}
+
+	if u.Fragment != "" {
+		return fmt.Errorf("%w: fragments are forbidden", errInvalidRedirectURI)
+	}
+
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return fmt.Errorf("%w: missing host", errInvalidRedirectURI)
+	}
+
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if host == "127.0.0.1" || host == "::1" || host == "localhost" {
+			return nil
+		}
+
+		return fmt.Errorf("%w: non-loopback http redirect_uri forbidden", errInvalidRedirectURI)
+	default:
+		return fmt.Errorf("%w: unsupported scheme %q", errInvalidRedirectURI, u.Scheme)
+	}
+}
+
+func parseAndValidateMCPScopes(raw string, defaultEmpty bool) ([]string, error) {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) == 0 {
+		if defaultEmpty {
+			return []string{scopeRead, scopeWrite}, nil
+		}
+
+		return []string{scopeRead}, nil
+	}
+
+	seen := make(map[string]struct{}, len(fields))
+	out := make([]string, 0, len(fields))
+
+	for _, f := range fields {
+		switch f {
+		case scopeRead, scopeWrite:
+			if _, ok := seen[f]; !ok {
+				seen[f] = struct{}{}
+				out = append(out, f)
+			}
+		default:
+			return nil, fmt.Errorf("%w: %s", ErrInvalidToken, f)
+		}
+	}
+
+	return out, nil
+}
+
+func newSSRFGuardedHTTPClient(timeout time.Duration) *http.Client {
+	return newGuardedHTTPClientWithDialer(timeout)
+}
+
+func newGuardedHTTPClientWithDialer(timeout time.Duration) *http.Client {
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid address %q", errCIMDFetchBlocked, addr)
+			}
+
+			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if err != nil {
+				return nil, fmt.Errorf("%w: dns lookup failed: %w", errCIMDFetchBlocked, err)
+			}
+
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("%w: no ip addresses for %s", errCIMDFetchBlocked, host)
+			}
+
+			var safeIP netip.Addr
+
+			for _, ip := range ips {
+				if isDisallowedIP(ip) {
+					return nil, fmt.Errorf("%w: resolved ip %s is blocked", errCIMDFetchBlocked, ip)
+				}
+
+				if !safeIP.IsValid() {
+					safeIP = ip
+				}
+			}
+
+			return (&net.Dialer{Timeout: timeout}).DialContext(ctx, network, net.JoinHostPort(safeIP.String(), port))
+		},
+		ResponseHeaderTimeout: timeout,
+	}
+
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return errCIMDFetchBlocked
+		},
+	}
+}
+
+var disallowedIPPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("2001::/32"),
+	netip.MustParsePrefix("2002::/16"),
+}
+
+func isDisallowedIP(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return true
+	}
+
+	unmapped := ip.Unmap()
+
+	if unmapped.IsLoopback() ||
+		unmapped.IsPrivate() ||
+		unmapped.IsLinkLocalUnicast() ||
+		unmapped.IsLinkLocalMulticast() ||
+		unmapped.IsMulticast() ||
+		unmapped.IsUnspecified() {
+		return true
+	}
+
+	for _, prefix := range disallowedIPPrefixes {
+		if prefix.Contains(unmapped) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func newPKCEPair() (verifier, challenge string, err error) {
+	verifier, err = randomURLToken(32)
+	if err != nil {
+		return "", "", err
+	}
+
+	sum := sha256.Sum256([]byte(verifier))
+	challenge = base64.RawURLEncoding.EncodeToString(sum[:])
+
+	return verifier, challenge, nil
+}
+
+func verifyPKCES256(verifier, expectedChallenge string) bool {
+	if len(verifier) < 43 || len(verifier) > 128 {
+		return false
+	}
+
+	sum := sha256.Sum256([]byte(verifier))
+	actual := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	return subtle.ConstantTimeCompare([]byte(actual), []byte(expectedChallenge)) == 1
+}
+
+func randomURLToken(numBytes int) (string, error) {
+	buf := make([]byte, numBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("read random bytes: %w", err)
+	}
+
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+func extractClientCredentials(r *http.Request) (clientID, clientSecret string) {
+	if user, pass, ok := r.BasicAuth(); ok {
+		return strings.TrimSpace(user), strings.TrimSpace(pass)
+	}
+
+	return strings.TrimSpace(r.Form.Get("client_id")), strings.TrimSpace(r.Form.Get("client_secret"))
+}
+
+func buildRedirectWithParams(base string, params map[string]string) string {
+	u, err := url.Parse(base)
+	if err != nil {
+		return base
+	}
+
+	q := u.Query()
+
+	for k, v := range params {
+		if v != "" {
+			q.Set(k, v)
+		}
+	}
+
+	u.RawQuery = q.Encode()
+
+	return u.String()
+}
+
+func readLimitedBody(r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxOAuthRequestBodyBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read body: %w", err)
+	}
+
+	if int64(len(data)) > maxOAuthRequestBodyBytes {
+		return nil, ErrInvalidToken
+	}
+
+	return data, nil
+}
+
+func writeJSONResponse(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeOAuthError(w http.ResponseWriter, status int, code, description string) {
+	writeJSONResponse(w, status, map[string]string{
+		"error":             code,
+		"error_description": description,
+	})
+}

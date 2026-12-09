@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/automagik-dev/workit/internal/config"
-	"github.com/automagik-dev/workit/internal/googleauth"
-	"github.com/automagik-dev/workit/internal/secrets"
+	"github.com/automagik-si/workit/internal/config"
+	"github.com/automagik-si/workit/internal/googleauth"
+	"github.com/automagik-si/workit/internal/secrets"
 )
 
 func TestAuthAddCmd_JSON(t *testing.T) {
@@ -644,6 +644,96 @@ func TestAuthAddCmd_AuthCode_PassesThrough(t *testing.T) {
 	}
 	if gotOpts.AuthCode != "abc123" {
 		t.Fatalf("expected auth-code to be passed through, got %q", gotOpts.AuthCode)
+	}
+}
+
+func TestAuthAddCmd_DeviceCode_JSON(t *testing.T) {
+	t.Setenv("WK_KEYRING_BACKEND", "file")
+	t.Setenv("WK_KEYRING_PASSWORD", "testpass")
+
+	origDevice := authorizeGoogleDeviceCode
+	origOpen := openSecretsStore
+	origKeychain := ensureKeychainAccess
+	origFetch := fetchAuthorizedEmail
+	t.Cleanup(func() {
+		authorizeGoogleDeviceCode = origDevice
+		openSecretsStore = origOpen
+		ensureKeychainAccess = origKeychain
+		fetchAuthorizedEmail = origFetch
+	})
+
+	ensureKeychainAccess = func() error { return nil }
+
+	store := newMemSecretsStore()
+	openSecretsStore = func() (secrets.Store, error) { return store, nil }
+
+	var gotOpts googleauth.AuthorizeOptions
+	authorizeGoogleDeviceCode = func(_ context.Context, opts googleauth.AuthorizeOptions) (string, error) {
+		gotOpts = opts
+		return "device-rt", nil
+	}
+	fetchAuthorizedEmail = func(context.Context, string, string, []string, time.Duration) (string, error) {
+		return "user@example.com", nil
+	}
+
+	out := captureStdout(t, func() {
+		_ = captureStderr(t, func() {
+			if err := Execute([]string{
+				"--json",
+				"auth",
+				"add",
+				"user@example.com",
+				"--services",
+				"gmail,drive",
+				"--device-code",
+				"--readonly",
+			}); err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+		})
+	})
+
+	if !gotOpts.Readonly || len(gotOpts.Services) != 2 {
+		t.Fatalf("unexpected device code opts: %+v", gotOpts)
+	}
+
+	var parsed struct {
+		Stored   bool     `json:"stored"`
+		Email    string   `json:"email"`
+		Services []string `json:"services"`
+	}
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+		t.Fatalf("json parse: %v\nout=%q", err, out)
+	}
+	if !parsed.Stored || parsed.Email != "user@example.com" || len(parsed.Services) != 2 {
+		t.Fatalf("unexpected response: %#v", parsed)
+	}
+
+	tok, err := store.GetToken(config.DefaultClientName, "user@example.com")
+	if err != nil {
+		t.Fatalf("GetToken: %v", err)
+	}
+	if tok.RefreshToken != "device-rt" {
+		t.Fatalf("refresh token = %q, want device-rt", tok.RefreshToken)
+	}
+}
+
+func TestAuthAddCmd_DeviceCode_RejectsIncompatibleFlags(t *testing.T) {
+	cases := [][]string{
+		{"auth", "add", "user@example.com", "--device-code", "--headless"},
+		{"auth", "add", "user@example.com", "--device-code", "--manual"},
+		{"auth", "add", "user@example.com", "--device-code", "--remote"},
+	}
+
+	for _, args := range cases {
+		err := Execute(args)
+		if err == nil {
+			t.Fatalf("expected error for %v", args)
+		}
+		var ee *ExitError
+		if !errors.As(err, &ee) || ee.Code != 2 {
+			t.Fatalf("expected exit code 2 for %v, got %T %v", args, err, err)
+		}
 	}
 }
 

@@ -6,7 +6,7 @@ import (
 
 	"google.golang.org/api/script/v1"
 
-	"github.com/automagik-dev/workit/internal/googleauth"
+	"github.com/automagik-si/workit/internal/googleauth"
 )
 
 func NewAppScript(ctx context.Context, email string) (*script.Service, error) {

@@ -12,7 +12,7 @@ import (
 	"google.golang.org/api/gmail/v1"
 	"google.golang.org/api/option"
 
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 func TestGmailSendCmd_ValidationErrors(t *testing.T) {
@@ -29,7 +29,6 @@ func TestGmailSendCmd_ValidationErrors(t *testing.T) {
 		{Subject: "S", Body: "B"},
 		{To: "a@b.com", Body: "B"},
 		{To: "a@b.com", Subject: "S"},
-		{To: "a@b.com", Subject: "S", Body: "B", TrackSplit: true},
 	}
 
 	for _, cmd := range cases {

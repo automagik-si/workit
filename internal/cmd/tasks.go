@@ -1,7 +1,7 @@
 package cmd
 
 import (
-	"github.com/automagik-dev/workit/internal/googleapi"
+	"github.com/automagik-si/workit/internal/googleapi"
 )
 
 var newTasksService = googleapi.NewTasks

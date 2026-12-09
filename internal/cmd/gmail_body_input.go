@@ -5,7 +5,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
 )
 
 func resolveBodyInput(body, bodyFile string) (string, error) {

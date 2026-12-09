@@ -45,10 +45,6 @@ func ParseGoogleOAuthClientJSON(b []byte) (ClientCredentials, error) {
 	return ClientCredentials{ClientID: clientID, ClientSecret: clientSecret}, nil
 }
 
-func WriteClientCredentials(c ClientCredentials) error {
-	return WriteClientCredentialsFor(DefaultClientName, c)
-}
-
 func WriteClientCredentialsFor(client string, c ClientCredentials) error {
 	_, err := EnsureDir()
 	if err != nil {
@@ -78,10 +74,6 @@ func WriteClientCredentialsFor(client string, c ClientCredentials) error {
 	}
 
 	return nil
-}
-
-func ReadClientCredentials() (ClientCredentials, error) {
-	return ReadClientCredentialsFor(DefaultClientName)
 }
 
 func ReadClientCredentialsFor(client string) (ClientCredentials, error) {

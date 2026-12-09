@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/automagik-dev/workit/internal/googleauth"
-	"github.com/automagik-dev/workit/internal/secrets"
+	"github.com/automagik-si/workit/internal/googleauth"
+	"github.com/automagik-si/workit/internal/secrets"
 )
 
 // stubAuthScopes installs an in-memory secrets store holding one token for

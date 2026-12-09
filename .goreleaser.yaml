@@ -16,12 +16,12 @@ builds:
     binary: wk
     ldflags: >-
       -s -w
-      -X github.com/automagik-dev/workit/internal/cmd.version={{ .Tag }}
-      -X github.com/automagik-dev/workit/internal/cmd.branch={{ .Branch }}
-      -X github.com/automagik-dev/workit/internal/cmd.commit={{ .ShortCommit }}
-      -X github.com/automagik-dev/workit/internal/cmd.date={{ .Date }}
-      -X github.com/automagik-dev/workit/internal/config.DefaultClientID={{ .Env.WK_CLIENT_ID }}
-      -X github.com/automagik-dev/workit/internal/config.DefaultClientSecret={{ .Env.WK_CLIENT_SECRET }}
+      -X github.com/automagik-si/workit/internal/cmd.version={{ .Tag }}
+      -X github.com/automagik-si/workit/internal/cmd.branch={{ .Branch }}
+      -X github.com/automagik-si/workit/internal/cmd.commit={{ .ShortCommit }}
+      -X github.com/automagik-si/workit/internal/cmd.date={{ .Date }}
+      -X github.com/automagik-si/workit/internal/config.DefaultClientID={{ .Env.WK_CLIENT_ID }}
+      -X github.com/automagik-si/workit/internal/config.DefaultClientSecret={{ .Env.WK_CLIENT_SECRET }}
     env:
       - CGO_ENABLED=0
     targets:
@@ -34,46 +34,12 @@ builds:
     binary: wk
     ldflags: >-
       -s -w
-      -X github.com/automagik-dev/workit/internal/cmd.version={{ .Tag }}
-      -X github.com/automagik-dev/workit/internal/cmd.branch={{ .Branch }}
-      -X github.com/automagik-dev/workit/internal/cmd.commit={{ .ShortCommit }}
-      -X github.com/automagik-dev/workit/internal/cmd.date={{ .Date }}
-      -X github.com/automagik-dev/workit/internal/config.DefaultClientID={{ .Env.WK_CLIENT_ID }}
-      -X github.com/automagik-dev/workit/internal/config.DefaultClientSecret={{ .Env.WK_CLIENT_SECRET }}
-    env:
-      - CGO_ENABLED=1
-    targets:
-      - darwin_amd64
-      - darwin_arm64
-  - id: gog
-    main: ./cmd/gog
-    binary: gog
-    ldflags: >-
-      -s -w
-      -X github.com/automagik-dev/workit/internal/cmd.version={{ .Tag }}
-      -X github.com/automagik-dev/workit/internal/cmd.branch={{ .Branch }}
-      -X github.com/automagik-dev/workit/internal/cmd.commit={{ .ShortCommit }}
-      -X github.com/automagik-dev/workit/internal/cmd.date={{ .Date }}
-      -X github.com/automagik-dev/workit/internal/config.DefaultClientID={{ .Env.WK_CLIENT_ID }}
-      -X github.com/automagik-dev/workit/internal/config.DefaultClientSecret={{ .Env.WK_CLIENT_SECRET }}
-    env:
-      - CGO_ENABLED=0
-    targets:
-      - linux_amd64
-      - linux_arm64
-      - windows_amd64
-      - windows_arm64
-  - id: gog_darwin
-    main: ./cmd/gog
-    binary: gog
-    ldflags: >-
-      -s -w
-      -X github.com/automagik-dev/workit/internal/cmd.version={{ .Tag }}
-      -X github.com/automagik-dev/workit/internal/cmd.branch={{ .Branch }}
-      -X github.com/automagik-dev/workit/internal/cmd.commit={{ .ShortCommit }}
-      -X github.com/automagik-dev/workit/internal/cmd.date={{ .Date }}
-      -X github.com/automagik-dev/workit/internal/config.DefaultClientID={{ .Env.WK_CLIENT_ID }}
-      -X github.com/automagik-dev/workit/internal/config.DefaultClientSecret={{ .Env.WK_CLIENT_SECRET }}
+      -X github.com/automagik-si/workit/internal/cmd.version={{ .Tag }}
+      -X github.com/automagik-si/workit/internal/cmd.branch={{ .Branch }}
+      -X github.com/automagik-si/workit/internal/cmd.commit={{ .ShortCommit }}
+      -X github.com/automagik-si/workit/internal/cmd.date={{ .Date }}
+      -X github.com/automagik-si/workit/internal/config.DefaultClientID={{ .Env.WK_CLIENT_ID }}
+      -X github.com/automagik-si/workit/internal/config.DefaultClientSecret={{ .Env.WK_CLIENT_SECRET }}
     env:
       - CGO_ENABLED=1
     targets:
@@ -85,8 +51,6 @@ archives:
     builds:
       - wk
       - wk_darwin
-      - gog
-      - gog_darwin
     format: tar.gz
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     format_overrides:

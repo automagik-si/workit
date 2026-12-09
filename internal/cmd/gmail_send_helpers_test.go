@@ -12,55 +12,13 @@ func TestBuildSendBatches_NoTrack(t *testing.T) {
 		[]string{"to1@example.com", "to2@example.com"},
 		[]string{"cc@example.com"},
 		[]string{"bcc@example.com"},
-		false,
-		false,
 	)
 	if len(batches) != 1 {
 		t.Fatalf("expected 1 batch, got %d", len(batches))
 	}
 	batch := batches[0]
-	if batch.TrackingRecipient != "to1@example.com" {
-		t.Fatalf("unexpected tracking recipient: %q", batch.TrackingRecipient)
-	}
 	if len(batch.To) != 2 || len(batch.Cc) != 1 || len(batch.Bcc) != 1 {
 		t.Fatalf("unexpected recipients: %#v", batch)
-	}
-}
-
-func TestBuildSendBatches_TrackSplit(t *testing.T) {
-	batches := buildSendBatches(
-		[]string{"A@example.com", "a@example.com", "b@example.com"},
-		nil,
-		[]string{"c@example.com"},
-		true,
-		true,
-	)
-	if len(batches) != 3 {
-		t.Fatalf("expected 3 batches, got %d", len(batches))
-	}
-	if batches[0].TrackingRecipient == "" || batches[1].TrackingRecipient == "" || batches[2].TrackingRecipient == "" {
-		t.Fatalf("expected tracking recipients in batches: %#v", batches)
-	}
-}
-
-func TestInjectTrackingPixelHTML(t *testing.T) {
-	pixel := "<img src=\"/pixel\"/>"
-	withBody := "<html><body>Hello</body></html>"
-	out := injectTrackingPixelHTML(withBody, pixel)
-	if !strings.Contains(out, pixel) || !strings.Contains(out, "</body>") {
-		t.Fatalf("pixel not injected before body end: %q", out)
-	}
-
-	withHtml := "<html>Hello</html>"
-	out = injectTrackingPixelHTML(withHtml, pixel)
-	if !strings.Contains(out, pixel) || !strings.Contains(out, "</html>") {
-		t.Fatalf("pixel not injected before html end: %q", out)
-	}
-
-	plain := "Hello"
-	out = injectTrackingPixelHTML(plain, pixel)
-	if out != plain+pixel {
-		t.Fatalf("pixel not appended: %q", out)
 	}
 }
 

@@ -7,7 +7,7 @@ import (
 
 	"github.com/99designs/keyring"
 
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
 )
 
 func setupKeyringEnv(t *testing.T) {
@@ -19,17 +19,23 @@ func setupKeyringEnv(t *testing.T) {
 	t.Setenv("WK_KEYRING_PASSWORD", "testpass")
 }
 
-func TestSetAndGetSecret_FileBackend(t *testing.T) {
+func TestKeyringStore_FileBackendRoundTrip(t *testing.T) {
 	setupKeyringEnv(t)
 
-	if err := SetSecret("test/key", []byte("value")); err != nil {
-		t.Fatalf("SetSecret: %v", err)
+	store, err := OpenDefault()
+	if err != nil {
+		t.Fatalf("OpenDefault: %v", err)
 	}
 
-	if val, err := GetSecret("test/key"); err != nil {
-		t.Fatalf("GetSecret: %v", err)
-	} else if string(val) != "value" {
-		t.Fatalf("unexpected value: %q", val)
+	tok := Token{RefreshToken: "rt", Services: []string{"gmail"}, Scopes: []string{"s"}, CreatedAt: time.Now()}
+	if err := store.SetToken(config.DefaultClientName, "a@b.com", tok); err != nil {
+		t.Fatalf("SetToken: %v", err)
+	}
+
+	if got, err := store.GetToken(config.DefaultClientName, "a@b.com"); err != nil {
+		t.Fatalf("GetToken: %v", err)
+	} else if got.RefreshToken != "rt" {
+		t.Fatalf("unexpected token: %#v", got)
 	}
 }
 

@@ -41,9 +41,9 @@ func loginKeychainPath() string {
 	return filepath.Join(home, "Library", "Keychains", "login.keychain-db")
 }
 
-// CheckKeychainLocked checks if the login keychain is locked.
+// checkKeychainLocked checks if the login keychain is locked.
 // Returns true if locked, false if unlocked or on error detecting status.
-func CheckKeychainLocked() bool {
+func checkKeychainLocked() bool {
 	path := loginKeychainPath()
 	if path == "" {
 		return false
@@ -55,9 +55,9 @@ func CheckKeychainLocked() bool {
 	return err != nil
 }
 
-// UnlockKeychain prompts for password and unlocks the login keychain.
+// unlockKeychain prompts for password and unlocks the login keychain.
 // Returns nil on success, error on failure.
-func UnlockKeychain() error {
+func unlockKeychain() error {
 	path := loginKeychainPath()
 	if path == "" {
 		return errKeychainPathUnknown
@@ -93,9 +93,9 @@ func UnlockKeychain() error {
 // Returns nil if keychain is accessible (unlocked or successfully unlocked).
 // Returns error if keychain cannot be unlocked.
 func EnsureKeychainAccess() error {
-	if !CheckKeychainLocked() {
+	if !checkKeychainLocked() {
 		return nil
 	}
 
-	return UnlockKeychain()
+	return unlockKeychain()
 }

@@ -14,6 +14,8 @@ const (
 	KeyKeyringBackend Key = "keyring_backend"
 	KeyCallbackServer Key = "callback_server"
 	KeyAuthMode       Key = "auth_mode"
+	KeyM365ClientID   Key = "m365_client_id"
+	KeyM365TenantID   Key = "m365_tenant_id"
 )
 
 type KeySpec struct {
@@ -29,6 +31,8 @@ var keyOrder = []Key{
 	KeyKeyringBackend,
 	KeyCallbackServer,
 	KeyAuthMode,
+	KeyM365ClientID,
+	KeyM365TenantID,
 }
 
 var validAuthModes = map[string]bool{
@@ -112,6 +116,48 @@ var keySpecs = map[Key]KeySpec{
 			return "(not set, using auto)"
 		},
 	},
+	KeyM365ClientID: {
+		Key: KeyM365ClientID,
+		Get: func(cfg File) string {
+			return cfg.M365ClientID
+		},
+		Set: func(cfg *File, value string) error {
+			trimmed := strings.TrimSpace(value)
+			if trimmed == "" {
+				return fmt.Errorf("%w: must be non-empty", errInvalidM365ClientID)
+			}
+			cfg.M365ClientID = trimmed
+
+			return nil
+		},
+		Unset: func(cfg *File) {
+			cfg.M365ClientID = ""
+		},
+		EmptyHint: func() string {
+			return "(not set)"
+		},
+	},
+	KeyM365TenantID: {
+		Key: KeyM365TenantID,
+		Get: func(cfg File) string {
+			return cfg.M365TenantID
+		},
+		Set: func(cfg *File, value string) error {
+			trimmed := strings.TrimSpace(value)
+			if trimmed == "" {
+				return fmt.Errorf("%w: must be non-empty", errInvalidM365TenantID)
+			}
+			cfg.M365TenantID = trimmed
+
+			return nil
+		},
+		Unset: func(cfg *File) {
+			cfg.M365TenantID = ""
+		},
+		EmptyHint: func() string {
+			return "(not set, using organizations)"
+		},
+	},
 }
 
 var (
@@ -120,6 +166,8 @@ var (
 	errConfigKeyCannotUnset = errors.New("config key cannot be unset")
 	errInvalidCallbackURL   = errors.New("invalid callback server URL")
 	errInvalidAuthMode      = errors.New("invalid auth_mode")
+	errInvalidM365ClientID  = errors.New("invalid m365_client_id")
+	errInvalidM365TenantID  = errors.New("invalid m365_tenant_id")
 )
 
 func (k Key) String() string {

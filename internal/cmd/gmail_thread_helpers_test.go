@@ -157,7 +157,7 @@ func TestFindPartBody_PreservesURLsWhenAlreadyDecoded(t *testing.T) {
 	// Gmail API sometimes returns already-decoded content even when
 	// Content-Transfer-Encoding header says quoted-printable.
 	// URLs with = should be preserved, not corrupted to U+FFFD.
-	// See: https://github.com/automagik-dev/workit/issues/159
+	// See: https://github.com/automagik-si/workit/issues/159
 	url := "https://example.com/auth?token_hash=ABCD12&type=magiclink"
 	encoded := base64.RawURLEncoding.EncodeToString([]byte(url))
 	part := &gmail.MessagePart{
@@ -254,13 +254,13 @@ func TestMimeTypeMatches(t *testing.T) {
 	}
 }
 
-func TestDecodeBase64URL_Padded(t *testing.T) {
+func TestDecodeBase64URLBytes_Padded(t *testing.T) {
 	encoded := base64.URLEncoding.EncodeToString([]byte("hello"))
-	decoded, err := decodeBase64URL(encoded)
+	decoded, err := decodeBase64URLBytes(encoded)
 	if err != nil {
-		t.Fatalf("decodeBase64URL: %v", err)
+		t.Fatalf("decodeBase64URLBytes: %v", err)
 	}
-	if decoded != "hello" {
+	if string(decoded) != "hello" {
 		t.Fatalf("unexpected decode: %q", decoded)
 	}
 }

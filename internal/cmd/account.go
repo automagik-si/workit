@@ -4,8 +4,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/automagik-dev/workit/internal/config"
-	"github.com/automagik-dev/workit/internal/secrets"
+	"github.com/automagik-si/workit/internal/config"
+	"github.com/automagik-si/workit/internal/secrets"
 )
 
 var openSecretsStoreForAccount = secrets.OpenDefault
@@ -76,7 +76,7 @@ func requireAccount(flags *RootFlags) (string, error) {
 		}
 	}
 
-	return "", usage("missing --account (or set WK_ACCOUNT, set default via `wk auth manage`, or store exactly one token)")
+	return "", usage("missing --account (or set WK_ACCOUNT, or store exactly one token)")
 }
 
 func resolveAccountAlias(value string) (string, bool, error) {

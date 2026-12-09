@@ -32,7 +32,7 @@ func TestGenerateInput_ProducesValidJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	template, err := generateInputTemplate(kctx)
+	template, err := generateInputTemplateFromNode(kctx.Selected())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestGenerateInput_RequiredFields(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	template, err := generateInputTemplate(kctx)
+	template, err := generateInputTemplateFromNode(kctx.Selected())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestGenerateInput_ExcludesHiddenAndBuiltins(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	template, err := generateInputTemplate(kctx)
+	template, err := generateInputTemplateFromNode(kctx.Selected())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func TestGenerateInput_IncludesEnumValues(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	template, err := generateInputTemplate(kctx)
+	template, err := generateInputTemplateFromNode(kctx.Selected())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +191,7 @@ func TestGenerateInput_TypedDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	template, err := generateInputTemplate(kctx)
+	template, err := generateInputTemplateFromNode(kctx.Selected())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,13 +271,13 @@ func TestGenerateInput_NoCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	kctx, err := parser.Parse([]string{})
+	_, err = parser.Parse([]string{})
 	if err != nil {
 		// Expected: no command selected
 		return
 	}
 
-	_, genErr := generateInputTemplate(kctx)
+	_, genErr := generateInputTemplateFromNode(nil)
 	if genErr == nil {
 		t.Fatal("expected error when no command selected")
 	}
@@ -307,7 +307,7 @@ func TestGenerateInput_BoolDefaultsFalse(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	template, err := generateInputTemplate(kctx)
+	template, err := generateInputTemplateFromNode(kctx.Selected())
 	if err != nil {
 		t.Fatal(err)
 	}

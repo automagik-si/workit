@@ -73,12 +73,12 @@ const PRIVACY_HTML = `<!DOCTYPE html>
 
   <h2>Contact</h2>
   <p>
-    Questions? Reach us at <strong>privacy@namastex.io</strong> or open an issue on
-    <a href="https://github.com/automagik-dev/workit">GitHub</a>.
+    Questions? Reach us at <strong>privacy@automagik.dev</strong> or open an issue on
+    <a href="https://github.com/automagik-si/workit">GitHub</a>.
   </p>
 
   <div class="brand">
-    <a href="https://automagik.dev">Automagik</a> · A <a href="https://namastex.io">Namastex</a> project
+    <a href="https://automagik.dev">Automagik</a> · <a href="https://automagik.si">automagik.si</a>
   </div>
 </body>
 </html>`;

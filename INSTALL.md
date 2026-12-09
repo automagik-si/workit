@@ -9,7 +9,7 @@
 Install the latest release binary and Claude Code skill in one command:
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/automagik-dev/workit/main/install.sh | sh
+curl -sSL https://raw.githubusercontent.com/automagik-si/workit/main/install.sh | sh
 ```
 
 This downloads the pre-built binary for your platform from GitHub Releases and installs it to `~/.local/bin/wk`.
@@ -20,13 +20,13 @@ Pass flags after a `--` separator when piping to `sh`:
 
 ```bash
 # Force overwrite an existing installation
-curl -sSL https://raw.githubusercontent.com/automagik-dev/workit/main/install.sh | sh -s -- --force
+curl -sSL https://raw.githubusercontent.com/automagik-si/workit/main/install.sh | sh -s -- --force
 
 # Install a specific version
-curl -sSL https://raw.githubusercontent.com/automagik-dev/workit/main/install.sh | sh -s -- --version v0.5.0
+curl -sSL https://raw.githubusercontent.com/automagik-si/workit/main/install.sh | sh -s -- --version v0.5.0
 
 # Show installer help
-curl -sSL https://raw.githubusercontent.com/automagik-dev/workit/main/install.sh | sh -s -- --help
+curl -sSL https://raw.githubusercontent.com/automagik-si/workit/main/install.sh | sh -s -- --help
 ```
 
 | Flag | Description |
@@ -56,7 +56,6 @@ The installer places the following on your system:
 | Path | Description |
 |------|-------------|
 | `~/.local/bin/wk` | The `wk` CLI binary |
-| `~/.local/bin/gog` | The `gog` companion binary |
 | `~/.workit/plugin/` | Plugin directory containing 28 skills |
 | `~/.claude/plugins/workit` | Symlink registering the plugin with Claude Code |
 
@@ -171,7 +170,7 @@ If you want to contribute to workit or build a custom binary, you need Go 1.21+ 
 ### Steps
 
 ```bash
-git clone https://github.com/automagik-dev/workit.git
+git clone https://github.com/automagik-si/workit.git
 cd workit
 make build
 ./bin/wk --help
@@ -196,7 +195,7 @@ Copy-paste block to get up and running immediately. Uses relay auth — no GCP s
 
 ```bash
 # Install
-curl -sSL https://raw.githubusercontent.com/automagik-dev/workit/main/install.sh | sh
+curl -sSL https://raw.githubusercontent.com/automagik-si/workit/main/install.sh | sh
 
 # Ensure wk is on PATH (add to shell profile if needed)
 export PATH="$HOME/.local/bin:$PATH"

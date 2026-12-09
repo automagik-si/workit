@@ -11,13 +11,12 @@ import (
 
 	"github.com/alecthomas/kong"
 
-	"github.com/automagik-dev/workit/internal/authclient"
-	"github.com/automagik-dev/workit/internal/config"
-	"github.com/automagik-dev/workit/internal/errfmt"
-	"github.com/automagik-dev/workit/internal/googleauth"
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/secrets"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/config"
+	"github.com/automagik-si/workit/internal/errfmt"
+	"github.com/automagik-si/workit/internal/googleauth"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/secrets"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 const (
@@ -84,6 +83,7 @@ type CLI struct {
 	Forms      FormsCmd              `cmd:"" aliases:"form" help:"Google Forms"`
 	AppScript  AppScriptCmd          `cmd:"" name:"appscript" aliases:"script,apps-script" help:"Google Apps Script"`
 	M365       M365Cmd               `cmd:"" name:"m365" aliases:"microsoft,graph" help:"Microsoft 365 read-only pilot"`
+	MCP        MCPCmd                `cmd:"" name:"mcp" help:"Model Context Protocol (MCP) server"`
 	Sync       SyncCmd               `cmd:"" help:"Google Drive sync"`
 	Templates  TemplatesCmd          `cmd:"" help:"Manage document templates"`
 	Setup      SetupCmd              `cmd:"" help:"Validate environment dependencies"`
@@ -213,7 +213,7 @@ func Execute(args []string) (err error) {
 		SelectExplicit:       selectExplicit,
 		FieldDiscoveryWriter: os.Stderr,
 	})
-	ctx = authclient.WithClient(ctx, cli.Client)
+	ctx = config.WithClient(ctx, cli.Client)
 
 	uiColor := cli.Color
 	if outfmt.IsJSON(ctx) || outfmt.IsPlain(ctx) {

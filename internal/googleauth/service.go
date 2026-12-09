@@ -219,26 +219,6 @@ func UserServices() []Service {
 	return filteredServices(func(info serviceInfo) bool { return info.user })
 }
 
-func manageServices(services []Service) []Service {
-	if len(services) == 0 {
-		services = UserServices()
-	}
-
-	filtered := make([]Service, 0, len(services))
-	for _, svc := range services {
-		if svc == ServiceKeep {
-			continue
-		}
-		filtered = append(filtered, svc)
-	}
-
-	if len(filtered) == 0 {
-		return UserServices()
-	}
-
-	return filtered
-}
-
 func AllServices() []Service {
 	out := make([]Service, len(serviceOrder))
 	copy(out, serviceOrder)
@@ -324,39 +304,6 @@ func markdownScopes(scopes []string) string {
 	}
 
 	return strings.Join(parts, "<br>")
-}
-
-func ScopesForServices(services []Service) ([]string, error) {
-	set := make(map[string]struct{})
-
-	for _, svc := range services {
-		scopes, err := Scopes(svc)
-		if err != nil {
-			return nil, err
-		}
-
-		for _, s := range scopes {
-			set[s] = struct{}{}
-		}
-	}
-	out := make([]string, 0, len(set))
-
-	for s := range set {
-		out = append(out, s)
-	}
-	// stable ordering (useful for tests + auth URL diffs)
-	sort.Strings(out)
-
-	return out, nil
-}
-
-func ScopesForManage(services []Service) ([]string, error) {
-	scopes, err := ScopesForServices(services)
-	if err != nil {
-		return nil, err
-	}
-
-	return mergeScopes(scopes, []string{scopeOpenID, scopeEmail, scopeUserinfoEmail}), nil
 }
 
 func ScopesForManageWithOptions(services []Service, opts ScopeOptions) ([]string, error) {

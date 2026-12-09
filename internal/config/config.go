@@ -14,6 +14,8 @@ type File struct {
 	DefaultTimezone string            `json:"default_timezone,omitempty"`
 	CallbackServer  string            `json:"callback_server,omitempty"`
 	AuthMode        string            `json:"auth_mode,omitempty"`
+	M365ClientID    string            `json:"m365_client_id,omitempty"`
+	M365TenantID    string            `json:"m365_tenant_id,omitempty"`
 	AccountAliases  map[string]string `json:"account_aliases,omitempty"`
 	AccountClients  map[string]string `json:"account_clients,omitempty"`
 	ClientDomains   map[string]string `json:"client_domains,omitempty"`

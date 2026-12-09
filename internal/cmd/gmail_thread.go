@@ -18,9 +18,9 @@ import (
 	"golang.org/x/net/html/charset"
 	"google.golang.org/api/gmail/v1"
 
-	"github.com/automagik-dev/workit/internal/config"
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/config"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 // HTML stripping patterns for cleaner text output.
@@ -616,14 +616,6 @@ func decodeBase64URLBytes(s string) ([]byte, error) {
 		return b, nil
 	}
 	return base64.StdEncoding.DecodeString(s)
-}
-
-func decodeBase64URL(s string) (string, error) {
-	b, err := decodeBase64URLBytes(s)
-	if err != nil {
-		return "", err
-	}
-	return string(b), nil
 }
 
 func downloadAttachment(ctx context.Context, svc *gmail.Service, messageID string, a attachmentInfo, dir string) (string, bool, error) {

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/automagik-dev/workit/internal/config"
+	"github.com/automagik-si/workit/internal/config"
 )
 
 func TestManualAuthURLRequiresClientIDFailClosed(t *testing.T) {
@@ -22,7 +22,11 @@ func TestManualAuthURLRequiresClientIDFailClosed(t *testing.T) {
 	config.DefaultM365ClientID = ""
 	config.DefaultM365TenantID = ""
 
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
 	t.Setenv("WK_M365_CLIENT_ID", "")
+	t.Setenv("WK_M365_TENANT_ID", "")
 
 	_, err := ManualAuthURL(context.Background(), ManualAuthURLOptions{Readonly: true})
 	if err == nil || !strings.Contains(err.Error(), "client id") {
@@ -87,5 +91,67 @@ func TestOAuthScopesRejectsNonReadonly(t *testing.T) {
 	_, err := OAuthScopes(false)
 	if err == nil {
 		t.Fatal("expected non-readonly scopes to fail closed")
+	}
+}
+
+func TestResolveOAuthSettingsPrecedence(t *testing.T) {
+	origClientID := config.DefaultM365ClientID
+	origTenantID := config.DefaultM365TenantID
+
+	t.Cleanup(func() {
+		config.DefaultM365ClientID = origClientID
+		config.DefaultM365TenantID = origTenantID
+	})
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+
+	// 4. Default tenant fallback + build-time defaults.
+	config.DefaultM365ClientID = "build-client"
+	config.DefaultM365TenantID = ""
+
+	t.Setenv("WK_M365_CLIENT_ID", "")
+	t.Setenv("WK_M365_TENANT_ID", "")
+
+	got, err := resolveOAuthSettings()
+	if err != nil {
+		t.Fatalf("resolve build-time fallback: %v", err)
+	}
+
+	if got.ClientID != "build-client" || got.TenantID != "organizations" {
+		t.Fatalf("build-time fallback = %#v", got)
+	}
+
+	// 3. Build-time tenant overridden by config.json.
+	config.DefaultM365TenantID = "build-tenant"
+
+	if writeErr := config.WriteConfig(config.File{
+		M365ClientID: "cfg-client",
+		M365TenantID: "cfg-tenant",
+	}); writeErr != nil {
+		t.Fatalf("WriteConfig: %v", writeErr)
+	}
+
+	got, err = resolveOAuthSettings()
+	if err != nil {
+		t.Fatalf("resolve config precedence: %v", err)
+	}
+
+	if got.ClientID != "cfg-client" || got.TenantID != "cfg-tenant" {
+		t.Fatalf("config precedence = %#v", got)
+	}
+
+	// 1. Env vars override config.json and build-time defaults.
+	t.Setenv("WK_M365_CLIENT_ID", "env-client")
+	t.Setenv("WK_M365_TENANT_ID", "env-tenant")
+
+	got, err = resolveOAuthSettings()
+	if err != nil {
+		t.Fatalf("resolve env precedence: %v", err)
+	}
+
+	if got.ClientID != "env-client" || got.TenantID != "env-tenant" {
+		t.Fatalf("env precedence = %#v", got)
 	}
 }

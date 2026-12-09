@@ -10,10 +10,10 @@ import (
 
 	"google.golang.org/api/drive/v3"
 
-	"github.com/automagik-dev/workit/internal/googleapi"
-	"github.com/automagik-dev/workit/internal/outfmt"
-	"github.com/automagik-dev/workit/internal/sync"
-	"github.com/automagik-dev/workit/internal/ui"
+	"github.com/automagik-si/workit/internal/googleapi"
+	"github.com/automagik-si/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/sync"
+	"github.com/automagik-si/workit/internal/ui"
 )
 
 // SyncCmd is the top-level command for Drive sync operations.

@@ -9,8 +9,8 @@ import (
 
 	"golang.org/x/term"
 
-	"github.com/automagik-dev/workit/internal/errfmt"
-	"github.com/automagik-dev/workit/internal/outfmt"
+	"github.com/automagik-si/workit/internal/errfmt"
+	"github.com/automagik-si/workit/internal/outfmt"
 )
 
 // Error kinds emitted in the --json error envelope. Each kind is the name

@@ -1,4 +1,4 @@
-module github.com/automagik-dev/workit
+module github.com/automagik-si/workit
 
 go 1.25
 

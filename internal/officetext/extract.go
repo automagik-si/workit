@@ -41,21 +41,6 @@ func ExtractText(r io.Reader, filename string) (string, error) {
 	}
 }
 
-// ExtractTextByMIME reads Office content from r, dispatching to a format-specific
-// extractor based on the MIME type.
-func ExtractTextByMIME(r io.Reader, mimeType string) (string, error) {
-	switch mimeType {
-	case "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
-		return extractFromReader(r, extractDocx)
-	case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
-		return extractFromReader(r, extractXlsx)
-	case "application/vnd.openxmlformats-officedocument.presentationml.presentation":
-		return extractFromReader(r, extractPptx)
-	default:
-		return "", fmt.Errorf("%w: MIME type %q", ErrUnsupportedFormat, mimeType)
-	}
-}
-
 // IsSupportedExtension returns true if the given filename has a supported
 // Office extension for text extraction.
 func IsSupportedExtension(filename string) bool {
