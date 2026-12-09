@@ -38,6 +38,9 @@ var readOnlyClassification = map[string]readOnlyClass{
 	"appscript get":                         roRead,
 	"appscript run":                         roWrite,
 	"auth add":                              roLocal,
+	"auth connect":                          roLocal,
+	"auth connections disconnect":           roWrite,
+	"auth connections list":                 roRead,
 	"auth alias list":                       roRead,
 	"auth alias set":                        roWrite, // local credential state; blocked by the nested-verb rule
 	"auth alias unset":                      roWrite, // local credential state; blocked by the nested-verb rule

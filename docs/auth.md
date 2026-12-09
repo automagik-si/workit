@@ -2,38 +2,52 @@
 
 > Back to [README](../README.md)
 
-## Quick Start (Relay Auth — No GCP Setup)
+## Quick Start with Automagik ID
 
-`workit` ships with a built-in auth relay at `auth.automagik.dev`. You do **not** need a Google Cloud project, OAuth credentials, or any API keys to get started.
-
-Just run:
+Sign in, then connect the workspace provider you want to use.
 
 ```bash
-wk auth manage
+wk auth id-login
+wk auth connect google
+wk auth connect m365
+wk auth connections
 ```
 
-This opens an account manager UI. It binds to `0.0.0.0:8085`, detects and displays your outbound IP, and auto-closes after authentication completes — no localhost tunnels or manual port-forwarding required.
+Workit opens a browser to confirm the target Automagik ID identity and obtain provider consent.
+The CLI and MCP use the same connected accounts when they authenticate as the same Automagik ID
+identity. Workit stores provider refresh tokens encrypted on the server and sends short-lived
+provider access tokens to the CLI. The CLI refreshes its Automagik ID session through the local
+keyring as needed.
 
-### How the relay flow works
+Google requests the standard OAuth services by default. Use `--services gmail,calendar,drive,docs`
+to limit the grant, or add `--readonly` to request read-only scopes. Grant permissions for the
+commands you plan to run. For Google Keep,
+include `keep` in `--services` after the Workspace administrator approves the cloud OAuth client. Microsoft 365
+uses the read-only mail and calendar pilot scopes. Use `--read-only` with the M365 data commands.
 
-1. `wk auth manage` starts a local HTTP server and opens the browser (or prints a URL)
-2. You log in with your Google account
-3. Google redirects to `auth.automagik.dev` (the default callback server)
-4. The callback server holds your token for up to 15 minutes
-5. The CLI polls, retrieves the token, stores it in your system keychain, and closes
-
+```bash
+wk gmail search 'is:unread'
+wk drive ls
+wk m365 outlook search --read-only --query invoice
 ```
-┌─────────┐     ┌──────────┐     ┌─────────────────────┐     ┌────────┐
-│   CLI   │────▶│  Google  │────▶│  auth.automagik.dev  │────▶│  CLI   │
-│ (agent) │     │  OAuth   │     │  (callback server)   │     │ (poll) │
-└─────────┘     └──────────┘     └─────────────────────┘     └────────┘
-```
 
-That's it. Your refresh token is stored securely in your system keychain and ready to use.
+The CLI selects a sole connected account for each provider. With multiple connected accounts,
+pass `--account` or set `WK_ACCOUNT`. Local Google service accounts and BYO OAuth credentials
+take precedence when configured for the selected account. With multiple Automagik ID sessions,
+set `WK_ID_SUBJECT` to the intended ID subject or email.
+
+For a remote terminal, use `wk auth id-login --device-code` and
+`wk auth connect google --no-browser`. Open the printed link on a machine with a browser. The
+command waits up to five minutes for consent. Add `--no-wait` to return after creating the link,
+or set a different waiting period with `--timeout`. Connection commands use the ID session
+resource as their server. Pass `--server` when using a different Workit origin.
+
+To remove a connection from both the CLI and MCP, run
+`wk auth connections disconnect google account@example.com`.
 
 ## Account Management
 
-The recommended entry point for all auth operations:
+For local BYO OAuth credentials, use the account manager:
 
 ```bash
 wk auth manage
@@ -457,7 +471,10 @@ wk auth service-account status you@yourdomain.com
 
 ## Google Keep (Workspace Only)
 
-Keep requires Workspace + domain-wide delegation. Configure it via the service-account command:
+With Workspace admin approval for the Workit OAuth client, include `keep` in the Google
+connection's `--services` list. See [Google Keep authorization](https://developers.google.com/workspace/keep/api/guides).
+
+For local domain-wide delegation, configure a service account.
 
 ```bash
 wk auth service-account set you@yourdomain.com --key ~/Downloads/service-account.json

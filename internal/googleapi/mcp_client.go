@@ -54,6 +54,24 @@ func NewHTTPClientFromRefreshTokenWithOptions(
 	scopes []string,
 	opts ...MCPClientOption,
 ) (*http.Client, error) {
+	ts, err := NewRefreshTokenSource(ctx, clientID, clientSecret, refreshToken, scopes, opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	baseTransport := newBaseTransport()
+	retryTransport := NewRetryTransport(&oauth2.Transport{
+		Source: ts,
+		Base:   baseTransport,
+	})
+
+	return &http.Client{Transport: retryTransport}, nil
+}
+
+// NewRefreshTokenSource uses explicit OAuth credentials without consulting the local keyring.
+func NewRefreshTokenSource(
+	ctx context.Context, clientID, clientSecret, refreshToken string, scopes []string, opts ...MCPClientOption,
+) (oauth2.TokenSource, error) {
 	if strings.TrimSpace(clientID) == "" {
 		return nil, errMissingMCPClientID
 	}
@@ -88,13 +106,6 @@ func NewHTTPClientFromRefreshTokenWithOptions(
 
 	// Ensure refresh-token exchanges don't hang forever.
 	tokenCtx := context.WithValue(ctx, oauth2.HTTPClient, &http.Client{Timeout: defaultHTTPTimeout})
-	ts := oauthCfg.TokenSource(tokenCtx, &oauth2.Token{RefreshToken: refreshToken})
 
-	baseTransport := newBaseTransport()
-	retryTransport := NewRetryTransport(&oauth2.Transport{
-		Source: ts,
-		Base:   baseTransport,
-	})
-
-	return &http.Client{Transport: retryTransport}, nil
+	return oauthCfg.TokenSource(tokenCtx, &oauth2.Token{RefreshToken: refreshToken}), nil
 }

@@ -146,13 +146,42 @@ Because `id.automagik.si` keeps RFC 7591 DCR permanently disabled (`allowDynamic
 7. `/mcp` and `/connections/*` validate both broker-issued tokens and direct `id.automagik.si` tokens via `DualBearerValidator`, normalizing `TenantKey{Issuer: "https://id.automagik.si/api/auth", Subject: claims.Subject}` so encrypted SQLite credentials (`mcp_provider_tokens`) and `Mcp-Session-Id` sessions share identical `(iss, sub)` tenant isolation.
 8. **Hardened Provider Connection Flow (`/connections/{provider}/begin`):** `POST /connections/{provider}/start` (and the equivalent `workit_connect_provider` MCP tool, both requiring `workit:write`) returns a sealed single-use `begin` URL (`https://workit.automagik.si/connections/{provider}/begin?ticket=...`). `GET /connections/{provider}/begin` sets an `HttpOnly`, `SameSite=Lax`, `Secure` CSRF cookie (`workit_conn_csrf`) and browser-binding cookie while rendering an identity confirmation interstitial (`issuer`, `subject`, provider scopes); `POST /connections/{provider}/begin` verifies the CSRF cookie + ticket before redirecting to Google/Microsoft OAuth, and `GET /connections/{provider}/callback` enforces the browser-binding cookie alongside the AEAD `state`.
 
+### 4.1 CLI provider access token exchange
+
+Run `wk auth id-login` and then `wk auth connect google` or `wk auth connect m365`. The CLI
+polls `GET /connections` after displaying the consent URL and uses the connection for provider
+API calls. MCP uses the same connection for the verified Automagik ID issuer and subject.
+
+The CLI refreshes its ID access token using `grant_type=refresh_token`, `client_id`, and
+`resource`. It verifies the issuer, subject, signature, expiry, `at+jwt` type, and scalar or
+array audience before updating the keyring with the new access token and rotated refresh token.
+
+| Endpoint | Result |
+| --- | --- |
+| `POST /connections/{provider}/{account}/token` | Exchange the specified tenant connection for a fresh provider access token. |
+| `POST /connections/{provider}/token` | Use the sole connection for that provider. Returns HTTP 409 with `{"error":"account_required","accounts":[...]}` if the tenant has multiple accounts for that provider. |
+| `GET /connections` | List the authenticated tenant's providers, accounts, scopes, and connection update times. |
+| `DELETE /connections/{provider}/{account}` | Remove the tenant's connection. Requires `workit:write`. |
+
+Both token endpoints accept a Workit bearer with `workit:read` or `workit:write`. A Google grant
+that permits writes requires `workit:write` and a write-enabled server. Microsoft 365 grants are
+restricted to the read-only pilot scopes. Missing connections return HTTP 404. The server resolves
+the tenant from the verified issuer and subject and stores rotated Microsoft refresh tokens in
+encrypted SQLite. Provider access tokens expire at the time set by the provider.
+
+A successful exchange returns `provider`, `account`, `access_token`, `token_type`,
+`expires_at` (RFC 3339), and `scopes`. The response contains only the provider access token as
+credential material. Every response sends `Cache-Control: no-store`, `Pragma: no-cache`, and
+`X-Accel-Buffering: no`. Clients keep the provider access token in memory until it nears expiry.
+
+
 ---
 
 ## 5. Cloudflare Hosting, Proxy Headers & Production Rollout Stop-Gates
 
 ### 5.1 Cloudflare Fronting & Retirement of Legacy Vercel Relay
 
-- **Legacy Vercel Retirement:** `auth.automagik.dev` on Vercel is deprecated and being retired; do not schedule Vercel KV reprovisioning or Vercel production redeploys. Local CLI users not yet migrated to cloud MCP use BYO credentials (`wk auth credentials`) or `wk auth id-login` (`id.automagik.si`).
+- **Legacy Vercel Retirement:** `auth.automagik.dev` on Vercel is deprecated and being retired; do not schedule Vercel KV reprovisioning or Vercel production redeploys. The standard CLI flow uses `wk auth id-login` and `wk auth connect`. Local BYO credentials remain available through `wk auth credentials`.
 - **Cloudflare Proxy / TLS Configuration for `https://workit.automagik.si`:**
   - Terminate TLS at Cloudflare (`Full (strict)` SSL/TLS or Cloudflare Tunnel) forwarding to `wk mcp serve --addr :8080 --resource-url https://workit.automagik.si`.
   - Ensure Cloudflare passes `X-Forwarded-Proto: https` (and preserves `Authorization` and `Mcp-Session-Id` headers). Because `wk mcp serve` derives cookie `Secure` flags, OAuth metadata URLs, and `redirect_uri` values from `--base-url` / `--resource-url` (`https://workit.automagik.si`), `Secure` cookies (`workit_oauth_csrf`, `workit_conn_csrf`, and browser-binding cookies) remain enforced even when internal origin traffic runs over local HTTP/tunnel.

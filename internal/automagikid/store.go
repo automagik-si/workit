@@ -1,13 +1,19 @@
 package automagikid
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/gofrs/flock"
+
+	"github.com/automagik-si/workit/internal/config"
 	"github.com/automagik-si/workit/internal/secrets"
 )
 
@@ -18,7 +24,39 @@ var (
 	ErrSessionMissingSubject = errors.New("session missing subject")
 	// ErrEmptyAccountKey indicates an empty account/subject identifier was supplied.
 	ErrEmptyAccountKey = errors.New("empty account identifier")
+	errSessionLock     = errors.New("could not lock Automagik ID sessions")
 )
+
+var sessionMemoryLock sync.Mutex
+
+// The file keyring writes in place and RFC 0032 invalidates a token family on
+// reuse. Lock session reads and mutations across CLI processes.
+func lockSessions(ctx context.Context, store secrets.Store) (func(), error) {
+	if _, ok := store.(*secrets.KeyringStore); !ok {
+		sessionMemoryLock.Lock()
+		return sessionMemoryLock.Unlock, nil
+	}
+
+	dir, err := config.EnsureDir()
+	if err != nil {
+		return nil, fmt.Errorf("prepare Automagik ID session lock: %w", err)
+	}
+	lock := flock.New(filepath.Join(dir, "automagik-id.lock"), flock.SetPermissions(0o600))
+
+	ctx, cancel := context.WithTimeout(ctx, 2*DefaultHTTPTimeout)
+	defer cancel()
+
+	ok, err := lock.TryLockContext(ctx, 25*time.Millisecond)
+	if err != nil {
+		return nil, fmt.Errorf("lock Automagik ID sessions: %w", err)
+	}
+
+	if !ok {
+		return nil, errSessionLock
+	}
+
+	return func() { _ = lock.Close() }, nil
+}
 
 // StoredSession represents the JSON session record persisted in secrets.Store under ClientName.
 type StoredSession struct {
@@ -76,24 +114,38 @@ func SaveSession(store secrets.Store, res LoginResult) (string, error) {
 		UpdatedAt:    now,
 	}
 
+	unlock, err := lockSessions(context.Background(), store)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+
+	if err := writeSession(store, accountKey, session); err != nil {
+		return "", err
+	}
+
+	return accountKey, nil
+}
+
+func writeSession(store secrets.Store, accountKey string, session StoredSession) error {
 	payload, err := json.Marshal(session)
 	if err != nil {
-		return "", fmt.Errorf("encode session: %w", err)
+		return fmt.Errorf("encode session: %w", err)
 	}
 
 	tok := secrets.Token{
 		Client:       ClientName,
 		Email:        accountKey,
-		Scopes:       res.Scopes,
-		CreatedAt:    now,
+		Scopes:       session.Scopes,
+		CreatedAt:    session.UpdatedAt,
 		RefreshToken: string(payload),
 	}
 
 	if err := store.SetToken(ClientName, accountKey, tok); err != nil {
-		return "", fmt.Errorf("store automagik-id session: %w", err)
+		return fmt.Errorf("store automagik-id session: %w", err)
 	}
 
-	return accountKey, nil
+	return nil
 }
 
 // GetSession retrieves a StoredSession by email or subject from secrets.Store.
@@ -107,12 +159,18 @@ func GetSession(store secrets.Store, account string) (StoredSession, error) {
 		return StoredSession{}, ErrEmptyAccountKey
 	}
 
+	unlock, err := lockSessions(context.Background(), store)
+	if err != nil {
+		return StoredSession{}, err
+	}
+	defer unlock()
+
 	tok, err := store.GetToken(ClientName, key)
 	if err == nil {
 		return decodeStoredSession(tok)
 	}
 
-	sessions, listErr := ListSessions(store)
+	sessions, listErr := listSessions(store)
 	if listErr == nil {
 		for _, s := range sessions {
 			if strings.EqualFold(s.Subject, key) || strings.EqualFold(s.Email, key) {
@@ -126,6 +184,16 @@ func GetSession(store secrets.Store, account string) (StoredSession, error) {
 
 // ListSessions returns all persisted Automagik ID sessions from secrets.Store.
 func ListSessions(store secrets.Store) ([]StoredSession, error) {
+	unlock, err := lockSessions(context.Background(), store)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	return listSessions(store)
+}
+
+func listSessions(store secrets.Store) ([]StoredSession, error) {
 	if store == nil {
 		return nil, ErrNilStore
 	}
@@ -172,6 +240,12 @@ func DeleteSession(store secrets.Store, account string) error {
 		return ErrEmptyAccountKey
 	}
 
+	unlock, err := lockSessions(context.Background(), store)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	deleted := false
 
 	tokens, listErr := store.ListTokens()
@@ -212,6 +286,12 @@ func DeleteAllSessions(store secrets.Store) (int, error) {
 	if store == nil {
 		return 0, ErrNilStore
 	}
+
+	unlock, err := lockSessions(context.Background(), store)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
 
 	tokens, err := store.ListTokens()
 	if err != nil {

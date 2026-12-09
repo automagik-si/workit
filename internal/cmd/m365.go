@@ -2,10 +2,13 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 
+	"github.com/automagik-si/workit/internal/automagikid"
+	"github.com/automagik-si/workit/internal/cloudconn"
 	"github.com/automagik-si/workit/internal/msauth"
 	"github.com/automagik-si/workit/internal/msgraph"
 	"github.com/automagik-si/workit/internal/outfmt"
@@ -398,6 +401,9 @@ func resolveM365Account(flags *RootFlags, store secrets.Store) (string, error) {
 				}
 			}
 			return "", usage("multiple m365 accounts stored; specify --account or WK_ACCOUNT")
+		}
+		if account, err := cloudconn.ResolveAccount(context.Background(), store, cloudconn.M365); !errors.Is(err, automagikid.ErrNoSession) {
+			return account, err
 		}
 	}
 

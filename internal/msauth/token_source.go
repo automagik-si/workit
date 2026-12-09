@@ -7,8 +7,11 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/99designs/keyring"
 	"golang.org/x/oauth2"
 
+	"github.com/automagik-si/workit/internal/automagikid"
+	"github.com/automagik-si/workit/internal/cloudconn"
 	"github.com/automagik-si/workit/internal/secrets"
 )
 
@@ -27,9 +30,8 @@ type persistingTokenSource struct {
 	refreshToken string
 }
 
-// TokenSource loads the stored M365 refresh token for email, configures an OAuth 2.0
-// refreshing TokenSource against the configured Entra tenant, and persists rotated
-// refresh tokens back into store whenever Entra issues a replacement.
+// TokenSource prefers local M365 credentials and persists their refresh token
+// rotation. With no local grant it uses the connected Workit account.
 func TokenSource(ctx context.Context, store secrets.Store, email string) (oauth2.TokenSource, error) {
 	if store == nil {
 		return nil, ErrNilSecretsStore
@@ -37,17 +39,22 @@ func TokenSource(ctx context.Context, store secrets.Store, email string) (oauth2
 
 	normalizedEmail := strings.ToLower(strings.TrimSpace(email))
 	if normalizedEmail == "" {
-		return nil, ErrMissingEmail
+		return cloudM365TokenSource(ctx, store, "", ErrMissingEmail)
 	}
 
 	stored, err := store.GetToken(ClientName, normalizedEmail)
 	if err != nil {
-		return nil, fmt.Errorf("load m365 token for %s: %w", normalizedEmail, err)
+		localErr := fmt.Errorf("load m365 token for %s: %w", normalizedEmail, err)
+		if errors.Is(err, keyring.ErrKeyNotFound) {
+			return cloudM365TokenSource(ctx, store, normalizedEmail, localErr)
+		}
+
+		return nil, localErr
 	}
 
 	refreshToken := strings.TrimSpace(stored.RefreshToken)
 	if refreshToken == "" {
-		return nil, ErrNoRefreshToken
+		return cloudM365TokenSource(ctx, store, normalizedEmail, ErrNoRefreshToken)
 	}
 
 	requested := make([]string, 0, len(stored.Scopes))
@@ -68,6 +75,9 @@ func TokenSource(ctx context.Context, store secrets.Store, email string) (oauth2
 	scopes := append([]string{"offline_access"}, pilotScopes...)
 
 	settings, err := resolveOAuthSettings()
+	if errors.Is(err, ErrMissingClientID) {
+		return cloudM365TokenSource(ctx, store, normalizedEmail, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -94,6 +104,19 @@ func TokenSource(ctx context.Context, store secrets.Store, email string) (oauth2
 		scopes:       storedScopes,
 		refreshToken: refreshToken,
 	}, nil
+}
+
+func cloudM365TokenSource(ctx context.Context, store secrets.Store, email string, localErr error) (oauth2.TokenSource, error) {
+	cloud, err := cloudconn.New(ctx, store, "", nil)
+	if errors.Is(err, automagikid.ErrNoSession) {
+		return nil, localErr
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("initialize cloud connection: %w", err)
+	}
+
+	return cloud.TokenSource(ctx, cloudconn.M365, email), nil
 }
 
 func (p *persistingTokenSource) Token() (*oauth2.Token, error) {

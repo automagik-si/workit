@@ -1,13 +1,18 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -475,4 +480,278 @@ func TestConnections_ExpiredStateRejected(t *testing.T) {
 	if cbRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on expired callback state, got %d", cbRec.Code)
 	}
+}
+
+func TestConnectionsTokenBrokerAuthorizationAndIsolation(t *testing.T) {
+	t.Parallel()
+
+	const (
+		account    = "workspace+primary@example.test"
+		second     = "workspace+second@example.test"
+		writeScope = "https://www.googleapis.com/auth/gmail.modify"
+		readScope  = "https://www.googleapis.com/auth/gmail.readonly"
+	)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil || r.Form.Get("grant_type") != "refresh_token" {
+			t.Errorf("expected refresh grant, got %v and %v", r.Form, err)
+			http.Error(w, "bad grant", http.StatusBadRequest)
+
+			return
+		}
+		var scope string
+
+		switch r.Form.Get("refresh_token") {
+		case "fixture-google-read":
+			scope = readScope
+		case "fixture-google-write":
+			scope = writeScope
+		case "fixture-google-failure":
+			http.Error(w, "fixture-provider-secret", http.StatusBadGateway)
+			return
+		default:
+			t.Error("unexpected grant reached provider")
+			http.Error(w, "bad grant", http.StatusBadRequest)
+
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "fixture-access", "refresh_token": "fixture-provider-refresh",
+			"client_secret": "fixture-provider-secret", "expires_in": 120, "token_type": "Bearer", "scope": scope,
+		})
+	}))
+	defer upstream.Close()
+
+	store, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, priv := newTokenBrokerTestServer(t, store, upstream.URL)
+	tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "subject-1"}
+	explicit := "/connections/google/" + url.PathEscape(account) + "/token"
+	implicit := "/connections/google/token"
+	sign := func(scopes string) string {
+		return mintTestDirectToken(t, priv, "subject-1", DefaultResourceURL, scopes)
+	}
+	write := sign("workit:write")
+	read := sign("workit:read")
+	ctx := context.Background()
+
+	seed := func(tenant TenantKey, account, scope, refresh string) {
+		t.Helper()
+
+		if putErr := store.Put(ctx, StoredCredential{
+			Tenant: tenant, Provider: ProviderGoogle, Account: account, Scopes: []string{scope}, RefreshToken: refresh,
+		}); putErr != nil {
+			t.Fatal(putErr)
+		}
+	}
+	seed(TenantKey{Issuer: "https://other.example.test", Subject: tenant.Subject}, account, readScope, "fixture-other-issuer")
+	seed(TenantKey{Issuer: tenant.Issuer, Subject: "other-subject"}, account, readScope, "fixture-other-subject")
+
+	request := func(method, path, bearer string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+
+		rec := tokenBrokerRequest(srv, method, path, bearer)
+		if rec.Code != want {
+			t.Fatalf("%s %s got %d, want %d: %s", method, path, rec.Code, want, rec.Body)
+		}
+
+		assertNoStoreUnbuffered(t, path, rec.Header())
+
+		if rec.Header().Get("Pragma") != "no-cache" {
+			t.Fatalf("missing no-cache pragma: %v", rec.Header())
+		}
+
+		return rec
+	}
+	request(http.MethodPost, implicit, "", http.StatusUnauthorized)
+	request(http.MethodPost, implicit, sign("openid"), http.StatusForbidden)
+	request(http.MethodPost, explicit, write, http.StatusNotFound)
+	request(http.MethodPost, implicit, write, http.StatusNotFound)
+	request(http.MethodGet, implicit, read, http.StatusMethodNotAllowed)
+	request(http.MethodPost, "/connections/missing/token", write, http.StatusBadRequest)
+
+	directWithIssuerHint, signErr := signEdDSAJWT(priv, map[string]string{
+		"alg": "EdDSA", "typ": "at+jwt", "kid": "test-k1",
+	}, map[string]any{
+		"iss": tenant.Issuer, "upstream_iss": "https://other.example.test", "sub": tenant.Subject,
+		"aud": DefaultResourceURL, "scope": scopeWrite, "exp": time.Now().Add(time.Minute).Unix(),
+	})
+	if signErr != nil {
+		t.Fatal(signErr)
+	}
+
+	request(http.MethodPost, explicit, directWithIssuerHint, http.StatusNotFound)
+
+	seed(tenant, account, readScope, "fixture-google-read")
+
+	brokerBearer, err := srv.oauthAS.signAccessToken("test-client", tenant.Subject, tenant.Issuer, []string{scopeRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, rec := range []*httptest.ResponseRecorder{
+		request(http.MethodPost, explicit, read, http.StatusOK),
+		request(http.MethodPost, implicit, brokerBearer, http.StatusOK),
+	} {
+		var response connectionTokenResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+
+		if response.Provider != ProviderGoogle || response.Account != account || response.AccessToken != "fixture-access" ||
+			response.TokenType != "Bearer" || time.Until(response.ExpiresAt) <= time.Minute ||
+			!slices.Equal(response.Scopes, []string{readScope}) {
+			t.Fatalf("unexpected response: %+v", response)
+		}
+
+		if strings.Contains(rec.Body.String(), "refresh") || strings.Contains(rec.Body.String(), "secret") {
+			t.Fatalf("unexpected credential material in response: %s", rec.Body)
+		}
+	}
+
+	seed(tenant, second, writeScope, "fixture-google-write")
+	rec := request(http.MethodPost, implicit, write, http.StatusConflict)
+
+	var conflict struct {
+		Accounts []string `json:"accounts"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &conflict); err != nil || !slices.Equal(conflict.Accounts, []string{account, second}) {
+		t.Fatalf("unexpected conflict: %s (%v)", rec.Body, err)
+	}
+
+	request(http.MethodPost, "/connections/google/"+second+"/token", read, http.StatusForbidden)
+	request(http.MethodPost, "/connections/google/"+second+"/token", write, http.StatusOK)
+
+	// Incremental consent can return a broader grant than the recorded scopes.
+	seed(tenant, account, readScope, "fixture-google-write")
+	request(http.MethodPost, explicit, read, http.StatusForbidden)
+	seed(tenant, account, readScope, "fixture-google-failure")
+
+	badGateway := request(http.MethodPost, explicit, write, http.StatusBadGateway)
+	if strings.Contains(badGateway.Body.String(), "fixture-provider-secret") {
+		t.Fatal("provider error included credential material")
+	}
+}
+
+func TestConnectionsM365TokenRotationIsSerializedAndEncrypted(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int64
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+			http.Error(w, "bad grant", http.StatusBadRequest)
+
+			return
+		}
+
+		if r.Form.Get("refresh_token") != fmt.Sprintf("fixture-rotation-%d", n-1) ||
+			r.Form.Get("grant_type") != "refresh_token" ||
+			r.Form.Get("scope") != "offline_access User.Read Mail.Read Calendars.Read" {
+			t.Errorf("request %d has wrong refresh token or scope: %v", n, r.Form)
+			http.Error(w, "bad grant", http.StatusBadRequest)
+
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": fmt.Sprintf("fixture-access-%d", n), "refresh_token": fmt.Sprintf("fixture-rotation-%d", n),
+			"expires_in": 120, "token_type": "Bearer", "scope": "User.Read Mail.Read Calendars.Read",
+		})
+	}))
+	defer upstream.Close()
+
+	ctx := context.Background()
+
+	store, err := NewSQLiteTokenStore(ctx, filepath.Join(t.TempDir(), "tokens.db"), testMasterKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = store.Close() }()
+	srv, priv := newTokenBrokerTestServer(t, store, upstream.URL)
+	tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "subject-1"}
+	const account = "workspace@example.test"
+
+	updated := time.Now().UTC()
+	if putErr := store.Put(ctx, StoredCredential{
+		Tenant: tenant, Provider: ProviderM365, Account: account, RefreshToken: "fixture-rotation-0", UpdatedAt: updated,
+		Scopes: []string{"offline_access", "User.Read", "Mail.Read", "Calendars.Read"},
+	}); putErr != nil {
+		t.Fatal(putErr)
+	}
+	bearer := mintTestDirectToken(t, priv, tenant.Subject, DefaultResourceURL, "workit:read")
+	const requestCount = 6
+	results := make(chan *httptest.ResponseRecorder, requestCount)
+
+	for range requestCount {
+		go func() { results <- tokenBrokerRequest(srv, http.MethodPost, "/connections/m365/token", bearer) }()
+	}
+	seen := make(map[string]bool)
+
+	for range requestCount {
+		rec := <-results
+
+		var resp connectionTokenResponse
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &resp) != nil ||
+			resp.Provider != ProviderM365 || resp.Account != account || resp.AccessToken == "" ||
+			strings.Contains(rec.Body.String(), "fixture-rotation-") {
+			t.Fatalf("unexpected broker response: %d %s", rec.Code, rec.Body)
+		}
+		seen[resp.AccessToken] = true
+	}
+
+	if len(seen) != requestCount || calls.Load() != requestCount {
+		t.Fatalf("expected %d fresh access tokens, got %v after %d refreshes", requestCount, seen, calls.Load())
+	}
+
+	cred, err := store.Get(ctx, tenant, ProviderM365, account)
+	if err != nil || cred.RefreshToken != "fixture-rotation-6" || !cred.UpdatedAt.Equal(updated) {
+		t.Fatalf("rotation not persisted or changed connection timestamp: %+v (%v)", cred, err)
+	}
+
+	var ciphertext []byte
+	if err := store.DB().QueryRowContext(ctx, "SELECT refresh_token_ct FROM mcp_provider_tokens").Scan(&ciphertext); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(ciphertext) == 0 || bytes.Contains(ciphertext, []byte(cred.RefreshToken)) {
+		t.Fatal("rotated token was not stored as ciphertext")
+	}
+}
+
+func newTokenBrokerTestServer(t *testing.T, store ProviderTokenStore, upstream string) (*Server, ed25519.PrivateKey) {
+	t.Helper()
+	pub, priv, _ := generateTestEdDSAKey(t, "test-k1")
+
+	srv, err := NewServer(Config{
+		MasterKey: testMasterKey(t), TokenStore: store,
+		GoogleClientID: "fixture-google-client", GoogleClientSecret: "fixture-google-secret", GoogleTokenURL: upstream,
+		M365ClientID: "fixture-m365-client", M365AuthBaseURL: upstream,
+		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub}}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return srv, priv
+}
+
+func tokenBrokerRequest(srv *Server, method, path, bearer string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, nil)
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+
+	return rec
 }
