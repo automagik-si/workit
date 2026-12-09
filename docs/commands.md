@@ -343,6 +343,7 @@ wk drive download <fileId> --out ./downloaded.bin
 wk drive download <fileId> --format pdf --out ./exported.pdf     # Google Workspace files only
 wk drive download <fileId> --format docx --out ./doc.docx
 wk drive download <fileId> --format pptx --out ./slides.pptx
+wk drive download <fileId> --out ./big.bin --resume                # Continue a partial download (Range); verifies size + md5
 
 # Organize
 wk drive mkdir "New Folder"
