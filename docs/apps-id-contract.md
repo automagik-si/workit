@@ -144,7 +144,7 @@ Because `id.automagik.si` keeps RFC 7591 DCR permanently disabled (`allowDynamic
 5. On `GET /oauth/callback`, Workit validates state + RFC 9207 `iss`, exchanges the upstream code at `id.automagik.si/api/auth/oauth2/token`, extracts the verified upstream `(iss, sub)` identity, and issues a short-lived downstream authorization code.
 6. On `POST /oauth/token`, Workit issues a **300s** `EdDSA` `at+jwt` (`iss: https://workit.automagik.si`, `upstream_iss: https://id.automagik.si/api/auth`, `aud: https://workit.automagik.si`, `sub`) and rotating `rfc0032` refresh tokens.
 7. `/mcp` and `/connections/*` validate both broker-issued tokens and direct `id.automagik.si` tokens via `DualBearerValidator`, normalizing `TenantKey{Issuer: "https://id.automagik.si/api/auth", Subject: claims.Subject}` so encrypted SQLite credentials (`mcp_provider_tokens`) and `Mcp-Session-Id` sessions share identical `(iss, sub)` tenant isolation.
-8. **Hardened Provider Connection Flow (`/connections/{provider}/begin`):** `POST /connections/{provider}/start` returns a sealed single-use `begin` URL (`https://workit.automagik.si/connections/{provider}/begin?ticket=...`). `GET /connections/{provider}/begin` sets an `HttpOnly`, `SameSite=Lax`, `Secure` CSRF cookie (`workit_conn_csrf`) and browser-binding cookie while rendering an identity confirmation interstitial (`issuer`, `subject`, provider scopes); `POST /connections/{provider}/begin` verifies the CSRF cookie + ticket before redirecting to Google/Microsoft OAuth, and `GET /connections/{provider}/callback` enforces the browser-binding cookie alongside the AEAD `state`.
+8. **Hardened Provider Connection Flow (`/connections/{provider}/begin`):** `POST /connections/{provider}/start` (and the equivalent `workit_connect_provider` MCP tool, both requiring `workit:write`) returns a sealed single-use `begin` URL (`https://workit.automagik.si/connections/{provider}/begin?ticket=...`). `GET /connections/{provider}/begin` sets an `HttpOnly`, `SameSite=Lax`, `Secure` CSRF cookie (`workit_conn_csrf`) and browser-binding cookie while rendering an identity confirmation interstitial (`issuer`, `subject`, provider scopes); `POST /connections/{provider}/begin` verifies the CSRF cookie + ticket before redirecting to Google/Microsoft OAuth, and `GET /connections/{provider}/callback` enforces the browser-binding cookie alongside the AEAD `state`.
 
 ---
 
@@ -156,7 +156,8 @@ Because `id.automagik.si` keeps RFC 7591 DCR permanently disabled (`allowDynamic
 - **Cloudflare Proxy / TLS Configuration for `https://workit.automagik.si`:**
   - Terminate TLS at Cloudflare (`Full (strict)` SSL/TLS or Cloudflare Tunnel) forwarding to `wk mcp serve --addr :8080 --resource-url https://workit.automagik.si`.
   - Ensure Cloudflare passes `X-Forwarded-Proto: https` (and preserves `Authorization` and `Mcp-Session-Id` headers). Because `wk mcp serve` derives cookie `Secure` flags, OAuth metadata URLs, and `redirect_uri` values from `--base-url` / `--resource-url` (`https://workit.automagik.si`), `Secure` cookies (`workit_oauth_csrf`, `workit_conn_csrf`, and browser-binding cookies) remain enforced even when internal origin traffic runs over local HTTP/tunnel.
-  - Disable response buffering / caching on `/mcp`, `/oauth/*`, and `/connections/*` so Streamable HTTP SSE streams (`GET /mcp` and `POST /mcp` with `Accept: text/event-stream`) flush immediately.
+  - Do not buffer or cache `/mcp`, `/oauth/*`, and `/connections/*` so Streamable HTTP SSE streams (`GET /mcp` and `POST /mcp` with `Accept: text/event-stream`) flush immediately. `wk mcp serve` sends `Cache-Control: no-store` and `X-Accel-Buffering: no` on every response from those routes, so a proxy that honors origin headers needs no extra rule.
+  - The `/oauth/authorize` consent page and the `/connections/{provider}/begin` confirmation page send `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`; the proxy must pass both headers through unchanged.
 
 ### 5.2 Rollout Checklist & External Dependencies
 
@@ -166,7 +167,58 @@ Before enabling live production traffic on `id.automagik.si` and `workit.automag
    - `automagik-si/automagik` PR `#2490` (`b098a54abcbdc7e0bc63811e78ff6ec8b9337503` -> `dev`, Cross-Provider Double SHIP) registers `oauthResource` (`https://workit.automagik.si`, `workit:read`, `workit:write`, `300s`, `rfc0032`), `workit-cli` (`native`/`none`/`http://127.0.0.1:49152/callback`, scopes `openid profile offline_access workit:read workit:write`), and `workit-mcp` (`web`/`client_secret_basic`/`requirePKCE: true`/`disabled: true` by default in `clients.json`).
    - Deploy `apps/id` PR `#2422` and PR `#2490` so `https://id.automagik.si/api/auth/device/code`, `https://id.automagik.si/device`, and the Workit clients/resource are live in production (behind operator stop-gate).
 2. **Workit Cloud MCP Runtime (`wk mcp serve` behind Cloudflare):**
-   - Provision `WK_MCP_MASTER_KEY` (32-byte hex/base64), `WK_MCP_WORKIT_CLIENT_ID=workit-mcp`, `WK_MCP_WORKIT_CLIENT_SECRET`, and server-side Google/M365 OAuth credentials.
+   - Provision `WK_MCP_MASTER_KEY` (32-byte hex/base64), `WK_MCP_WORKIT_CLIENT_SECRET`, and server-side Google/M365 OAuth credentials as secret files (see section 6.1), and set `WK_MCP_WORKIT_CLIENT_ID=workit-mcp`.
    - Bind Cloudflare DNS & origin routing for `https://workit.automagik.si` and enable `ID_CLIENT_*_WORKIT_MCP` on `id.automagik.si`.
 3. **Human Approval Gate:**
    - All live deployments to `id.automagik.si` and `workit.automagik.si` (and any sunset actions on `auth.automagik.dev`) require explicit operator approval before execution.
+
+---
+
+## 6. Self-Hosted OCI Runtime Contract
+
+`wk mcp serve` ships as a multi-arch OCI image (`linux/amd64`, `linux/arm64`) built from the root `Dockerfile` and published by `.github/workflows/oci.yml` to `ghcr.io/automagik-si/workit`. Pull requests only build and smoke-test the image; pushes to `main`, `v*` tags, and manual runs publish it. The contract below is what a container or microVM runtime must provide; nothing in it depends on a particular host.
+
+### 6.1 File-First Secrets (`/run/arca-secrets/<KEY>`)
+
+Each secret is one file named exactly after its key inside the secrets directory (`--secrets-dir`, env `WK_MCP_SECRETS_DIR`, default `/run/arca-secrets`):
+
+| File | Purpose | Required |
+| :--- | :--- | :--- |
+| `WK_MCP_MASTER_KEY` | 32-byte hex/base64 key for token-store encryption, OAuth state sealing, and the broker signing key | yes |
+| `WK_MCP_WORKIT_CLIENT_SECRET` | Secret of the confidential `workit-mcp` client on `id.automagik.si` | for the broker flow |
+| `WK_CLIENT_ID`, `WK_CLIENT_SECRET` | Server-side Google OAuth client | for Google connections |
+| `WK_M365_CLIENT_ID`, `WK_M365_TENANT_ID` | Server-side Microsoft 365 OAuth client | for Microsoft 365 connections |
+
+Resolution rules, applied per key:
+
+1. If `<secrets-dir>/<KEY>` exists it is used, and the environment variable of the same name is ignored. Trailing whitespace and newlines are trimmed. An empty file means an empty value; it does not fall back to the environment.
+2. If the file does not exist (including when the whole directory is absent), the environment variable `<KEY>` is used. Existing environment-only deployments keep working unchanged.
+3. A secret path that exists but cannot be used (unreadable, a directory, or larger than 64 KiB) stops startup with an error that names the key. The server never falls back to the environment in that case and never prints a secret value.
+4. An explicit `--upstream-client-secret` flag wins over both the file and the environment for `WK_MCP_WORKIT_CLIENT_SECRET`.
+
+Mount the directory read-only, preferably from memory-backed storage, with files readable only by the runtime user (UID/GID `10001`). Non-secret settings (`WK_MCP_RESOURCE_URL`, `WK_MCP_ISSUER`, `WK_MCP_WORKIT_CLIENT_ID`, `WK_MCP_ALLOWED_ORIGINS`, ...) stay ordinary flags or environment variables.
+
+### 6.2 Read-Only Root Filesystem and `/var/lib/workit`
+
+- The image is `scratch` plus CA certificates and the static `/usr/local/bin/wk` binary. There is no shell or package manager.
+- The process runs as `10001:10001` and writes nowhere except `/var/lib/workit`, so the root filesystem can and should be mounted read-only.
+- `/var/lib/workit` (owner `10001:10001`, mode `0700`) is the only persistent state. Mount a writable volume there. It holds the SQLite token store `mcp_tokens.db` (the image sets `WK_MCP_DB_PATH=/var/lib/workit/mcp_tokens.db`) and its `-wal` / `-shm` sidecars.
+- The server forces mode `0600` on the database file before SQLite opens it and on any existing sidecars, so refresh-token ciphertext is never group- or world-readable even on a volume created with a permissive umask.
+- Refresh tokens in the store are encrypted with a key derived from `WK_MCP_MASTER_KEY`. Losing or changing the master key makes stored connections undecryptable (users reconnect their accounts) and invalidates broker-issued tokens; back up the key separately from the volume.
+- Run a single instance per volume: the SQLite store is not shared between replicas.
+
+### 6.3 Network and Entrypoint
+
+- The container listens on `:8080` (plain HTTP). Terminate TLS in front of it as described in section 5.1 and forward to port `8080`.
+- Default command: `wk mcp serve --addr :8080 --resource-url https://workit.automagik.si`. Override the arguments (or set `WK_MCP_RESOURCE_URL` / `WK_MCP_BASE_URL`) when serving under a different public URL.
+- Liveness/readiness: `GET /healthz` returns `200 {"status":"ok"}` without authentication.
+
+Example with a generic container runtime:
+
+```sh
+docker run --read-only \
+  -v workit-state:/var/lib/workit \
+  -v /path/to/secrets:/run/arca-secrets:ro \
+  -p 8080:8080 \
+  ghcr.io/automagik-si/workit:latest
+```
