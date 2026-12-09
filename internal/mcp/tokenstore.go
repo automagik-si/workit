@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -229,7 +230,7 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 	// sidecars inherit the mode of the main file when WAL mode creates them.
 	dbFile, onDisk := sqliteDiskPath(trimmedPath)
 	if onDisk {
-		if restrictErr := restrictSQLiteFiles(dbFile, true); restrictErr != nil {
+		if restrictErr := restrictSQLiteFiles(dbFile, sqliteCreatesFile(trimmedPath)); restrictErr != nil {
 			return nil, restrictErr
 		}
 	}
@@ -273,10 +274,7 @@ func sqliteDiskPath(dsn string) (string, bool) {
 		return "", false
 	}
 
-	name := dsn
-	if i := strings.IndexByte(name, '?'); i >= 0 {
-		name = name[:i]
-	}
+	name, _, _ := strings.Cut(dsn, "?")
 
 	if rest, isURI := strings.CutPrefix(name, "file:"); isURI {
 		name = rest
@@ -289,6 +287,12 @@ func sqliteDiskPath(dsn string) (string, bool) {
 
 			name = name[2+slash:]
 		}
+
+		// SQLite decodes %HH escapes in the path of a file: URI. Plain
+		// filesystem paths are used as written.
+		if decoded, err := url.PathUnescape(name); err == nil {
+			name = decoded
+		}
 	}
 
 	if name == "" || name == ":memory:" {
@@ -296,6 +300,27 @@ func sqliteDiskPath(dsn string) (string, bool) {
 	}
 
 	return filepath.Clean(name), true
+}
+
+// sqliteCreatesFile reports whether opening dsn may create a missing database
+// file. A file: URI with mode=ro or mode=rw makes SQLite reject a missing
+// database, so the store must not create one ahead of it either.
+func sqliteCreatesFile(dsn string) bool {
+	name, query, _ := strings.Cut(strings.TrimSpace(dsn), "?")
+	if !strings.HasPrefix(name, "file:") {
+		return true
+	}
+
+	// ParseQuery keeps the pairs it could parse, so a malformed pair elsewhere
+	// does not hide the mode.
+	values, _ := url.ParseQuery(query)
+
+	switch strings.ToLower(values.Get("mode")) {
+	case "ro", "rw":
+		return false
+	default:
+		return true
+	}
 }
 
 // restrictSQLiteFiles forces mode 0600 on the database file and on any -wal

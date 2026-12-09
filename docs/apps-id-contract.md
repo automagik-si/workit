@@ -210,7 +210,7 @@ Mount the directory read-only, preferably from memory-backed storage, with files
 ### 6.3 Network and Entrypoint
 
 - The container listens on `:8080` (plain HTTP). Terminate TLS in front of it as described in section 5.1 and forward to port `8080`.
-- Default command: `wk mcp serve --addr :8080 --resource-url https://workit.automagik.si`. Override the arguments (or set `WK_MCP_RESOURCE_URL` / `WK_MCP_BASE_URL`) when serving under a different public URL.
+- Default command: `wk mcp serve` with no flags, which listens on `:8080` and uses `https://workit.automagik.si` as the resource URL. Set `WK_MCP_ADDR`, `WK_MCP_RESOURCE_URL` or `WK_MCP_BASE_URL` (or pass the matching flags) to serve under a different address or public URL.
 - Liveness/readiness: `GET /healthz` returns `200 {"status":"ok"}` without authentication.
 
 Example with a generic container runtime:

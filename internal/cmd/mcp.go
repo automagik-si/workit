@@ -183,17 +183,31 @@ func readMCPSecret(secretsDir, key string) (string, error) {
 		return strings.TrimSpace(os.Getenv(key)), nil
 	}
 
-	f, err := os.Open(filepath.Join(secretsDir, key)) //nolint:gosec // Operator-chosen directory, fixed key names.
+	path := filepath.Join(secretsDir, key)
+
+	// Check the path type before opening it: opening a FIFO with no writer
+	// blocks, and startup must fail instead of hanging.
+	pathInfo, err := os.Stat(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return strings.TrimSpace(os.Getenv(key)), nil
 		}
 
+		return "", fmt.Errorf("stat secret file for %s: %w", key, err)
+	}
+
+	if !pathInfo.Mode().IsRegular() {
+		return "", fmt.Errorf("%s: %w", key, errMCPSecretNotRegular)
+	}
+
+	f, err := os.Open(path) //nolint:gosec // Operator-chosen directory, fixed key names.
+	if err != nil {
 		return "", fmt.Errorf("open secret file for %s: %w", key, err)
 	}
 
 	defer func() { _ = f.Close() }()
 
+	// Check the opened descriptor too, in case the path changed after Stat.
 	info, err := f.Stat()
 	if err != nil {
 		return "", fmt.Errorf("stat secret file for %s: %w", key, err)

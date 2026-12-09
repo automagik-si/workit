@@ -59,4 +59,6 @@ WORKDIR /
 EXPOSE 8080
 
 ENTRYPOINT ["/usr/local/bin/wk"]
-CMD ["mcp", "serve", "--addr", ":8080", "--resource-url", "https://workit.automagik.si"]
+# No flags here: the CLI defaults to :8080 and https://workit.automagik.si, and
+# flags would override WK_MCP_ADDR, WK_MCP_RESOURCE_URL and WK_MCP_BASE_URL.
+CMD ["mcp", "serve"]
