@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -530,7 +531,7 @@ func TestConnectionsTokenBrokerAuthorizationAndIsolation(t *testing.T) {
 	}
 	srv, priv := newTokenBrokerTestServer(t, store, upstream.URL)
 	tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "subject-1"}
-	explicit := "/connections/google/" + url.PathEscape(account) + "/token"
+	explicit := "/connections/google/" + url.PathEscape("WorkSpace+primary@Example.test") + "/token"
 	implicit := "/connections/google/token"
 	sign := func(scopes string) string {
 		return mintTestDirectToken(t, priv, "subject-1", DefaultResourceURL, scopes)
@@ -586,7 +587,7 @@ func TestConnectionsTokenBrokerAuthorizationAndIsolation(t *testing.T) {
 
 	request(http.MethodPost, explicit, directWithIssuerHint, http.StatusNotFound)
 
-	seed(tenant, account, readScope, "fixture-google-read")
+	seed(tenant, "Workspace+Primary@example.test", readScope, "fixture-google-read")
 
 	brokerBearer, err := srv.oauthAS.signAccessToken("test-client", tenant.Subject, tenant.Issuer, []string{scopeRead})
 	if err != nil {
@@ -683,17 +684,23 @@ func TestConnectionsM365TokenRotationIsSerializedAndEncrypted(t *testing.T) {
 
 	updated := time.Now().UTC()
 	if putErr := store.Put(ctx, StoredCredential{
-		Tenant: tenant, Provider: ProviderM365, Account: account, RefreshToken: "fixture-rotation-0", UpdatedAt: updated,
+		Tenant: tenant, Provider: ProviderM365, Account: "WorkSpace@Example.test", RefreshToken: "fixture-rotation-0", UpdatedAt: updated,
 		Scopes: []string{"offline_access", "User.Read", "Mail.Read", "Calendars.Read"},
 	}); putErr != nil {
 		t.Fatal(putErr)
 	}
 	bearer := mintTestDirectToken(t, priv, tenant.Subject, DefaultResourceURL, "workit:read")
-	const requestCount = 6
+	const implicitRequestCount = 6
+	const requestCount = implicitRequestCount + 2
 	results := make(chan *httptest.ResponseRecorder, requestCount)
 
-	for range requestCount {
-		go func() { results <- tokenBrokerRequest(srv, http.MethodPost, "/connections/m365/token", bearer) }()
+	for i := range requestCount {
+		path := "/connections/m365/token"
+		if i >= implicitRequestCount {
+			path = "/connections/m365/" + account + "/token"
+		}
+
+		go func() { results <- tokenBrokerRequest(srv, http.MethodPost, path, bearer) }()
 	}
 	seen := make(map[string]bool)
 
@@ -714,7 +721,7 @@ func TestConnectionsM365TokenRotationIsSerializedAndEncrypted(t *testing.T) {
 	}
 
 	cred, err := store.Get(ctx, tenant, ProviderM365, account)
-	if err != nil || cred.RefreshToken != "fixture-rotation-6" || !cred.UpdatedAt.Equal(updated) {
+	if err != nil || cred.RefreshToken != fmt.Sprintf("fixture-rotation-%d", requestCount) || !cred.UpdatedAt.Equal(updated) {
 		t.Fatalf("rotation not persisted or changed connection timestamp: %+v (%v)", cred, err)
 	}
 
@@ -725,6 +732,103 @@ func TestConnectionsM365TokenRotationIsSerializedAndEncrypted(t *testing.T) {
 
 	if len(ciphertext) == 0 || bytes.Contains(ciphertext, []byte(cred.RefreshToken)) {
 		t.Fatal("rotated token was not stored as ciphertext")
+	}
+}
+
+func TestConnectionsSQLiteLegacyAccountCase(t *testing.T) {
+	t.Parallel()
+
+	for _, encoding := range []string{"UTF-8", "UTF-16le"} {
+		t.Run(encoding, func(t *testing.T) {
+			t.Parallel()
+			checkSQLiteLegacyAccountCase(t, encoding)
+		})
+	}
+}
+
+func checkSQLiteLegacyAccountCase(t *testing.T, encoding string) {
+	t.Helper()
+
+	ctx := context.Background()
+	dsn := url.URL{
+		Scheme:   "file",
+		Path:     filepath.Join(t.TempDir(), "tokens.db"),
+		RawQuery: url.Values{"_pragma": {"encoding('" + encoding + "')"}}.Encode(),
+	}
+
+	store, err := NewSQLiteTokenStore(ctx, dsn.String(), testMasterKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = store.Close() }()
+
+	var storedEncoding string
+	if scanErr := store.DB().QueryRowContext(ctx, "PRAGMA encoding").Scan(&storedEncoding); scanErr != nil || storedEncoding != encoding {
+		t.Fatalf("database encoding = %q, want %q (%v)", storedEncoding, encoding, scanErr)
+	}
+
+	tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "subject-1"}
+	const legacyAccount = "WorkSp\u00c1ce@Example.test"
+	const account = "worksp\u00e1ce@example.test"
+	const refresh = "fixture-legacy-refresh"
+
+	ct, err := encryptWithAAD(store.masterKey, credentialAAD(tenant, ProviderM365, legacyAccount), []byte(refresh))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, insertErr := store.DB().ExecContext(ctx, `INSERT INTO mcp_provider_tokens
+		(issuer, subject, provider, account, scopes_json, refresh_token_ct, updated_at)
+		VALUES (?, ?, ?, ?, '[]', ?, ?)`, tenant.Issuer, tenant.Subject, ProviderM365, legacyAccount,
+		ct, time.Now().UTC().Format(time.RFC3339Nano)); insertErr != nil {
+		t.Fatal(insertErr)
+	}
+
+	cred, err := store.Get(ctx, tenant, ProviderM365, "  WORKSP\u00c1CE@example.test  ")
+	if err != nil || cred.Account != account || cred.RefreshToken != refresh {
+		t.Fatalf("legacy credential did not resolve: %v", err)
+	}
+
+	listed, err := store.List(ctx, tenant)
+	if err != nil || len(listed) != 1 || listed[0].Account != account || listed[0].RefreshToken != refresh {
+		t.Fatalf("legacy credential did not list: %v", err)
+	}
+
+	cred.RefreshToken = "fixture-replacement-refresh"
+	if putErr := store.Put(ctx, cred); putErr != nil {
+		t.Fatal(putErr)
+	}
+
+	listed, err = store.List(ctx, tenant)
+	if err != nil || len(listed) != 1 || listed[0].Account != account || listed[0].RefreshToken != cred.RefreshToken {
+		t.Fatalf("replacement credential did not supersede legacy account: %v", err)
+	}
+
+	var rowCount int
+	if scanErr := store.DB().QueryRowContext(ctx, "SELECT count(*) FROM mcp_provider_tokens").Scan(&rowCount); scanErr != nil || rowCount != 1 {
+		t.Fatalf("expected exactly one physical row after replacement, got %d (%v)", rowCount, scanErr)
+	}
+
+	if delErr := store.Delete(ctx, tenant, ProviderM365, legacyAccount); delErr != nil {
+		t.Fatal(delErr)
+	}
+
+	if _, getErr := store.Get(ctx, tenant, ProviderM365, account); !errors.Is(getErr, ErrCredentialNotFound) {
+		t.Fatalf("expected no credential after deletion, got %v", getErr)
+	}
+
+	cred.Account = account + "\x00suffix"
+	if putErr := store.Put(ctx, cred); putErr != nil {
+		t.Fatal(putErr)
+	}
+
+	if _, getErr := store.Get(ctx, tenant, ProviderM365, account); !errors.Is(getErr, ErrCredentialNotFound) {
+		t.Fatalf("account prefix matched a distinct stored key: %v", getErr)
+	}
+
+	if got, getErr := store.Get(ctx, tenant, ProviderM365, cred.Account); getErr != nil || got.Account != cred.Account {
+		t.Fatalf("full account did not match its stored key: %v", getErr)
 	}
 }
 

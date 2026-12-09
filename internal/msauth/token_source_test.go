@@ -290,7 +290,7 @@ func TestM365CloudTokenSourceAndLocalPrecedence(t *testing.T) {
 	t.Setenv("WK_ID_SUBJECT", "")
 	t.Setenv("WK_M365_CLIENT_ID", "")
 	t.Setenv("WK_M365_TENANT_ID", "")
-	const account = "workspace@example.test"
+	const account = "WorkSpace@example.test"
 	var cloudCalls atomic.Int32
 
 	workit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -315,7 +315,7 @@ func TestM365CloudTokenSourceAndLocalPrecedence(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	for _, email := range []string{account, ""} {
+	for _, email := range []string{"  " + account + "  ", ""} {
 		source, err := TokenSource(ctx, store, email)
 		if err != nil {
 			t.Fatal(err)
@@ -353,7 +353,7 @@ func TestM365CloudTokenSourceAndLocalPrecedence(t *testing.T) {
 	defer local.Close()
 	entraBaseURL = local.URL
 
-	if err := store.SetToken(ClientName, account, secrets.Token{RefreshToken: "fixture-local-m365-refresh"}); err != nil {
+	if err := store.SetToken(ClientName, strings.ToLower(account), secrets.Token{RefreshToken: "fixture-local-m365-refresh"}); err != nil {
 		t.Fatal(err)
 	}
 

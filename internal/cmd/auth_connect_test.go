@@ -127,7 +127,7 @@ func TestAuthConnectNoWaitAndServerErrors(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	setupConnectedCLI(t, "https://unused.example.test")
+	setupConnectedCLI(t, srv.URL)
 	out := captureStdout(t, func() {
 		if err := Execute([]string{"--json", "auth", "connect", "m365", "--server", srv.URL, "--no-browser", "--no-wait"}); err != nil {
 			t.Fatalf("no-wait connect: %v", err)
@@ -145,6 +145,35 @@ func TestAuthConnectNoWaitAndServerErrors(t *testing.T) {
 	if err := Execute([]string{"auth", "connections", "--server", srv.URL}); err == nil ||
 		!strings.Contains(err.Error(), "cannot reach Workit connection server") {
 		t.Fatalf("expected clear connection failure, got %v", err)
+	}
+}
+
+func TestAuthConnectionCommandsRejectForeignServer(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	setupConnectedCLI(t, "https://resource.example.test")
+
+	for _, tt := range []struct {
+		name string
+		args []string
+	}{
+		{"connect", []string{"auth", "connect", "google", "--no-browser", "--no-wait"}},
+		{"list", []string{"auth", "connections", "list"}},
+		{"disconnect", []string{"auth", "connections", "disconnect", "google", "fixture@example.test"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := Execute(append(tt.args, "--server", srv.URL))
+			if err == nil || !strings.Contains(err.Error(), "wk auth id-login --resource <server>") {
+				t.Errorf("expected resource login guidance, got %v", err)
+			}
+			if got := requests.Load(); got != 0 {
+				t.Errorf("foreign server received %d HTTP requests, want zero", got)
+			}
+		})
 	}
 }
 

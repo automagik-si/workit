@@ -7,13 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
 	"time"
 
+	"golang.org/x/net/idna"
 	"golang.org/x/oauth2"
 
 	"github.com/automagik-si/workit/internal/automagikid"
@@ -27,6 +28,7 @@ const (
 
 var (
 	errInvalidServer      = errors.New("connection server must be an HTTPS URL or an HTTP loopback URL")
+	errServerOrigin       = errors.New("connection server origin must match the Automagik ID session resource. Run 'wk auth id-login --resource <server>' for that server")
 	errAuthURL            = errors.New("connection server returned an invalid authorization URL")
 	errSessionChanged     = errors.New("the Automagik ID session changed. Retry the command")
 	errUnauthorized       = errors.New("connection server rejected the Automagik ID session. Check the resource or run 'wk auth id-login' again")
@@ -78,13 +80,23 @@ func New(ctx context.Context, store secrets.Store, server string, hc *http.Clien
 	opts.Subject = session.Subject
 
 	resource := sessionResource(session)
-	if server = strings.TrimSpace(server); server == "" {
+	server = strings.TrimSpace(server)
+
+	explicitServer := server != ""
+	if !explicitServer {
 		server = resource
 	}
 
 	u, err := url.Parse(server)
 	if err != nil || !validServerURL(u) || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return nil, errInvalidServer
+	}
+
+	if explicitServer {
+		resourceURL, parseErr := url.Parse(strings.TrimSpace(session.Resource))
+		if parseErr != nil || !validServerURL(resourceURL) || !sameOrigin(u, resourceURL) {
+			return nil, errServerOrigin
+		}
 	}
 
 	if hc == nil {
@@ -117,9 +129,39 @@ func validServerURL(u *url.URL) bool {
 	if u.Scheme == "https" {
 		return true
 	}
-	ip := net.ParseIP(u.Hostname())
+	ip, err := netip.ParseAddr(u.Hostname())
 
-	return u.Scheme == "http" && (strings.EqualFold(u.Hostname(), "localhost") || (ip != nil && ip.IsLoopback()))
+	return u.Scheme == "http" && err == nil && ip.Zone() == "" && ip.Unmap().IsLoopback()
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a.Scheme != b.Scheme || effectivePort(a) != effectivePort(b) {
+		return false
+	}
+
+	ipA, errA := netip.ParseAddr(a.Hostname())
+
+	ipB, errB := netip.ParseAddr(b.Hostname())
+	if errA == nil || errB == nil {
+		return ipA == ipB
+	}
+
+	hostA, errA := idna.Lookup.ToASCII(a.Hostname())
+	hostB, errB := idna.Lookup.ToASCII(b.Hostname())
+
+	return errA == nil && errB == nil && strings.EqualFold(hostA, hostB)
+}
+
+func effectivePort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return strings.TrimLeft(port, "0")
+	}
+
+	if u.Scheme == "https" {
+		return "443"
+	}
+
+	return "80"
 }
 
 func (c *Client) Start(ctx context.Context, provider string, in StartRequest) (StartResult, error) {

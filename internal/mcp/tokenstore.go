@@ -22,7 +22,7 @@ import (
 	"sync"
 	"time"
 
-	_ "modernc.org/sqlite" // Register sqlite driver for multi-tenant token storage.
+	"modernc.org/sqlite"
 )
 
 const masterKeyLen = 32
@@ -146,6 +146,17 @@ func deriveSubkey(masterKey []byte, domain string) ([]byte, error) {
 	_, _ = mac.Write([]byte(domain))
 
 	return mac.Sum(nil), nil
+}
+
+func normalizeAccount(account string) string {
+	return strings.ToLower(strings.TrimSpace(account))
+}
+
+func init() {
+	// Keep legacy account lookup consistent across database encodings.
+	sqlite.MustRegisterCollationUtf8("mcp_account", func(left, right string) int {
+		return strings.Compare(normalizeAccount(left), normalizeAccount(right))
+	})
 }
 
 func credentialAAD(tenant TenantKey, provider Provider, account string) []byte {
@@ -416,6 +427,23 @@ func (s *SQLiteTokenStore) Put(ctx context.Context, cred StoredCredential) error
 		return err
 	}
 
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin sqlite token update: %w", err)
+	}
+
+	defer func() { _ = tx.Rollback() }()
+
+	// Replace legacy aliases atomically with the newly sealed canonical row.
+	const deleteAliases = `
+	DELETE FROM mcp_provider_tokens
+	WHERE issuer = ? AND subject = ? AND provider = ?
+		AND account COLLATE mcp_account = ? AND account <> ?;`
+	if _, err := tx.ExecContext(ctx, deleteAliases, norm.Tenant.Issuer, norm.Tenant.Subject,
+		string(norm.Provider), norm.Account, norm.Account); err != nil {
+		return fmt.Errorf("delete legacy sqlite account aliases: %w", err)
+	}
+
 	const upsert = `
 	INSERT INTO mcp_provider_tokens (
 		issuer, subject, provider, account, scopes_json, refresh_token_ct, updated_at
@@ -425,7 +453,7 @@ func (s *SQLiteTokenStore) Put(ctx context.Context, cred StoredCredential) error
 		refresh_token_ct = excluded.refresh_token_ct,
 		updated_at = excluded.updated_at;`
 
-	if _, err := s.db.ExecContext(
+	if _, err := tx.ExecContext(
 		ctx,
 		upsert,
 		norm.Tenant.Issuer,
@@ -437,6 +465,10 @@ func (s *SQLiteTokenStore) Put(ctx context.Context, cred StoredCredential) error
 		norm.UpdatedAt.UTC().Format(time.RFC3339Nano),
 	); err != nil {
 		return fmt.Errorf("upsert sqlite token: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit sqlite token update: %w", err)
 	}
 
 	return nil
@@ -462,16 +494,19 @@ func (s *SQLiteTokenStore) Get(
 		return StoredCredential{}, err
 	}
 
-	normAccount := strings.TrimSpace(account)
+	normAccount := normalizeAccount(account)
 	if normAccount == "" {
 		return StoredCredential{}, ErrMissingAccount
 	}
 
 	const query = `
-	SELECT scopes_json, refresh_token_ct, updated_at
+	SELECT account, scopes_json, refresh_token_ct, updated_at
 	FROM mcp_provider_tokens
-	WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?;`
+	WHERE issuer = ? AND subject = ? AND provider = ? AND account COLLATE mcp_account = ?
+	ORDER BY account
+	LIMIT 1;`
 
+	var storedAccount string
 	var scopesJSON string
 	var ct []byte
 	var updatedRaw string
@@ -483,7 +518,7 @@ func (s *SQLiteTokenStore) Get(
 		normTenant.Subject,
 		string(provider),
 		normAccount,
-	).Scan(&scopesJSON, &ct, &updatedRaw)
+	).Scan(&storedAccount, &scopesJSON, &ct, &updatedRaw)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return StoredCredential{}, ErrCredentialNotFound
@@ -492,7 +527,7 @@ func (s *SQLiteTokenStore) Get(
 		return StoredCredential{}, fmt.Errorf("query sqlite token: %w", err)
 	}
 
-	return s.decodeRow(normTenant, provider, normAccount, scopesJSON, ct, updatedRaw)
+	return s.decodeRow(normTenant, provider, storedAccount, scopesJSON, ct, updatedRaw)
 }
 
 // List returns all credentials owned by the specified tenant.
@@ -508,9 +543,17 @@ func (s *SQLiteTokenStore) List(ctx context.Context, tenant TenantKey) ([]Stored
 
 	const query = `
 	SELECT provider, account, scopes_json, refresh_token_ct, updated_at
-	FROM mcp_provider_tokens
-	WHERE issuer = ? AND subject = ?
-	ORDER BY provider ASC, account ASC;`
+	FROM (
+		SELECT provider, account, scopes_json, refresh_token_ct, updated_at,
+			row_number() OVER (
+				PARTITION BY provider, account COLLATE mcp_account
+				ORDER BY account
+			) AS account_rank
+		FROM mcp_provider_tokens
+		WHERE issuer = ? AND subject = ?
+	)
+	WHERE account_rank = 1
+	ORDER BY provider, account COLLATE mcp_account;`
 
 	rows, err := s.db.QueryContext(ctx, query, normTenant.Issuer, normTenant.Subject)
 	if err != nil {
@@ -567,14 +610,14 @@ func (s *SQLiteTokenStore) Delete(
 		return err
 	}
 
-	normAccount := strings.TrimSpace(account)
+	normAccount := normalizeAccount(account)
 	if normAccount == "" {
 		return ErrMissingAccount
 	}
 
 	const del = `
 	DELETE FROM mcp_provider_tokens
-	WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?;`
+	WHERE issuer = ? AND subject = ? AND provider = ? AND account COLLATE mcp_account = ?;`
 
 	res, err := s.db.ExecContext(ctx, del, normTenant.Issuer, normTenant.Subject, string(provider), normAccount)
 	if err != nil {
@@ -605,6 +648,7 @@ func (s *SQLiteTokenStore) decodeRow(
 		return StoredCredential{}, err
 	}
 
+	// Rows written before normalization still authenticate their exact stored key.
 	aad := credentialAAD(tenant, provider, account)
 
 	plain, err := decryptWithAAD(s.masterKey, aad, ct)
@@ -627,7 +671,7 @@ func (s *SQLiteTokenStore) decodeRow(
 	return StoredCredential{
 		Tenant:       tenant,
 		Provider:     provider,
-		Account:      account,
+		Account:      normalizeAccount(account),
 		Scopes:       scopes,
 		RefreshToken: string(plain),
 		UpdatedAt:    updatedAt,
@@ -737,7 +781,7 @@ func (m *MemoryTokenStore) Get(
 		return StoredCredential{}, err
 	}
 
-	normAccount := strings.TrimSpace(account)
+	normAccount := normalizeAccount(account)
 	if normAccount == "" {
 		return StoredCredential{}, ErrMissingAccount
 	}
@@ -845,7 +889,7 @@ func (m *MemoryTokenStore) Delete(
 		return err
 	}
 
-	normAccount := strings.TrimSpace(account)
+	normAccount := normalizeAccount(account)
 	if normAccount == "" {
 		return ErrMissingAccount
 	}
@@ -879,7 +923,7 @@ func normalizeAndValidateCred(cred StoredCredential) (StoredCredential, error) {
 		return StoredCredential{}, err
 	}
 
-	account := strings.TrimSpace(cred.Account)
+	account := normalizeAccount(cred.Account)
 	if account == "" {
 		return StoredCredential{}, ErrMissingAccount
 	}

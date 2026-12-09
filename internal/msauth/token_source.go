@@ -37,16 +37,17 @@ func TokenSource(ctx context.Context, store secrets.Store, email string) (oauth2
 		return nil, ErrNilSecretsStore
 	}
 
-	normalizedEmail := strings.ToLower(strings.TrimSpace(email))
-	if normalizedEmail == "" {
+	email = strings.TrimSpace(email)
+	if email == "" {
 		return cloudM365TokenSource(ctx, store, "", ErrMissingEmail)
 	}
 
+	normalizedEmail := strings.ToLower(email)
 	stored, err := store.GetToken(ClientName, normalizedEmail)
 	if err != nil {
 		localErr := fmt.Errorf("load m365 token for %s: %w", normalizedEmail, err)
 		if errors.Is(err, keyring.ErrKeyNotFound) {
-			return cloudM365TokenSource(ctx, store, normalizedEmail, localErr)
+			return cloudM365TokenSource(ctx, store, email, localErr)
 		}
 
 		return nil, localErr
@@ -54,7 +55,7 @@ func TokenSource(ctx context.Context, store secrets.Store, email string) (oauth2
 
 	refreshToken := strings.TrimSpace(stored.RefreshToken)
 	if refreshToken == "" {
-		return cloudM365TokenSource(ctx, store, normalizedEmail, ErrNoRefreshToken)
+		return cloudM365TokenSource(ctx, store, email, ErrNoRefreshToken)
 	}
 
 	requested := make([]string, 0, len(stored.Scopes))
@@ -76,7 +77,7 @@ func TokenSource(ctx context.Context, store secrets.Store, email string) (oauth2
 
 	settings, err := resolveOAuthSettings()
 	if errors.Is(err, ErrMissingClientID) {
-		return cloudM365TokenSource(ctx, store, normalizedEmail, err)
+		return cloudM365TokenSource(ctx, store, email, err)
 	}
 	if err != nil {
 		return nil, err
