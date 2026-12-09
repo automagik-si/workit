@@ -282,7 +282,6 @@ func TestTools_EndToEndGoogleAndM365AndScopeAndReadOnlyEnforcement(t *testing.T)
 		want string
 	}{
 		{"workit_connection_status", map[string]any{}, "alice@gmail.com"},
-		{"workit_connect_provider", map[string]any{"provider": "google", "services": []string{"drive_file"}}, "/connections/google/begin?ticket="},
 		{"drive_list", map[string]any{}, "Roadmap.txt"},
 		{"drive_search", map[string]any{"query": "Roadmap"}, "Roadmap.txt"},
 		{"drive_get", map[string]any{"file_id": "f1"}, "Roadmap.txt"},
@@ -304,6 +303,25 @@ func TestTools_EndToEndGoogleAndM365AndScopeAndReadOnlyEnforcement(t *testing.T)
 		if !strings.Contains(string(raw), tc.want) {
 			t.Fatalf("%s result %s did not contain %q", tc.name, raw, tc.want)
 		}
+	}
+
+	// workit_connect_provider needs workit:write, like POST /connections/{provider}/start.
+	connectArgs := map[string]any{"provider": "google", "services": []string{"drive_file"}}
+
+	connectRead := callMCPTool(t, srvRW, tokAliceRead, sessRead, "workit_connect_provider", connectArgs)
+	if connectRead.Error == nil || connectRead.Error.Code != -32003 ||
+		!strings.Contains(connectRead.Error.Message, "workit_connect_provider requires workit:write") {
+		t.Fatalf("expected workit:write scope error for workit_connect_provider with read token, got %+v", connectRead)
+	}
+
+	connectWrite := callMCPTool(t, srvRW, tokAliceWrite, sessWrite, "workit_connect_provider", connectArgs)
+	if connectWrite.Error != nil {
+		t.Fatalf("workit_connect_provider with write token returned JSON-RPC error: %+v", connectWrite.Error)
+	}
+
+	connectRaw, _ := json.Marshal(connectWrite.Result)
+	if !strings.Contains(string(connectRaw), "/connections/google/begin?ticket=") {
+		t.Fatalf("workit_connect_provider result %s did not contain a begin URL", connectRaw)
 	}
 
 	// Write tools rejected with workit:read token
@@ -350,6 +368,13 @@ func TestTools_EndToEndGoogleAndM365AndScopeAndReadOnlyEnforcement(t *testing.T)
 	})
 	if roResp.Error == nil || !strings.Contains(roResp.Error.Message, "read-only") {
 		t.Fatalf("expected read-only rejection, got %+v", roResp)
+	}
+
+	// Linking an account is not a workspace write: --read-only leaves it available
+	// to a workit:write caller, as it does for POST /connections/{provider}/start.
+	roConnect := callMCPTool(t, srvRO, tokAliceWrite, sessRO, "workit_connect_provider", connectArgs)
+	if roConnect.Error != nil {
+		t.Fatalf("workit_connect_provider on read-only server returned JSON-RPC error: %+v", roConnect.Error)
 	}
 
 	// Cross-tenant isolation: Bob cannot access Alice's Google/M365 accounts!

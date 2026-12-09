@@ -225,6 +225,15 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 		return nil, err
 	}
 
+	// Lock the database file down before SQLite touches it: the -wal and -shm
+	// sidecars inherit the mode of the main file when WAL mode creates them.
+	dbFile, onDisk := sqliteDiskPath(trimmedPath)
+	if onDisk {
+		if restrictErr := restrictSQLiteFiles(dbFile, true); restrictErr != nil {
+			return nil, restrictErr
+		}
+	}
+
 	db, err := sql.Open("sqlite", trimmedPath)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite token store: %w", err)
@@ -238,11 +247,11 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 		return nil, err
 	}
 
-	if !isMemorySQLitePath(trimmedPath) {
-		if chmodErr := os.Chmod(filepath.Clean(trimmedPath), 0o600); chmodErr != nil && !errors.Is(chmodErr, os.ErrNotExist) {
+	if onDisk {
+		if restrictErr := restrictSQLiteFiles(dbFile, false); restrictErr != nil {
 			_ = db.Close()
 
-			return nil, fmt.Errorf("chmod sqlite token store: %w", chmodErr)
+			return nil, restrictErr
 		}
 	}
 
@@ -255,6 +264,62 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 func isMemorySQLitePath(dbPath string) bool {
 	lower := strings.ToLower(strings.TrimSpace(dbPath))
 	return lower == ":memory:" || strings.Contains(lower, "mode=memory")
+}
+
+// sqliteDiskPath maps a SQLite DSN to the file it names on disk. It reports
+// false for in-memory databases, which have no file to protect.
+func sqliteDiskPath(dsn string) (string, bool) {
+	if isMemorySQLitePath(dsn) {
+		return "", false
+	}
+
+	name := dsn
+	if i := strings.IndexByte(name, '?'); i >= 0 {
+		name = name[:i]
+	}
+
+	if rest, isURI := strings.CutPrefix(name, "file:"); isURI {
+		name = rest
+		if strings.HasPrefix(name, "//") {
+			// file://<authority>/<path>: drop the (empty or localhost) authority.
+			slash := strings.IndexByte(name[2:], '/')
+			if slash < 0 {
+				return "", false
+			}
+
+			name = name[2+slash:]
+		}
+	}
+
+	if name == "" || name == ":memory:" {
+		return "", false
+	}
+
+	return filepath.Clean(name), true
+}
+
+// restrictSQLiteFiles forces mode 0600 on the database file and on any -wal
+// and -shm sidecars that exist. With create set, a missing database file is
+// created empty at 0600 so SQLite never creates it with a wider mode.
+func restrictSQLiteFiles(dbFile string, create bool) error {
+	if create {
+		f, err := os.OpenFile(dbFile, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // Operator-configured store path.
+		if err != nil {
+			return fmt.Errorf("create sqlite token store: %w", err)
+		}
+
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("close sqlite token store: %w", err)
+		}
+	}
+
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if err := os.Chmod(dbFile+suffix, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("chmod sqlite token store%s: %w", suffix, err)
+		}
+	}
+
+	return nil
 }
 
 func initSQLiteTokenSchema(ctx context.Context, db *sql.DB) error {

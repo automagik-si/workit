@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -12,13 +14,38 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/automagik-si/workit/internal/config"
 	"github.com/automagik-si/workit/internal/mcp"
 	"github.com/automagik-si/workit/internal/ui"
 )
 
-const defaultMCPUpstreamClientID = "workit-mcp"
+const (
+	defaultMCPUpstreamClientID = "workit-mcp"
+	// defaultMCPSecretsDir is where a self-hosted runtime mounts one file per secret.
+	defaultMCPSecretsDir = "/run/arca-secrets"
+	// maxMCPSecretFileBytes bounds how much of a secret file is ever read.
+	maxMCPSecretFileBytes = 64 << 10
+)
+
+// Names of the server secrets. Each one is both a file name inside the secrets
+// directory and the environment variable used when that file does not exist.
+//
+//nolint:gosec // These are secret names, never secret values.
+const (
+	mcpEnvMasterKey            = "WK_MCP_MASTER_KEY"
+	mcpEnvUpstreamClientSecret = "WK_MCP_WORKIT_CLIENT_SECRET"
+	mcpEnvGoogleClientID       = "WK_CLIENT_ID"
+	mcpEnvGoogleClientSecret   = "WK_CLIENT_SECRET"
+	mcpEnvM365ClientID         = "WK_M365_CLIENT_ID"
+	mcpEnvM365TenantID         = "WK_M365_TENANT_ID"
+)
+
+var (
+	errMCPSecretTooLarge   = errors.New("secret file exceeds 64 KiB limit")
+	errMCPSecretNotRegular = errors.New("secret path is not a regular file")
+)
 
 type MCPCmd struct {
 	Serve MCPServeCmd `cmd:"" name:"serve" help:"Start the cloud-native Streamable HTTP MCP server"`
@@ -35,14 +62,24 @@ type MCPServeCmd struct {
 	SupportEmail         string `name:"support-email" env:"WK_MCP_SUPPORT_EMAIL" help:"Support email shown on verification and legal pages" default:"support@automagik.dev"`
 	OperatorName         string `name:"operator-name" env:"WK_MCP_OPERATOR_NAME" help:"Operator name shown on verification and legal pages" default:"Automagik"`
 	UpstreamClientID     string `name:"upstream-client-id" env:"WK_MCP_WORKIT_CLIENT_ID" help:"Upstream Automagik ID OAuth client ID" default:"workit-mcp"`
-	UpstreamClientSecret string `name:"upstream-client-secret" env:"WK_MCP_WORKIT_CLIENT_SECRET" help:"Upstream Automagik ID OAuth client secret"`
+	UpstreamClientSecret string `name:"upstream-client-secret" help:"Upstream Automagik ID OAuth client secret (overrides the WK_MCP_WORKIT_CLIENT_SECRET secret file and environment variable)"`
+	SecretsDir           string `name:"secrets-dir" env:"WK_MCP_SECRETS_DIR" help:"Directory holding one file per secret, named by its key; a present file wins over the environment variable of the same name" default:"/run/arca-secrets"`
 
 	onListen func(net.Addr)
 }
 
 func (c *MCPServeCmd) buildConfig(flags *RootFlags) (mcp.Config, string, error) {
-	masterKeyRaw := strings.TrimSpace(os.Getenv("WK_MCP_MASTER_KEY"))
-	masterKey, err := mcp.ParseMasterKey(masterKeyRaw)
+	secretsDir, err := c.resolveSecretsDir()
+	if err != nil {
+		return mcp.Config{}, "", err
+	}
+
+	secrets, err := loadMCPSecrets(secretsDir)
+	if err != nil {
+		return mcp.Config{}, "", err
+	}
+
+	masterKey, err := mcp.ParseMasterKey(secrets[mcpEnvMasterKey])
 	if err != nil {
 		return mcp.Config{}, "", usagef("WK_MCP_MASTER_KEY is required and must be a 32-byte hex or base64 key: %w", err)
 	}
@@ -55,7 +92,8 @@ func (c *MCPServeCmd) buildConfig(flags *RootFlags) (mcp.Config, string, error) 
 	supportEmail := mcpFirstNonEmpty(c.SupportEmail, os.Getenv("WK_MCP_SUPPORT_EMAIL"), mcp.DefaultSupportEmail)
 	operatorName := mcpFirstNonEmpty(c.OperatorName, os.Getenv("WK_MCP_OPERATOR_NAME"), mcp.DefaultOperatorName)
 	upstreamClientID := mcpFirstNonEmpty(c.UpstreamClientID, os.Getenv("WK_MCP_WORKIT_CLIENT_ID"), defaultMCPUpstreamClientID)
-	upstreamClientSecret := mcpFirstNonEmpty(c.UpstreamClientSecret, os.Getenv("WK_MCP_WORKIT_CLIENT_SECRET"))
+	// An explicit --upstream-client-secret flag wins over the secret file and the environment.
+	upstreamClientSecret := mcpFirstNonEmpty(c.UpstreamClientSecret, secrets[mcpEnvUpstreamClientSecret])
 	allowedOriginsRaw := mcpFirstNonEmpty(c.AllowedOrigins, os.Getenv("WK_MCP_ALLOWED_ORIGINS"))
 
 	dbPath := mcpFirstNonEmpty(c.DBPath, os.Getenv("WK_MCP_DB_PATH"))
@@ -85,10 +123,10 @@ func (c *MCPServeCmd) buildConfig(flags *RootFlags) (mcp.Config, string, error) 
 		UpstreamIssuer:       issuer,
 		UpstreamClientID:     upstreamClientID,
 		UpstreamClientSecret: upstreamClientSecret,
-		GoogleClientID:       strings.TrimSpace(os.Getenv("WK_CLIENT_ID")),
-		GoogleClientSecret:   strings.TrimSpace(os.Getenv("WK_CLIENT_SECRET")),
-		M365ClientID:         strings.TrimSpace(os.Getenv("WK_M365_CLIENT_ID")),
-		M365TenantID:         strings.TrimSpace(os.Getenv("WK_M365_TENANT_ID")),
+		GoogleClientID:       secrets[mcpEnvGoogleClientID],
+		GoogleClientSecret:   secrets[mcpEnvGoogleClientSecret],
+		M365ClientID:         secrets[mcpEnvM365ClientID],
+		M365TenantID:         secrets[mcpEnvM365TenantID],
 		MasterKey:            masterKey,
 		AllowedOrigins:       splitCommaList(allowedOriginsRaw),
 		ReadOnly:             readOnly,
@@ -100,10 +138,92 @@ func (c *MCPServeCmd) buildConfig(flags *RootFlags) (mcp.Config, string, error) 
 	return cfg, dbPath, nil
 }
 
+func (c *MCPServeCmd) resolveSecretsDir() (string, error) {
+	raw := mcpFirstNonEmpty(c.SecretsDir, os.Getenv("WK_MCP_SECRETS_DIR"), defaultMCPSecretsDir)
+
+	expanded, err := config.ExpandPath(raw)
+	if err != nil {
+		return "", fmt.Errorf("expand secrets-dir: %w", err)
+	}
+
+	return expanded, nil
+}
+
+// loadMCPSecrets resolves every server secret, file first and environment second.
+func loadMCPSecrets(secretsDir string) (map[string]string, error) {
+	keys := []string{
+		mcpEnvMasterKey,
+		mcpEnvUpstreamClientSecret,
+		mcpEnvGoogleClientID,
+		mcpEnvGoogleClientSecret,
+		mcpEnvM365ClientID,
+		mcpEnvM365TenantID,
+	}
+
+	out := make(map[string]string, len(keys))
+
+	for _, key := range keys {
+		val, err := readMCPSecret(secretsDir, key)
+		if err != nil {
+			return nil, err
+		}
+
+		out[key] = val
+	}
+
+	return out, nil
+}
+
+// readMCPSecret returns the secret stored in <secretsDir>/<key>, or the
+// environment variable named key when that file does not exist. A file that
+// exists is authoritative, even when empty; one that cannot be read is an
+// error, never a silent fallback. Errors name the key and never its value.
+func readMCPSecret(secretsDir, key string) (string, error) {
+	if strings.TrimSpace(secretsDir) == "" {
+		return strings.TrimSpace(os.Getenv(key)), nil
+	}
+
+	f, err := os.Open(filepath.Join(secretsDir, key)) //nolint:gosec // Operator-chosen directory, fixed key names.
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return strings.TrimSpace(os.Getenv(key)), nil
+		}
+
+		return "", fmt.Errorf("open secret file for %s: %w", key, err)
+	}
+
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("stat secret file for %s: %w", key, err)
+	}
+
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s: %w", key, errMCPSecretNotRegular)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxMCPSecretFileBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read secret file for %s: %w", key, err)
+	}
+
+	if len(data) > maxMCPSecretFileBytes {
+		return "", fmt.Errorf("%s: %w", key, errMCPSecretTooLarge)
+	}
+
+	return strings.TrimRightFunc(string(data), unicode.IsSpace), nil
+}
+
 func (c *MCPServeCmd) Run(ctx context.Context, flags *RootFlags) error {
 	u := ui.FromContext(ctx)
 
 	cfg, dbPath, err := c.buildConfig(flags)
+	if err != nil {
+		return err
+	}
+
+	secretsDir, err := c.resolveSecretsDir()
 	if err != nil {
 		return err
 	}
@@ -114,6 +234,7 @@ func (c *MCPServeCmd) Run(ctx context.Context, flags *RootFlags) error {
 		"resource_url":       cfg.ResourceURL,
 		"issuer":             cfg.UpstreamIssuer,
 		"db_path":            dbPath,
+		"secrets_dir":        secretsDir,
 		"read_only":          cfg.ReadOnly,
 		"allowed_origins":    cfg.AllowedOrigins,
 		"app_name":           cfg.AppName,

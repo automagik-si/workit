@@ -303,15 +303,32 @@ func (s *Server) registerRoutes() {
 	}
 
 	s.mux.HandleFunc("/.well-known/oauth-authorization-server", s.oauthAS.handleAuthorizationServerMetadata)
-	s.mux.HandleFunc("/oauth/register", s.oauthAS.handleRegister)
-	s.mux.HandleFunc("/oauth/authorize", s.oauthAS.handleAuthorize)
-	s.mux.HandleFunc("/oauth/callback", s.oauthAS.handleCallback)
-	s.mux.HandleFunc("/oauth/token", s.oauthAS.handleToken)
-	s.mux.HandleFunc("/oauth/jwks", s.oauthAS.handleJWKS)
+	s.mux.HandleFunc("/oauth/register", noStoreUnbuffered(s.oauthAS.handleRegister))
+	s.mux.HandleFunc("/oauth/authorize", noStoreUnbuffered(s.oauthAS.handleAuthorize))
+	s.mux.HandleFunc("/oauth/callback", noStoreUnbuffered(s.oauthAS.handleCallback))
+	s.mux.HandleFunc("/oauth/token", noStoreUnbuffered(s.oauthAS.handleToken))
+	s.mux.HandleFunc("/oauth/jwks", noStoreUnbuffered(s.oauthAS.handleJWKS))
 
-	s.mux.HandleFunc("/mcp", s.handleMCP)
-	s.mux.HandleFunc("/connections", s.handleConnectionsRoot)
-	s.mux.HandleFunc("/connections/", s.handleConnectionsSubpath)
+	s.mux.HandleFunc("/mcp", noStoreUnbuffered(s.handleMCP))
+	s.mux.HandleFunc("/connections", noStoreUnbuffered(s.handleConnectionsRoot))
+	s.mux.HandleFunc("/connections/", noStoreUnbuffered(s.handleConnectionsSubpath))
+}
+
+// noStoreUnbuffered marks every response of a dynamic route (MCP, OAuth,
+// provider connections) as uncacheable and tells buffering reverse proxies to
+// pass bytes through as written, so SSE frames reach the client immediately.
+func noStoreUnbuffered(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Accel-Buffering", "no")
+		next(w, r)
+	}
+}
+
+// denyFraming forbids rendering an interactive approval page inside a frame.
+func denyFraming(w http.ResponseWriter) {
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
 }
 
 // Handler returns the root HTTP handler for the MCP server.
@@ -764,7 +781,6 @@ func (s *Server) handleMCPGet(w http.ResponseWriter, r *http.Request, claims Tok
 	flusher, canFlush := w.(http.Flusher)
 
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
 
@@ -865,7 +881,6 @@ func (s *Server) writeMCPResponse(w http.ResponseWriter, r *http.Request, resp j
 		}
 
 		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(http.StatusOK)
 		_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", encoded)
 

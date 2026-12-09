@@ -9,6 +9,4 @@ bc9d51bdd74c1bf4ef7787758a5f5fac06b74f27:scripts/setup-credentials.sh:generic-ap
 # internal/setup/keyring_test.go:131 — test fixture password string, not a real secret
 7487c594f8db64aa10c4b4dddd647feb0ef2a7f2:internal/setup/keyring_test.go:generic-api-key:131
 # internal/mcp/tools_test.go:221 — synthetic refresh token placeholder in a test store
-8793ec100929f356665c4f3983d8ef9ec1609026:internal/mcp/tools_test.go:generic-api-key:221
-# internal/cmd/mcp_test.go:17 — synthetic repeating-hex test master key (since generated)
-1ba74a8a914df088e92dfc1b7ed0f185fb203167:internal/cmd/mcp_test.go:generic-api-key:17
+8bf46c6da7df6eea21cdb618ed3131136fc441ba:internal/mcp/tools_test.go:generic-api-key:221
