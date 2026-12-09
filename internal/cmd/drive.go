@@ -295,6 +295,7 @@ type DriveDownloadCmd struct {
 	FileID string         `arg:"" name:"fileId" help:"File ID"`
 	Output OutputPathFlag `embed:""`
 	Format string         `name:"format" help:"Export format for Google Docs files: pdf|csv|xlsx|pptx|txt|png|docx (default: inferred)"`
+	Resume bool           `name:"resume" help:"Append to an existing partial output file via HTTP Range, then verify size and md5 (binary files only)"`
 }
 
 func (c *DriveDownloadCmd) Run(ctx context.Context, flags *RootFlags) error {
@@ -319,7 +320,7 @@ func (c *DriveDownloadCmd) Run(ctx context.Context, flags *RootFlags) error {
 
 	meta, err := svc.Files.Get(fileID).
 		SupportsAllDrives(true).
-		Fields("id, name, mimeType").
+		Fields("id, name, mimeType, size, md5Checksum").
 		Context(ctx).
 		Do()
 	if err != nil {
@@ -337,7 +338,13 @@ func (c *DriveDownloadCmd) Run(ctx context.Context, flags *RootFlags) error {
 		return err
 	}
 
-	downloadedPath, size, err := downloadDriveFile(ctx, svc, meta, destPath, c.Format)
+	var downloadedPath string
+	var size int64
+	if c.Resume {
+		downloadedPath, size, err = resumeDriveFile(ctx, svc, meta, destPath)
+	} else {
+		downloadedPath, size, err = downloadDriveFile(ctx, svc, meta, destPath, c.Format)
+	}
 	if err != nil {
 		return err
 	}
