@@ -27,7 +27,7 @@
 | | |
 |---|---|
 | **Agent-native** | JSON-first output, field discovery (`--select ""`), input templates (`--generate-input`), predictable exit codes |
-| **No GCP setup** | Auth relay at `auth.automagik.dev` — works out of the box, no Google Cloud Console required |
+| **No GCP setup** | Sign in with Automagik ID and connect Google through Workit |
 | **Headless OAuth** | Authorize on any device, run on any server — no tunnels, no browser required on the server |
 | **18+ services** | Gmail, Calendar, Drive, Docs, Sheets, Slides, Chat, DOCX editing and more — one binary |
 | **Agent safety** | `--read-only`, `--dry-run`, `--command-tier`, `--enable-commands` sandboxing |
@@ -74,7 +74,8 @@ make build
 
 ## Quick Start
 
-No Google Cloud Console setup needed. The auth relay handles OAuth for you.
+Sign in at `id.automagik.si` and grant Google Workspace access through
+`workit.automagik.si`. The former shared relay at `auth.automagik.dev` is retired.
 
 ### 1. Check auth status
 
@@ -85,16 +86,15 @@ wk auth status
 ### 2. Authorize your account
 
 ```bash
-wk auth manage
+wk auth id-login
+wk auth connect google
 ```
 
-This runs browser OAuth. On headless or remote servers, use `--print-url` or `wk auth add <email> --headless` — open the printed URL on any device to complete authorization. See [docs/headless-auth.md](docs/headless-auth.md).
-
-For fully non-interactive agent environments:
+On a headless or remote machine, open the displayed links in a browser on another device.
 
 ```bash
-wk auth add user@example.com --headless --no-input
-# Prints an authorization URL, then polls until the token arrives
+wk auth id-login --device-code
+wk auth connect google --no-browser
 ```
 
 ### 3. First query
@@ -118,7 +118,7 @@ wk docx replace report.docx "DRAFT" "FINAL" -o report.docx
 <details>
 <summary>Quick Start -- BYO GCP (bring your own OAuth client)</summary>
 
-For users who want to use their own Google Cloud project and OAuth client instead of the shared relay:
+Use your own Google Cloud project and OAuth client to store Google credentials locally.
 
 ### 1. Create OAuth credentials
 
@@ -133,7 +133,7 @@ wk auth credentials ~/Downloads/client_secret_....json
 ### 3. Authorize your account
 
 ```bash
-wk auth manage
+wk auth add you@gmail.com --no-relay
 ```
 
 ### 4. First query
@@ -143,7 +143,8 @@ export WK_ACCOUNT=you@gmail.com
 wk gmail search 'newer_than:7d' --json
 ```
 
-Full details on OAuth clients and per-domain configuration: [docs/auth-clients.md](docs/auth-clients.md)
+For named clients or a self-hosted relay with `--callback-server`, see
+[OAuth client configuration](docs/auth-clients.md) and [headless authentication](docs/headless-auth.md).
 
 </details>
 
@@ -292,11 +293,11 @@ Once installed, invoke with `/wk` in Claude Code. The router auto-loads the righ
 ### Multi-account
 
 ```bash
-# List configured accounts
-wk auth list
+# List cloud connections
+wk auth connections
 
-# Add a second account
-wk auth add other@example.com
+# Connect a second Google account and select it at consent
+wk auth connect google
 
 # Use a specific account for one command
 wk --account other@example.com gmail search 'is:unread'
@@ -324,11 +325,8 @@ export WK_KEYRING_PASSWORD=your-encryption-passphrase
 For environments where a browser cannot open:
 
 ```bash
-# Interactive prompt with URL
-wk auth manage
-
-# Fully non-interactive: prints URL, polls for token
-wk auth add user@example.com --headless --no-input
+wk auth id-login --device-code
+wk auth connect google --no-browser
 ```
 
 Full details: [docs/headless-auth.md](docs/headless-auth.md)

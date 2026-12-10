@@ -4,7 +4,9 @@
 
 ## Quick Start with Automagik ID
 
-Sign in, then connect the workspace provider you want to use.
+Sign in through `id.automagik.si`, then connect Google Workspace through
+`workit.automagik.si`. This flow requires no Google Cloud project. The former
+shared relay at `auth.automagik.dev` is retired.
 
 ```bash
 wk auth id-login
@@ -19,11 +21,13 @@ identity. Workit stores provider refresh tokens encrypted on the server and send
 provider access tokens to the CLI. The CLI refreshes its Automagik ID session through the local
 keyring as needed.
 
-Google requests the standard OAuth services by default. Use `--services gmail,calendar,drive,docs`
-to limit the grant, or add `--readonly` to request read-only scopes. Grant permissions for the
-commands you plan to run. For Google Keep,
-include `keep` in `--services` after the Workspace administrator approves the cloud OAuth client. Microsoft 365
-uses the read-only mail and calendar pilot scopes. Use `--read-only` with the M365 data commands.
+Google requests Gmail, Calendar, Drive, Docs, Sheets, Slides, Contacts, and Tasks by default.
+Use `--services gmail,calendar,drive,docs` to limit the grant or `--readonly` to request
+read-only scopes. With `--services all` or named services outside the default set, check
+that the cloud OAuth client is approved for those scopes. For Google Keep, include `keep`
+in `--services` after the Workspace administrator approves the cloud OAuth client.
+Microsoft 365 uses the read-only mail and calendar pilot scopes. Use `--read-only` with the
+M365 data commands.
 
 ```bash
 wk gmail search 'is:unread'
@@ -132,35 +136,20 @@ Aliases work anywhere you pass `--account` or `WK_ACCOUNT` (reserved names: `aut
 
 ## Headless / Agent Auth
 
-For servers, CI, or AI agents where no browser is available:
+On a machine without a browser, open the printed links in a browser on another device.
 
 ```bash
-# Recommended: headless interactive flow (binds to 0.0.0.0, shows outbound IP)
-wk auth manage
-
-# Agent-driven: emit the URL as JSON for programmatic handling
-wk auth manage --print-url
-# Output: {"url":"http://203.0.113.42:8085","port":8085}
+wk auth id-login --device-code
+wk auth connect google --no-browser
 ```
 
-### Direct headless add (non-interactive)
+### Optional self-hosted callback server
 
-```bash
-# Start headless auth — polls until complete
-wk auth add you@gmail.com --headless --no-input
+With your own OAuth client and callback server, use `wk auth add --headless` and
+provide `--callback-server`. Configure the server for `wk auth manage --print-url`
+using the environment or config file. See [headless authentication](headless-auth.md).
 
-# Start headless auth and print JSON (url + state + poll_url)
-wk auth add you@gmail.com --headless --json
-
-# Start headless auth without polling (async — poll later)
-wk auth add you@gmail.com --headless --no-poll
-wk auth poll abc123xyz
-
-# Extend poll timeout
-wk auth add you@gmail.com --headless --poll-timeout=10m
-```
-
-### Manual fallback (paste-URL flow)
+### BYO manual flow
 
 ```bash
 wk auth add you@gmail.com --services user --manual
@@ -412,13 +401,14 @@ wk auth credentials list
 
 See [docs/auth-clients.md](auth-clients.md) for the full client selection and mapping rules.
 
-### Overriding the Callback Server
+### Configuring a Self-Hosted Callback Server
 
-The callback server URL (`auth.automagik.dev`) can be overridden in order of precedence:
+The CLI resolves an optional callback server URL in this order.
 
 1. **Flag**: `--callback-server=https://your-server.example.com`
 2. **Environment**: `WK_CALLBACK_SERVER=https://your-server.example.com`
-3. **Build-time default**: Compiled into binary with `-ldflags`
+3. **Config file**: `wk config set callback_server https://your-server.example.com`
+4. **Build-time default**: Set `github.com/automagik-si/workit/internal/config.DefaultCallbackServer` with `-ldflags -X`
 
 ## Service Accounts (Workspace Only)
 
@@ -490,7 +480,7 @@ wk keep get <noteId> --account you@yourdomain.com
 | `WK_CLIENT` | OAuth client name (selects stored credentials + token bucket) |
 | `WK_KEYRING_BACKEND` | Force keyring backend: `auto`, `keychain`, or `file` (overrides config) |
 | `WK_KEYRING_PASSWORD` | Password for the encrypted on-disk keyring (file backend; avoids interactive prompt) |
-| `WK_CALLBACK_SERVER` | Override the relay callback server URL (default: `https://auth.automagik.dev`) |
+| `WK_CALLBACK_SERVER` | Optional self-hosted callback server URL |
 
 See also [docs/configuration.md](configuration.md) for the full environment variables reference.
 
@@ -508,6 +498,6 @@ Some open source Google CLIs ship a pre-configured OAuth client ID/secret copied
 
 `workit` does not do this. Supported auth methods:
 
-- Default relay via `auth.automagik.dev` (no GCP setup required — just run `wk auth manage`)
+- Cloud Google OAuth via `wk auth id-login` and `wk auth connect google`
 - Your own OAuth Desktop client JSON via `wk auth credentials ...` + `wk auth add ...`
 - Google Workspace service accounts with domain-wide delegation (Workspace only)

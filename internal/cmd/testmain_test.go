@@ -40,10 +40,7 @@ func TestMain(m *testing.M) {
 	// Default test stubs: prevent tests from reading real credentials off disk
 	// or making real network calls. Individual tests override these as needed.
 	//
-	// Strategy: make callbackServerURLFn return an error so ResolveAuthMode
-	// falls back to browser/manual mode. This keeps tests that mock
-	// authorizeGoogle working correctly without emitting headless JSON output.
-	// Tests that specifically test the headless flow override these themselves.
+	// Relay commands require an explicit test URL or an override of these stubs.
 	origCallback := callbackServerURLFn
 	origHeadless := headlessAuthorize
 	origPoll := pollForToken
@@ -51,7 +48,6 @@ func TestMain(m *testing.M) {
 		if override != "" {
 			return override, nil
 		}
-		// Return error to force non-headless path in ResolveAuthMode auto-detect.
 		return "", fmt.Errorf("no callback server configured (test stub)")
 	}
 	headlessAuthorize = func(ctx context.Context, opts googleauth.HeadlessOptions) (googleauth.HeadlessAuthInfo, error) {
@@ -68,7 +64,7 @@ func TestMain(m *testing.M) {
 		return googleauth.HeadlessAuthInfo{
 			AuthURL:   "https://accounts.google.com/o/oauth2/auth?test=1",
 			State:     "test-state",
-			PollURL:   "https://auth.automagik.dev/token/test-state",
+			PollURL:   "https://relay.example.com/token/test-state",
 			ExpiresIn: 300,
 		}, nil
 	}

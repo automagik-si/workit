@@ -184,8 +184,9 @@ func TestPollForToken_AbortsFastOnConsecutive5xx(t *testing.T) {
 		t.Fatalf("expected abort before poll timeout, got timeout: %v", err)
 	}
 
-	if !strings.Contains(err.Error(), "--no-relay") || !strings.Contains(err.Error(), "--manual") {
-		t.Fatalf("expected actionable --no-relay / --manual guidance, got %v", err)
+	if !strings.Contains(err.Error(), "--no-relay") ||
+		!strings.Contains(err.Error(), "wk auth id-login && wk auth connect google") {
+		t.Fatalf("expected cloud connection and --no-relay guidance, got %v", err)
 	}
 
 	if got := calls.Load(); got != maxConsecutivePollErrors {

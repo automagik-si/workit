@@ -16,7 +16,7 @@ var (
 	DefaultM365ClientID string
 	DefaultM365TenantID string
 
-	// DefaultCallbackServer is the default OAuth relay used when WK_CALLBACK_SERVER is not set.
+	// DefaultCallbackServer is an optional OAuth relay for custom builds.
 	// Override at build time via: -ldflags "-X github.com/automagik-si/workit/internal/config.DefaultCallbackServer=https://custom.example.com"
-	DefaultCallbackServer = "https://auth.automagik.dev"
+	DefaultCallbackServer = ""
 )

@@ -235,6 +235,7 @@ func updateSkills(ctx context.Context, repo, dst, ref string) (string, error) {
 	candidates := []string{
 		filepath.Join(repoDir, "skills", "workit"),
 		filepath.Join(repoDir, "workit"),
+		filepath.Join(repoDir, "plugins", "workit", "skills"),
 	}
 	for _, candidate := range candidates {
 		if info, statErr := os.Stat(candidate); statErr == nil && info.IsDir() {

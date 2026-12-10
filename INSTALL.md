@@ -65,23 +65,28 @@ The Claude Code symlink means Claude Code automatically picks up the `wk` skills
 
 ## 3. Authentication
 
-Authentication uses the **Automagik relay** at `auth.automagik.dev`. No GCP project setup is needed by default.
+Sign in with Automagik ID at `id.automagik.si`, then connect Google through
+`workit.automagik.si`. This flow requires no Google Cloud project. The former
+shared relay at `auth.automagik.dev` is retired.
 
 ### Interactive (default)
 
 ```bash
-wk auth manage
+wk auth id-login
+wk auth connect google
 ```
 
-This opens a browser-based flow. Log in with your Google account and the token is stored locally.
+Follow the browser prompts to sign in and grant Google Workspace access.
 
 ### Headless (agents and servers without a browser)
 
 ```bash
-wk auth add user@example.com --headless --no-input
+wk auth id-login --device-code
+wk auth connect google --no-browser
 ```
 
-The command prints an authorization URL. Send that URL to the user (via chat, email, etc.). When they complete the login in their browser, the CLI automatically receives the token.
+Open the links on a device with a browser and complete each prompt. The CLI
+waits for login and consent.
 
 ### Check Auth Status
 
@@ -89,15 +94,15 @@ The command prints an authorization URL. Send that URL to the user (via chat, em
 # Show auth state for all accounts
 wk auth status
 
-# List authenticated accounts
-wk auth list
+# List cloud connections
+wk auth connections
 ```
 
 ---
 
 ## 4. Advanced: BYO GCP Credentials (Optional)
 
-> This section is for users who want to use their own Google Cloud OAuth client instead of the Automagik relay. Most users do not need this.
+Use your own Google Cloud OAuth client for local authorization.
 
 ### Steps
 
@@ -106,23 +111,25 @@ wk auth list
 3. Register it with `wk`:
 
 ```bash
-wk auth credentials ~/path/to/client_secret.json
+wk auth credentials set ~/path/to/client_secret.json
 ```
 
 For environments with multiple OAuth clients:
 
 ```bash
 # Register and name a specific client
-wk auth credentials ~/path/to/client_secret.json --name my-project
+wk --client my-project auth credentials set ~/path/to/client_secret.json
 
 # List registered credential sets
 wk auth credentials list
 
-# Select which credential set to use
-wk auth credentials use my-project
+# Authorize with this credential set
+wk --client my-project auth add user@example.com --no-relay
 ```
 
-After registering credentials, run `wk auth manage` or `wk auth add` as normal.
+After registering credentials, run `wk auth add user@example.com --no-relay`.
+For an optional self-hosted callback server with `--callback-server`, see
+[headless authentication](docs/headless-auth.md).
 
 ---
 
@@ -204,10 +211,12 @@ export PATH="$HOME/.local/bin:$PATH"
 wk auth status
 
 # Authenticate interactively (opens browser)
-wk auth manage
+wk auth id-login
+wk auth connect google
 
-# Authenticate headlessly (prints URL for user to open)
-# wk auth add user@example.com --headless --no-input
+# On a headless host, use these commands instead
+# wk auth id-login --device-code
+# wk auth connect google --no-browser
 
 # First queries
 wk gmail search "is:unread" --account user@example.com --json

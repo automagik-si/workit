@@ -785,6 +785,11 @@ func (c *AuthAddCmd) handleRemoteAuthStep(
 func (c *AuthAddCmd) runHeadless(ctx context.Context, client string, services []googleauth.Service, scopes []string) error {
 	u := ui.FromContext(ctx)
 
+	callbackServer, err := callbackServerURLFn(c.CallbackServer)
+	if err != nil {
+		return err
+	}
+
 	// Auto-setup keyring password for Linux headless environments.
 	if setupErr := secrets.SetupKeyringIfNeeded(os.Stderr); setupErr != nil {
 		fmt.Fprintf(os.Stderr, "Warning: keyring auto-setup failed: %v\n", setupErr)
@@ -796,12 +801,6 @@ func (c *AuthAddCmd) runHeadless(ctx context.Context, client string, services []
 	}
 
 	if err := c.refuseWriteScopedMerge(client); err != nil {
-		return err
-	}
-
-	// Get callback server URL
-	callbackServer, err := callbackServerURLFn(c.CallbackServer)
-	if err != nil {
 		return err
 	}
 
@@ -1726,9 +1725,11 @@ func (c *AuthKeepCmd) Run(ctx context.Context, _ *RootFlags) error {
 	return nil
 }
 
+const authServicesUser = "user"
+
 func parseAuthServices(servicesCSV string) ([]googleauth.Service, error) {
 	trimmed := strings.ToLower(strings.TrimSpace(servicesCSV))
-	if trimmed == "" || trimmed == "user" {
+	if trimmed == "" || trimmed == authServicesUser {
 		return googleauth.UserServices(), nil
 	}
 	// "all" returns all OAuth-eligible services (same as UserServices today,

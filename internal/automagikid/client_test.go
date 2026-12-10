@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -517,6 +519,108 @@ func TestLoginDeviceCode_TokenPollingErrors(t *testing.T) {
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("expected %v, got %v", tc.wantErr, err)
 			}
+		})
+	}
+}
+
+func TestLoginDeviceCode_RateLimitBackoff(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		headerName string
+		header     func() string
+		wantWait   time.Duration
+		expiresIn  int
+		wantErr    error
+	}{
+		{
+			name: "Retry-After seconds", headerName: "Retry-After",
+			header: func() string { return "12" }, wantWait: 12 * time.Second,
+		},
+		{
+			name: "X-Retry-After date", headerName: "X-Retry-After",
+			header:   func() string { return time.Now().Add(9 * time.Second).UTC().Format(http.TimeFormat) },
+			wantWait: 9 * time.Second,
+		},
+		{name: "no header", wantWait: 6 * time.Second},
+		{
+			name: "short header", headerName: "Retry-After",
+			header: func() string { return "2" }, wantWait: 6 * time.Second,
+		},
+		{
+			name: "bounded header", headerName: "Retry-After",
+			header: func() string { return "300" }, wantWait: 120 * time.Second,
+		},
+		{
+			name: "device code expires during backoff", headerName: "Retry-After",
+			header: func() string { return "60" }, expiresIn: 4,
+			wantWait: 3 * time.Second, wantErr: ErrDeviceCodeExpired,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				const issuer = "https://id.example.test"
+				var firstPoll time.Time
+				var polls int
+
+				client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}
+					var body string
+
+					switch req.URL.Path {
+					case "/.well-known/openid-configuration":
+						body = `{
+							"issuer":"https://id.example.test",
+							"authorization_endpoint":"https://id.example.test/authorize",
+							"token_endpoint":"https://id.example.test/token",
+							"device_authorization_endpoint":"https://id.example.test/device",
+							"jwks_uri":"https://id.example.test/jwks"
+						}`
+					case "/device":
+						body = fmt.Sprintf(`{"device_code":"fixture","user_code":"ABCD-1234",
+							"verification_uri":"https://id.example.test/verify","interval":1,"expires_in":%d}`, tc.expiresIn)
+					case "/token":
+						polls++
+						if polls == 1 {
+							firstPoll = time.Now()
+							resp.StatusCode = http.StatusTooManyRequests
+
+							if tc.header != nil {
+								resp.Header.Set(tc.headerName, tc.header())
+							}
+							body = `{"message":"Too many requests"}`
+						} else {
+							resp.StatusCode = http.StatusBadRequest
+							body = `{"error":"access_denied"}`
+						}
+					default:
+						t.Fatalf("unexpected request: %s", req.URL)
+					}
+					resp.Body = io.NopCloser(strings.NewReader(body))
+
+					return resp, nil
+				})}
+
+				_, err := NewCLIAuthClient().LoginDeviceCode(t.Context(), DeviceLoginConfig{
+					Issuer: issuer, HTTPClient: client, PromptWriter: io.Discard,
+				})
+
+				wantErr, wantPolls := ErrAccessDenied, 2
+				if tc.wantErr != nil {
+					wantErr, wantPolls = tc.wantErr, 1
+				}
+
+				if !errors.Is(err, wantErr) || polls != wantPolls {
+					t.Fatalf("expected %v after %d polls, got %v after %d polls", wantErr, wantPolls, err, polls)
+				}
+
+				if got := time.Since(firstPoll); got != tc.wantWait {
+					t.Fatalf("wait after HTTP 429 = %v, want %v", got, tc.wantWait)
+				}
+			})
 		})
 	}
 }

@@ -288,6 +288,7 @@ func resolveGoogleConnectionScopes(services []string, readonly *bool) ([]string,
 		"email":  {},
 		"https://www.googleapis.com/auth/userinfo.email": {},
 	}
+	effectiveReadonly := readonly == nil || *readonly
 
 	for _, rawSvc := range services {
 		trimmed := strings.ToLower(strings.TrimSpace(rawSvc))
@@ -310,12 +311,19 @@ func resolveGoogleConnectionScopes(services []string, readonly *bool) ([]string,
 			return nil, fmt.Errorf("parse google service %q: %w", trimmed, err)
 		}
 
-		effectiveReadonly := true
-		if readonly != nil {
-			effectiveReadonly = *readonly
-		}
+		switch {
+		case svc == googleauth.ServiceGmail && !effectiveReadonly:
+			scopeSet["https://www.googleapis.com/auth/gmail.modify"] = struct{}{}
+			continue
+		case svc == googleauth.ServiceContacts:
+			scope := "https://www.googleapis.com/auth/contacts"
+			if effectiveReadonly {
+				scope = "https://www.googleapis.com/auth/contacts.readonly"
+			}
+			scopeSet[scope] = struct{}{}
 
-		if svc == googleauth.ServiceKeep && effectiveReadonly {
+			continue
+		case svc == googleauth.ServiceKeep && effectiveReadonly:
 			scopeSet["https://www.googleapis.com/auth/keep.readonly"] = struct{}{}
 			continue
 		}

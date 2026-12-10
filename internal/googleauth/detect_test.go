@@ -2,6 +2,7 @@ package googleauth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -102,14 +103,13 @@ func TestResolveAuthMode_ConfigHeadless(t *testing.T) {
 	}
 }
 
-func TestResolveAuthMode_ConfigHeadless_WithDefaultCallbackServer(t *testing.T) {
+func TestResolveAuthMode_ConfigHeadless_WithoutCallbackServer(t *testing.T) {
 	setupTestConfig(t, `{"auth_mode":"headless"}`)
 	t.Setenv("WK_CALLBACK_SERVER", "")
 
 	result := ResolveAuthMode(context.Background(), false, false, false, "")
-	// Headless mode with no explicit callback server uses the default callback server.
-	if result.Mode != AuthModeHeadless {
-		t.Fatalf("expected headless, got %s", result.Mode)
+	if result != (AuthModeResult{Mode: AuthModeBrowser, Source: "config"}) {
+		t.Fatalf("expected browser fallback without a callback server, got %+v", result)
 	}
 }
 
@@ -174,6 +174,25 @@ func TestResolveAuthMode_AutoDetect_WithTTY(t *testing.T) {
 	result := ResolveAuthMode(context.Background(), false, false, false, "")
 	if result.Mode != AuthModeBrowser {
 		t.Fatalf("expected browser with TTY, got %s", result.Mode)
+	}
+}
+
+func TestResolveAuthMode_AutoDetect_NoTTY_NoCallbackServer(t *testing.T) {
+	clearTestConfig(t)
+	t.Setenv("WK_CALLBACK_SERVER", "")
+
+	orig := isTerminal
+
+	t.Cleanup(func() { isTerminal = orig })
+	isTerminal = func() bool { return false }
+
+	if server, err := CallbackServerURL(""); server != "" || !errors.Is(err, errMissingCallbackServer) {
+		t.Fatalf("expected no default callback server, got %q, %v", server, err)
+	}
+
+	result := ResolveAuthMode(context.Background(), false, false, false, "")
+	if result != (AuthModeResult{Mode: AuthModeBrowser, Source: "auto"}) {
+		t.Fatalf("expected browser flow without a callback server, got %+v", result)
 	}
 }
 

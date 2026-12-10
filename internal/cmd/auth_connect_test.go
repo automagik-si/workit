@@ -15,8 +15,30 @@ import (
 
 	"github.com/automagik-si/workit/internal/automagikid"
 	"github.com/automagik-si/workit/internal/cloudconn"
+	"github.com/automagik-si/workit/internal/googleauth"
 	"github.com/automagik-si/workit/internal/secrets"
 )
+
+func TestAuthConnectGoogleDefaultAndAllServices(t *testing.T) {
+	cmd := AuthConnectCmd{Provider: cloudconn.Google}
+	req, err := cmd.startRequest(false)
+	const core = "gmail,calendar,drive,docs,sheets,slides,contacts,tasks"
+	if err != nil || strings.Join(req.Services, ",") != core || req.Readonly == nil || *req.Readonly {
+		t.Fatalf("default start request = %+v, want core services with write access, err=%v", req, err)
+	}
+
+	cmd.Services = "all"
+	req, err = cmd.startRequest(false)
+	all := googleauth.UserServices()
+	if err != nil || len(req.Services) != len(all) {
+		t.Fatalf("explicit all services = %v, want %v, err=%v", req.Services, all, err)
+	}
+	for i, svc := range all {
+		if req.Services[i] != string(svc) {
+			t.Fatalf("explicit all services = %v, want %v", req.Services, all)
+		}
+	}
+}
 
 func TestAuthConnectWaitListAndDisconnect(t *testing.T) {
 	const account = "workspace+alias@example.test"
