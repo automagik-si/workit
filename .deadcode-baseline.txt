@@ -11,7 +11,7 @@ internal/docx/validate.go:168:6: unreachable func: readZipEntry
 internal/docx/validate.go:198:6: unreachable func: validateContentTypes
 internal/docx/validate.go:241:6: unreachable func: validateBodyStructure
 internal/googleapi/mcp_client.go:37:6: unreachable func: NewHTTPClientFromRefreshToken
-internal/googleauth/headless.go:61:6: unreachable func: NewPollTimeoutError
+internal/googleauth/headless.go:66:6: unreachable func: NewPollTimeoutError
 internal/mcp/server.go:343:18: unreachable func: Server.BrokerJWKSURL
 internal/mcp/server.go:348:18: unreachable func: Server.ListenAndServe
 internal/mcp/server.go:367:18: unreachable func: Server.Shutdown

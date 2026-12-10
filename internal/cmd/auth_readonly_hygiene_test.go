@@ -291,6 +291,7 @@ func TestAuthAdd_ReadonlyRemoteStep1_RefusesWriteScopedToken(t *testing.T) {
 
 func TestAuthAdd_ReadonlyHeadless_RefusesWriteScopedTokenAndDropsIncludeGranted(t *testing.T) {
 	h := newReadonlyAuthHarness(t)
+	t.Setenv("WK_CALLBACK_SERVER", "https://relay.example.com")
 
 	if err := runAuthAdd(t, "auth", "add", "user@example.com", "--services", "drive", "--readonly", "--headless"); err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -311,6 +312,31 @@ func TestAuthAdd_ReadonlyHeadless_RefusesWriteScopedTokenAndDropsIncludeGranted(
 
 	if h.headlessCalls != 1 {
 		t.Fatalf("headless flow must not start when the merge would be refused")
+	}
+}
+
+func TestAuthAdd_HeadlessWithoutCallbackServer(t *testing.T) {
+	h := newReadonlyAuthHarness(t)
+	t.Setenv("WK_CALLBACK_SERVER", "")
+	callbackServerURLFn = googleauth.CallbackServerURL
+
+	err := runAuthAdd(t, "auth", "add", "user@example.com", "--services", "drive", "--headless")
+	if err == nil {
+		t.Fatal("expected missing callback server error")
+	}
+	for _, hint := range []string{
+		"callback server URL required",
+		"wk auth id-login && wk auth connect google",
+		"wk auth id-login --device-code && wk auth connect google",
+		"--callback-server",
+		"--no-relay",
+	} {
+		if !strings.Contains(err.Error(), hint) {
+			t.Errorf("missing %q in %v", hint, err)
+		}
+	}
+	if h.headlessCalls != 0 || h.authorizeCalls != 0 {
+		t.Fatalf("auth started without a callback server: headless=%d loopback=%d", h.headlessCalls, h.authorizeCalls)
 	}
 }
 

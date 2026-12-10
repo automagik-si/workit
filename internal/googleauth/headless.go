@@ -23,6 +23,8 @@ const (
 	maxPollBodyBytes         = 64 * 1024
 	maxPollSnippetBytes      = 512
 	defaultPollInterval      = 2 * time.Second
+	relayFallbackHint        = "For cloud auth, run 'wk auth id-login && wk auth connect google'. " +
+		"For local loopback with your own OAuth credentials, run 'wk auth add <email> --no-relay'"
 )
 
 // Exported sentinel errors for headless relay polling.
@@ -34,9 +36,12 @@ var (
 )
 
 var (
-	errMissingCallbackServer = errors.New("callback server URL required for headless auth")
-	errPollTimeout           = errors.New("timeout waiting for token")
-	pollInterval             = defaultPollInterval
+	errMissingCallbackServer = errors.New("callback server URL required for headless auth. " +
+		"Set --callback-server for a self-hosted relay. " +
+		"On a headless machine, run 'wk auth id-login --device-code && wk auth connect google'. " +
+		relayFallbackHint)
+	errPollTimeout = errors.New("timeout waiting for token")
+	pollInterval   = defaultPollInterval
 )
 
 type retryablePollError struct {
@@ -228,7 +233,7 @@ func pollOnce(ctx context.Context, client *http.Client, pollURL string) (refresh
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", false, &retryablePollError{
-			err: fmt.Errorf("%w (request failed: %w) — retry with 'wk auth add <email> --no-relay' or '--manual'", ErrRelayUnavailable, err),
+			err: fmt.Errorf("%w (request failed: %w). %s", ErrRelayUnavailable, err, relayFallbackHint),
 		}
 	}
 
@@ -237,7 +242,7 @@ func pollOnce(ctx context.Context, client *http.Client, pollURL string) (refresh
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxPollBodyBytes))
 	if readErr != nil {
 		return "", false, &retryablePollError{
-			err: fmt.Errorf("%w (read response failed: %w) — retry with 'wk auth add <email> --no-relay' or '--manual'", ErrRelayUnavailable, readErr),
+			err: fmt.Errorf("%w (read response failed: %w). %s", ErrRelayUnavailable, readErr, relayFallbackHint),
 		}
 	}
 
@@ -256,7 +261,7 @@ func pollOnce(ctx context.Context, client *http.Client, pollURL string) (refresh
 			snippet := sanitizeBodySnippet(body)
 
 			return "", false, &retryablePollError{
-				err: fmt.Errorf("%w: %w (HTTP %d: %s) — retry with 'wk auth add <email> --no-relay' or '--manual'", ErrRelayUnavailable, ErrRelayInvalidResponse, resp.StatusCode, snippet),
+				err: fmt.Errorf("%w: %w (HTTP %d: %s). %s", ErrRelayUnavailable, ErrRelayInvalidResponse, resp.StatusCode, snippet, relayFallbackHint),
 			}
 		}
 
@@ -270,12 +275,12 @@ func pollOnce(ctx context.Context, client *http.Client, pollURL string) (refresh
 		detail, isJSON := extractRelayErrorDetail(body)
 		if !isJSON {
 			return "", false, &retryablePollError{
-				err: fmt.Errorf("%w: %w (HTTP %d: %s) — retry with 'wk auth add <email> --no-relay' or '--manual'", ErrRelayUnavailable, ErrRelayInvalidResponse, resp.StatusCode, detail),
+				err: fmt.Errorf("%w: %w (HTTP %d: %s). %s", ErrRelayUnavailable, ErrRelayInvalidResponse, resp.StatusCode, detail, relayFallbackHint),
 			}
 		}
 
 		return "", false, &retryablePollError{
-			err: fmt.Errorf("%w (HTTP %d: %s) — retry with 'wk auth add <email> --no-relay' or '--manual'", ErrRelayUnavailable, resp.StatusCode, detail),
+			err: fmt.Errorf("%w (HTTP %d: %s). %s", ErrRelayUnavailable, resp.StatusCode, detail, relayFallbackHint),
 		}
 
 	default:
@@ -284,21 +289,21 @@ func pollOnce(ctx context.Context, client *http.Client, pollURL string) (refresh
 		// Other 4xx client errors (400, 401, 403, etc.) fail fast immediately.
 		if resp.StatusCode >= http.StatusBadRequest && resp.StatusCode < http.StatusInternalServerError {
 			if !isJSON {
-				return "", false, fmt.Errorf("%w: %w (HTTP %d: %s) — retry with 'wk auth add <email> --no-relay' or '--manual'", ErrRelayUnavailable, ErrRelayInvalidResponse, resp.StatusCode, detail)
+				return "", false, fmt.Errorf("%w: %w (HTTP %d: %s). %s", ErrRelayUnavailable, ErrRelayInvalidResponse, resp.StatusCode, detail, relayFallbackHint)
 			}
 
-			return "", false, fmt.Errorf("%w (HTTP %d: %s) — retry with 'wk auth add <email> --no-relay' or '--manual'", ErrRelayUnavailable, resp.StatusCode, detail)
+			return "", false, fmt.Errorf("%w (HTTP %d: %s). %s", ErrRelayUnavailable, resp.StatusCode, detail, relayFallbackHint)
 		}
 
 		// 5xx or unexpected non-JSON status codes retry up to maxConsecutivePollErrors.
 		if !isJSON {
 			return "", false, &retryablePollError{
-				err: fmt.Errorf("%w: %w (HTTP %d: %s) — retry with 'wk auth add <email> --no-relay' or '--manual'", ErrRelayUnavailable, ErrRelayInvalidResponse, resp.StatusCode, detail),
+				err: fmt.Errorf("%w: %w (HTTP %d: %s). %s", ErrRelayUnavailable, ErrRelayInvalidResponse, resp.StatusCode, detail, relayFallbackHint),
 			}
 		}
 
 		return "", false, &retryablePollError{
-			err: fmt.Errorf("%w (HTTP %d: %s) — retry with 'wk auth add <email> --no-relay' or '--manual'", ErrRelayUnavailable, resp.StatusCode, detail),
+			err: fmt.Errorf("%w (HTTP %d: %s). %s", ErrRelayUnavailable, resp.StatusCode, detail, relayFallbackHint),
 		}
 	}
 }

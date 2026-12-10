@@ -22,7 +22,7 @@ var (
 
 type AuthConnectCmd struct {
 	Provider  string        `arg:"" enum:"google,m365" help:"Workspace provider (google or m365)"`
-	Services  string        `name:"services" help:"Comma-separated Google services (default: all OAuth services)"`
+	Services  string        `name:"services" help:"Google services: all or a comma-separated list (default: gmail,calendar,drive,docs,sheets,slides,contacts,tasks)"`
 	Readonly  bool          `name:"readonly" help:"Request read-only provider scopes (always enabled for M365)"`
 	Server    string        `name:"server" help:"Workit origin (defaults to the Automagik ID resource)"`
 	NoBrowser bool          `name:"no-browser" help:"Print the consent link without opening a browser"`
@@ -111,9 +111,12 @@ func (c *AuthConnectCmd) startRequest(readOnlyMode bool) (cloudconn.StartRequest
 	services := splitCommaList(strings.ToLower(c.Services))
 
 	switch strings.Join(services, ",") {
-	case "", literalAll, "user":
-		services = services[:0]
-		for _, service := range googleauth.UserServices() {
+	case "":
+		services = []string{"gmail", "calendar", "drive", "docs", "sheets", "slides", "contacts", "tasks"}
+	case literalAll, authServicesUser:
+		all := googleauth.UserServices()
+		services = make([]string, 0, len(all))
+		for _, service := range all {
 			services = append(services, string(service))
 		}
 	}

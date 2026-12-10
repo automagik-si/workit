@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -25,6 +26,7 @@ const (
 	defaultLoginTimeout        = 5 * time.Minute
 	defaultDeviceIntervalSec   = 5
 	deviceSlowDownIncrementSec = 5
+	maxDeviceRetryAfter        = 120 * time.Second
 	maxAuthResponseBytes       = 1 << 20
 	contentTypeForm            = "application/x-www-form-urlencoded"
 )
@@ -282,9 +284,10 @@ func (c *CLIAuthClient) LoginDeviceCode(ctx context.Context, cfg DeviceLoginConf
 	}
 
 	interval := time.Duration(intervalSec) * pollUnit
+	wait := interval
 
 	for {
-		if sleepErr := sleepWithContext(pollCtx, interval); sleepErr != nil {
+		if sleepErr := sleepWithContext(pollCtx, wait); sleepErr != nil {
 			if errors.Is(sleepErr, context.DeadlineExceeded) {
 				return LoginResult{}, ErrDeviceCodeExpired
 			}
@@ -292,7 +295,7 @@ func (c *CLIAuthClient) LoginDeviceCode(ctx context.Context, cfg DeviceLoginConf
 			return LoginResult{}, fmt.Errorf("%w: %w", ErrAuthorizationFailed, sleepErr)
 		}
 
-		tokResp, action, pollErr := pollDeviceTokenOnce(pollCtx, httpClient, doc.TokenEndpoint, clientID, dcResp.DeviceCode, resource)
+		tokResp, action, retryAfter, pollErr := pollDeviceTokenOnce(pollCtx, httpClient, doc.TokenEndpoint, clientID, dcResp.DeviceCode, resource)
 		if pollErr != nil {
 			return LoginResult{}, pollErr
 		}
@@ -301,10 +304,16 @@ func (c *CLIAuthClient) LoginDeviceCode(ctx context.Context, cfg DeviceLoginConf
 		case devicePollSuccess:
 			return finalizeLogin(ctx, httpClient, doc, clientID, resource, scopes, tokResp)
 		case devicePollSlowDown:
-			interval += time.Duration(deviceSlowDownIncrementSec) * pollUnit
+			increased := interval + time.Duration(deviceSlowDownIncrementSec)*pollUnit
+			if retryAfter < increased {
+				interval = increased
+			}
 		case devicePollPending:
 			// Continue polling at current interval.
 		}
+
+		// The server's Retry-After applies to the next poll only.
+		wait = max(interval, retryAfter)
 	}
 }
 
@@ -674,7 +683,7 @@ func pollDeviceTokenOnce(
 	clientID string,
 	deviceCode string,
 	resource string,
-) (oauthTokenResponse, devicePollAction, error) {
+) (oauthTokenResponse, devicePollAction, time.Duration, error) {
 	form := url.Values{}
 	form.Set("grant_type", deviceCodeGrantType)
 	form.Set("client_id", clientID)
@@ -686,7 +695,7 @@ func pollDeviceTokenOnce(
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
-		return oauthTokenResponse{}, devicePollPending, fmt.Errorf("%w: build request: %w", ErrTokenRequestFailed, err)
+		return oauthTokenResponse{}, devicePollPending, 0, fmt.Errorf("%w: build request: %w", ErrTokenRequestFailed, err)
 	}
 
 	req.Header.Set("Content-Type", contentTypeForm)
@@ -694,47 +703,68 @@ func pollDeviceTokenOnce(
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return oauthTokenResponse{}, devicePollPending, fmt.Errorf("%w: %w", ErrTokenRequestFailed, err)
+		return oauthTokenResponse{}, devicePollPending, 0, fmt.Errorf("%w: %w", ErrTokenRequestFailed, err)
 	}
 
 	defer func() { _ = resp.Body.Close() }()
 
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return oauthTokenResponse{}, devicePollSlowDown, deviceRetryAfter(resp.Header), nil
+	}
+
 	body, err := readBoundedBody(resp.Body)
 	if err != nil {
-		return oauthTokenResponse{}, devicePollPending, fmt.Errorf("%w: read response: %w", ErrTokenRequestFailed, err)
+		return oauthTokenResponse{}, devicePollPending, 0, fmt.Errorf("%w: read response: %w", ErrTokenRequestFailed, err)
 	}
 
 	var tok oauthTokenResponse
 	if len(body) > 0 {
 		if unmarshalErr := json.Unmarshal(body, &tok); unmarshalErr != nil {
 			if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-				return oauthTokenResponse{}, devicePollPending, formatOAuthHTTPError(ErrTokenRequestFailed, resp.StatusCode, "", "", body)
+				return oauthTokenResponse{}, devicePollPending, 0, formatOAuthHTTPError(ErrTokenRequestFailed, resp.StatusCode, "", "", body)
 			}
 
-			return oauthTokenResponse{}, devicePollPending, fmt.Errorf("%w: HTTP %d invalid JSON: %w", ErrTokenRequestFailed, resp.StatusCode, unmarshalErr)
+			return oauthTokenResponse{}, devicePollPending, 0, fmt.Errorf("%w: HTTP %d invalid JSON: %w", ErrTokenRequestFailed, resp.StatusCode, unmarshalErr)
 		}
 	}
 
 	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && tok.Error == "" {
 		if strings.TrimSpace(tok.AccessToken) == "" && strings.TrimSpace(tok.IDToken) == "" {
-			return oauthTokenResponse{}, devicePollPending, fmt.Errorf("%w: response missing access_token and id_token", ErrTokenRequestFailed)
+			return oauthTokenResponse{}, devicePollPending, 0, fmt.Errorf("%w: response missing access_token and id_token", ErrTokenRequestFailed)
 		}
 
-		return tok, devicePollSuccess, nil
+		return tok, devicePollSuccess, 0, nil
 	}
 
 	switch tok.Error {
 	case "authorization_pending":
-		return oauthTokenResponse{}, devicePollPending, nil
+		return oauthTokenResponse{}, devicePollPending, 0, nil
 	case "slow_down":
-		return oauthTokenResponse{}, devicePollSlowDown, nil
+		return oauthTokenResponse{}, devicePollSlowDown, 0, nil
 	case "expired_token":
-		return oauthTokenResponse{}, devicePollPending, ErrDeviceCodeExpired
+		return oauthTokenResponse{}, devicePollPending, 0, ErrDeviceCodeExpired
 	case "access_denied", "authorization_declined":
-		return oauthTokenResponse{}, devicePollPending, ErrAccessDenied
+		return oauthTokenResponse{}, devicePollPending, 0, ErrAccessDenied
 	default:
-		return oauthTokenResponse{}, devicePollPending, formatOAuthHTTPError(ErrTokenRequestFailed, resp.StatusCode, tok.Error, tok.ErrorDescription, body)
+		return oauthTokenResponse{}, devicePollPending, 0, formatOAuthHTTPError(ErrTokenRequestFailed, resp.StatusCode, tok.Error, tok.ErrorDescription, body)
 	}
+}
+
+func deviceRetryAfter(headers http.Header) time.Duration {
+	for _, name := range []string{"Retry-After", "X-Retry-After"} {
+		value := strings.TrimSpace(headers.Get(name))
+		if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds > 0 {
+			return time.Duration(min(seconds, int64(maxDeviceRetryAfter/time.Second))) * time.Second
+		}
+
+		if until, err := http.ParseTime(value); err == nil {
+			if delay := time.Until(until); delay > 0 {
+				return min(delay, maxDeviceRetryAfter)
+			}
+		}
+	}
+
+	return 0
 }
 
 func formatOAuthHTTPError(baseErr error, statusCode int, errCode, errDesc string, body []byte) error {

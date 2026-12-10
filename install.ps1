@@ -422,12 +422,13 @@ Write-Host "Binary:  $Target"
 Write-Host "Plugin:  $PluginDir"
 Write-Host "Claude:  $env:USERPROFILE\.claude\plugins\workit"
 Write-Host "Skills:  loaded (Gmail, Calendar, Drive, Sheets, Docs, Slides, Chat, ...)"
-Write-Host "Relay:   https://auth.automagik.dev (no GCP setup needed)"
+Write-Host "Auth:    Automagik ID and Workit (no GCP setup needed)"
 Write-Host ([char]0x2501 * 40)
 
 Write-Host ""
 Write-Host "Next steps:"
-Write-Host "  wk auth manage        -> connect your Google account" -ForegroundColor White
+Write-Host "  wk auth id-login       -> sign in to Automagik ID" -ForegroundColor White
+Write-Host "  wk auth connect google -> connect your Google account" -ForegroundColor White
 Write-Host "  wk --help             -> see all commands" -ForegroundColor White
 Write-Host "  wk gmail search '...' -> try your first query" -ForegroundColor White
 Write-Host ""

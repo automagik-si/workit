@@ -270,10 +270,9 @@ set -euo pipefail
 if [[ "${1:-}" == "clone" ]]; then
   dst="${@: -1}"
   mkdir -p "$dst"
-  if [[ "${WK_FAKE_GIT_WITH_SKILLS:-1}" == "1" ]]; then
-    mkdir -p "$dst/skills/workit"
-    printf 'router: workit\n' > "$dst/skills/workit/SKILL.md"
-  fi
+  skill_dir="$dst/${WK_FAKE_GIT_SKILL_DIR:-skills/workit}"
+  mkdir -p "$skill_dir"
+  printf 'router: workit\n' > "$skill_dir/SKILL.md"
   if [[ -n "${WK_FAKE_GIT_ARGS_FILE:-}" ]]; then
     printf '%s\n' "$*" > "$WK_FAKE_GIT_ARGS_FILE"
   fi
@@ -287,7 +286,7 @@ exit 0
 	t.Setenv("PATH", gitBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	argsFile := filepath.Join(t.TempDir(), "git.args")
 	t.Setenv("WK_FAKE_GIT_ARGS_FILE", argsFile)
-	t.Setenv("WK_FAKE_GIT_WITH_SKILLS", "1")
+	t.Setenv("WK_FAKE_GIT_SKILL_DIR", "skills/workit")
 
 	dst := filepath.Join(t.TempDir(), "skills")
 	state, err := updateSkills(context.Background(), "automagik-si/workit", dst, "v1.2.3")
@@ -321,6 +320,19 @@ exit 0
 	if _, err := os.Stat(filepath.Join(dst, "workit", "STALE.txt")); !os.IsNotExist(err) {
 		t.Fatalf("expected stale marker to be removed, err=%v", err)
 	}
+
+	t.Run("plugin skill layout", func(t *testing.T) {
+		t.Setenv("WK_FAKE_GIT_SKILL_DIR", "plugins/workit/skills")
+		dst := filepath.Join(t.TempDir(), "skills")
+		state, err := updateSkills(context.Background(), "automagik-si/workit", dst, "")
+		if err != nil || state != "installed" {
+			t.Fatalf("expected plugin skills to be installed, got %q, %v", state, err)
+		}
+		content, err := os.ReadFile(filepath.Join(dst, "workit", "SKILL.md"))
+		if err != nil || string(content) != "router: workit\n" {
+			t.Fatalf("expected installed SKILL.md, got %q, %v", content, err)
+		}
+	})
 }
 
 func TestUpdateSkills_MissingGit(t *testing.T) {

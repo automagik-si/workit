@@ -18,6 +18,30 @@ import (
 	"time"
 )
 
+func TestResolveGoogleConnectionScopesGmailAndContacts(t *testing.T) {
+	readOnly, readWrite := true, false
+	for _, tc := range []struct {
+		name     string
+		readonly *bool
+		contacts string
+		gmail    string
+	}{
+		{"write", &readWrite, "contacts", "gmail.modify"},
+		{"read-only", &readOnly, "contacts.readonly", "gmail.readonly"},
+		{"unspecified", nil, "contacts.readonly", "gmail.readonly"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const prefix = "https://www.googleapis.com/auth/"
+			want := []string{"email", prefix + tc.contacts, prefix + tc.gmail, prefix + "userinfo.email", "openid"}
+
+			got, err := resolveGoogleConnectionScopes([]string{"gmail", "contacts"}, tc.readonly)
+			if err != nil || !slices.Equal(got, want) {
+				t.Fatalf("scopes = %v, want %v, err=%v", got, want, err)
+			}
+		})
+	}
+}
+
 func completeBeginFlow(
 	t *testing.T,
 	srv *Server,

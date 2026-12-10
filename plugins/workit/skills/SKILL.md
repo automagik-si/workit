@@ -8,7 +8,10 @@ allowed-tools: Bash(wk *), Bash(jq *)
 
 Use `wk` for Gmail, Calendar, Drive, Docs, Sheets, Slides, Chat, Classroom, Tasks, Contacts, People, Keep, Groups, Forms, App Script, auth/sync setup, and local DOCX editing.
 
-> **No GCP setup needed.** Run `wk auth manage` — auth.automagik.dev handles OAuth. Load `setup.md` for details.
+> **No GCP setup needed.** Run `wk auth id-login` for `id.automagik.si`, then
+> `wk auth connect google` for `workit.automagik.si`. The shared relay at
+> `auth.automagik.dev` is retired. Load `setup.md` for headless login, BYO OAuth,
+> and the optional self-hosted `--callback-server` flow.
 
 ## Safety defaults (always)
 - Read/list/query flows: add `--read-only`.
