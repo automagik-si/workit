@@ -79,22 +79,6 @@
   }
 }
 
-@font-face {
-  font-family: "DM Sans";
-  font-style: normal;
-  font-weight: 100 1000;
-  font-display: swap;
-  src: url("/assets/dm-sans-latin.woff2") format("woff2");
-}
-
-@font-face {
-  font-family: Manrope;
-  font-style: normal;
-  font-weight: 200 800;
-  font-display: swap;
-  src: url("/assets/manrope-latin.woff2") format("woff2");
-}
-
 *,*::before,*::after {
   box-sizing: border-box;
 }

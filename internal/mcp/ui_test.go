@@ -186,7 +186,9 @@ func TestBrowserConnectionConsent(t *testing.T) {
 				assertBrowserBody(t, post.Body.String(),
 					"Connection Cancelled", "No account was connected.", "result-error")
 			} else {
-				target := assertBrowserHandoff(t, post.Body.String(), "Continue to "+tc.label)
+				buttonText := "Continue to " + tc.label
+
+				target := assertBrowserHandoff(t, post.Body.String(), buttonText, "https")
 				if target.Query().Get("state") == "" || target.Query().Get("code_challenge") == "" {
 					t.Fatal("provider handoff is missing state or PKCE")
 				}
@@ -219,7 +221,9 @@ func TestBrowserEscapesConsentClient(t *testing.T) {
 
 	srv, _ := newTestServerWithDirectKeys(t, false)
 	const clientName = `Example <fixture> & "client"`
-	const redirectURI = "http://127.0.0.1:49152/callback"
+	const redirectHost = "127.0.0.1:49152"
+	const redirectURI = "http://" + redirectHost + "/cb"
+	const clientState = "fixture-state"
 
 	payload, err := json.Marshal(map[string]any{
 		"client_name": clientName, "redirect_uris": []string{redirectURI},
@@ -249,10 +253,11 @@ func TestBrowserEscapesConsentClient(t *testing.T) {
 
 	query := url.Values{
 		"client_id": {client.ID}, "redirect_uri": {redirectURI}, "response_type": {"code"},
-		"code_challenge": {challenge}, "code_challenge_method": {"S256"}, "state": {"fixture-state"},
+		"code_challenge": {challenge}, "code_challenge_method": {"S256"}, "state": {clientState},
 		"scope": {scopeRead},
 	}
-	rec := tokenBrokerRequest(srv, http.MethodGet, "/oauth/authorize?"+query.Encode(), "")
+	authorizeURL := "/oauth/authorize?" + query.Encode()
+	rec := tokenBrokerRequest(srv, http.MethodGet, authorizeURL, "")
 	assertBrowserPage(t, rec, http.StatusOK, true)
 	body := rec.Body.String()
 	assertBrowserBody(t, body,
@@ -262,6 +267,14 @@ func TestBrowserEscapesConsentClient(t *testing.T) {
 		`method="POST" action="/oauth/authorize"`,
 		`name="decision" value="approve">Allow`, `name="decision" value="deny">Cancel`,
 	)
+
+	beforeDetails, _, found := strings.Cut(body, "<details")
+	if !found {
+		t.Fatal("consent is missing technical details")
+	}
+
+	assertBrowserBody(t, beforeDetails,
+		"<strong>"+redirectHost+"</strong>", "Client ID <code>"+client.ID+"</code>")
 
 	if strings.Contains(body, clientName) || strings.Contains(body, "Read and make changes") {
 		t.Fatal("consent rendered unescaped text or advertised unrequested write access")
@@ -274,12 +287,33 @@ func TestBrowserEscapesConsentClient(t *testing.T) {
 	}
 	handoff := browserConsentPost(srv, "/oauth/authorize", form, rec.Result().Cookies())
 	assertBrowserPage(t, handoff, http.StatusOK, true)
-	target := assertBrowserHandoff(t, handoff.Body.String(), "Continue to Automagik ID")
+	target := assertBrowserHandoff(t, handoff.Body.String(), "Continue to Automagik ID", "https")
 
 	if target.Query().Get("scope") != "openid profile workit:read" ||
 		target.Query().Get("state") == "" || target.Query().Get("code_challenge_method") != "S256" {
 		t.Fatal("OAuth handoff changed scope, state, or PKCE")
 	}
+
+	t.Run("deny", func(t *testing.T) {
+		t.Parallel()
+
+		rec := tokenBrokerRequest(srv, http.MethodGet, authorizeURL, "")
+		assertBrowserPage(t, rec, http.StatusOK, true)
+		body := rec.Body.String()
+		form := url.Values{
+			"consent_token": {extractHTMLInputValue(t, body, "consent_token")},
+			"csrf_token":    {extractHTMLInputValue(t, body, "csrf_token")},
+			"decision":      {"deny"},
+		}
+		handoff := browserConsentPost(srv, "/oauth/authorize", form, rec.Result().Cookies())
+		assertBrowserPage(t, handoff, http.StatusOK, true)
+		target := assertBrowserHandoff(t, handoff.Body.String(), "Return to your app", "http")
+
+		want := redirectURI + "?error=access_denied&state=" + clientState
+		if target.String() != want {
+			t.Errorf("deny handoff = %q, want %q", target, want)
+		}
+	})
 }
 
 func TestBrowserEscapesProviderAccountAndError(t *testing.T) {
@@ -417,7 +451,7 @@ func browserConsentPost(srv *Server, path string, form url.Values, cookies []*ht
 	return rec
 }
 
-func assertBrowserHandoff(t *testing.T, body, buttonText string) *url.URL {
+func assertBrowserHandoff(t *testing.T, body, buttonText, wantScheme string) *url.URL {
 	t.Helper()
 
 	_, rest, ok := strings.Cut(body, `<meta http-equiv="refresh" content="0; url=`)
@@ -428,7 +462,7 @@ func assertBrowserHandoff(t *testing.T, body, buttonText string) *url.URL {
 	escaped, _, _ := strings.Cut(rest, `"`)
 
 	target, err := url.Parse(html.UnescapeString(escaped))
-	if err != nil || target.Scheme != "https" || target.Host == "" {
+	if err != nil || target.Scheme != wantScheme || target.Host == "" {
 		t.Fatalf("invalid handoff URL: %v", err)
 	}
 

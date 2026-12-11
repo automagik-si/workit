@@ -32,14 +32,14 @@
 <p class="product-context">Workit</p>
 <h1 id="page-title">Allow <span class="product">{{.ClientName}}</span></h1>
 <div class="view">
+  <p class="who">
+    <span>You'll return to <strong>{{.RedirectHost}}</strong><br>
+      Client ID <code>{{.ClientID}}</code></span>
+  </p>
   {{template "capabilities" .Capabilities}}
   <details class="tech-details">
     <summary>Technical details</summary>
     <dl>
-      <dt>Client ID</dt>
-      <dd><code>{{.ClientID}}</code></dd>
-      <dt>Redirect Host</dt>
-      <dd><code>{{.RedirectHost}}</code></dd>
       <dt>Redirect URI</dt>
       <dd><code>{{.RedirectURI}}</code></dd>
       <dt>Resource URI</dt>
