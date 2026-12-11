@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"io"
 	"net/http"
 	"net/url"
@@ -553,7 +552,11 @@ func (m *connectionManager) handleBeginPost(w http.ResponseWriter, r *http.Reque
 	})
 
 	if strings.EqualFold(strings.TrimSpace(r.Form.Get("decision")), "cancel") {
-		writeConnectionHTML(w, http.StatusOK, "Connection Cancelled", "No account was connected. You may close this tab.")
+		writeBrowserPage(w, http.StatusOK, "connection-result", connectionResultPage{
+			pageHeading: pageHeading{Title: "Connection Cancelled"},
+			Message:     "No account was connected.",
+			Guidance:    "You can close this tab and start a new connection any time.",
+		}, true)
 		return
 	}
 
@@ -586,7 +589,7 @@ func (m *connectionManager) handleBeginPost(w http.ResponseWriter, r *http.Reque
 	}
 
 	authURL := m.buildProviderAuthURL(provider, ticket.Scopes, sealedState, challenge)
-	http.Redirect(w, r, authURL, http.StatusFound)
+	redirectAfterConsent(w, r, authURL, "Connection approved", "Continue to "+providerDisplayName(provider))
 }
 
 func (m *connectionManager) renderBeginConfirmationPage(
@@ -601,51 +604,19 @@ func (m *connectionManager) renderBeginConfirmationPage(
 		servicesText = strings.Join(ticket.Services, ", ")
 	}
 
-	var scopeItems strings.Builder
-	for _, s := range ticket.Scopes {
-		scopeItems.WriteString("<li><code>")
-		scopeItems.WriteString(html.EscapeString(s))
-		scopeItems.WriteString("</code></li>")
-	}
-
-	denyFraming(w)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-
-	page := fmt.Sprintf(`<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><title>Confirm Workspace Connection</title></head>
-<body>
-  <main>
-    <h1>Confirm Account Connection</h1>
-    <p><strong>Provider:</strong> %s</p>
-    <p><strong>Target Workit Subject:</strong> <code>%s</code></p>
-    <p><strong>Target Workit Issuer:</strong> <code>%s</code></p>
-    <p><strong>Requested Services:</strong> %s</p>
-    <p><strong>Requested Scopes:</strong></p>
-    <ul>%s</ul>
-    <form method="POST" action="/connections/%s/begin">
-      <input type="hidden" name="ticket" value="%s">
-      <input type="hidden" name="csrf_token" value="%s">
-      <button type="submit" name="decision" value="continue">Continue to %s</button>
-      <button type="submit" name="decision" value="cancel">Cancel</button>
-    </form>
-  </main>
-</body>
-</html>`,
-		html.EscapeString(strings.ToUpper(string(provider))),
-		html.EscapeString(ticket.Tenant.Subject),
-		html.EscapeString(ticket.Tenant.Issuer),
-		html.EscapeString(servicesText),
-		scopeItems.String(),
-		html.EscapeString(string(provider)),
-		html.EscapeString(rawTicket),
-		html.EscapeString(csrfToken),
-		html.EscapeString(strings.ToUpper(string(provider))),
-	)
-
-	_, _ = w.Write([]byte(page))
+	name := providerDisplayName(provider)
+	writeBrowserPage(w, http.StatusOK, "provider-consent", providerConsentPage{
+		pageHeading:  pageHeading{Title: "Connect " + name},
+		ProviderName: name,
+		Provider:     provider,
+		Capabilities: connectionCapabilities(provider, ticket.Scopes),
+		Issuer:       ticket.Tenant.Issuer,
+		Subject:      ticket.Tenant.Subject,
+		Services:     servicesText,
+		Scopes:       ticket.Scopes,
+		Ticket:       rawTicket,
+		CSRF:         csrfToken,
+	}, true)
 }
 
 func (m *connectionManager) handleCallback(w http.ResponseWriter, r *http.Request, provider Provider) {
@@ -732,12 +703,13 @@ func (m *connectionManager) handleCallback(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	writeConnectionHTML(
-		w,
-		http.StatusOK,
-		"Account Connected",
-		fmt.Sprintf("%s account %s has been connected. You may close this tab.", strings.ToUpper(string(provider)), accountEmail),
-	)
+	name := providerDisplayName(provider)
+	writeBrowserPage(w, http.StatusOK, "connection-result", connectionResultPage{
+		pageHeading:  pageHeading{Title: name + " connected"},
+		ProviderName: name,
+		Account:      accountEmail,
+		Guidance:     "You can close this tab and return to your terminal or assistant.",
+	}, true)
 }
 
 func (m *connectionManager) handleDeleteConnection(
@@ -1267,15 +1239,9 @@ func unverifiedEmailFromIDToken(idToken string) (string, error) {
 }
 
 func writeConnectionHTML(w http.ResponseWriter, status int, title, bodyText string) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(status)
-
-	page := fmt.Sprintf(
-		"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>%s</title></head>"+
-			"<body><h1>%s</h1><p>%s</p></body></html>",
-		html.EscapeString(title),
-		html.EscapeString(title),
-		html.EscapeString(bodyText),
-	)
-	_, _ = w.Write([]byte(page))
+	writeBrowserPage(w, status, "connection-result", connectionResultPage{
+		pageHeading: pageHeading{Title: title},
+		Message:     bodyText,
+		Guidance:    "Return to your terminal or assistant and start a new connection.",
+	}, true)
 }

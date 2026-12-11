@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"io"
 	"net"
 	"net/http"
@@ -546,7 +545,7 @@ func (a *oauthAS) handleAuthorizePost(w http.ResponseWriter, r *http.Request) {
 			"error": "access_denied",
 			"state": consent.ClientState,
 		})
-		http.Redirect(w, r, denyRedirect, http.StatusFound)
+		redirectAfterConsent(w, r, denyRedirect, "Access cancelled", "Return to your app")
 
 		return
 	}
@@ -599,7 +598,7 @@ func (a *oauthAS) handleAuthorizePost(w http.ResponseWriter, r *http.Request) {
 	authParams.Set("resource", a.resourceURL)
 
 	target := a.upstreamAuthURL + "?" + authParams.Encode()
-	http.Redirect(w, r, target, http.StatusFound)
+	redirectAfterConsent(w, r, target, "Access approved", "Continue to Automagik ID")
 }
 
 func (a *oauthAS) renderOAuthConsentPage(
@@ -618,48 +617,18 @@ func (a *oauthAS) renderOAuthConsentPage(
 		redirectHost = parsed.Host
 	}
 
-	var scopeItems strings.Builder
-	for _, s := range consent.Scopes {
-		scopeItems.WriteString("<li><code>")
-		scopeItems.WriteString(html.EscapeString(s))
-		scopeItems.WriteString("</code></li>")
-	}
-
-	denyFraming(w)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-
-	page := fmt.Sprintf(`<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><title>Authorize MCP Client</title></head>
-<body>
-  <main>
-    <h1>Authorize Access</h1>
-    <p><strong>Client:</strong> %s (<code>%s</code>)</p>
-    <p><strong>Redirect Host:</strong> <code>%s</code></p>
-    <p><strong>Redirect URI:</strong> <code>%s</code></p>
-    <p><strong>Requested Scopes:</strong></p>
-    <ul>%s</ul>
-    <form method="POST" action="/oauth/authorize">
-      <input type="hidden" name="consent_token" value="%s">
-      <input type="hidden" name="csrf_token" value="%s">
-      <button type="submit" name="decision" value="approve">Approve</button>
-      <button type="submit" name="decision" value="deny">Deny</button>
-    </form>
-  </main>
-</body>
-</html>`,
-		html.EscapeString(clientDisplay),
-		html.EscapeString(consent.ClientID),
-		html.EscapeString(redirectHost),
-		html.EscapeString(consent.RedirectURI),
-		scopeItems.String(),
-		html.EscapeString(sealedConsent),
-		html.EscapeString(csrfToken),
-	)
-
-	_, _ = w.Write([]byte(page))
+	writeBrowserPage(w, http.StatusOK, "oauth-consent", oauthConsentPage{
+		pageHeading:  pageHeading{Title: "Allow " + clientDisplay},
+		ClientName:   clientDisplay,
+		ClientID:     consent.ClientID,
+		RedirectHost: redirectHost,
+		RedirectURI:  consent.RedirectURI,
+		ResourceURI:  a.resourceURL,
+		Capabilities: oauthCapabilities(consent.Scopes),
+		Scopes:       consent.Scopes,
+		ConsentToken: sealedConsent,
+		CSRF:         csrfToken,
+	}, true)
 }
 
 func (a *oauthAS) sealConsentState(st consentPendingState) (string, error) {
@@ -751,6 +720,8 @@ func (a *oauthAS) handleCallback(w http.ResponseWriter, r *http.Request) {
 			"error_description": strings.TrimSpace(q.Get("error_description")),
 			"state":             pending.ClientState,
 		})
+
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		http.Redirect(w, r, redirectErr, http.StatusFound)
 
 		return
@@ -799,6 +770,8 @@ func (a *oauthAS) handleCallback(w http.ResponseWriter, r *http.Request) {
 		"state": pending.ClientState,
 		"iss":   a.baseURL,
 	})
+
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	http.Redirect(w, r, redirectOK, http.StatusFound)
 }
 

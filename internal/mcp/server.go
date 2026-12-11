@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"io"
 	"net/http"
 	"net/url"
@@ -328,15 +327,19 @@ func noStoreUnbuffered(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// denyFraming forbids rendering an interactive approval page inside a frame.
-func denyFraming(w http.ResponseWriter) {
-	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
-}
-
 // Handler returns the root HTTP handler for the MCP server.
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	return http.HandlerFunc(s.serveHTTP)
+}
+
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	// Check assets before ServeMux can redirect dot segments to a cleaned URL.
+	if strings.HasPrefix(r.URL.Path, "/assets/") || strings.HasPrefix(r.URL.EscapedPath(), "/assets/") {
+		serveAsset(w, r)
+		return
+	}
+
+	s.mux.ServeHTTP(w, r)
 }
 
 // BrokerJWKSURL returns the broker's local JWKS endpoint path/URL.
@@ -348,7 +351,7 @@ func (s *Server) BrokerJWKSURL() string {
 func (s *Server) ListenAndServe() error {
 	srv := &http.Server{
 		Addr:              s.cfg.Addr,
-		Handler:           s.mux,
+		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -400,108 +403,30 @@ func (s *Server) handleRootOrNotFound(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-
-	body := fmt.Sprintf(`<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><title>%s</title></head>
-<body>
-  <main>
-    <h1>%s</h1>
-    <p>%s provides a multi-tenant Model Context Protocol (MCP) server for Google Workspace and Microsoft 365.</p>
-    <ul>
-      <li>MCP Endpoint: <code>%s/mcp</code></li>
-      <li>Protected Resource Metadata: <a href="/.well-known/oauth-protected-resource">/.well-known/oauth-protected-resource</a></li>
-      <li><a href="/privacy">Privacy Policy</a></li>
-      <li><a href="/terms">Terms of Service</a></li>
-    </ul>
-    <p>Operated by %s. Support: <a href="mailto:%s">%s</a></p>
-  </main>
-</body>
-</html>`,
-		html.EscapeString(s.cfg.AppName),
-		html.EscapeString(s.cfg.AppName),
-		html.EscapeString(s.cfg.AppName),
-		html.EscapeString(s.cfg.BaseURL),
-		html.EscapeString(s.cfg.OperatorName),
-		html.EscapeString(s.cfg.SupportEmail),
-		html.EscapeString(s.cfg.SupportEmail),
-	)
-
-	_, _ = w.Write([]byte(body))
+	s.writeDocument(w, r, "home", s.cfg.AppName)
 }
 
 func (s *Server) handlePrivacyPage(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-
-	body := fmt.Sprintf(`<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><title>Privacy Policy — %s</title></head>
-<body>
-  <main>
-    <h1>Privacy Policy for %s</h1>
-    <p>Operator: %s | Contact: <a href="mailto:%s">%s</a></p>
-    <h2>1. Data Accessed</h2>
-    <p>When you connect a Google Workspace or Microsoft 365 account, %s accesses only the OAuth scopes you explicitly authorize (such as Drive, Gmail, or Calendar) on your behalf during authenticated MCP tool calls.</p>
-    <h2>2. Google API Services User Data Policy &amp; Limited Use</h2>
-    <p>%s's use and transfer to any other app of information received from Google APIs will adhere to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements.</p>
-    <p>Workspace data is never sold, used for advertising, or used to train generalized AI/ML models.</p>
-    <h2>3. Token Storage &amp; Isolation</h2>
-    <p>OAuth refresh tokens are encrypted at rest using AES-256-GCM bound to your authenticated identity (issuer and subject) and are never shared across tenants.</p>
-    <h2>4. Retention &amp; Revocation</h2>
-    <p>You may disconnect any linked account at any time via <code>DELETE /connections/{provider}/{account}</code> or revoke access directly in your Google Account permissions or Microsoft Account consent settings.</p>
-  </main>
-</body>
-</html>`,
-		html.EscapeString(s.cfg.AppName),
-		html.EscapeString(s.cfg.AppName),
-		html.EscapeString(s.cfg.OperatorName),
-		html.EscapeString(s.cfg.SupportEmail),
-		html.EscapeString(s.cfg.SupportEmail),
-		html.EscapeString(s.cfg.AppName),
-		html.EscapeString(s.cfg.AppName),
-	)
-
-	_, _ = w.Write([]byte(body))
+	s.writeDocument(w, r, "privacy", "Privacy Policy for "+s.cfg.AppName)
 }
 
 func (s *Server) handleTermsPage(w http.ResponseWriter, r *http.Request) {
+	s.writeDocument(w, r, "terms", "Terms of Service for "+s.cfg.AppName)
+}
+
+func (s *Server) writeDocument(w http.ResponseWriter, r *http.Request, name, title string) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-
-	body := fmt.Sprintf(`<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><title>Terms of Service — %s</title></head>
-<body>
-  <main>
-    <h1>Terms of Service for %s</h1>
-    <p>Operated by %s (<a href="mailto:%s">%s</a>).</p>
-    <p>By authenticating to %s and connecting third-party workspace accounts, you confirm you are authorized to grant access to those accounts and agree to use the service in compliance with applicable laws and provider terms.</p>
-    <p>The service is provided as-is without warranty. You may revoke workspace access at any time; see our <a href="/privacy">Privacy Policy</a>.</p>
-  </main>
-</body>
-</html>`,
-		html.EscapeString(s.cfg.AppName),
-		html.EscapeString(s.cfg.AppName),
-		html.EscapeString(s.cfg.OperatorName),
-		html.EscapeString(s.cfg.SupportEmail),
-		html.EscapeString(s.cfg.SupportEmail),
-		html.EscapeString(s.cfg.AppName),
-	)
-
-	_, _ = w.Write([]byte(body))
+	writeBrowserPage(w, http.StatusOK, name, documentPage{
+		pageHeading:  pageHeading{Title: title, Document: true},
+		AppName:      s.cfg.AppName,
+		BaseURL:      s.cfg.BaseURL,
+		OperatorName: s.cfg.OperatorName,
+		SupportEmail: s.cfg.SupportEmail,
+	}, false)
 }
 
 func (s *Server) handleConnectionsRoot(w http.ResponseWriter, r *http.Request) {

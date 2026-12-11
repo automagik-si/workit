@@ -353,7 +353,9 @@ func TestOAuthAS_EndToEndBrokerFlowAndRFC0032Rotation(t *testing.T) {
 		assertFramingDenied(t, "GET /oauth/authorize consent page", getRec.Header())
 		assertNoStoreUnbuffered(t, "GET /oauth/authorize consent page", getRec.Header())
 
+		assertBrowserPage(t, getRec, http.StatusOK, true)
 		bodyHTML := getRec.Body.String()
+		assertBrowserBody(t, bodyHTML, "Read workspace data", "Read and make changes")
 		if !strings.Contains(bodyHTML, "External CIMD MCP Client") ||
 			!strings.Contains(bodyHTML, "127.0.0.1:49152") ||
 			!strings.Contains(bodyHTML, "workit:read") ||

@@ -1,0 +1,438 @@
+package mcp
+
+import (
+	"encoding/json"
+	"fmt"
+	"html"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/automagik-si/workit/internal/googleauth"
+)
+
+func TestBrowserAssets(t *testing.T) {
+	t.Parallel()
+
+	srv, _ := newTestServerWithDirectKeys(t, false)
+	for _, asset := range []struct {
+		name, contentType, sample string
+	}{
+		{"workit.css", "text/css; charset=utf-8", "--stage:"},
+		{"icon.png", "image/png", "\x89PNG\r\n\x1a\n"},
+		{"automagik-lockup-three-colours-ink-header.svg", "image/svg+xml", "<svg"},
+		{"automagik-lockup-three-colours-cream-header.svg", "image/svg+xml", "<svg"},
+		{"manrope-latin.woff2", "font/woff2", "wOF2"},
+		{"dm-sans-latin.woff2", "font/woff2", "wOF2"},
+	} {
+		t.Run(asset.name, func(t *testing.T) {
+			t.Parallel()
+
+			rec := tokenBrokerRequest(srv, http.MethodGet, "/assets/"+asset.name, "")
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), asset.sample) {
+				t.Fatalf("asset %s status = %d, bytes = %d", asset.name, rec.Code, rec.Body.Len())
+			}
+
+			assertBrowserHeaders(t, rec.Header(), map[string]string{
+				"Content-Type":           asset.contentType,
+				"X-Content-Type-Options": "nosniff",
+				"Cache-Control":          "public, max-age=86400",
+			})
+		})
+	}
+
+	for _, path := range []string{
+		"/assets/unknown.svg",
+		"/assets/",
+		"/assets/ui/templates/layout.html",
+		"/assets/../privacy",
+		"/assets/../assets/workit.css",
+		"/assets/./workit.css",
+		"/assets//workit.css",
+		"/assets/%2e%2e%2fprivacy",
+		"/assets/%77orkit.css",
+		"/assets/sub%2fworkit.css",
+		"/assets/%5cworkit.css",
+	} {
+		rec := tokenBrokerRequest(srv, http.MethodGet, path, "")
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", path, rec.Code)
+		}
+	}
+
+	rec := tokenBrokerRequest(srv, http.MethodPost, "/assets/workit.css", "")
+	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST asset = %d, Allow = %q", rec.Code, rec.Header().Get("Allow"))
+	}
+}
+
+func TestBrowserStageCSS(t *testing.T) {
+	t.Parallel()
+
+	srv, _ := newTestServerWithDirectKeys(t, false)
+	rec := tokenBrokerRequest(srv, http.MethodGet, "/assets/workit.css", "")
+
+	day, nightAndRest, ok := strings.Cut(rec.Body.String(), "@media (prefers-color-scheme: dark)")
+	if rec.Code != http.StatusOK || !ok {
+		t.Fatal("missing dark color scheme")
+	}
+
+	assertBrowserBody(t, day,
+		"color-scheme: light", "--bg: #f6eee2", "--paper: #fffdf9", "--ring: #a73d83",
+		"--stage: linear-gradient(170deg,#d3eff4 0%,#e4dcf5 52%,#f7d9ea 100%)",
+		"font-family: Manrope", `font-family: "DM Sans"`)
+	assertBrowserBody(t, nightAndRest,
+		"color-scheme: dark", "--bg: #1e1923", "--paper: #2b2431", "--ring: #f2a6dc",
+		"--stage: linear-gradient(170deg,#173840 0%,#2a2440 52%,#3d2234 100%)",
+		"prefers-reduced-motion: reduce", ".column.doc", ".tick::after", ".tech-details")
+}
+
+func TestBrowserConnectionConsent(t *testing.T) {
+	t.Parallel()
+
+	store, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, _ := newTokenBrokerTestServer(t, store, "")
+	readOnly, readWrite := true, false
+
+	for _, tc := range []struct {
+		name, label, capability, absent string
+		provider                        Provider
+		readonly                        *bool
+		scopes                          []string
+	}{
+		{
+			"google-read", "Google", "Read Gmail", "Manage Gmail", ProviderGoogle, &readOnly,
+			[]string{"https://www.googleapis.com/auth/gmail.readonly"},
+		},
+		{
+			"google-write", "Google", "Manage Gmail", "Read Gmail", ProviderGoogle, &readWrite,
+			[]string{"https://www.googleapis.com/auth/gmail.modify"},
+		},
+		{
+			"microsoft-read", "Microsoft 365", "Read Outlook mail", "Manage Outlook mail", ProviderM365, &readOnly,
+			[]string{"Mail.Read", "Calendars.Read"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			req := startConnectionRequest{Readonly: tc.readonly}
+			if tc.provider == ProviderGoogle {
+				req.Services = []string{"gmail"}
+			}
+
+			start, err := srv.connections.startConnection(TenantKey{
+				Issuer: "https://issuer.example", Subject: "test-subject",
+			}, tc.provider, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			link, err := url.Parse(start.AuthURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			rec := tokenBrokerRequest(srv, http.MethodGet, link.RequestURI(), "")
+			assertBrowserPage(t, rec, http.StatusOK, true)
+			body := rec.Body.String()
+			assertBrowserBody(t, body,
+				"<title>Connect "+tc.label+"</title>",
+				`Connect <span class="product">`+tc.label+`</span>`,
+				"Continue to "+tc.label,
+				`method="POST" action="`+link.Path+`"`,
+				`name="decision" value="continue"`, `name="decision" value="cancel">Cancel`,
+				`<ul class="asks"`, `class="tick"`, `<details class="tech-details">`,
+				"Technical details", "https://issuer.example", "test-subject", tc.capability)
+
+			for _, scope := range tc.scopes {
+				assertBrowserBody(t, body, "<code>"+scope+"</code>")
+			}
+
+			if strings.Contains(body, tc.absent) {
+				t.Fatalf("page misstates the granted access as %q", tc.absent)
+			}
+
+			if got := extractHTMLInputValue(t, body, "ticket"); got != link.Query().Get("ticket") {
+				t.Fatal("confirmation changed the connection ticket")
+			}
+
+			cookies := rec.Result().Cookies()
+			if csrf := findCookie(cookies, connCSRFCookieName); csrf == nil ||
+				csrf.Value != extractHTMLInputValue(t, body, "csrf_token") {
+				t.Fatal("confirmation CSRF token does not match its cookie")
+			}
+
+			decision := "continue"
+			if tc.name == "google-read" {
+				decision = "cancel"
+			}
+
+			form := url.Values{
+				"ticket":     {link.Query().Get("ticket")},
+				"csrf_token": {extractHTMLInputValue(t, body, "csrf_token")},
+				"decision":   {decision},
+			}
+			post := browserConsentPost(srv, link.Path, form, cookies)
+			assertBrowserPage(t, post, http.StatusOK, true)
+
+			if decision == "cancel" {
+				assertBrowserBody(t, post.Body.String(),
+					"Connection Cancelled", "No account was connected.", "result-error")
+			} else {
+				target := assertBrowserHandoff(t, post.Body.String(), "Continue to "+tc.label)
+				if target.Query().Get("state") == "" || target.Query().Get("code_challenge") == "" {
+					t.Fatal("provider handoff is missing state or PKCE")
+				}
+			}
+		})
+	}
+}
+
+func TestBrowserConnectionScopeDescriptionsCoverSupportedGrants(t *testing.T) {
+	t.Parallel()
+
+	for _, service := range googleauth.AllServices() {
+		for _, readonly := range []bool{true, false} {
+			scopes, err := resolveGoogleConnectionScopes([]string{string(service)}, &readonly)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, item := range connectionCapabilities(ProviderGoogle, scopes) {
+				if item.Title == "Additional provider permission" {
+					t.Errorf("no description for %s (readonly=%t)", item.Description, readonly)
+				}
+			}
+		}
+	}
+}
+
+func TestBrowserEscapesConsentClient(t *testing.T) {
+	t.Parallel()
+
+	srv, _ := newTestServerWithDirectKeys(t, false)
+	const clientName = `Example <fixture> & "client"`
+	const redirectURI = "http://127.0.0.1:49152/callback"
+
+	payload, err := json.Marshal(map[string]any{
+		"client_name": clientName, "redirect_uris": []string{redirectURI},
+		"token_endpoint_auth_method": "none",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reg := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(string(payload)))
+	reg.Header.Set("Content-Type", "application/json")
+	registered := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(registered, reg)
+
+	var client struct {
+		ID string `json:"client_id"`
+	}
+
+	if decodeErr := json.Unmarshal(registered.Body.Bytes(), &client); decodeErr != nil || registered.Code != http.StatusCreated {
+		t.Fatalf("registration = %d, decode error = %v", registered.Code, decodeErr)
+	}
+
+	_, challenge, err := newPKCEPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	query := url.Values{
+		"client_id": {client.ID}, "redirect_uri": {redirectURI}, "response_type": {"code"},
+		"code_challenge": {challenge}, "code_challenge_method": {"S256"}, "state": {"fixture-state"},
+		"scope": {scopeRead},
+	}
+	rec := tokenBrokerRequest(srv, http.MethodGet, "/oauth/authorize?"+query.Encode(), "")
+	assertBrowserPage(t, rec, http.StatusOK, true)
+	body := rec.Body.String()
+	assertBrowserBody(t, body,
+		`Allow <span class="product">`+html.EscapeString(clientName)+`</span>`,
+		`<ul class="asks"`, "Read workspace data", `<details class="tech-details">`,
+		"Redirect URI", redirectURI, "Resource URI", srv.cfg.ResourceURL,
+		`method="POST" action="/oauth/authorize"`,
+		`name="decision" value="approve">Allow`, `name="decision" value="deny">Cancel`,
+	)
+
+	if strings.Contains(body, clientName) || strings.Contains(body, "Read and make changes") {
+		t.Fatal("consent rendered unescaped text or advertised unrequested write access")
+	}
+
+	form := url.Values{
+		"consent_token": {extractHTMLInputValue(t, body, "consent_token")},
+		"csrf_token":    {extractHTMLInputValue(t, body, "csrf_token")},
+		"decision":      {"approve"},
+	}
+	handoff := browserConsentPost(srv, "/oauth/authorize", form, rec.Result().Cookies())
+	assertBrowserPage(t, handoff, http.StatusOK, true)
+	target := assertBrowserHandoff(t, handoff.Body.String(), "Continue to Automagik ID")
+
+	if target.Query().Get("scope") != "openid profile workit:read" ||
+		target.Query().Get("state") == "" || target.Query().Get("code_challenge_method") != "S256" {
+		t.Fatal("OAuth handoff changed scope, state, or PKCE")
+	}
+}
+
+func TestBrowserEscapesProviderAccountAndError(t *testing.T) {
+	t.Parallel()
+
+	const account = `account<fixture>&@example.com`
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.URL.Path == "/userinfo" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"email": account})
+			return
+		}
+
+		_, _ = fmt.Fprint(w, `{"access_token":"fixture","refresh_token":"fixture","token_type":"Bearer"}`)
+	}))
+	defer upstream.Close()
+
+	store, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, _ := newTokenBrokerTestServer(t, store, upstream.URL)
+	srv.connections.googleUserinfoURL = upstream.URL + "/userinfo"
+	// Seal state as the begin route does. The callback still verifies its binding
+	// and exchanges the code before the account is rendered.
+	state, err := srv.connections.sealState(connectionPendingState{
+		Tenant:   TenantKey{Issuer: "https://issuer.example", Subject: "test-subject"},
+		Provider: ProviderGoogle, PKCEVerifier: "test-verifier", Nonce: "test-nonce",
+		BindingHash: sha256Base64URL("test-binding"),
+		ExpiresAt:   srv.connections.nowFn().Add(defaultConnStateTTL),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const providerError = `denied <fixture> & "error"`
+	for _, tc := range []struct {
+		query                  url.Values
+		status                 int
+		title, untrusted, html string
+	}{
+		{
+			url.Values{"code": {"test-code"}, "state": {state}},
+			http.StatusOK,
+			"Google connected", account, `<p class="who">` + html.EscapeString(account) + `</p>`,
+		},
+		{
+			url.Values{"error": {providerError}},
+			http.StatusBadRequest,
+			"Authorization Denied", providerError, html.EscapeString(providerError),
+		},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/connections/google/callback?"+tc.query.Encode(), nil)
+		req.AddCookie(&http.Cookie{Name: connBindCookieName, Value: "test-binding"})
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		assertBrowserPage(t, rec, tc.status, true)
+		body := rec.Body.String()
+		assertBrowserBody(t, body, "<title>"+tc.title+"</title>", tc.html)
+
+		if strings.Contains(body, tc.untrusted) {
+			t.Fatalf("callback injected an unescaped value %q", tc.untrusted)
+		}
+	}
+}
+
+func assertBrowserBody(t *testing.T, body string, expected ...string) {
+	t.Helper()
+
+	for _, value := range expected {
+		if !strings.Contains(body, value) {
+			t.Errorf("browser response missing %q", value)
+		}
+	}
+}
+
+func assertBrowserHeaders(t *testing.T, h http.Header, expected map[string]string) {
+	t.Helper()
+
+	for name, value := range expected {
+		if got := h.Values(name); len(got) != 1 || got[0] != value {
+			t.Errorf("%s = %q, want %q", name, got, value)
+		}
+	}
+}
+
+func assertBrowserPage(t *testing.T, rec *httptest.ResponseRecorder, status int, interactive bool) {
+	t.Helper()
+
+	if rec.Code != status {
+		t.Fatalf("browser response status %d, want %d: %s", rec.Code, status, rec.Body.String())
+	}
+
+	assertBrowserHeaders(t, rec.Header(), map[string]string{
+		"Content-Type": "text/html; charset=utf-8",
+		"Content-Security-Policy": "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; " +
+			"form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+		"Referrer-Policy":        "no-referrer",
+		"X-Content-Type-Options": "nosniff",
+	})
+
+	if interactive {
+		assertFramingDenied(t, "interactive page", rec.Header())
+		assertNoStoreUnbuffered(t, "interactive page", rec.Header())
+	}
+
+	body := rec.Body.String()
+	assertBrowserBody(t, body, `href="/assets/workit.css"`, `href="/assets/icon.png"`, `<picture>`,
+		"/assets/automagik-lockup-three-colours-cream-header.svg",
+		"/assets/automagik-lockup-three-colours-ink-header.svg",
+		`class="sky sky-left"`, `class="sky sky-right"`, `class="card"`)
+
+	for _, forbidden := range []string{"<script", "<style", " style="} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("browser response contains %q", forbidden)
+		}
+	}
+}
+
+func browserConsentPost(srv *Server, path string, form url.Values, cookies []*http.Cookie) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Mode", "navigate")
+
+	for _, cookie := range cookies {
+		req.AddCookie(cookie)
+	}
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+
+	return rec
+}
+
+func assertBrowserHandoff(t *testing.T, body, buttonText string) *url.URL {
+	t.Helper()
+
+	_, rest, ok := strings.Cut(body, `<meta http-equiv="refresh" content="0; url=`)
+	if !ok {
+		t.Fatal("browser handoff is missing its navigation")
+	}
+
+	escaped, _, _ := strings.Cut(rest, `"`)
+
+	target, err := url.Parse(html.UnescapeString(escaped))
+	if err != nil || target.Scheme != "https" || target.Host == "" {
+		t.Fatalf("invalid handoff URL: %v", err)
+	}
+
+	assertBrowserBody(t, body, `<a class="button primary" href="`+escaped+`">`+buttonText+`</a>`)
+
+	return target
+}

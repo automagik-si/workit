@@ -1,0 +1,60 @@
+{{define "page-start"}}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {{if .RefreshURL}}<meta http-equiv="refresh" content="0; url={{.RefreshURL}}">{{end}}
+  <title>{{.Title}}</title>
+  <link rel="icon" href="/assets/icon.png">
+  <link rel="stylesheet" href="/assets/workit.css">
+</head>
+<body>
+  <div class="stage" aria-hidden="true">
+    <svg class="sky sky-left" viewBox="0 0 360 520" focusable="false">
+      <path class="sky-line" d="M34 96 150 212 60 318M150 212l150 60"/>
+      <path class="sky-arc" d="M96 36c92 60 132 150 118 262"/>
+      <circle class="node node-cyan" cx="34" cy="96" r="7"/>
+      <circle class="node node-lilac" cx="150" cy="212" r="15"/>
+      <circle class="node node-pink" cx="60" cy="318" r="8"/>
+      <circle class="node node-cyan" cx="300" cy="272" r="6"/>
+    </svg>
+    <svg class="sky sky-right" viewBox="0 0 360 520" focusable="false">
+      <path class="sky-line" d="M326 120 214 196l72 132M214 196 70 150"/>
+      <path class="sky-arc" d="M300 470C190 430 120 350 110 250"/>
+      <circle class="node node-pink" cx="326" cy="120" r="9"/>
+      <circle class="node node-cyan" cx="214" cy="196" r="13"/>
+      <circle class="node node-lilac" cx="286" cy="328" r="8"/>
+      <circle class="node node-pink" cx="70" cy="150" r="5"/>
+    </svg>
+  </div>
+  <div class="shell">
+    <div class="column{{if .Document}} doc{{end}}">
+      <header class="brand">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="/assets/automagik-lockup-three-colours-cream-header.svg">
+          <img src="/assets/automagik-lockup-three-colours-ink-header.svg" width="1632" height="264" alt="Automagik">
+        </picture>
+      </header>
+      <main class="middle">
+        <article class="card" aria-labelledby="page-title">
+{{end}}
+{{define "page-end"}}
+        </article>
+      </main>
+    </div>
+  </div>
+</body>
+</html>
+{{end}}
+
+{{define "capabilities"}}
+<p class="asks-label">Requested access</p>
+<ul class="asks" role="list">
+  {{range .}}
+  <li>
+    <span class="tick" aria-hidden="true"></span>
+    <div class="ask"><strong>{{.Title}}</strong><span>{{.Description}}</span></div>
+  </li>
+  {{end}}
+</ul>
+{{end}}
