@@ -1,0 +1,87 @@
+{{define "provider-consent"}}
+{{template "page-start" .}}
+<p class="product-context">Workit</p>
+<h1 id="page-title">Connect <span class="product">{{.ProviderName}}</span></h1>
+<div class="view">
+  {{template "capabilities" .Capabilities}}
+  <details class="tech-details">
+    <summary>Technical details</summary>
+    <dl>
+      <dt>Target Workit Subject</dt>
+      <dd><code>{{.Subject}}</code></dd>
+      <dt>Target Workit Issuer</dt>
+      <dd><code>{{.Issuer}}</code></dd>
+      <dt>Requested Services</dt>
+      <dd>{{.Services}}</dd>
+      <dt>Requested Scopes</dt>
+      <dd><ul>{{range .Scopes}}<li><code>{{.}}</code></li>{{end}}</ul></dd>
+    </dl>
+  </details>
+  <form class="stack" method="POST" action="/connections/{{.Provider}}/begin">
+    <input type="hidden" name="ticket" value="{{.Ticket}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+    <button class="button primary" type="submit" name="decision" value="continue">Continue to {{.ProviderName}}</button>
+    <button class="button secondary" type="submit" name="decision" value="cancel">Cancel</button>
+  </form>
+</div>
+{{template "page-end" .}}
+{{end}}
+
+{{define "oauth-consent"}}
+{{template "page-start" .}}
+<p class="product-context">Workit</p>
+<h1 id="page-title">Allow <span class="product">{{.ClientName}}</span></h1>
+<div class="view">
+  <p class="who">
+    <span>You'll return to <strong>{{.RedirectHost}}</strong><br>
+      Client ID <code>{{.ClientID}}</code></span>
+  </p>
+  {{template "capabilities" .Capabilities}}
+  <details class="tech-details">
+    <summary>Technical details</summary>
+    <dl>
+      <dt>Redirect URI</dt>
+      <dd><code>{{.RedirectURI}}</code></dd>
+      <dt>Resource URI</dt>
+      <dd><code>{{.ResourceURI}}</code></dd>
+      <dt>Requested Scopes</dt>
+      <dd><ul>{{range .Scopes}}<li><code>{{.}}</code></li>{{end}}</ul></dd>
+    </dl>
+  </details>
+  <form class="stack" method="POST" action="/oauth/authorize">
+    <input type="hidden" name="consent_token" value="{{.ConsentToken}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+    <button class="button primary" type="submit" name="decision" value="approve">Allow</button>
+    <button class="button secondary" type="submit" name="decision" value="deny">Cancel</button>
+  </form>
+</div>
+{{template "page-end" .}}
+{{end}}
+
+{{define "connection-result"}}
+{{template "page-start" .}}
+<p class="product-context">Workit</p>
+{{if .Account}}
+<span class="tick result-badge" aria-hidden="true"></span>
+<h1 id="page-title"><span class="product">{{.ProviderName}}</span> connected</h1>
+{{else}}
+<span class="result-badge result-error" aria-hidden="true">!</span>
+<h1 id="page-title">{{.Title}}</h1>
+{{end}}
+<div class="view result">
+  {{if .Account}}<p class="who">{{.Account}}</p>{{end}}
+  {{if .Message}}<p class="note">{{.Message}}</p>{{end}}
+  <p class="note">{{.Guidance}}</p>
+</div>
+{{template "page-end" .}}
+{{end}}
+
+{{define "consent-handoff"}}
+{{template "page-start" .}}
+<p class="product-context">Workit</p>
+<h1 id="page-title">{{.Title}}</h1>
+<div class="view">
+  <a class="button primary" href="{{.RefreshURL}}">{{.Button}}</a>
+</div>
+{{template "page-end" .}}
+{{end}}

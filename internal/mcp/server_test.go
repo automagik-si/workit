@@ -64,8 +64,9 @@ func assertFramingDenied(t *testing.T, where string, h http.Header) {
 		t.Fatalf("%s: X-Frame-Options = %q, want DENY", where, got)
 	}
 
-	if got := h.Get("Content-Security-Policy"); got != "frame-ancestors 'none'" {
-		t.Fatalf("%s: Content-Security-Policy = %q, want frame-ancestors 'none'", where, got)
+	if got := h.Get("Content-Security-Policy"); got != "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; "+
+		"form-action 'self'; frame-ancestors 'none'; base-uri 'none'" {
+		t.Fatalf("%s: Content-Security-Policy = %q, want the strict browser policy", where, got)
 	}
 }
 
@@ -179,6 +180,15 @@ func TestServer_HealthzAndOfficialLegalPages(t *testing.T) {
 	if recTerms.Code != http.StatusOK || !strings.Contains(recTerms.Body.String(), "Terms of Service") {
 		t.Fatalf("unexpected /terms response: %d", recTerms.Code)
 	}
+
+	for _, page := range []*httptest.ResponseRecorder{recRoot, recPrivacy, recTerms} {
+		assertBrowserPage(t, page, http.StatusOK, false)
+		assertBrowserBody(t, page.Body.String(), `class="column doc"`, "Namastex Labs",
+			`href="https://automagik.si"`)
+	}
+
+	assertBrowserBody(t, recPrivacy.Body.String(), `href="https://automagik.si/privacy/"`)
+	assertBrowserBody(t, recTerms.Body.String(), `href="https://automagik.si/terms/"`)
 }
 
 func TestServer_MCPAuthOriginAndStreamableHTTPSessionIsolation(t *testing.T) {
