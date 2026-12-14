@@ -53,12 +53,13 @@ const (
 )
 
 var (
-	errMissingAPIDir      = errors.New("cataloggen: could not locate google.golang.org/api module directory")
-	errMissingMethod      = errors.New("cataloggen: approved operation missing from discovery doc")
-	errNonGETMethod       = errors.New("cataloggen: approved operation is not HTTP GET")
-	errNoApprovedScopes   = errors.New("cataloggen: approved operation has no scopes within Workit allowlist")
-	errExcludedOperation  = errors.New("cataloggen: operation matches explicit exclusion policy")
-	errUnsupportedParamIn = errors.New("cataloggen: unsupported parameter location")
+	errMissingAPIDir        = errors.New("cataloggen: could not locate google.golang.org/api module directory")
+	errMissingMethod        = errors.New("cataloggen: approved operation missing from discovery doc")
+	errNonGETMethod         = errors.New("cataloggen: approved operation is not HTTP GET")
+	errNoApprovedScopes     = errors.New("cataloggen: approved operation has no scopes within Workit allowlist")
+	errExcludedOperation    = errors.New("cataloggen: operation matches explicit exclusion policy")
+	errUnsupportedParamIn   = errors.New("cataloggen: unsupported parameter location")
+	errMissingRequiredParam = errors.New("cataloggen: required param overlay references unknown discovery parameter")
 )
 
 type serviceSpec struct {
@@ -330,6 +331,18 @@ var approvedOps = map[string]opPolicy{
 	"people.people.searchDirectoryPeople": {
 		Aliases: []string{svcPeople, "directory", "org", "employees", kwSearch},
 		Example: map[string]any{"op": "people.people.searchDirectoryPeople", keyArgs: map[string]any{keyQuery: "alice", keyReadMask: exPersonMask, "sources": []string{"DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE"}}},
+	},
+}
+
+// opRequiredParams marks query parameters that Google's Discovery JSON
+// describes as required while omitting `"required": true`.
+var opRequiredParams = map[string]map[string]struct{}{
+	"gmail.users.history.list": {
+		"startHistoryId": {},
+	},
+	"people.people.searchContacts": {
+		keyQuery:    {},
+		keyReadMask: {},
 	},
 }
 
@@ -611,7 +624,7 @@ func compileOperation(
 		return compiledOperation{}, fmt.Errorf("%w: %s", errNoApprovedScopes, m.ID)
 	}
 
-	params, err := compileParams(spec.Service, m.Parameters)
+	params, err := compileParams(spec.Service, m.ID, m.Parameters)
 	if err != nil {
 		return compiledOperation{}, fmt.Errorf("compile params for %s: %w", m.ID, err)
 	}
@@ -679,7 +692,14 @@ func filterApprovedScopes(raw []string) []string {
 	return out
 }
 
-func compileParams(service string, raw map[string]discoveryParam) ([]compiledParam, error) {
+func compileParams(service, opID string, raw map[string]discoveryParam) ([]compiledParam, error) {
+	requiredOverlay := opRequiredParams[opID]
+	for reqName := range requiredOverlay {
+		if _, exists := raw[reqName]; !exists {
+			return nil, fmt.Errorf("%w: %s.%s", errMissingRequiredParam, opID, reqName)
+		}
+	}
+
 	names := make([]string, 0, len(raw))
 	for name := range raw {
 		names = append(names, name)
@@ -702,11 +722,16 @@ func compileParams(service string, raw map[string]discoveryParam) ([]compiledPar
 			paramType = "string"
 		}
 
+		required := p.Required
+		if _, forced := requiredOverlay[name]; forced {
+			required = true
+		}
+
 		cp := compiledParam{
 			Name:        name,
 			Location:    loc,
 			Type:        paramType,
-			Required:    p.Required,
+			Required:    required,
 			Repeated:    p.Repeated,
 			Enum:        append([]string(nil), p.Enum...),
 			Default:     strings.TrimSpace(p.Default),

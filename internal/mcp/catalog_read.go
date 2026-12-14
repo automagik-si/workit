@@ -875,10 +875,24 @@ func (r *toolRegistry) executeReadCall(
 		case "gmail.users.messages.get":
 			if decoded, ok := decodeGmailMapMessage(dataMap); ok {
 				res.Decoded = decoded
+				if decoded.Truncated {
+					res.Truncated = true
+					res.Complete = false
+					ref := buildGmailDecodedArtifactRef(*decoded, p.op.ID, p.argsSummary)
+					res.ArtifactRef = &ref
+					res.Hint = "decoded Gmail message exceeded 512 KiB budget or MIME depth cap"
+				}
 			}
 		case "gmail.users.threads.get":
 			if decoded, ok := decodeGmailMapThread(dataMap); ok {
 				res.Decoded = decoded
+				if decoded.Truncated {
+					res.Truncated = true
+					res.Complete = false
+					ref := buildGmailThreadArtifactRef(*decoded, p.op.ID, p.argsSummary)
+					res.ArtifactRef = &ref
+					res.Hint = "decoded Gmail thread exceeded 512 KiB budget or MIME depth cap"
+				}
 			}
 		}
 	}

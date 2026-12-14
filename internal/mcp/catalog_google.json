@@ -2,7 +2,7 @@
   "schema_version": "workit.google_read_catalog.v1",
   "sdk_module": "google.golang.org/api",
   "sdk_version": "v0.260.0",
-  "catalog_hash": "b6b03df1753562002977467e26e0906803444c36a41823a13e53666aee0164de",
+  "catalog_hash": "15db47f6d6eb9caa6ffc94381b8f4e87131969cef55beae4b8c7868c9eb95159",
   "operations": [
     {
       "id": "calendar.acl.get",
@@ -1701,6 +1701,7 @@
           "name": "startHistoryId",
           "location": "query",
           "type": "string",
+          "required": true,
           "description": "Required. Returns history records after the specified `startHistoryId`. The supplied `startHistoryId` should be obtained from the `historyId` of a message, thread, or previous `list` response. History IDs increase chronologically but are not contiguous with random gaps in betw..."
         },
         {
@@ -2671,12 +2672,14 @@
           "name": "query",
           "location": "query",
           "type": "string",
+          "required": true,
           "description": "Required. The plain-text query for the request. The query is used to match prefix phrases of the fields on a person. For example, a person with name \"foo name\" matches queries such as \"f\", \"fo\", \"foo\", \"foo n\", \"nam\", etc., but not \"oo n\"."
         },
         {
           "name": "readMask",
           "location": "query",
           "type": "string",
+          "required": true,
           "description": "Required. A field mask to restrict which fields on each person are returned. Multiple fields can be specified by separating them with commas. Valid values are: * addresses * ageRanges * biographies * birthdays * calendarUrls * clientData * coverPhotos * emailAddresses * events..."
         },
         {

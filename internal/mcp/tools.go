@@ -21,6 +21,7 @@ import (
 
 const (
 	maxDriveReadBytes      = 1 << 20
+	maxGmailGetHTTPBytes   = 1 << 20
 	defaultToolListLimit   = 10
 	maxToolListLimit       = 100
 	defaultGoogleExportDoc = "text/plain"
@@ -754,7 +755,7 @@ func (r *toolRegistry) toolGmailGet(ctx context.Context, claims TokenClaims, raw
 		return nil, fmt.Errorf("%w: message_id is required", errInvalidToolArgs)
 	}
 
-	svc, cred, err := r.providers.gmailService(ctx, claims.TenantKey(), args.Account)
+	svc, cred, err := r.providers.gmailServiceWithLimit(ctx, claims.TenantKey(), args.Account, maxGmailGetHTTPBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -766,6 +767,25 @@ func (r *toolRegistry) toolGmailGet(ctx context.Context, claims TokenClaims, raw
 
 	msg, err := svc.Users.Messages.Get("me", msgID).Format(format).Context(ctx).Do()
 	if err != nil {
+		var capErr *responseCapExceededError
+		if errors.As(err, &capErr) {
+			return map[string]any{
+				"account":   cred.Account,
+				"id":        msgID,
+				"truncated": true,
+				"artifact_ref": artifactRef{
+					Schema:            artifactRefSchema,
+					SHA256:            capErr.sha256Hex,
+					SizeBytesRead:     capErr.sizeBytesRead,
+					ExceededCapBytes:  capErr.exceededCapBytes,
+					MimeType:          capErr.mimeType,
+					SourceOp:          "gmail_get",
+					SourceArgsSummary: fmt.Sprintf("format=%s&message_id=%s", format, msgID),
+				},
+				"hint": "gmail response exceeded 1 MiB cap; retry with format=metadata or narrower workit_read fields projection",
+			}, nil
+		}
+
 		return nil, fmt.Errorf("gmail get: %w", err)
 	}
 
@@ -802,6 +822,19 @@ func (r *toolRegistry) toolGmailGet(ctx context.Context, claims TokenClaims, raw
 		out["body_text"] = decoded.TextPlain
 		out["body_html"] = decoded.TextHTML
 		out["attachments"] = decoded.Attachments
+
+		if len(decoded.Warnings) > 0 {
+			out["warnings"] = decoded.Warnings
+		}
+
+		if decoded.Truncated {
+			out["truncated"] = true
+			out["artifact_ref"] = buildGmailDecodedArtifactRef(
+				decoded,
+				"gmail_get",
+				fmt.Sprintf("format=%s&message_id=%s", format, msgID),
+			)
+		}
 	}
 
 	return out, nil

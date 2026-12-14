@@ -1,11 +1,15 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/maphash"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -234,9 +238,30 @@ func (f *providerFactory) driveService(ctx context.Context, tenant TenantKey, ac
 }
 
 func (f *providerFactory) gmailService(ctx context.Context, tenant TenantKey, account string) (*gmail.Service, StoredCredential, error) {
+	return f.gmailServiceWithLimit(ctx, tenant, account, 0)
+}
+
+func (f *providerFactory) gmailServiceWithLimit(
+	ctx context.Context,
+	tenant TenantKey,
+	account string,
+	maxResponseBytes int,
+) (*gmail.Service, StoredCredential, error) {
 	hc, cred, err := f.googleHTTPClient(ctx, tenant, account)
 	if err != nil {
 		return nil, StoredCredential{}, err
+	}
+
+	if maxResponseBytes > 0 {
+		base := hc.Transport
+		if base == nil {
+			base = http.DefaultTransport
+		}
+
+		hc.Transport = &boundedResponseTransport{
+			base:     base,
+			maxBytes: maxResponseBytes,
+		}
 	}
 
 	opts := []option.ClientOption{option.WithHTTPClient(hc)}
@@ -250,6 +275,57 @@ func (f *providerFactory) gmailService(ctx context.Context, tenant TenantKey, ac
 	}
 
 	return svc, cred, nil
+}
+
+type responseCapExceededError struct {
+	sha256Hex        string
+	sizeBytesRead    int
+	exceededCapBytes int
+	mimeType         string
+}
+
+func (e *responseCapExceededError) Error() string {
+	return fmt.Sprintf("upstream response exceeded %d byte cap", e.exceededCapBytes)
+}
+
+type boundedResponseTransport struct {
+	base     http.RoundTripper
+	maxBytes int
+}
+
+func (t *boundedResponseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return nil, fmt.Errorf("bounded round trip: %w", err)
+	}
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(t.maxBytes)+1))
+	_ = resp.Body.Close()
+
+	if readErr != nil {
+		return nil, fmt.Errorf("read bounded response body: %w", readErr)
+	}
+
+	if len(body) > t.maxBytes {
+		sum := sha256.Sum256(body)
+
+		mimeType := normalizeMediaType(resp.Header.Get("Content-Type"))
+		if mimeType == "" {
+			mimeType = "application/json"
+		}
+
+		return nil, &responseCapExceededError{
+			sha256Hex:        hex.EncodeToString(sum[:]),
+			sizeBytesRead:    len(body),
+			exceededCapBytes: t.maxBytes,
+			mimeType:         mimeType,
+		}
+	}
+
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	resp.ContentLength = int64(len(body))
+
+	return resp, nil
 }
 
 func (f *providerFactory) calendarService(ctx context.Context, tenant TenantKey, account string) (*calendar.Service, StoredCredential, error) {
