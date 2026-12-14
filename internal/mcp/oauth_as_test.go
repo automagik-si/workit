@@ -144,6 +144,8 @@ func TestOAuthAS_DCRValidationAndCIMDSSRFGuard(t *testing.T) {
 		"https://claude.ai/api/mcp/auth_callback",
 		"https://sub-1.example.com:8443/callback",
 		"https://[2001:db8::1]:8443/callback",
+		"https://client.example./cb",
+		"https://client.example:000443/cb",
 		"http://127.0.0.1:49152/callback",
 		"http://127.0.0.1/callback",
 		"http://[::1]:8080/callback",
@@ -161,6 +163,17 @@ func TestOAuthAS_DCRValidationAndCIMDSSRFGuard(t *testing.T) {
 
 		if rec.Code != http.StatusCreated {
 			t.Fatalf("expected 201 for valid redirect_uri %q, got %d (%s)", uri, rec.Code, rec.Body.String())
+		}
+
+		var registered struct {
+			RedirectURIs []string `json:"redirect_uris"`
+		}
+		if unmarshalErr := json.Unmarshal(rec.Body.Bytes(), &registered); unmarshalErr != nil {
+			t.Fatalf("decode DCR response for %q: %v", uri, unmarshalErr)
+		}
+
+		if len(registered.RedirectURIs) != 1 || registered.RedirectURIs[0] != uri {
+			t.Fatalf("expected verbatim redirect_uri %q, got %v", uri, registered.RedirectURIs)
 		}
 	}
 
@@ -186,6 +199,10 @@ func TestOAuthAS_DCRValidationAndCIMDSSRFGuard(t *testing.T) {
 		"https://evil.example:/cb",
 		"https://evil.example:0/cb",
 		"https://evil.example:70000/cb",
+		"https://./cb",
+		"https://client.example../cb",
+		"https://client.example:00000/cb",
+		"https://client.example:000065536/cb",
 		"https://-bad.example/cb",
 		"https://bad-.example/cb",
 		"https://bad..example/cb",

@@ -1375,7 +1375,7 @@ func validateRedirectHost(trimmed string, u *url.URL) error {
 }
 
 func isValidRedirectPort(port string) bool {
-	if port == "" || len(port) > 5 {
+	if port == "" {
 		return false
 	}
 
@@ -1388,12 +1388,18 @@ func isValidRedirectPort(port string) bool {
 		}
 
 		val = val*10 + int(c-'0')
+		if val > 65535 {
+			return false
+		}
 	}
 
-	return val >= 1 && val <= 65535
+	return val >= 1
 }
 
 func isValidRedirectHostname(host string) bool {
+	// Per RFC 3986 §3.2.2, allow a single trailing dot (FQDN form) before
+	// validating DNS labels; bare "." and double trailing dots ".." remain invalid.
+	host = strings.TrimSuffix(host, ".")
 	if len(host) == 0 || len(host) > 253 {
 		return false
 	}

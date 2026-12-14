@@ -143,7 +143,7 @@ func RefreshSession(ctx context.Context, store secrets.Store, opts SessionOption
 
 	claims, err := validator.ValidateTokenWithOptions(validateCtx, tok.AccessToken, ValidateOptions{RequireAccessToken: true})
 	if err != nil {
-		if errors.Is(err, ErrJWKSFetchFailed) {
+		if isTransientJWKSFetchError(err) {
 			if rotated := strings.TrimSpace(tok.RefreshToken); rotated != "" {
 				session.RefreshToken = rotated
 				session.AccessToken = ""

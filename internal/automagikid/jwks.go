@@ -57,6 +57,29 @@ var (
 	ErrTokenNotYetValid = errors.New("jwt token not yet valid (nbf)")
 )
 
+type transientJWKSFetchError struct {
+	err error
+}
+
+func (e transientJWKSFetchError) Error() string {
+	return e.err.Error()
+}
+
+func (e transientJWKSFetchError) Unwrap() error {
+	return e.err
+}
+
+func isTransientJWKSFetchError(err error) bool {
+	var transientErr transientJWKSFetchError
+	return errors.As(err, &transientErr)
+}
+
+func isTransientJWKSStatus(statusCode int) bool {
+	return statusCode == http.StatusRequestTimeout ||
+		statusCode == http.StatusTooManyRequests ||
+		(statusCode >= http.StatusInternalServerError && statusCode <= 599)
+}
+
 // VerifiedClaims holds the validated claims extracted from an EdDSA JWT.
 type VerifiedClaims struct {
 	Issuer          string         `json:"iss"`
@@ -369,14 +392,21 @@ func (v *JWKSValidator) Warm(ctx context.Context) error {
 
 	v.mu.Lock()
 
-	if v.keys != nil && v.now().Sub(v.fetchedAt) < v.cacheTTL {
+	if len(v.keys) > 0 && v.now().Sub(v.fetchedAt) < v.cacheTTL {
 		v.mu.Unlock()
 		return nil
 	}
 
-	_, err := v.refreshKeysLocked(ctx)
+	keys, err := v.refreshKeysLocked(ctx)
+	if err != nil {
+		return err
+	}
 
-	return err
+	if len(keys) == 0 {
+		return fmt.Errorf("%w: jwks contains no usable Ed25519 signing keys", ErrJWKSFetchFailed)
+	}
+
+	return nil
 }
 
 func (v *JWKSValidator) lookupKey(ctx context.Context, kid string) (ed25519.PublicKey, error) {
@@ -421,7 +451,7 @@ func (v *JWKSValidator) refreshKeysLocked(ctx context.Context) (map[string]ed255
 		select {
 		case <-refresh.done:
 		case <-ctx.Done():
-			return nil, fmt.Errorf("%w: %w", ErrJWKSFetchFailed, ctx.Err())
+			return nil, transientJWKSFetchError{err: fmt.Errorf("%w: %w", ErrJWKSFetchFailed, ctx.Err())}
 		}
 
 		if refresh.err != nil {
@@ -481,18 +511,28 @@ func (v *JWKSValidator) fetchJWKS(ctx context.Context) (map[string]ed25519.Publi
 
 	resp, err := v.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrJWKSFetchFailed, err)
+		return nil, transientJWKSFetchError{err: fmt.Errorf("%w: %w", ErrJWKSFetchFailed, err)}
 	}
 
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := readBoundedBody(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("%w: read response: %w", ErrJWKSFetchFailed, err)
+		readErr := fmt.Errorf("%w: read response: %w", ErrJWKSFetchFailed, err)
+		if errors.Is(err, errResponseTooLarge) {
+			return nil, readErr
+		}
+
+		return nil, transientJWKSFetchError{err: readErr}
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: HTTP %d: %s", ErrJWKSFetchFailed, resp.StatusCode, sanitizeBodySnippet(body))
+		statusErr := fmt.Errorf("%w: HTTP %d: %s", ErrJWKSFetchFailed, resp.StatusCode, sanitizeBodySnippet(body))
+		if isTransientJWKSStatus(resp.StatusCode) {
+			return nil, transientJWKSFetchError{err: statusErr}
+		}
+
+		return nil, statusErr
 	}
 
 	var set jwkSet
