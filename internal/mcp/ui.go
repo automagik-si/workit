@@ -109,6 +109,7 @@ type documentPage struct {
 	BaseURL      string
 	ResourceURL  string
 	MCPEndpoint  string
+	LoginURL     string
 	OperatorName string
 	SupportEmail string
 }

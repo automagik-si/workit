@@ -383,6 +383,189 @@ func TestBrowserEscapesProviderAccountAndError(t *testing.T) {
 	}
 }
 
+func TestBrowserLandingHero(t *testing.T) {
+	t.Parallel()
+
+	srv := newGEOTestServer(t, "https://workit.automagik.si", "https://workit.automagik.si")
+	rec := tokenBrokerRequest(srv, http.MethodGet, "/", "")
+	assertBrowserPage(t, rec, http.StatusOK, false)
+
+	body := rec.Body.String()
+	assertBrowserBody(t, body,
+		`<title>Workit MCP</title>`,
+		`class="hero-eyebrow"`,
+		`Open Source`,
+		`Apache-2.0`,
+		`id="page-title"`,
+		`<span class="product">Workit</span>`,
+		`Google Workspace`,
+		`Microsoft 365`,
+		`DOCX Redlines`,
+		`Remote MCP &amp; CLI`,
+		`<a class="button primary" href="https://id.automagik.si/account">Sign in with Automagik ID</a>`,
+		`<a class="button secondary" href="https://github.com/automagik-si/workit">GitHub</a>`,
+		`Connect in seconds`,
+		`id="tab-claude" checked`,
+		`id="tab-codex"`,
+		`id="tab-cursor"`,
+		`id="tab-web"`,
+		`id="tab-cli"`,
+		`for="tab-claude"`,
+		`for="tab-codex"`,
+		`for="tab-cursor"`,
+		`for="tab-web"`,
+		`for="tab-cli"`,
+		`claude mcp add --transport http workit https://workit.automagik.si/mcp`,
+		`codex mcp add workit --url https://workit.automagik.si/mcp`,
+		`~/.cursor/mcp.json`,
+		`wk auth id-login`,
+		`wk auth connect google`,
+		`href="https://automagik.si"`,
+		`href="https://id.automagik.si"`,
+		`href="/privacy"`,
+		`href="/terms"`,
+		`href="mailto:`+DefaultSupportEmail+`"`,
+		`For LLMs &amp; agents`,
+		`href="/llms.txt"`,
+		`href="/llms-full.txt"`,
+		`href="/.well-known/mcp.json"`,
+		`href="/.well-known/oauth-protected-resource"`,
+	)
+
+	_, bodyHTML, ok := strings.Cut(body, "<body>")
+	if !ok {
+		t.Fatal("landing page missing <body>")
+	}
+
+	if strings.Contains(bodyHTML, "<script") {
+		t.Fatal("landing page <body> must not contain any <script> tags")
+	}
+
+	// Ensure the LLM/agent metadata strip sits at the bottom after the human connect section.
+	connectIdx := strings.Index(bodyHTML, "Connect in seconds")
+
+	agentsIdx := strings.Index(bodyHTML, "For LLMs &amp; agents")
+	if connectIdx < 0 || agentsIdx < 0 || agentsIdx <= connectIdx {
+		t.Fatalf("expected For LLMs & agents strip (%d) after Connect in seconds (%d)", agentsIdx, connectIdx)
+	}
+
+	assertNoSecretLeakage(t, "/", body)
+}
+
+func TestBrowserLandingHeroLoginURL(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		issuer string
+		want   string
+	}{
+		{
+			name:   "default automagik id issuer with api path",
+			issuer: DefaultUpstreamIssuer,
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "custom self-hosted issuer origin",
+			issuer: "https://id.selfhost.example/",
+			want:   "https://id.selfhost.example/account",
+		},
+		{
+			name:   "custom self-hosted issuer with subpath and query stripped",
+			issuer: "https://id.selfhost.example/api/auth?secret=topsecret#frag",
+			want:   "https://id.selfhost.example/account",
+		},
+		{
+			name:   "non-https issuer falls back",
+			issuer: "http://id.selfhost.example/api/auth",
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "javascript scheme falls back",
+			issuer: "javascript:alert(1)",
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "issuer with embedded credentials falls back",
+			issuer: "https://user:supersecret@id.selfhost.example/api/auth",
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "malformed issuer falls back",
+			issuer: "://not-a-valid-url",
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "empty issuer falls back",
+			issuer: "",
+			want:   "https://id.automagik.si/account",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := accountLoginURL(tc.issuer); got != tc.want {
+				t.Errorf("accountLoginURL(%q) = %q, want %q", tc.issuer, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("rendered home page uses custom issuer without leaking secrets", func(t *testing.T) {
+		t.Parallel()
+
+		store, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		srv, err := NewServer(Config{
+			BaseURL:              "https://workit.selfhost.example",
+			ResourceURL:          "https://workit.selfhost.example",
+			UpstreamIssuer:       "https://id.selfhost.example/api/auth",
+			UpstreamClientID:     "workit-mcp",
+			UpstreamClientSecret: testSentinelUpstreamSecret,
+			MasterKey:            testMasterKey(t),
+			TokenStore:           store,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rec := tokenBrokerRequest(srv, http.MethodGet, "/", "")
+		assertBrowserPage(t, rec, http.StatusOK, false)
+
+		body := rec.Body.String()
+		assertBrowserBody(t, body, `<a class="button primary" href="https://id.selfhost.example/account">Sign in with Automagik ID</a>`)
+		assertNoSecretLeakage(t, "/", body)
+	})
+
+	t.Run("rendered home page falls back on non-https issuer", func(t *testing.T) {
+		t.Parallel()
+
+		store, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		srv, err := NewServer(Config{
+			BaseURL:        "https://workit.selfhost.example",
+			ResourceURL:    "https://workit.selfhost.example",
+			UpstreamIssuer: "http://insecure.local/api/auth",
+			MasterKey:      testMasterKey(t),
+			TokenStore:     store,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rec := tokenBrokerRequest(srv, http.MethodGet, "/", "")
+		assertBrowserPage(t, rec, http.StatusOK, false)
+		assertBrowserBody(t, rec.Body.String(), `<a class="button primary" href="https://id.automagik.si/account">Sign in with Automagik ID</a>`)
+	})
+}
+
 func assertBrowserBody(t *testing.T, body string, expected ...string) {
 	t.Helper()
 

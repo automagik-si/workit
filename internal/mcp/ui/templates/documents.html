@@ -19,33 +19,82 @@
 
 {{define "home"}}
 {{template "page-start" .}}
-<h1 id="page-title" class="product">{{.AppName}}</h1>
-<div class="view prose">
-  <p>{{.AppName}} provides a hosted, multi-tenant Streamable HTTP Model Context Protocol (MCP) server and native Go CLI (<code>wk</code>) for Google Workspace (Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, People, and 18+ CLI services), Microsoft 365 (read-only pilot), and offline OOXML DOCX editing — Apache-2.0 licensed, with OAuth 2.1 via <a href="https://id.automagik.si">Automagik ID</a> and zero Google Cloud setup required.</p>
-  <dl>
-    <dt>MCP Endpoint</dt>
-    <dd><code>{{.MCPEndpoint}}</code></dd>
-    <dt>Protected Resource Metadata</dt>
-    <dd><a href="/.well-known/oauth-protected-resource">/.well-known/oauth-protected-resource</a></dd>
-    <dt>MCP Server Card</dt>
-    <dd><a href="/.well-known/mcp.json">/.well-known/mcp.json</a></dd>
-    <dt>LLM Documentation</dt>
-    <dd><a href="/llms.txt">/llms.txt</a> &middot; <a href="/llms-full.txt">/llms-full.txt</a></dd>
-  </dl>
-  <h2>Connect your MCP client</h2>
-  <p>Point any MCP 2025-03-26+ client to <code>{{.MCPEndpoint}}</code>:</p>
-  <ul>
-    <li><strong>Claude Code</strong>: <code>claude mcp add --transport http workit {{.MCPEndpoint}}</code></li>
-    <li><strong>Codex</strong>: <code>codex mcp add workit --url {{.MCPEndpoint}}</code></li>
-    <li><strong>Cursor</strong>: add <code>{"mcpServers":{"workit":{"url":"{{.MCPEndpoint}}"}}}</code> to <code>~/.cursor/mcp.json</code></li>
-    <li><strong>Claude &amp; ChatGPT Connectors</strong>: add custom MCP connector URL <code>{{.MCPEndpoint}}</code> with OAuth 2.1</li>
-  </ul>
-  <h2>CLI quick install</h2>
-  <pre><code>curl -sSL https://raw.githubusercontent.com/automagik-si/workit/dev/install.sh | sh
+<div class="hero">
+  <div class="hero-header">
+    <p class="hero-eyebrow">Workit &middot; Open Source &middot; Apache-2.0</p>
+    <h1 id="page-title" class="hero-title"><span class="product">Workit</span> Your workspace, ready for AI.</h1>
+    <p class="hero-lead">Connect Gmail, Drive, Calendar, Docs, Sheets, and Microsoft 365 to any AI assistant or terminal — one Automagik ID login, zero Google Cloud setup.</p>
+    <ul class="hero-badges" aria-label="Supported capabilities">
+      <li>Google Workspace</li>
+      <li>Microsoft 365</li>
+      <li>DOCX Redlines</li>
+      <li>Remote MCP &amp; CLI</li>
+    </ul>
+  </div>
+
+  <div class="hero-actions">
+    <a class="button primary" href="{{.LoginURL}}">Sign in with Automagik ID</a>
+    <a class="button secondary" href="https://github.com/automagik-si/workit">GitHub</a>
+  </div>
+
+  <section class="connect" aria-labelledby="connect-heading">
+    <p id="connect-heading" class="connect-label">Connect in seconds</p>
+    <div class="connect-tabs">
+      <input class="connect-radio" type="radio" name="connect-client" id="tab-claude" checked>
+      <input class="connect-radio" type="radio" name="connect-client" id="tab-codex">
+      <input class="connect-radio" type="radio" name="connect-client" id="tab-cursor">
+      <input class="connect-radio" type="radio" name="connect-client" id="tab-web">
+      <input class="connect-radio" type="radio" name="connect-client" id="tab-cli">
+
+      <div class="connect-bar" role="group" aria-label="Choose your AI client or CLI">
+        <label class="connect-tab" for="tab-claude">Claude Code</label>
+        <label class="connect-tab" for="tab-codex">Codex</label>
+        <label class="connect-tab" for="tab-cursor">Cursor</label>
+        <label class="connect-tab" for="tab-web">Web AI</label>
+        <label class="connect-tab" for="tab-cli">CLI (<code>wk</code>)</label>
+      </div>
+
+      <div class="connect-panels">
+        <div class="connect-panel panel-claude">
+          <pre class="connect-code"><code>claude mcp add --transport http workit {{.MCPEndpoint}}</code></pre>
+          <p class="connect-hint">Then run <code>/mcp</code> and sign in with Automagik ID.</p>
+        </div>
+        <div class="connect-panel panel-codex">
+          <pre class="connect-code"><code>codex mcp add workit --url {{.MCPEndpoint}}</code></pre>
+          <p class="connect-hint">Sign in once via OAuth 2.1 when Codex connects.</p>
+        </div>
+        <div class="connect-panel panel-cursor">
+          <pre class="connect-code"><code>{"mcpServers":{"workit":{"url":"{{.MCPEndpoint}}"}}}</code></pre>
+          <p class="connect-hint">Add to <code>~/.cursor/mcp.json</code> and reload Cursor.</p>
+        </div>
+        <div class="connect-panel panel-web">
+          <pre class="connect-code"><code>{{.MCPEndpoint}}</code></pre>
+          <p class="connect-hint">Add as a custom MCP connector with OAuth 2.1 in Claude or ChatGPT.</p>
+        </div>
+        <div class="connect-panel panel-cli">
+          <pre class="connect-code"><code>curl -sSL https://raw.githubusercontent.com/automagik-si/workit/dev/install.sh | sh
 wk auth id-login
 wk auth connect google</code></pre>
-  {{template "operator" .}}
-  {{template "document-nav"}}
+          <p class="connect-hint">Native Go CLI with 18+ Workspace services and offline DOCX redlines.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="hero-footer">
+    <nav class="hero-links" aria-label="Workit links">
+      <a href="https://automagik.si">Automagik</a>
+      <a href="https://id.automagik.si">Automagik ID</a>
+      <a href="https://github.com/automagik-si/workit">GitHub</a>
+      <a href="/privacy">Privacy</a>
+      <a href="/terms">Terms</a>
+      <a href="mailto:{{.SupportEmail}}">Support</a>
+    </nav>
+    <p class="hero-agents">
+      <span class="hero-agents-label">For LLMs &amp; agents</span>
+      <span class="hero-agents-items">MCP <code>{{.MCPEndpoint}}</code> &middot; <a href="/llms.txt">llms.txt</a> &middot; <a href="/llms-full.txt">llms-full.txt</a> &middot; <a href="/.well-known/mcp.json">MCP Card</a> &middot; <a href="/.well-known/oauth-protected-resource">OAuth Metadata</a></span>
+    </p>
+  </footer>
 </div>
 {{template "page-end" .}}
 {{end}}
