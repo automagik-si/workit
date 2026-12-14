@@ -18,7 +18,7 @@
   <meta name="twitter:title" content="{{.Title}}">
   {{if .Description}}<meta name="twitter:description" content="{{.Description}}">{{end}}{{end}}
   <link rel="icon" href="/assets/icon.png">
-  <link rel="stylesheet" href="/assets/workit.css">
+  <link rel="stylesheet" href="{{stylesheetHref}}">
   {{if .JSONLD}}<script type="application/ld+json">{{.JSONLD}}</script>{{end}}
 </head>
 <body>
