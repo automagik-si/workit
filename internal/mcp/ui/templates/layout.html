@@ -3,10 +3,23 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  {{if or .NoIndex (not .Document)}}<meta name="robots" content="noindex, nofollow">{{end}}
   {{if .RefreshURL}}<meta http-equiv="refresh" content="0; url={{.RefreshURL}}">{{end}}
   <title>{{.Title}}</title>
+  {{if .Description}}<meta name="description" content="{{.Description}}">{{end}}
+  {{if .CanonicalURL}}<link rel="canonical" href="{{.CanonicalURL}}">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Workit by Automagik">
+  <meta property="og:title" content="{{.Title}}">
+  {{if .Description}}<meta property="og:description" content="{{.Description}}">{{end}}
+  <meta property="og:url" content="{{.CanonicalURL}}">
+  {{if .OGImageURL}}<meta property="og:image" content="{{.OGImageURL}}">{{end}}
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="{{.Title}}">
+  {{if .Description}}<meta name="twitter:description" content="{{.Description}}">{{end}}{{end}}
   <link rel="icon" href="/assets/icon.png">
   <link rel="stylesheet" href="/assets/workit.css">
+  {{if .JSONLD}}<script type="application/ld+json">{{.JSONLD}}</script>{{end}}
 </head>
 <body>
   <div class="stage" aria-hidden="true">

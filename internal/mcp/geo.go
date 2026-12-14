@@ -1,0 +1,489 @@
+package mcp
+
+import (
+	"encoding/json"
+	"encoding/xml"
+	"fmt"
+	"html/template"
+	"net/http"
+	"strings"
+)
+
+const (
+	serverCardName      = "io.github.automagik-si/workit"
+	serverCardTitle     = "Workit by Automagik"
+	serverCardVersion   = "2.261214.2"
+	serverCardLicense   = "Apache-2.0"
+	workitRepoURL       = "https://github.com/automagik-si/workit"
+	workitOCIImage      = "ghcr.io/automagik-si/workit"
+	workitDescription   = "Hosted Streamable HTTP MCP server (OAuth 2.1, zero GCP setup) and native Go CLI for Google Workspace, Microsoft 365 (read-only pilot), and offline DOCX editing."
+	privacyDescription  = "Privacy policy and Google API Services Limited Use disclosure for Workit by Automagik."
+	termsDescription    = "Terms of service for Workit by Automagik MCP server and workspace connections."
+	geoPublicCacheValue = "public, max-age=300"
+)
+
+type sitemapURLSet struct {
+	XMLName xml.Name     `xml:"urlset"`
+	XMLNS   string       `xml:"xmlns,attr"`
+	URLs    []sitemapURL `xml:"url"`
+}
+
+type sitemapURL struct {
+	Loc string `xml:"loc"`
+}
+
+type mcpServerCard struct {
+	Name             string            `json:"name"`
+	Title            string            `json:"title"`
+	Description      string            `json:"description"`
+	Version          string            `json:"version"`
+	ProtocolVersion  string            `json:"protocolVersion"` //nolint:tagliatelle // MCP Server Card schema.
+	Endpoint         string            `json:"endpoint"`
+	Transport        string            `json:"transport"`
+	Authentication   mcpServerCardAuth `json:"authentication"`
+	DocumentationURL string            `json:"documentationUrl"` //nolint:tagliatelle // MCP Server Card schema.
+	LLMsTxtURL       string            `json:"llmsTxtUrl"`       //nolint:tagliatelle // MCP Server Card schema.
+	RepositoryURL    string            `json:"repositoryUrl"`    //nolint:tagliatelle // MCP Server Card schema.
+	License          string            `json:"license"`
+	Tools            []mcpPublicTool   `json:"tools"`
+}
+
+type mcpServerCardAuth struct {
+	Type                        string   `json:"type"`
+	ProtectedResourceMetadata   string   `json:"protectedResourceMetadata"`   //nolint:tagliatelle // MCP Server Card schema.
+	AuthorizationServerMetadata string   `json:"authorizationServerMetadata"` //nolint:tagliatelle // MCP Server Card schema.
+	Scopes                      []string `json:"scopes"`
+	PKCE                        []string `json:"pkce"`
+}
+
+type mcpPublicTool struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+func (s *Server) registerGEORoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/robots.txt", s.handleRobotsTxt)
+	mux.HandleFunc("/sitemap.xml", s.handleSitemapXML)
+	mux.HandleFunc("/llms.txt", s.handleLLMsTxt)
+	mux.HandleFunc("/llms-full.txt", s.handleLLMsFullTxt)
+	mux.HandleFunc("/.well-known/mcp.json", s.handleMCPServerCard)
+	mux.HandleFunc("/.well-known/mcp/server-card.json", s.handleMCPServerCard)
+}
+
+func (s *Server) mcpEndpointURL() string {
+	res := strings.TrimRight(s.cfg.ResourceURL, "/")
+	if strings.HasSuffix(res, "/mcp") {
+		return res
+	}
+
+	return res + "/mcp"
+}
+
+func (s *Server) newDocumentPage(name, title string) documentPage {
+	baseURL := strings.TrimRight(s.cfg.BaseURL, "/")
+	page := documentPage{
+		pageHeading: pageHeading{
+			Title:      title,
+			Document:   true,
+			OGImageURL: baseURL + "/assets/icon.png",
+		},
+		AppName:      s.cfg.AppName,
+		BaseURL:      baseURL,
+		ResourceURL:  strings.TrimRight(s.cfg.ResourceURL, "/"),
+		MCPEndpoint:  s.mcpEndpointURL(),
+		OperatorName: s.cfg.OperatorName,
+		SupportEmail: s.cfg.SupportEmail,
+	}
+
+	switch name {
+	case "home":
+		page.Description = workitDescription
+		page.CanonicalURL = baseURL + "/"
+		page.JSONLD = s.buildHomeJSONLD()
+	case "privacy":
+		page.Description = privacyDescription
+		page.CanonicalURL = baseURL + "/privacy"
+	case "terms":
+		page.Description = termsDescription
+		page.CanonicalURL = baseURL + "/terms"
+	default:
+		page.Description = workitDescription
+		page.CanonicalURL = baseURL + "/"
+	}
+
+	return page
+}
+
+func (s *Server) buildHomeJSONLD() template.JS {
+	baseURL := strings.TrimRight(s.cfg.BaseURL, "/")
+	orgID := "https://automagik.si/#organization"
+
+	graph := map[string]any{
+		"@context": "https://schema.org",
+		"@graph": []any{
+			map[string]any{
+				"@type":     "Organization",
+				"@id":       orgID,
+				"name":      "Automagik",
+				"legalName": "Namastex Labs",
+				"url":       "https://automagik.si",
+				"sameAs": []string{
+					"https://automagik.si",
+					"https://namastex.ai",
+					"https://weunfold.ai",
+					"https://github.com/automagik-si",
+				},
+			},
+			map[string]any{
+				"@type":               "SoftwareApplication",
+				"@id":                 baseURL + "/#software",
+				"name":                "Workit",
+				"alternateName":       serverCardTitle,
+				"applicationCategory": "DeveloperApplication",
+				"operatingSystem":     "Linux, macOS, Windows, Web",
+				"softwareVersion":     serverCardVersion,
+				"license":             "https://www.apache.org/licenses/LICENSE-2.0",
+				"url":                 baseURL,
+				"codeRepository":      workitRepoURL,
+				"description":         workitDescription,
+				"offers": map[string]any{
+					"@type":         "Offer",
+					"price":         "0",
+					"priceCurrency": "USD",
+				},
+				"publisher": map[string]any{
+					"@id": orgID,
+				},
+			},
+			map[string]any{
+				"@type": "FAQPage",
+				"@id":   baseURL + "/#faq",
+				"mainEntity": []map[string]any{
+					{
+						"@type": "Question",
+						"name":  "How do I connect Google Workspace to Claude, ChatGPT, or Cursor without creating a Google Cloud project?",
+						"acceptedAnswer": map[string]any{
+							"@type": "Answer",
+							"text":  "Point your MCP client to " + s.mcpEndpointURL() + " over Streamable HTTP. Sign in with Automagik ID using OAuth 2.1 and link your Google Workspace account through the consent flow—no Google Cloud Console setup or static API keys required.",
+						},
+					},
+					{
+						"@type": "Question",
+						"name":  "Which Google Workspace, Microsoft 365, and DOCX capabilities does Workit support?",
+						"acceptedAnswer": map[string]any{
+							"@type": "Answer",
+							"text":  "Workit supports Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, People, and 18+ CLI services, a read-only Microsoft 365 pilot (Outlook mail and Calendar), and offline OOXML DOCX editing with tracked changes, comments, tables, and Markdown rewrites.",
+						},
+					},
+					{
+						"@type": "Question",
+						"name":  "How does Workit secure OAuth 2.1 tokens and isolate multi-tenant sessions?",
+						"acceptedAnswer": map[string]any{
+							"@type": "Answer",
+							"text":  "Workit implements OAuth 2.1 with RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, DCR, CIMD, and mandatory S256 PKCE. Provider refresh tokens are encrypted at rest with AES-256-GCM bound to each authenticated (issuer, subject) tenant and never shared across tenants.",
+						},
+					},
+					{
+						"@type": "Question",
+						"name":  "Can I self-host the Workit MCP server?",
+						"acceptedAnswer": map[string]any{
+							"@type": "Answer",
+							"text":  "Yes. Workit is Apache-2.0 licensed and ships as a multi-arch scratch OCI container image at " + workitOCIImage + " (linux/amd64 and linux/arm64) that runs unprivileged with a read-only root filesystem and encrypted SQLite token storage.",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	encoded, err := json.Marshal(graph)
+	if err != nil {
+		return ""
+	}
+
+	// json.Marshal escapes '<', '>', and '&' as Unicode escapes so this value
+	// cannot break out of a <script type="application/ld+json"> element.
+	return template.JS(encoded) //nolint:gosec // JSON-marshaled structured data with HTML-safe escaping.
+}
+
+func requireReadOnlyMethod(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return true
+	}
+
+	w.Header().Set("Allow", "GET, HEAD")
+	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+
+	return false
+}
+
+func writeGEOResponse(w http.ResponseWriter, r *http.Request, contentType string, body []byte, allowCORS bool) {
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", geoPublicCacheValue)
+
+	if allowCORS {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+	}
+
+	w.WriteHeader(http.StatusOK)
+
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(body)
+	}
+}
+
+func (s *Server) handleRobotsTxt(w http.ResponseWriter, r *http.Request) {
+	if !requireReadOnlyMethod(w, r) {
+		return
+	}
+
+	agents := []string{
+		"*",
+		"Googlebot",
+		"Google-Extended",
+		"OAI-SearchBot",
+		"GPTBot",
+		"ChatGPT-User",
+		"ClaudeBot",
+		"Claude-SearchBot",
+		"PerplexityBot",
+		"Applebot",
+	}
+
+	var b strings.Builder
+
+	for _, agent := range agents {
+		fmt.Fprintf(&b, "User-agent: %s\n", agent)
+		b.WriteString("Allow: /\n")
+		b.WriteString("Disallow: /oauth/\n")
+		b.WriteString("Disallow: /connections/\n")
+		b.WriteString("Disallow: /mcp\n")
+		b.WriteString("Disallow: /token\n")
+		b.WriteString("Disallow: /register\n\n")
+	}
+
+	fmt.Fprintf(&b, "Sitemap: %s/sitemap.xml\n", strings.TrimRight(s.cfg.BaseURL, "/"))
+
+	writeGEOResponse(w, r, "text/plain; charset=utf-8", []byte(b.String()), false)
+}
+
+func (s *Server) handleSitemapXML(w http.ResponseWriter, r *http.Request) {
+	if !requireReadOnlyMethod(w, r) {
+		return
+	}
+
+	baseURL := strings.TrimRight(s.cfg.BaseURL, "/")
+	doc := sitemapURLSet{
+		XMLNS: "http://www.sitemaps.org/schemas/sitemap/0.9",
+		URLs: []sitemapURL{
+			{Loc: baseURL + "/"},
+			{Loc: baseURL + "/llms.txt"},
+			{Loc: baseURL + "/llms-full.txt"},
+			{Loc: baseURL + "/privacy"},
+			{Loc: baseURL + "/terms"},
+		},
+	}
+
+	encoded, err := xml.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		http.Error(w, "failed to render sitemap", http.StatusInternalServerError)
+		return
+	}
+
+	body := append([]byte(xml.Header), encoded...)
+	body = append(body, '\n')
+
+	writeGEOResponse(w, r, "application/xml; charset=utf-8", body, false)
+}
+
+func (s *Server) renderLLMsTxt() string {
+	baseURL := strings.TrimRight(s.cfg.BaseURL, "/")
+	resourceURL := strings.TrimRight(s.cfg.ResourceURL, "/")
+	endpoint := s.mcpEndpointURL()
+
+	var b strings.Builder
+
+	b.WriteString("# Workit by Automagik\n\n")
+	b.WriteString("> Workit is an Apache-2.0 open-source Google Workspace & Microsoft 365 (read-only pilot) ")
+	b.WriteString("Streamable HTTP MCP server and native Go CLI (`wk`) built by Automagik (Namastex Labs), ")
+	b.WriteString("part of the `we unfold` Open Intelligence ecosystem.\n\n")
+
+	b.WriteString("## Hosted Streamable HTTP MCP Server\n\n")
+	fmt.Fprintf(&b, "- **Endpoint**: `%s`\n", endpoint)
+	b.WriteString("- **Protocol**: MCP 2025-03-26+ (`streamable-http`)\n")
+	b.WriteString("- **Authentication**: OAuth 2.1 with RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration (DCR), Client ID Metadata Documents (CIMD), and mandatory `S256` PKCE federated via Automagik ID (`https://id.automagik.si`) — zero Google Cloud project setup required.\n")
+	fmt.Fprintf(&b, "- **Protected Resource Metadata**: `%s/.well-known/oauth-protected-resource`\n", resourceURL)
+	fmt.Fprintf(&b, "- **Authorization Server Metadata**: `%s/.well-known/oauth-authorization-server`\n", baseURL)
+	fmt.Fprintf(&b, "- **MCP Server Card**: `%s/.well-known/mcp.json`\n\n", baseURL)
+
+	b.WriteString("## Connect an MCP Client\n\n")
+	b.WriteString("### Claude Code\n\n```bash\n")
+	fmt.Fprintf(&b, "claude mcp add --transport http workit %s\n", endpoint)
+	b.WriteString("```\n\n")
+
+	b.WriteString("### Claude Web & Desktop Connectors\n\n")
+	fmt.Fprintf(&b, "Open **Settings -> Connectors -> Add custom connector**, name it `Workit`, and enter `%s`.\n\n", endpoint)
+
+	b.WriteString("### ChatGPT Connectors\n\n")
+	fmt.Fprintf(&b, "Open **Settings -> Apps & Connectors -> Create**, set the MCP server URL to `%s`, and select OAuth authentication.\n\n", endpoint)
+
+	b.WriteString("### Codex\n\n```bash\n")
+	fmt.Fprintf(&b, "codex mcp add workit --url %s\n", endpoint)
+	b.WriteString("```\n\n")
+
+	b.WriteString("### Antigravity\n\n```json\n")
+	fmt.Fprintf(&b, "{\"mcpServers\":{\"workit\":{\"serverUrl\":\"%s\"}}}\n", endpoint)
+	b.WriteString("```\n\n")
+
+	b.WriteString("### Cursor\n\n```json\n")
+	fmt.Fprintf(&b, "{\"mcpServers\":{\"workit\":{\"url\":\"%s\"}}}\n", endpoint)
+	b.WriteString("```\n\n")
+
+	b.WriteString("### VS Code\n\n```json\n")
+	fmt.Fprintf(&b, "{\"servers\":{\"workit\":{\"type\":\"http\",\"url\":\"%s\"}}}\n", endpoint)
+	b.WriteString("```\n\n")
+
+	b.WriteString("## Capabilities\n\n")
+	b.WriteString("- **Google Workspace**: Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, People, plus 18+ CLI services (Chat, Classroom, Forms, Apps Script, Contacts, Keep, Groups, Drive Sync, Templates, Time).\n")
+	b.WriteString("- **Microsoft 365 (read-only pilot)**: Outlook mail search/read and Calendar events/free-busy via Microsoft Graph.\n")
+	b.WriteString("- **Offline OOXML DOCX editing**: Local read, find/replace, paragraph insertion, tracked changes (review mode), comments, tables, Markdown rewrite, and PDF conversion with zero network or Google account required.\n\n")
+
+	b.WriteString("## CLI Install & Quick Start\n\n```bash\n")
+	b.WriteString("curl -sSL https://raw.githubusercontent.com/automagik-si/workit/dev/install.sh | sh\n")
+	b.WriteString("wk auth id-login\n")
+	b.WriteString("wk auth connect google\n")
+	b.WriteString("```\n\n")
+
+	b.WriteString("## Self-Hosting\n\n")
+	fmt.Fprintf(&b, "Run your own `wk mcp serve` instance with the multi-arch `scratch` OCI image `%s` (`linux/amd64`, `linux/arm64`), running unprivileged (`10001:10001`) with a read-only root filesystem and AES-256-GCM encrypted SQLite token state.\n\n", workitOCIImage)
+
+	b.WriteString("## FAQ\n\n")
+	b.WriteString("- **Do I need a Google Cloud project?** No. Hosted Workit handles OAuth 2.1 via Automagik ID with zero GCP setup. Local BYO OAuth credentials remain optional in the CLI.\n")
+	b.WriteString("- **How is multi-tenant data isolated?** Provider refresh tokens are encrypted at rest with AES-256-GCM bound to each authenticated `(issuer, subject)` tenant and never shared across tenants.\n")
+	b.WriteString("- **What license is Workit under?** Apache License 2.0 (`LICENSE` and `NOTICE` in the repository).\n")
+	b.WriteString("- **Does Workit work offline for DOCX files?** Yes. `wk docx` edits local OOXML files including tracked changes without any cloud account.\n\n")
+
+	b.WriteString("## Links\n\n")
+	fmt.Fprintf(&b, "- [Workit Home](%s/)\n", baseURL)
+	fmt.Fprintf(&b, "- [Full LLM Reference](%s/llms-full.txt)\n", baseURL)
+	fmt.Fprintf(&b, "- [MCP Server Card](%s/.well-known/mcp.json)\n", baseURL)
+	fmt.Fprintf(&b, "- [GitHub Repository](%s)\n", workitRepoURL)
+	b.WriteString("- [Automagik llms.txt](https://automagik.si/llms.txt)\n")
+	b.WriteString("- [we unfold llms.txt](https://weunfold.ai/llms.txt)\n")
+	fmt.Fprintf(&b, "- [Privacy Policy](%s/privacy)\n", baseURL)
+	fmt.Fprintf(&b, "- [Terms of Service](%s/terms)\n", baseURL)
+
+	return b.String()
+}
+
+func (s *Server) handleLLMsTxt(w http.ResponseWriter, r *http.Request) {
+	if !requireReadOnlyMethod(w, r) {
+		return
+	}
+
+	writeGEOResponse(w, r, "text/plain; charset=utf-8", []byte(s.renderLLMsTxt()), false)
+}
+
+func (s *Server) handleLLMsFullTxt(w http.ResponseWriter, r *http.Request) {
+	if !requireReadOnlyMethod(w, r) {
+		return
+	}
+
+	var b strings.Builder
+	b.WriteString(s.renderLLMsTxt())
+	b.WriteString("\n## Registered MCP Tools\n\n")
+
+	for _, tool := range s.publicTools() {
+		fmt.Fprintf(&b, "- `%s`: %s\n", tool.Name, tool.Description)
+	}
+
+	b.WriteString("\n## Agent Safety Flags (CLI)\n\n")
+	b.WriteString("- `--read-only`: Blocks all write, delete, and send operations at runtime.\n")
+	b.WriteString("- `--dry-run`: Previews the operation without executing mutating requests.\n")
+	b.WriteString("- `--command-tier core|extended|complete`: Restricts available CLI commands by capability tier.\n")
+	b.WriteString("- `--enable-commands <list>`: Allowlists specific services or commands.\n")
+	b.WriteString("- `--no-input`: Fails instead of prompting interactively.\n")
+	b.WriteString("- `--generate-input`: Emits a JSON input template for the selected command.\n")
+	b.WriteString("- `--json` / `--select <fields>`: Deterministic JSON output with field projection and discovery (`--select \"\"`).\n")
+
+	b.WriteString("\n## Self-Hosting Environment Variables & Secrets\n\n")
+	b.WriteString("Runtime configuration flags/env vars for `wk mcp serve`:\n\n")
+	b.WriteString("- `WK_MCP_ADDR`: HTTP listen address (default `:8080`).\n")
+	b.WriteString("- `WK_MCP_RESOURCE_URL`: Canonical public MCP resource URL (default `https://workit.automagik.si`).\n")
+	b.WriteString("- `WK_MCP_BASE_URL`: Public base URL for OAuth endpoints and metadata (defaults to `WK_MCP_RESOURCE_URL`).\n")
+	b.WriteString("- `WK_MCP_ISSUER`: Upstream OIDC issuer URL (default `https://id.automagik.si/api/auth`).\n")
+	b.WriteString("- `WK_MCP_DB_PATH`: Path to AES-256-GCM encrypted SQLite token store (e.g. `/var/lib/workit/mcp_tokens.db`).\n")
+	b.WriteString("- `WK_MCP_ALLOWED_ORIGINS`: Comma-separated allowed browser `Origin` URLs.\n")
+	b.WriteString("- `WK_MCP_APP_NAME`: Public application name shown on landing and legal pages.\n")
+	b.WriteString("- `WK_MCP_SUPPORT_EMAIL`: Public support contact email shown on legal pages.\n")
+	b.WriteString("- `WK_MCP_OPERATOR_NAME`: Public operator name shown on legal pages.\n")
+	b.WriteString("- `WK_MCP_WORKIT_CLIENT_ID`: Upstream OIDC client ID (default `workit-mcp`).\n")
+	b.WriteString("- `WK_MCP_SECRETS_DIR`: Directory holding one file per secret key (default `/run/arca-secrets`; file wins over env var).\n\n")
+	b.WriteString("Secret keys (read file-first from `WK_MCP_SECRETS_DIR/<KEY>`, fallback to env var):\n\n")
+	b.WriteString("- `WK_MCP_MASTER_KEY`: Required 32-byte hex or base64 master encryption key.\n")
+	b.WriteString("- `WK_MCP_WORKIT_CLIENT_SECRET`: Upstream OIDC client secret.\n")
+	b.WriteString("- `WK_CLIENT_ID` / `WK_CLIENT_SECRET`: Google OAuth 2.0 client credentials.\n")
+	b.WriteString("- `WK_M365_CLIENT_ID` / `WK_M365_TENANT_ID`: Optional Microsoft 365 read-only pilot app credentials.\n")
+
+	writeGEOResponse(w, r, "text/plain; charset=utf-8", []byte(b.String()), false)
+}
+
+func (s *Server) publicTools() []mcpPublicTool {
+	if s.tools == nil {
+		return []mcpPublicTool{}
+	}
+
+	defs := s.tools.list()
+	out := make([]mcpPublicTool, 0, len(defs))
+
+	for _, def := range defs {
+		out = append(out, mcpPublicTool{
+			Name:        def.Name,
+			Description: def.Description,
+		})
+	}
+
+	return out
+}
+
+func (s *Server) handleMCPServerCard(w http.ResponseWriter, r *http.Request) {
+	if !requireReadOnlyMethod(w, r) {
+		return
+	}
+
+	baseURL := strings.TrimRight(s.cfg.BaseURL, "/")
+	resourceURL := strings.TrimRight(s.cfg.ResourceURL, "/")
+
+	card := mcpServerCard{
+		Name:            serverCardName,
+		Title:           serverCardTitle,
+		Description:     workitDescription,
+		Version:         serverCardVersion,
+		ProtocolVersion: mcpProtocolVersion,
+		Endpoint:        s.mcpEndpointURL(),
+		Transport:       "streamable-http",
+		Authentication: mcpServerCardAuth{
+			Type:                        "oauth2.1",
+			ProtectedResourceMetadata:   resourceURL + "/.well-known/oauth-protected-resource",
+			AuthorizationServerMetadata: baseURL + "/.well-known/oauth-authorization-server",
+			Scopes:                      []string{scopeRead, scopeWrite},
+			PKCE:                        []string{"S256"},
+		},
+		DocumentationURL: baseURL + "/",
+		LLMsTxtURL:       baseURL + "/llms.txt",
+		RepositoryURL:    workitRepoURL,
+		License:          serverCardLicense,
+		Tools:            s.publicTools(),
+	}
+
+	encoded, err := json.MarshalIndent(card, "", "  ")
+	if err != nil {
+		http.Error(w, "failed to encode server card", http.StatusInternalServerError)
+		return
+	}
+
+	encoded = append(encoded, '\n')
+
+	writeGEOResponse(w, r, "application/json; charset=utf-8", encoded, true)
+}

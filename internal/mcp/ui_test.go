@@ -429,9 +429,21 @@ func assertBrowserPage(t *testing.T, rec *httptest.ResponseRecorder, status int,
 		"/assets/automagik-lockup-three-colours-ink-header.svg",
 		`class="sky sky-left"`, `class="sky sky-right"`, `class="card"`)
 
-	for _, forbidden := range []string{"<script", "<style", " style="} {
+	for _, forbidden := range []string{"<style", " style="} {
 		if strings.Contains(body, forbidden) {
 			t.Errorf("browser response contains %q", forbidden)
+		}
+	}
+
+	if interactive {
+		if strings.Contains(body, "<script") {
+			t.Errorf("interactive browser response contains %q", "<script")
+		}
+	} else {
+		// Document pages may embed only non-executable JSON-LD metadata blocks.
+		stripped := strings.ReplaceAll(body, `<script type="application/ld+json">`, "")
+		if strings.Contains(stripped, "<script") {
+			t.Errorf("document browser response contains executable %q", "<script")
 		}
 	}
 }

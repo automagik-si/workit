@@ -9,6 +9,9 @@
 {{define "document-nav"}}
 <nav class="document-nav" aria-label="Workit information">
   <a href="/">Workit</a>
+  <a href="https://github.com/automagik-si/workit">GitHub</a>
+  <a href="/llms.txt">llms.txt</a>
+  <a href="/.well-known/mcp.json">MCP Card</a>
   <a href="/privacy">Privacy Policy</a>
   <a href="/terms">Terms of Service</a>
 </nav>
@@ -18,13 +21,29 @@
 {{template "page-start" .}}
 <h1 id="page-title" class="product">{{.AppName}}</h1>
 <div class="view prose">
-  <p>{{.AppName}} provides a multi-tenant Model Context Protocol (MCP) server for Google Workspace and Microsoft 365.</p>
+  <p>{{.AppName}} provides a hosted, multi-tenant Streamable HTTP Model Context Protocol (MCP) server and native Go CLI (<code>wk</code>) for Google Workspace (Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, People, and 18+ CLI services), Microsoft 365 (read-only pilot), and offline OOXML DOCX editing — Apache-2.0 licensed, with OAuth 2.1 via <a href="https://id.automagik.si">Automagik ID</a> and zero Google Cloud setup required.</p>
   <dl>
     <dt>MCP Endpoint</dt>
-    <dd><code>{{.BaseURL}}/mcp</code></dd>
+    <dd><code>{{.MCPEndpoint}}</code></dd>
     <dt>Protected Resource Metadata</dt>
     <dd><a href="/.well-known/oauth-protected-resource">/.well-known/oauth-protected-resource</a></dd>
+    <dt>MCP Server Card</dt>
+    <dd><a href="/.well-known/mcp.json">/.well-known/mcp.json</a></dd>
+    <dt>LLM Documentation</dt>
+    <dd><a href="/llms.txt">/llms.txt</a> &middot; <a href="/llms-full.txt">/llms-full.txt</a></dd>
   </dl>
+  <h2>Connect your MCP client</h2>
+  <p>Point any MCP 2025-03-26+ client to <code>{{.MCPEndpoint}}</code>:</p>
+  <ul>
+    <li><strong>Claude Code</strong>: <code>claude mcp add --transport http workit {{.MCPEndpoint}}</code></li>
+    <li><strong>Codex</strong>: <code>codex mcp add workit --url {{.MCPEndpoint}}</code></li>
+    <li><strong>Cursor</strong>: add <code>{"mcpServers":{"workit":{"url":"{{.MCPEndpoint}}"}}}</code> to <code>~/.cursor/mcp.json</code></li>
+    <li><strong>Claude &amp; ChatGPT Connectors</strong>: add custom MCP connector URL <code>{{.MCPEndpoint}}</code> with OAuth 2.1</li>
+  </ul>
+  <h2>CLI quick install</h2>
+  <pre><code>curl -sSL https://raw.githubusercontent.com/automagik-si/workit/dev/install.sh | sh
+wk auth id-login
+wk auth connect google</code></pre>
   {{template "operator" .}}
   {{template "document-nav"}}
 </div>
