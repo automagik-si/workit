@@ -1,14 +1,18 @@
 package mcp
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -718,7 +722,12 @@ func TestGEO_RepoMetadataAndLicense(t *testing.T) {
 		Description string `json:"description"`
 		WebsiteURL  string `json:"websiteUrl"`
 		Version     string `json:"version"`
-		Repository  struct {
+		Icons       []struct {
+			Src      string   `json:"src"`
+			MimeType string   `json:"mimeType"`
+			Sizes    []string `json:"sizes"`
+		} `json:"icons"`
+		Repository struct {
 			URL    string `json:"url"`
 			Source string `json:"source"`
 		} `json:"repository"`
@@ -739,8 +748,27 @@ func TestGEO_RepoMetadataAndLicense(t *testing.T) {
 		t.Fatalf("parse server.json: %v", unmarshalErr)
 	}
 
-	if manifest.Schema != "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json" {
+	if manifest.Schema != "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json" {
 		t.Errorf("server.json $schema = %q", manifest.Schema)
+	}
+
+	iconBytes, err := os.ReadFile(filepath.Join(repoRoot, "internal", "mcp", "ui", "assets", "icon.png"))
+	if err != nil {
+		t.Fatalf("read icon.png: %v", err)
+	}
+
+	iconCfg, err := png.DecodeConfig(bytes.NewReader(iconBytes))
+	if err != nil {
+		t.Fatalf("decode icon.png config: %v", err)
+	}
+
+	wantIconSize := fmt.Sprintf("%dx%d", iconCfg.Width, iconCfg.Height)
+	if len(manifest.Icons) != 1 ||
+		manifest.Icons[0].Src != DefaultResourceURL+"/assets/icon.png" ||
+		manifest.Icons[0].MimeType != "image/png" ||
+		!slices.Equal(manifest.Icons[0].Sizes, []string{wantIconSize}) {
+		t.Errorf("server.json icons = %+v, want src=%q mimeType=image/png sizes=[%q]",
+			manifest.Icons, DefaultResourceURL+"/assets/icon.png", wantIconSize)
 	}
 
 	if manifest.Name != serverCardName || manifest.Title != serverCardTitle {
@@ -1032,5 +1060,198 @@ func TestGEO_ServerVersionSyncAndOverride(t *testing.T) {
 
 	if initResp.Result.ServerInfo.Version != "2.261214.9" {
 		t.Fatalf("initialize serverInfo.version = %q, want 2.261214.9", initResp.Result.ServerInfo.Version)
+	}
+}
+
+func TestGEO_ReleaseWorkflowMCPRegistry(t *testing.T) {
+	t.Parallel()
+
+	repoRoot := filepath.Join("..", "..")
+
+	workflowBytes, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "release.yml"))
+	if err != nil {
+		t.Fatalf("read .github/workflows/release.yml: %v", err)
+	}
+
+	var workflow struct {
+		Permissions map[string]string `yaml:"permissions"`
+		Jobs        map[string]struct {
+			Needs       []string          `yaml:"needs"`
+			RunsOn      string            `yaml:"runs-on"`
+			Permissions map[string]string `yaml:"permissions"`
+			Concurrency struct {
+				Group            string `yaml:"group"`
+				CancelInProgress *bool  `yaml:"cancel-in-progress"`
+			} `yaml:"concurrency"`
+			TimeoutMinutes int               `yaml:"timeout-minutes"`
+			Env            map[string]string `yaml:"env"`
+			Steps          []struct {
+				Name string            `yaml:"name"`
+				Uses string            `yaml:"uses"`
+				With map[string]string `yaml:"with"`
+				Run  string            `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+
+	if unmarshalErr := yaml.Unmarshal(workflowBytes, &workflow); unmarshalErr != nil {
+		t.Fatalf("parse .github/workflows/release.yml: %v", unmarshalErr)
+	}
+
+	if workflow.Permissions["contents"] != "write" || workflow.Permissions["id-token"] != "" {
+		t.Errorf("workflow top-level permissions = %v, want only contents: write", workflow.Permissions)
+	}
+
+	job, ok := workflow.Jobs["mcp-registry"]
+	if !ok {
+		t.Fatal(".github/workflows/release.yml missing mcp-registry job")
+	}
+
+	if !slices.Equal(job.Needs, []string{"goreleaser"}) {
+		t.Errorf("mcp-registry needs = %v, want [goreleaser]", job.Needs)
+	}
+
+	if job.RunsOn != "blacksmith-4vcpu-ubuntu-2404" {
+		t.Errorf("mcp-registry runs-on = %q, want blacksmith-4vcpu-ubuntu-2404", job.RunsOn)
+	}
+
+	if len(job.Permissions) != 2 ||
+		job.Permissions["contents"] != "read" ||
+		job.Permissions["id-token"] != "write" {
+		t.Errorf("mcp-registry permissions = %v, want contents: read and id-token: write", job.Permissions)
+	}
+
+	wantGroup := "release-mcp-registry-${{ inputs.tag || github.ref_name }}"
+	if job.Concurrency.Group != wantGroup ||
+		job.Concurrency.CancelInProgress == nil ||
+		*job.Concurrency.CancelInProgress {
+		t.Errorf("mcp-registry concurrency = %+v, want group=%q cancel-in-progress=false", job.Concurrency, wantGroup)
+	}
+
+	if job.TimeoutMinutes != 10 {
+		t.Errorf("mcp-registry timeout-minutes = %d, want 10", job.TimeoutMinutes)
+	}
+
+	if job.Env["MCP_PUBLISHER_VERSION"] != "1.8.31" {
+		t.Errorf("mcp-registry MCP_PUBLISHER_VERSION = %q, want 1.8.31", job.Env["MCP_PUBLISHER_VERSION"])
+	}
+
+	if job.Env["MCP_PUBLISHER_SHA256"] != "ad97f2a32da996c6844e8c3d2b93973a6b1970cb5353cf902c94f7283877c88f" {
+		t.Errorf("mcp-registry MCP_PUBLISHER_SHA256 = %q, want pinned SHA-256", job.Env["MCP_PUBLISHER_SHA256"])
+	}
+
+	if job.Env["RELEASE_TAG"] != "${{ inputs.tag || github.ref_name }}" {
+		t.Errorf("mcp-registry RELEASE_TAG = %q", job.Env["RELEASE_TAG"])
+	}
+
+	var (
+		hasCheckoutTag bool
+		runScript      strings.Builder
+	)
+
+	for _, step := range job.Steps {
+		if step.Uses == "actions/checkout@v4" && step.With["ref"] == "${{ inputs.tag || github.ref_name }}" {
+			hasCheckoutTag = true
+		}
+
+		if step.Run != "" {
+			runScript.WriteString(step.Run)
+			runScript.WriteByte('\n')
+		}
+	}
+
+	if !hasCheckoutTag {
+		t.Error("mcp-registry job missing actions/checkout@v4 with ref ${{ inputs.tag || github.ref_name }}")
+	}
+
+	joinedRun := runScript.String()
+	for _, wantFragment := range []string{
+		"https://github.com/modelcontextprotocol/registry/releases/download/v${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz",
+		`echo "${MCP_PUBLISHER_SHA256}  ${ARCHIVE}" | sha256sum -c -`,
+		`VER="${RELEASE_TAG#v}"`,
+		"mcp-publisher validate",
+		"mcp-publisher login github-oidc",
+		`mcp-publisher publish --skip-existing "${MANIFEST}"`,
+	} {
+		if !strings.Contains(joinedRun, wantFragment) {
+			t.Errorf("mcp-registry steps missing %q", wantFragment)
+		}
+	}
+
+	for _, forbiddenFragment := range []string{
+		"registry.modelcontextprotocol.io/v0/servers",
+		"%{http_code}",
+	} {
+		if strings.Contains(joinedRun, forbiddenFragment) {
+			t.Errorf("mcp-registry steps must not include custom curl preflight %q", forbiddenFragment)
+		}
+	}
+
+	if strings.Index(joinedRun, "sha256sum -c -") >= strings.Index(joinedRun, "tar -xzf") {
+		t.Error("mcp-registry must verify sha256sum before extracting tarball")
+	}
+}
+
+func TestGEO_ReleaseWorkflowSemVerRegex(t *testing.T) {
+	t.Parallel()
+
+	repoRoot := filepath.Join("..", "..")
+
+	workflowBytes, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "release.yml"))
+	if err != nil {
+		t.Fatalf("read .github/workflows/release.yml: %v", err)
+	}
+
+	const wantPattern = `^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`
+
+	_, after, ok := strings.Cut(string(workflowBytes), "SEMVER_RE='")
+	if !ok {
+		t.Fatal(".github/workflows/release.yml missing SEMVER_RE assignment")
+	}
+
+	pattern, _, ok := strings.Cut(after, "'")
+	if !ok {
+		t.Fatal(".github/workflows/release.yml missing closing quote for SEMVER_RE")
+	}
+
+	if pattern != wantPattern {
+		t.Fatalf("release.yml SEMVER_RE = %q, want %q", pattern, wantPattern)
+	}
+
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		t.Fatalf("compile SEMVER_RE %q: %v", pattern, err)
+	}
+
+	cases := []struct {
+		name string
+		tag  string
+		want bool
+	}{
+		{name: "zero triple", tag: "v0.0.0", want: true},
+		{name: "standard release", tag: "v2.261214.5", want: true},
+		{name: "prerelease", tag: "v1.2.3-rc.1", want: true},
+		{name: "build metadata", tag: "v1.2.3+build.42", want: true},
+		{name: "prerelease and build", tag: "v1.2.3-alpha.1+exp.sha.5114f85", want: true},
+		{name: "leading zero major", tag: "v01.2.3", want: false},
+		{name: "leading zero minor", tag: "v1.02.3", want: false},
+		{name: "leading zero patch", tag: "v1.2.03", want: false},
+		{name: "four parts", tag: "v1.2.3.4", want: false},
+		{name: "two parts", tag: "v1.2", want: false},
+		{name: "empty prerelease", tag: "v1.2.3-", want: false},
+		{name: "empty build metadata", tag: "v1.2.3+", want: false},
+		{name: "double v prefix", tag: "vv1.2.3", want: false},
+		{name: "empty tag", tag: "", want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ver := strings.TrimPrefix(tc.tag, "v")
+			if got := re.MatchString(ver); got != tc.want {
+				t.Errorf("SEMVER_RE.MatchString(%q) (from tag %q) = %v, want %v", ver, tc.tag, got, tc.want)
+			}
+		})
 	}
 }
