@@ -690,14 +690,28 @@ func TestWorkitRead_SealedCursorRoundTripAndSecurityRejections(t *testing.T) {
 		t.Fatalf("expected complete page 2, got %+v", env2.Results[0])
 	}
 
-	// Reject tampered, cross-op, args-mismatch, fields-mismatch, cursor+pageToken combo.
-	tampered := cursor[:len(cursor)-1] + "A"
-	if tampered == cursor {
-		tampered = cursor[:len(cursor)-1] + "B"
+	// Reject tampered, non-canonical trailing base64url bits, cross-op, args-mismatch, fields-mismatch, cursor+pageToken combo.
+	tamperPos := len(cursor) - 10
+
+	tamperChar := byte('A')
+	if cursor[tamperPos] == tamperChar {
+		tamperChar = 'B'
 	}
+
+	tampered := cursor[:tamperPos] + string(tamperChar) + cursor[tamperPos+1:]
+
+	const base64URLAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+	lastIdx := strings.IndexByte(base64URLAlphabet, cursor[len(cursor)-1])
+	if lastIdx < 0 {
+		t.Fatalf("unexpected non-base64url trailing cursor char %q", cursor[len(cursor)-1])
+	}
+
+	malleable := cursor[:len(cursor)-1] + string(base64URLAlphabet[lastIdx^1])
 
 	badCalls := []map[string]any{
 		{"id": "tamper", "op": "gmail.users.messages.list", "args": map[string]any{"q": "label:inbox", "maxResults": 1}, "fields": "messages(id)", "cursor": tampered},
+		{"id": "malleable", "op": "gmail.users.messages.list", "args": map[string]any{"q": "label:inbox", "maxResults": 1}, "fields": "messages(id)", "cursor": malleable},
 		{"id": "x-op", "op": "gmail.users.threads.list", "args": map[string]any{"q": "label:inbox", "maxResults": 1}, "fields": "messages(id)", "cursor": cursor},
 		{"id": "x-args", "op": "gmail.users.messages.list", "args": map[string]any{"q": "different", "maxResults": 1}, "fields": "messages(id)", "cursor": cursor},
 		{"id": "x-fields", "op": "gmail.users.messages.list", "args": map[string]any{"q": "label:inbox", "maxResults": 1}, "fields": "messages(id,threadId)", "cursor": cursor},

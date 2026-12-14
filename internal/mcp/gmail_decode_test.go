@@ -1101,21 +1101,70 @@ func TestGmailDecode_RawMultipartErrorsAndMissingBoundary(t *testing.T) {
 		t.Fatalf("validBoundary70 len=%d, want %d", len(validBoundary70), maxMIMEBoundaryLen)
 	}
 
+	rawEmbeddedLFClosingTrunc := "From: sender@example.com\r\n" +
+		"Subject: Embedded LF Closing\r\n" +
+		"Content-Type: multipart/mixed; boundary=b\r\n" +
+		"\r\n" +
+		"--b\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n" +
+		"\r\n" +
+		"hello\n--b--\r\nmore\r\n" +
+		"--b\r\n" +
+		"Content-Type: text/plain\r\n"
+
+	rawPreambleClosingTrunc := "From: sender@example.com\r\n" +
+		"Subject: Preamble Closing Lookalike\r\n" +
+		"Content-Type: multipart/mixed; boundary=b\r\n" +
+		"\r\n" +
+		"--b--\n" +
+		"--b\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n" +
+		"\r\n" +
+		"hello\r\n" +
+		"--b\r\n" +
+		"Content-Type: text/plain\r\n"
+
+	rawClosingAlone := "From: sender@example.com\r\n" +
+		"Subject: Closing Alone\r\n" +
+		"Content-Type: multipart/mixed; boundary=b\r\n" +
+		"\r\n" +
+		"--b--\r\n"
+
 	rawValidNoTrailingNL := makeMultipartWithBoundary("Valid No Trailing NL", "b", false)
+	rawValidCRLFTrailNL := makeMultipartWithBoundary("Valid CRLF Trailing NL", "b", true)
 	rawValidBoundary70 := makeMultipartWithBoundary("Valid 70-Char RFC2046 Boundary", validBoundary70, true)
 
+	rawValidLFNoTrailNL := strings.Join([]string{
+		"From: sender@example.com",
+		"Subject: Valid LF No Trailing NL",
+		"Content-Type: multipart/mixed; boundary=b",
+		"",
+		"--b",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"hello",
+		"--b--",
+	}, "\n")
+	rawValidLFTrailNL := rawValidLFNoTrailNL + "\n"
+
 	rawMessages := map[string]string{
-		"m-mp-malformed":        rawMalformedSecondPart,
-		"m-mp-noboundary":       rawMissingBoundary,
-		"m-mp-mismatch":         rawMismatchedDelimiter,
-		"m-mp-empty":            rawEmptyMultipart,
-		"m-mp-b64-noclose":      rawPaddedBase64NoClosing,
-		"m-mp-midheader-eof":    rawMidHeaderEOF,
-		"m-mp-bad-at":           rawInvalidBoundaryAt,
-		"m-mp-bad-71":           rawInvalidBoundary71,
-		"m-mp-bad-trailspace":   rawInvalidBoundaryTrailingSpace,
-		"m-mp-valid-notrailnl":  rawValidNoTrailingNL,
-		"m-mp-valid-rfc2046-70": rawValidBoundary70,
+		"m-mp-malformed":         rawMalformedSecondPart,
+		"m-mp-noboundary":        rawMissingBoundary,
+		"m-mp-mismatch":          rawMismatchedDelimiter,
+		"m-mp-empty":             rawEmptyMultipart,
+		"m-mp-b64-noclose":       rawPaddedBase64NoClosing,
+		"m-mp-midheader-eof":     rawMidHeaderEOF,
+		"m-mp-embedded-lf-close": rawEmbeddedLFClosingTrunc,
+		"m-mp-preamble-close":    rawPreambleClosingTrunc,
+		"m-mp-closing-alone":     rawClosingAlone,
+		"m-mp-bad-at":            rawInvalidBoundaryAt,
+		"m-mp-bad-71":            rawInvalidBoundary71,
+		"m-mp-bad-trailspace":    rawInvalidBoundaryTrailingSpace,
+		"m-mp-valid-notrailnl":   rawValidNoTrailingNL,
+		"m-mp-valid-crlf-nl":     rawValidCRLFTrailNL,
+		"m-mp-valid-lf-notrail":  rawValidLFNoTrailNL,
+		"m-mp-valid-lf-nl":       rawValidLFTrailNL,
+		"m-mp-valid-rfc2046-70":  rawValidBoundary70,
 	}
 
 	h := newCatalogTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
@@ -1168,6 +1217,9 @@ func TestGmailDecode_RawMultipartErrorsAndMissingBoundary(t *testing.T) {
 		{"m-mp-empty", "", "failed to parse multipart part"},
 		{"m-mp-b64-noclose", "hello", "failed to parse multipart part"},
 		{"m-mp-midheader-eof", "hello", "missing closing boundary"},
+		{"m-mp-embedded-lf-close", "hello\n--b--\r\nmore", "missing closing boundary"},
+		{"m-mp-preamble-close", "hello", "missing closing boundary"},
+		{"m-mp-closing-alone", "", "contains no body parts"},
 		{"m-mp-bad-at", "", "invalid boundary parameter"},
 		{"m-mp-bad-71", "", "invalid boundary parameter"},
 		{"m-mp-bad-trailspace", "", "invalid boundary parameter"},
@@ -1178,6 +1230,9 @@ func TestGmailDecode_RawMultipartErrorsAndMissingBoundary(t *testing.T) {
 		wantBody string
 	}{
 		{"m-mp-valid-notrailnl", "hello"},
+		{"m-mp-valid-crlf-nl", "hello"},
+		{"m-mp-valid-lf-notrail", "hello"},
+		{"m-mp-valid-lf-nl", "hello"},
 		{"m-mp-valid-rfc2046-70", "hello"},
 	}
 

@@ -177,7 +177,7 @@ func (c *cursorCodec) open(raw string) (sealedCursorPayload, error) {
 	encodedPayload := trimmed[:dot]
 	encodedSig := trimmed[dot+1:]
 
-	gotSig, err := base64.RawURLEncoding.DecodeString(encodedSig)
+	gotSig, err := base64.RawURLEncoding.Strict().DecodeString(encodedSig)
 	if err != nil {
 		return sealedCursorPayload{}, errInvalidCursor
 	}
@@ -187,7 +187,7 @@ func (c *cursorCodec) open(raw string) (sealedCursorPayload, error) {
 		return sealedCursorPayload{}, errInvalidCursor
 	}
 
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(encodedPayload)
+	payloadBytes, err := base64.RawURLEncoding.Strict().DecodeString(encodedPayload)
 	if err != nil {
 		return sealedCursorPayload{}, errInvalidCursor
 	}

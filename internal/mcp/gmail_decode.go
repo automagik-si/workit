@@ -761,10 +761,14 @@ func parseRFC822Entity(
 			part, nextErr := mr.NextPart()
 			if nextErr != nil {
 				// mime/multipart wraps io.EOF on truncated streams; only bare io.EOF signals clean completion.
-				if nextErr != io.EOF {
+				switch {
+				case nextErr != io.EOF:
 					state.addWarning(fmt.Sprintf("failed to parse multipart part %s: %v", childPartLabel(partLabel, idx), nextErr))
 					state.budget.truncated = true
-				} else if !tracker.sawClosingDelimiter() {
+				case idx == 0:
+					state.addWarning(fmt.Sprintf("multipart part %s contains no body parts", partLabel))
+					state.budget.truncated = true
+				case !tracker.sawClosingDelimiter():
 					state.addWarning(fmt.Sprintf("multipart part %s missing closing boundary", partLabel))
 					state.budget.truncated = true
 				}
@@ -1135,8 +1139,10 @@ type multipartLineState uint8
 
 const (
 	multipartLineMatching multipartLineState = iota
-	multipartLineTrailingLWSP
-	multipartLineAfterCR
+	multipartLineOpeningTrailingLWSP
+	multipartLineOpeningAfterCR
+	multipartLineClosingTrailingLWSP
+	multipartLineClosingAfterCR
 	multipartLineSkip
 )
 
@@ -1170,20 +1176,27 @@ func isValidMIMEBoundary(b string) bool {
 
 // multipartClosingTracker wraps a multipart body reader with O(1) memory line
 // tracking to detect whether a valid closing delimiter (--<boundary>--) was
-// actually observed before EOF.
+// actually observed after an opening delimiter using the same newline convention.
 type multipartClosingTracker struct {
-	r          io.Reader
-	closing    string
-	state      multipartLineState
-	matchIdx   int
-	sawClosing bool
-	sawEOF     bool
+	r           io.Reader
+	opening     string
+	closing     string
+	state       multipartLineState
+	matchIdx    int
+	prevCR      bool
+	sawOpening  bool
+	requireCRLF bool
+	sawClosing  bool
+	sawEOF      bool
 }
 
 func newMultipartClosingTracker(r io.Reader, boundary string) *multipartClosingTracker {
+	opening := "--" + boundary
+
 	return &multipartClosingTracker{
 		r:       r,
-		closing: "--" + boundary + "--",
+		opening: opening,
+		closing: opening + "--",
 	}
 }
 
@@ -1206,52 +1219,101 @@ func (t *multipartClosingTracker) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+func (t *multipartClosingTracker) startNextLine() {
+	t.matchIdx = 0
+
+	if !t.sawOpening || !t.requireCRLF || t.prevCR {
+		t.state = multipartLineMatching
+	} else {
+		t.state = multipartLineSkip
+	}
+}
+
 func (t *multipartClosingTracker) consume(data []byte) {
+	if t.sawClosing {
+		return
+	}
+
 	for _, b := range data {
-		switch t.state {
-		case multipartLineMatching:
-			switch b {
-			case t.closing[t.matchIdx]:
-				t.matchIdx++
-				if t.matchIdx == len(t.closing) {
-					t.state = multipartLineTrailingLWSP
+		t.consumeByte(b)
+		t.prevCR = b == '\r'
+
+		if t.sawClosing {
+			return
+		}
+	}
+}
+
+func (t *multipartClosingTracker) consumeByte(b byte) {
+	switch t.state {
+	case multipartLineMatching:
+		target := t.opening
+		if t.sawOpening {
+			target = t.closing
+		}
+
+		switch b {
+		case target[t.matchIdx]:
+			t.matchIdx++
+			if t.matchIdx == len(target) {
+				if t.sawOpening {
+					t.state = multipartLineClosingTrailingLWSP
+				} else {
+					t.state = multipartLineOpeningTrailingLWSP
 				}
-			case '\n':
-				t.matchIdx = 0
-			default:
-				t.state = multipartLineSkip
 			}
-		case multipartLineTrailingLWSP:
-			switch b {
-			case ' ', '\t':
-			case '\r':
-				t.state = multipartLineAfterCR
-			case '\n':
-				t.sawClosing = true
-				t.state = multipartLineMatching
-				t.matchIdx = 0
-			default:
-				t.state = multipartLineSkip
-			}
-		case multipartLineAfterCR:
-			if b == '\n' {
-				t.sawClosing = true
-				t.state = multipartLineMatching
-				t.matchIdx = 0
-			} else {
-				t.state = multipartLineSkip
-			}
-		case multipartLineSkip:
-			if b == '\n' {
-				t.state = multipartLineMatching
-				t.matchIdx = 0
-			}
+		case '\n':
+			t.startNextLine()
+		default:
+			t.state = multipartLineSkip
+		}
+	case multipartLineOpeningTrailingLWSP:
+		switch b {
+		case ' ', '\t':
+		case '\r':
+			t.state = multipartLineOpeningAfterCR
+		case '\n':
+			t.sawOpening = true
+			t.requireCRLF = false
+			t.startNextLine()
+		default:
+			t.state = multipartLineSkip
+		}
+	case multipartLineOpeningAfterCR:
+		if b == '\n' {
+			t.sawOpening = true
+			t.requireCRLF = true
+			t.startNextLine()
+		} else {
+			t.state = multipartLineSkip
+		}
+	case multipartLineClosingTrailingLWSP:
+		switch b {
+		case ' ', '\t':
+		case '\r':
+			t.state = multipartLineClosingAfterCR
+		case '\n':
+			t.sawClosing = true
+			t.startNextLine()
+		default:
+			t.state = multipartLineSkip
+		}
+	case multipartLineClosingAfterCR:
+		if b == '\n' {
+			t.sawClosing = true
+			t.startNextLine()
+		} else {
+			t.state = multipartLineSkip
+		}
+	case multipartLineSkip:
+		if b == '\n' {
+			t.startNextLine()
 		}
 	}
 }
 
 func (t *multipartClosingTracker) sawClosingDelimiter() bool {
-	return t.sawClosing || (t.sawEOF && t.state == multipartLineTrailingLWSP)
+	return t.sawClosing || (t.sawEOF && t.state == multipartLineClosingTrailingLWSP)
 }
 
 type rawCapReader struct {
