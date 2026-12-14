@@ -240,11 +240,13 @@ h1 {
 
 .product {
   display: block;
+  min-width: 0;
   padding-bottom: .08em;
   background: linear-gradient(100deg,var(--accent) 0%,var(--lilac-ink) 52%,var(--ring) 100%);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
+  overflow-wrap: anywhere;
 }
 
 .view {
@@ -584,6 +586,10 @@ body:has(.column.doc) .sky-right {
   min-width: 0;
 }
 
+.hero-header > * {
+  min-width: 0;
+}
+
 .hero-eyebrow {
   justify-self: start;
   display: inline-flex;
@@ -783,7 +789,7 @@ body:has(.column.doc) .sky-right {
 .hero-footer {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 12px;
+  gap: 8px;
   min-width: 0;
   padding-top: 14px;
   border-top: 1px solid var(--line);
@@ -793,7 +799,22 @@ body:has(.column.doc) .sky-right {
   display: flex;
   flex-wrap: wrap;
   gap: 6px 16px;
+  min-width: 0;
   font: 700 .88rem/1.5 var(--head);
+}
+
+.hero-operator {
+  min-width: 0;
+  color: var(--muted);
+  font-size: .8rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.hero-operator a {
+  color: inherit;
+  font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .hero-agents {
@@ -801,6 +822,7 @@ body:has(.column.doc) .sky-right {
   grid-template-columns: minmax(0, 1fr);
   gap: 4px;
   min-width: 0;
+  margin-top: 4px;
   padding: 10px 14px;
   border-radius: 12px;
   border: 1px solid var(--line);
@@ -864,7 +886,7 @@ body:has(.column.doc) .sky-right {
     color: var(--ink);
   }
 
-  .hero-agents a:hover {
+  .hero-operator a:hover, .hero-agents a:hover {
     color: var(--accent);
   }
 }

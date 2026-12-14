@@ -22,7 +22,7 @@
 <div class="hero">
   <div class="hero-header">
     <p class="hero-eyebrow">Workit &middot; Open Source &middot; Apache-2.0</p>
-    <h1 id="page-title" class="hero-title"><span class="product">Workit</span> Your workspace, ready for AI.</h1>
+    <h1 id="page-title" class="hero-title"><span class="product">{{.AppName}}</span> Your workspace, ready for AI.</h1>
     <p class="hero-lead">Connect Gmail, Drive, Calendar, Docs, Sheets, and Microsoft 365 to any AI assistant or terminal — one Automagik ID login, zero Google Cloud setup.</p>
     <ul class="hero-badges" aria-label="Supported capabilities">
       <li>Google Workspace</li>
@@ -90,6 +90,7 @@ wk auth connect google</code></pre>
       <a href="/terms">Terms</a>
       <a href="mailto:{{.SupportEmail}}">Support</a>
     </nav>
+    <p class="hero-operator">Operated by {{.OperatorName}} &middot; <a href="mailto:{{.SupportEmail}}">{{.SupportEmail}}</a></p>
     <p class="hero-agents">
       <span class="hero-agents-label">For LLMs &amp; agents</span>
       <span class="hero-agents-items">MCP <code>{{.MCPEndpoint}}</code> &middot; <a href="/llms.txt">llms.txt</a> &middot; <a href="/llms-full.txt">llms-full.txt</a> &middot; <a href="/.well-known/mcp.json">MCP Card</a> &middot; <a href="/.well-known/oauth-protected-resource">OAuth Metadata</a></span>

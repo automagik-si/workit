@@ -1,6 +1,8 @@
 package mcp
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -54,6 +56,13 @@ func TestBrowserAssets(t *testing.T) {
 		rec := tokenBrokerRequest(srv, http.MethodGet, workitCSSHref, "")
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "--stage:") {
 			t.Fatalf("GET %s status = %d, bytes = %d", workitCSSHref, rec.Code, rec.Body.Len())
+		}
+
+		sum := sha256.Sum256(rec.Body.Bytes())
+
+		wantDigest := hex.EncodeToString(sum[:])[:stylesheetDigestLen]
+		if digest != wantDigest {
+			t.Fatalf("workitCSSHref digest = %q, want %q", digest, wantDigest)
 		}
 
 		assertBrowserHeaders(t, rec.Header(), map[string]string{
@@ -417,7 +426,7 @@ func TestBrowserLandingHero(t *testing.T) {
 		`Open Source`,
 		`Apache-2.0`,
 		`id="page-title"`,
-		`<span class="product">Workit</span>`,
+		`<span class="product">`+DefaultAppName+`</span>`,
 		`Google Workspace`,
 		`Microsoft 365`,
 		`DOCX Redlines`,
@@ -447,6 +456,7 @@ func TestBrowserLandingHero(t *testing.T) {
 		`href="/privacy"`,
 		`href="/terms"`,
 		`href="mailto:`+DefaultSupportEmail+`"`,
+		`Operated by `+DefaultOperatorName,
 		`For LLMs &amp; agents`,
 		`href="/llms.txt"`,
 		`href="/llms-full.txt"`,
@@ -472,6 +482,50 @@ func TestBrowserLandingHero(t *testing.T) {
 	}
 
 	assertNoSecretLeakage(t, "/", body)
+}
+
+func TestBrowserLandingHeroCustomConfig(t *testing.T) {
+	t.Parallel()
+
+	store, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(Config{
+		BaseURL:              "https://workit.selfhost.example",
+		ResourceURL:          "https://workit.selfhost.example",
+		AppName:              "Example Workspace",
+		OperatorName:         "Example Operator",
+		SupportEmail:         "support@example.com",
+		UpstreamClientSecret: testSentinelUpstreamSecret,
+		MasterKey:            testMasterKey(t),
+		TokenStore:           store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := tokenBrokerRequest(srv, http.MethodGet, "/", "")
+	assertBrowserPage(t, rec, http.StatusOK, false)
+
+	fullHTML := rec.Body.String()
+
+	headHTML, bodyHTML, ok := strings.Cut(fullHTML, "<body>")
+	if !ok || !strings.Contains(headHTML, "</head>") {
+		t.Fatal("landing page missing expected <head>/<body> structure")
+	}
+
+	assertBrowserBody(t, headHTML, `<title>Example Workspace</title>`)
+	assertBrowserBody(t, bodyHTML,
+		`<span class="product">Example Workspace</span>`,
+		"Example Workspace",
+		"Operated by Example Operator",
+		"Example Operator",
+		`href="mailto:support@example.com"`,
+		"mailto:support@example.com",
+	)
+	assertNoSecretLeakage(t, "/", fullHTML)
 }
 
 func TestBrowserLandingHeroLoginURL(t *testing.T) {
@@ -525,6 +579,11 @@ func TestBrowserLandingHeroLoginURL(t *testing.T) {
 		{
 			name:   "port zero falls back",
 			issuer: "https://id.example:0/api/auth",
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "non-numeric port falls back",
+			issuer: "https://id.example:abc/api/auth",
 			want:   "https://id.automagik.si/account",
 		},
 		{
@@ -611,6 +670,7 @@ func TestBrowserLandingHeroLoginURL(t *testing.T) {
 		{name: "empty hostname with port", issuer: "https://:443/api/auth"},
 		{name: "port above 65535", issuer: "https://id.example:65536/api/auth"},
 		{name: "port zero", issuer: "https://id.example:0/api/auth"},
+		{name: "non-numeric port", issuer: "https://id.example:abc/api/auth"},
 		{name: "trailing empty port", issuer: "https://id.example:/api/auth"},
 	} {
 		t.Run("rendered home page falls back on "+tc.name, func(t *testing.T) {
