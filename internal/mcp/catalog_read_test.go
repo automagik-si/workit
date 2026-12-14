@@ -811,7 +811,7 @@ func TestWorkitRead_PathTraversalUserIDSpoofAndRedirectDefense(t *testing.T) {
 			{"id": "p3", "op": "drive.files.get", "args": map[string]any{"fileId": "a%2fb"}},
 			{"id": "p4", "op": "drive.files.get", "args": map[string]any{"fileId": "a%2eb"}},
 			{"id": "p5", "op": "drive.files.get", "args": map[string]any{"fileId": "bad\x00id"}},
-			{"id": "p6", "op": "people.people.get", "args": map[string]any{"resourceName": "people/me/../secret"}},
+			{"id": "p6", "op": "people.people.get", "args": map[string]any{"resourceName": "people/me/../secret", "personFields": "names"}},
 			{"id": "p7", "op": "gmail.users.messages.list", "args": map[string]any{"userId": "victim@example.com"}},
 			{"id": "p8", "op": "drive.files.list", "args": map[string]any{"pageSize": 1.5}},
 		},
@@ -1124,5 +1124,159 @@ func TestLegacyTools_DriveListSearchGmailGetAndDriveReadGolden(t *testing.T) {
 	drBig := decodeStructuredResult(t, callMCPTool(t, h.srv, tok, sess, "drive_read", map[string]any{"file_id": "f-big"}))
 	if drBig["truncated"] != true || len(drBig["content"].(string)) != maxDriveReadBytes || drBig["artifact_ref"] == nil {
 		t.Fatalf("expected explicit truncation metadata on oversized drive_read, got truncated=%v len=%d ref=%v", drBig["truncated"], len(drBig["content"].(string)), drBig["artifact_ref"])
+	}
+}
+
+func TestWorkitRead_PeopleMasksAndRuntimeRequiredParams(t *testing.T) {
+	t.Parallel()
+
+	var upstreamHits atomic.Int32
+
+	h := newCatalogTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.URL.Path == "/token" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "at", "token_type": "Bearer", "expires_in": 3600})
+			return
+		}
+
+		upstreamHits.Add(1)
+
+		switch r.URL.Path {
+		case "/v1/people/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"resourceName": "people/me",
+				"personFields": r.URL.Query().Get("personFields"),
+				"includeField": r.URL.Query().Get("requestMask.includeField"),
+			})
+		case "/v1/people/me/connections":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"connections":  []map[string]any{{"resourceName": "people/c1"}},
+				"personFields": r.URL.Query().Get("personFields"),
+				"includeField": r.URL.Query().Get("requestMask.includeField"),
+			})
+		case "/v1/otherContacts":
+			_ = json.NewEncoder(w).Encode(map[string]any{"otherContacts": []map[string]any{}})
+		case "/v1/otherContacts:search":
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": []map[string]any{}, "query": r.URL.Query().Get("query")})
+		case "/v1/people:listDirectoryPeople":
+			_ = json.NewEncoder(w).Encode(map[string]any{"people": []map[string]any{}})
+		case "/v1/people:searchDirectoryPeople":
+			_ = json.NewEncoder(w).Encode(map[string]any{"people": []map[string]any{}})
+		case "/v4/spreadsheets/sheet-1/values:batchGet":
+			_ = json.NewEncoder(w).Encode(map[string]any{"spreadsheetId": "sheet-1", "valueRanges": []map[string]any{}})
+		case "/drive/v3/about":
+			_ = json.NewEncoder(w).Encode(map[string]any{"user": map[string]any{"emailAddress": "alice@example.com"}})
+		case "/drive/v3/files/f1/comments/c1/replies/r1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "r1", "content": "ok"})
+		default:
+			t.Errorf("unexpected upstream request: %s %s?%s", r.Method, r.URL.Path, r.URL.RawQuery)
+			http.NotFound(w, r)
+		}
+	})
+
+	scopes := append(allCoreReadScopes(),
+		"https://www.googleapis.com/auth/contacts.other.readonly",
+		"https://www.googleapis.com/auth/directory.readonly",
+	)
+	h.seedGoogle(t, "alice", "alice@example.com", scopes)
+	tok := mintTestDirectToken(t, h.priv, "alice", DefaultResourceURL, "workit:read")
+	sess := initializeTestSession(t, h.srv, tok)
+
+	// 1. Missing or empty runtime-required / mask-group params fail fast with ZERO upstream calls.
+	failBatch := []struct {
+		call     map[string]any
+		wantHint string
+	}{
+		{
+			call:     map[string]any{"id": "p-get-nomask", "op": "people.people.get", "args": map[string]any{"resourceName": "people/me"}},
+			wantHint: "preferred: personFields; alternatives: requestMask.includeField",
+		},
+		{
+			call:     map[string]any{"id": "p-conn-nomask", "op": "people.people.connections.list", "args": map[string]any{"resourceName": "people/me"}},
+			wantHint: "preferred: personFields; alternatives: requestMask.includeField",
+		},
+		{
+			call:     map[string]any{"id": "p-other-list", "op": "people.otherContacts.list", "args": map[string]any{}},
+			wantHint: "readMask",
+		},
+		{
+			call:     map[string]any{"id": "p-other-search", "op": "people.otherContacts.search", "args": map[string]any{"query": "alice"}},
+			wantHint: "readMask",
+		},
+		{
+			call:     map[string]any{"id": "p-dir-list-nosrc", "op": "people.people.listDirectoryPeople", "args": map[string]any{"readMask": "names", "sources": []string{}}},
+			wantHint: "sources",
+		},
+		{
+			call:     map[string]any{"id": "p-dir-search", "op": "people.people.searchDirectoryPeople", "args": map[string]any{"readMask": "names"}},
+			wantHint: "query, sources",
+		},
+		{
+			call:     map[string]any{"id": "s-batch-empty", "op": "sheets.spreadsheets.values.batchGet", "args": map[string]any{"spreadsheetId": "sheet-1", "ranges": []string{}}},
+			wantHint: "ranges",
+		},
+		{
+			call:     map[string]any{"id": "d-replies-nofields", "op": "drive.replies.get", "args": map[string]any{"fileId": "f1", "commentId": "c1", "replyId": "r1"}},
+			wantHint: "fields",
+		},
+	}
+
+	failCalls := make([]map[string]any, 0, len(failBatch))
+	for _, tc := range failBatch {
+		failCalls = append(failCalls, tc.call)
+	}
+
+	failEnv := decodeReadEnvelope(t, callMCPTool(t, h.srv, tok, sess, "workit_read", map[string]any{
+		"calls": failCalls,
+	}))
+
+	for i, res := range failEnv.Results {
+		if res.Error == nil || res.Error.Code != errCodeMissingRequiredParam || !strings.Contains(res.Error.Hint, failBatch[i].wantHint) {
+			t.Fatalf("failBatch[%d] (%s) expected %s containing %q, got %+v", i, res.ID, errCodeMissingRequiredParam, failBatch[i].wantHint, res)
+		}
+	}
+
+	if hits := upstreamHits.Load(); hits != 0 {
+		t.Fatalf("expected 0 upstream hits on preflight validation failures, got %d", hits)
+	}
+
+	// 2. Satisfied calls succeed, including preferred personFields, deprecated requestMask.includeField alias, and empty-query warmup.
+	okBatch1 := decodeReadEnvelope(t, callMCPTool(t, h.srv, tok, sess, "workit_read", map[string]any{
+		"calls": []map[string]any{
+			{"id": "get-pref", "op": "people.people.get", "args": map[string]any{"resourceName": "people/me", "personFields": "names,emailAddresses"}},
+			{"id": "get-alias", "op": "people.people.get", "args": map[string]any{"resourceName": "people/me", "requestMask.includeField": "person.names"}},
+			{"id": "conn-pref", "op": "people.people.connections.list", "args": map[string]any{"resourceName": "people/me", "personFields": "names"}},
+			{"id": "conn-alias", "op": "people.people.connections.list", "args": map[string]any{"resourceName": "people/me", "requestMask.includeField": "person.names"}},
+			{"id": "other-list", "op": "people.otherContacts.list", "args": map[string]any{"readMask": "names,emailAddresses"}},
+			{"id": "other-search", "op": "people.otherContacts.search", "args": map[string]any{"query": "alice", "readMask": "names"}},
+			{"id": "other-warmup", "op": "people.otherContacts.search", "args": map[string]any{"query": "", "readMask": "names"}},
+			{"id": "dir-list", "op": "people.people.listDirectoryPeople", "args": map[string]any{"readMask": "names", "sources": []string{"DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE"}}},
+		},
+	}))
+
+	for _, res := range okBatch1.Results {
+		if res.Error != nil || !res.Complete || res.Data == nil {
+			t.Fatalf("okBatch1 (%s) unexpected failure: %+v", res.ID, res)
+		}
+	}
+
+	okBatch2 := decodeReadEnvelope(t, callMCPTool(t, h.srv, tok, sess, "workit_read", map[string]any{
+		"calls": []map[string]any{
+			{"id": "dir-search", "op": "people.people.searchDirectoryPeople", "args": map[string]any{"query": "alice", "readMask": "names", "sources": []string{"DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE"}}},
+			{"id": "sheets-batch", "op": "sheets.spreadsheets.values.batchGet", "args": map[string]any{"spreadsheetId": "sheet-1", "ranges": []string{"Sheet1!A1:B2"}}},
+			{"id": "drive-about", "op": "drive.about.get", "fields": "user"},
+			{"id": "drive-reply", "op": "drive.replies.get", "args": map[string]any{"fileId": "f1", "commentId": "c1", "replyId": "r1"}, "fields": "id,content"},
+		},
+	}))
+
+	for _, res := range okBatch2.Results {
+		if res.Error != nil || !res.Complete || res.Data == nil {
+			t.Fatalf("okBatch2 (%s) unexpected failure: %+v", res.ID, res)
+		}
+	}
+
+	if hits := upstreamHits.Load(); hits != 12 {
+		t.Fatalf("expected 12 upstream hits across satisfied batches, got %d", hits)
 	}
 }

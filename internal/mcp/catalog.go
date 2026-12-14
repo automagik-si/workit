@@ -47,11 +47,13 @@ type catalogOp struct {
 	Path               string         `json:"path"`
 	HTTPMethod         string         `json:"http_method"`
 	Params             []catalogParam `json:"params"`
+	RequiredAnyOf      [][]string     `json:"required_any_of,omitempty"`
 	Scopes             []string       `json:"scopes"`
 	PageTokenParam     string         `json:"page_token_param,omitempty"`
 	PageSizeParam      string         `json:"page_size_param,omitempty"`
 	NextPageTokenField string         `json:"next_page_token_field,omitempty"`
 	SupportsFields     bool           `json:"supports_fields"`
+	RequiresFields     bool           `json:"requires_fields,omitempty"`
 	Aliases            []string       `json:"aliases,omitempty"`
 	Example            map[string]any `json:"example,omitempty"`
 
@@ -64,6 +66,7 @@ type catalogParam struct {
 	Location       string   `json:"location"`
 	Type           string   `json:"type"`
 	Required       bool     `json:"required,omitempty"`
+	AllowEmpty     bool     `json:"allow_empty,omitempty"`
 	Repeated       bool     `json:"repeated,omitempty"`
 	Enum           []string `json:"enum,omitempty"`
 	Default        string   `json:"default,omitempty"`
@@ -111,6 +114,18 @@ func parseGoogleReadCatalog(raw []byte) (*googleReadCatalog, error) {
 				}
 
 				op.patternCache[p.Name] = re
+			}
+		}
+
+		for _, group := range op.RequiredAnyOf {
+			if len(group) == 0 {
+				return nil, fmt.Errorf("%w: empty required_any_of group on %s", errCatalogIntegrity, op.ID)
+			}
+
+			for _, name := range group {
+				if _, exists := op.paramsByName[name]; !exists {
+					return nil, fmt.Errorf("%w: unknown required_any_of param %s.%s", errCatalogIntegrity, op.ID, name)
+				}
 			}
 		}
 
