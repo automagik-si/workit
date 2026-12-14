@@ -1027,6 +1027,7 @@ func TestLegacyTools_DriveListSearchGmailGetAndDriveReadGolden(t *testing.T) {
 			queryMu.Lock()
 
 			capturedQueries = append(capturedQueries, r.URL.Query().Get("q"))
+
 			queryMu.Unlock()
 
 			w.Header().Set("Content-Type", "application/json")
@@ -1092,6 +1093,7 @@ func TestLegacyTools_DriveListSearchGmailGetAndDriveReadGolden(t *testing.T) {
 	queryMu.Lock()
 
 	gotQueries := append([]string(nil), capturedQueries...)
+
 	queryMu.Unlock()
 
 	if len(gotQueries) != 3 ||

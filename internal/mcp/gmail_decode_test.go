@@ -207,6 +207,10 @@ func TestGmailDecode_ExactCapAndCapPlusOneAndMultipartBudget(t *testing.T) {
 			t.Fatalf("gmail_get(%s) expected truncated=true, got %+v", msgID, gmOver["truncated"])
 		}
 
+		if complete, ok := gmOver["complete"].(bool); !ok || complete {
+			t.Fatalf("gmail_get(%s) expected complete=false, got %+v", msgID, gmOver["complete"])
+		}
+
 		ref, ok := gmOver["artifact_ref"].(map[string]any)
 		if !ok || ref["schema"] != artifactRefSchema || len(ref["sha256"].(string)) != 64 {
 			t.Fatalf("gmail_get(%s) expected valid artifact_ref, got %+v", msgID, gmOver["artifact_ref"])
@@ -225,6 +229,10 @@ func TestGmailDecode_ExactCapAndCapPlusOneAndMultipartBudget(t *testing.T) {
 	}))
 	if gmHuge["truncated"] != true {
 		t.Fatalf("gmail_get(m-huge) expected truncated=true, got %+v", gmHuge)
+	}
+
+	if complete, ok := gmHuge["complete"].(bool); !ok || complete {
+		t.Fatalf("gmail_get(m-huge) expected complete=false, got %+v", gmHuge["complete"])
 	}
 
 	hugeRef := gmHuge["artifact_ref"].(map[string]any)
@@ -827,6 +835,10 @@ func TestGmailDecode_JoinSeparatorBudgetPlainAndHTML(t *testing.T) {
 			t.Fatalf("gmail_get(%s) expected truncated=true, got %+v", tc.id, sc["truncated"])
 		}
 
+		if complete, ok := sc["complete"].(bool); !ok || complete {
+			t.Fatalf("gmail_get(%s) expected complete=false, got %+v", tc.id, sc["complete"])
+		}
+
 		ref, ok := sc["artifact_ref"].(map[string]any)
 		if !ok || ref["schema"] != artifactRefSchema || len(ref["sha256"].(string)) != 64 {
 			t.Fatalf("gmail_get(%s) expected valid artifact_ref, got %+v", tc.id, sc["artifact_ref"])
@@ -1236,7 +1248,7 @@ func TestGmailDecode_RawMultipartErrorsAndMissingBoundary(t *testing.T) {
 		{"m-mp-valid-rfc2046-70", "hello"},
 	}
 
-	// 1. gmail_get: incomplete cases MUST warn, set truncated=true, and attach artifact_ref.
+	// 1. gmail_get: incomplete cases MUST warn, set complete=false, truncated=true, and attach artifact_ref.
 	for _, tc := range incompleteCases {
 		sc := decodeStructuredResult(t, callMCPTool(t, h.srv, tok, sess, "gmail_get", map[string]any{
 			"message_id": tc.id,
@@ -1244,6 +1256,10 @@ func TestGmailDecode_RawMultipartErrorsAndMissingBoundary(t *testing.T) {
 		}))
 		if sc["truncated"] != true {
 			t.Fatalf("gmail_get(%s) expected truncated=true, got %+v", tc.id, sc["truncated"])
+		}
+
+		if complete, ok := sc["complete"].(bool); !ok || complete {
+			t.Fatalf("gmail_get(%s) expected complete=false, got %+v", tc.id, sc["complete"])
 		}
 
 		if gotBody := sc["body_text"].(string); gotBody != tc.wantBody {

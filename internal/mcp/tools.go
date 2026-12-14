@@ -120,8 +120,8 @@ func newToolRegistry(
 			Name:        "workit_describe",
 			Description: "Search or inspect compiled read-only Google Workspace API operations with parameter schemas and live per-caller grant status.",
 			InputSchema: objectSchema(map[string]any{
-				"account": map[string]any{"type": paramTypeString}, //nolint:goconst // JSON schema property name.
-				"query":   map[string]any{"type": paramTypeString}, //nolint:goconst // JSON schema property name.
+				"account": map[string]any{"type": paramTypeString},
+				"query":   map[string]any{"type": paramTypeString},
 				"op":      map[string]any{"type": paramTypeString},
 				"service": map[string]any{"type": paramTypeString},
 				"limit":   map[string]any{"type": paramTypeInteger, "minimum": 1, "maximum": maxDescribeLimit},
@@ -772,6 +772,7 @@ func (r *toolRegistry) toolGmailGet(ctx context.Context, claims TokenClaims, raw
 			return map[string]any{
 				"account":   cred.Account,
 				"id":        msgID,
+				"complete":  false,
 				"truncated": true,
 				"artifact_ref": artifactRef{
 					Schema:            artifactRefSchema,
@@ -828,6 +829,7 @@ func (r *toolRegistry) toolGmailGet(ctx context.Context, claims TokenClaims, raw
 		}
 
 		if decoded.Truncated {
+			out["complete"] = false
 			out["truncated"] = true
 			out["artifact_ref"] = buildGmailDecodedArtifactRef(
 				decoded,
