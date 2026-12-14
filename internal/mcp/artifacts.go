@@ -12,8 +12,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -33,7 +35,16 @@ const (
 	maxDOCXUncompressedBytes    = 64 << 20 // 64 MiB total decompressed limit
 	artifactLockFilename        = ".workit-artifacts.lock"
 	artifactMarkerFilename      = ".workit-artifact-store-v1"
+	artifactMarkerTempPrefix    = ".workit-marker-tmp-"
 	artifactMarkerContent       = "workit-artifact-store-v1\n"
+)
+
+type artifactMarkerState uint8
+
+const (
+	artifactMarkerMissing artifactMarkerState = iota
+	artifactMarkerValid
+	artifactMarkerEmpty
 )
 
 var (
@@ -185,7 +196,7 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 
 	markerPath := filepath.Join(dir, artifactMarkerFilename)
 
-	alreadyMarked, markerErr := validateArtifactMarker(markerPath)
+	markerState, markerErr := validateArtifactMarker(markerPath)
 	if markerErr != nil {
 		_ = dirLock.Unlock()
 
@@ -194,7 +205,8 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 		return nil, markerErr
 	}
 
-	if !alreadyMarked {
+	switch markerState {
+	case artifactMarkerMissing, artifactMarkerEmpty:
 		if conflictErr := checkUnmarkedArtifactDirConflicts(dir); conflictErr != nil {
 			_ = dirLock.Unlock()
 
@@ -203,19 +215,21 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 			return nil, conflictErr
 		}
 
-		if writeErr := writeArtifactMarker(markerPath); writeErr != nil {
+		if writeErr := writeArtifactMarker(dir); writeErr != nil {
 			_ = dirLock.Unlock()
 
 			cleanupDir()
 
 			return nil, writeErr
 		}
-	} else if sweepErr := sweepOwnedArtifactEntries(dir); sweepErr != nil {
-		_ = dirLock.Unlock()
+	case artifactMarkerValid:
+		if sweepErr := sweepOwnedArtifactEntries(dir); sweepErr != nil {
+			_ = dirLock.Unlock()
 
-		cleanupDir()
+			cleanupDir()
 
-		return nil, fmt.Errorf("sweep abandoned artifacts: %w", sweepErr)
+			return nil, fmt.Errorf("sweep abandoned artifacts: %w", sweepErr)
+		}
 	}
 
 	ttl := cfg.TTL
@@ -300,6 +314,14 @@ func isOwnedArtifactTempFileName(name string) bool {
 	return isASCIIDigits(strings.TrimPrefix(name, ".art-tmp-"))
 }
 
+func isOwnedMarkerTempFileName(name string) bool {
+	if !strings.HasPrefix(name, artifactMarkerTempPrefix) {
+		return false
+	}
+
+	return isASCIIDigits(strings.TrimPrefix(name, artifactMarkerTempPrefix))
+}
+
 func isOwnedDOCXWorkDirName(name string) bool {
 	if !strings.HasPrefix(name, ".docx-work-") {
 		return false
@@ -308,55 +330,109 @@ func isOwnedDOCXWorkDirName(name string) bool {
 	return isASCIIDigits(strings.TrimPrefix(name, ".docx-work-"))
 }
 
-func validateArtifactMarker(markerPath string) (bool, error) {
+func validateArtifactMarker(markerPath string) (artifactMarkerState, error) {
 	info, err := os.Lstat(markerPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return false, nil
+			return artifactMarkerMissing, nil
 		}
 
-		return false, fmt.Errorf("stat artifact store marker: %w", err)
+		return artifactMarkerMissing, fmt.Errorf("stat artifact store marker: %w", err)
 	}
 
 	if !info.Mode().IsRegular() {
-		return false, fmt.Errorf("%w: marker %s is not a regular file", errArtifactDirConflict, artifactMarkerFilename)
+		return artifactMarkerMissing, fmt.Errorf("%w: marker %s is not a regular file", errArtifactDirConflict, artifactMarkerFilename)
+	}
+
+	if info.Size() == 0 {
+		return artifactMarkerEmpty, nil
 	}
 
 	if info.Size() != int64(len(artifactMarkerContent)) {
-		return false, fmt.Errorf("%w: marker %s has invalid content", errArtifactDirConflict, artifactMarkerFilename)
+		return artifactMarkerMissing, fmt.Errorf("%w: marker %s has invalid content", errArtifactDirConflict, artifactMarkerFilename)
 	}
 
 	data, err := os.ReadFile(markerPath) //nolint:gosec // markerPath is inside validated artifact dir.
 	if err != nil {
-		return false, fmt.Errorf("read artifact store marker: %w", err)
+		return artifactMarkerMissing, fmt.Errorf("read artifact store marker: %w", err)
 	}
 
 	if string(data) != artifactMarkerContent {
-		return false, fmt.Errorf("%w: marker %s has invalid content", errArtifactDirConflict, artifactMarkerFilename)
+		return artifactMarkerMissing, fmt.Errorf("%w: marker %s has invalid content", errArtifactDirConflict, artifactMarkerFilename)
 	}
 
-	return true, nil
+	return artifactMarkerValid, nil
 }
 
-func writeArtifactMarker(markerPath string) error {
-	f, err := os.OpenFile(markerPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // markerPath is inside validated artifact dir.
+func writeArtifactMarker(dir string) error {
+	f, err := os.CreateTemp(dir, artifactMarkerTempPrefix+"*")
 	if err != nil {
-		return fmt.Errorf("create artifact store marker: %w", err)
+		return fmt.Errorf("create artifact store marker temp file: %w", err)
 	}
 
-	_, writeErr := io.WriteString(f, artifactMarkerContent)
-	closeErr := f.Close()
+	tmpPath := f.Name()
+	cleanup := true
 
-	if writeErr != nil {
-		_ = os.Remove(markerPath)
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
-		return fmt.Errorf("write artifact store marker: %w", writeErr)
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+
+		return fmt.Errorf("chmod artifact store marker temp file: %w", err)
 	}
 
-	if closeErr != nil {
-		_ = os.Remove(markerPath)
+	if _, err := io.WriteString(f, artifactMarkerContent); err != nil {
+		_ = f.Close()
 
-		return fmt.Errorf("close artifact store marker: %w", closeErr)
+		return fmt.Errorf("write artifact store marker: %w", err)
+	}
+
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+
+		return fmt.Errorf("sync artifact store marker: %w", err)
+	}
+
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close artifact store marker: %w", err)
+	}
+
+	markerPath := filepath.Join(dir, artifactMarkerFilename)
+	if err := os.Rename(tmpPath, markerPath); err != nil {
+		return fmt.Errorf("rename artifact store marker: %w", err)
+	}
+
+	cleanup = false
+
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("sync artifact store dir: %w", err)
+	}
+
+	return nil
+}
+
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		// Windows FlushFileBuffers rejects read-only directory handles with ACCESS_DENIED.
+		return nil
+	}
+
+	dirFile, err := os.Open(dir) //nolint:gosec // dir is the validated artifact store directory.
+	if err != nil {
+		return fmt.Errorf("open artifact dir for sync: %w", err)
+	}
+	defer dirFile.Close()
+
+	if err := dirFile.Sync(); err != nil {
+		if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.EROFS) {
+			return nil
+		}
+
+		return fmt.Errorf("sync artifact dir: %w", err)
 	}
 
 	return nil
@@ -365,6 +441,7 @@ func writeArtifactMarker(markerPath string) error {
 func isOwnedGeneratedName(name string) bool {
 	return isOwnedArtifactFileName(name) ||
 		isOwnedArtifactTempFileName(name) ||
+		isOwnedMarkerTempFileName(name) ||
 		isOwnedDOCXWorkDirName(name)
 }
 
@@ -388,7 +465,9 @@ func isOwnedArtifactEntry(entry os.DirEntry) bool {
 	mode := entry.Type()
 
 	if mode.IsRegular() {
-		return isOwnedArtifactFileName(name) || isOwnedArtifactTempFileName(name)
+		return isOwnedArtifactFileName(name) ||
+			isOwnedArtifactTempFileName(name) ||
+			isOwnedMarkerTempFileName(name)
 	}
 
 	if mode.IsDir() {

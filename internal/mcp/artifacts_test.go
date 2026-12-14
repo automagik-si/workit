@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -987,6 +988,466 @@ func TestArtifactStore_OwnershipAndCollisionSafetyOnStartupAndClose(t *testing.T
 	}
 
 	assertAllExist(t, "pre-marked close", keepMarked)
+}
+
+func TestArtifactStore_ZeroByteMarkerSelfHeal(t *testing.T) {
+	t.Parallel()
+
+	for _, withLock := range []bool{false, true} {
+		dir := t.TempDir()
+
+		markerPath := filepath.Join(dir, artifactMarkerFilename)
+		if err := os.WriteFile(markerPath, nil, 0o600); err != nil {
+			t.Fatalf("seed 0-byte marker: %v", err)
+		}
+
+		if withLock {
+			if err := os.WriteFile(filepath.Join(dir, artifactLockFilename), nil, 0o600); err != nil {
+				t.Fatalf("seed lock file: %v", err)
+			}
+		}
+
+		notesPath := filepath.Join(dir, "notes.txt")
+		notesContent := "keep user notes intact"
+
+		if err := os.WriteFile(notesPath, []byte(notesContent), 0o600); err != nil {
+			t.Fatalf("seed notes.txt: %v", err)
+		}
+
+		store, err := newArtifactStore(artifactStoreConfig{
+			Dir:          dir,
+			ReapInterval: time.Hour,
+		})
+		if err != nil {
+			t.Fatalf("withLock=%v: newArtifactStore failed to self-heal 0-byte marker: %v", withLock, err)
+		}
+
+		markerInfo, err := os.Lstat(markerPath)
+		if err != nil {
+			_ = store.Close()
+
+			t.Fatalf("withLock=%v: lstat healed marker: %v", withLock, err)
+		}
+
+		if !markerInfo.Mode().IsRegular() {
+			_ = store.Close()
+
+			t.Fatalf("withLock=%v: unexpected healed marker mode: %v", withLock, markerInfo.Mode())
+		}
+
+		if runtime.GOOS != "windows" && markerInfo.Mode().Perm() != 0o600 {
+			_ = store.Close()
+
+			t.Fatalf("withLock=%v: unexpected healed marker mode: %v", withLock, markerInfo.Mode())
+		}
+
+		gotMarker, err := os.ReadFile(markerPath)
+		if err != nil || string(gotMarker) != artifactMarkerContent {
+			_ = store.Close()
+
+			t.Fatalf("withLock=%v: healed marker mismatch: got %q err=%v", withLock, string(gotMarker), err)
+		}
+
+		gotNotes, err := os.ReadFile(notesPath)
+		if err != nil || string(gotNotes) != notesContent {
+			_ = store.Close()
+
+			t.Fatalf("withLock=%v: notes.txt corrupted: got %q err=%v", withLock, string(gotNotes), err)
+		}
+
+		assertNoMarkerTempFiles(t, dir)
+
+		tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}
+		payload := []byte("healed-store-artifact-payload")
+
+		meta, err := store.Put(tenant, artifactPutParams{
+			Account:  "alice@example.com",
+			Provider: ProviderGoogle,
+			Filename: "contract.docx",
+			MimeType: docxMimeType,
+		}, 0, bytes.NewReader(payload))
+		if err != nil {
+			_ = store.Close()
+
+			t.Fatalf("withLock=%v: Put on healed store: %v", withLock, err)
+		}
+
+		gotMeta, filePath, release, err := store.OpenVerified(tenant, meta.ID)
+		if err != nil {
+			_ = store.Close()
+
+			t.Fatalf("withLock=%v: OpenVerified on healed store: %v", withLock, err)
+		}
+
+		gotBytes, readErr := os.ReadFile(filePath)
+
+		release()
+
+		if readErr != nil || !bytes.Equal(gotBytes, payload) || gotMeta.ID != meta.ID {
+			_ = store.Close()
+
+			t.Fatalf("withLock=%v: OpenVerified data mismatch: id=%q bytes=%q err=%v", withLock, gotMeta.ID, string(gotBytes), readErr)
+		}
+
+		if closeErr := store.Close(); closeErr != nil {
+			t.Fatalf("withLock=%v: Close healed store: %v", withLock, closeErr)
+		}
+
+		// Reopening after Close succeeds cleanly on the now-validly-marked store.
+		reopened, err := newArtifactStore(artifactStoreConfig{
+			Dir:          dir,
+			ReapInterval: time.Hour,
+		})
+		if err != nil {
+			t.Fatalf("withLock=%v: reopen healed store: %v", withLock, err)
+		}
+
+		if closeErr := reopened.Close(); closeErr != nil {
+			t.Fatalf("withLock=%v: close reopened store: %v", withLock, closeErr)
+		}
+	}
+}
+
+func TestArtifactStore_ZeroByteMarkerWithConflictFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name           string
+		conflictRel    string
+		isDir          bool
+		conflictNested string
+		content        string
+	}{
+		{
+			name:        "artifact-bin",
+			conflictRel: "art_0123456789abcdef0123456789abcdef.bin",
+			content:     "pre-existing artifact bytes",
+		},
+		{
+			name:        "art-tmp-file",
+			conflictRel: ".art-tmp-123",
+			content:     "pre-existing art temp bytes",
+		},
+		{
+			name:           "docx-work-dir",
+			conflictRel:    ".docx-work-123",
+			isDir:          true,
+			conflictNested: "draft.docx",
+			content:        "pre-existing docx work bytes",
+		},
+		{
+			name:        "marker-tmp-file",
+			conflictRel: ".workit-marker-tmp-123",
+			content:     "pre-existing marker temp bytes",
+		},
+	} {
+		dir := t.TempDir()
+
+		markerPath := filepath.Join(dir, artifactMarkerFilename)
+		if err := os.WriteFile(markerPath, nil, 0o600); err != nil {
+			t.Fatalf("%s: seed 0-byte marker: %v", tc.name, err)
+		}
+
+		verifyPath := filepath.Join(dir, tc.conflictRel)
+		if tc.isDir {
+			if err := os.MkdirAll(verifyPath, 0o700); err != nil {
+				t.Fatalf("%s: mkdir conflict dir: %v", tc.name, err)
+			}
+
+			verifyPath = filepath.Join(verifyPath, tc.conflictNested)
+		}
+
+		if err := os.WriteFile(verifyPath, []byte(tc.content), 0o600); err != nil {
+			t.Fatalf("%s: seed conflict file: %v", tc.name, err)
+		}
+
+		store, err := newArtifactStore(artifactStoreConfig{
+			Dir:          dir,
+			ReapInterval: time.Hour,
+		})
+		if !errors.Is(err, errArtifactDirConflict) {
+			if store != nil {
+				_ = store.Close()
+			}
+
+			t.Fatalf("%s: expected errArtifactDirConflict, got %v", tc.name, err)
+		}
+
+		// Both the 0-byte marker and conflicting entry MUST remain completely untouched.
+		markerInfo, statErr := os.Lstat(markerPath)
+		if statErr != nil || !markerInfo.Mode().IsRegular() || markerInfo.Size() != 0 {
+			t.Fatalf("%s: expected 0-byte marker untouched, info=%+v err=%v", tc.name, markerInfo, statErr)
+		}
+
+		gotConflict, readErr := os.ReadFile(verifyPath)
+		if readErr != nil || string(gotConflict) != tc.content {
+			t.Fatalf("%s: expected conflict entry untouched, got %q err=%v", tc.name, string(gotConflict), readErr)
+		}
+	}
+
+	// Pre-existing .workit-marker-tmp-123 in an unmarked directory MUST also fail closed.
+	unmarkedDir := t.TempDir()
+	preExistingTmp := filepath.Join(unmarkedDir, ".workit-marker-tmp-123")
+
+	if err := os.WriteFile(preExistingTmp, []byte("precious"), 0o600); err != nil {
+		t.Fatalf("seed unmarked marker tmp: %v", err)
+	}
+
+	store, err := newArtifactStore(artifactStoreConfig{
+		Dir:          unmarkedDir,
+		ReapInterval: time.Hour,
+	})
+	if !errors.Is(err, errArtifactDirConflict) {
+		if store != nil {
+			_ = store.Close()
+		}
+
+		t.Fatalf("unmarked marker tmp: expected errArtifactDirConflict, got %v", err)
+	}
+
+	if _, statErr := os.Lstat(filepath.Join(unmarkedDir, artifactMarkerFilename)); !os.IsNotExist(statErr) {
+		t.Fatalf("unmarked marker tmp: expected no marker written, statErr=%v", statErr)
+	}
+
+	gotTmp, readErr := os.ReadFile(preExistingTmp)
+	if readErr != nil || string(gotTmp) != "precious" {
+		t.Fatalf("unmarked marker tmp: expected file untouched, got %q err=%v", string(gotTmp), readErr)
+	}
+}
+
+func TestArtifactStore_InvalidMarkerFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	equalLenInvalid := "workit-artifact-store-v2\n"
+	if len(equalLenInvalid) != len(artifactMarkerContent) {
+		t.Fatalf("test setup bug: expected equal length %d, got %d", len(artifactMarkerContent), len(equalLenInvalid))
+	}
+
+	for _, tc := range []struct {
+		name   string
+		setup  func(dir, markerPath string)
+		verify func(dir, markerPath string)
+	}{
+		{
+			name: "wrong-content",
+			setup: func(_, markerPath string) {
+				if err := os.WriteFile(markerPath, []byte("wrong\n"), 0o600); err != nil {
+					t.Fatalf("write wrong marker: %v", err)
+				}
+			},
+			verify: func(_, markerPath string) {
+				got, err := os.ReadFile(markerPath)
+				if err != nil || string(got) != "wrong\n" {
+					t.Fatalf("expected wrong marker untouched, got %q err=%v", string(got), err)
+				}
+			},
+		},
+		{
+			name: "equal-length-wrong-content",
+			setup: func(_, markerPath string) {
+				if err := os.WriteFile(markerPath, []byte(equalLenInvalid), 0o600); err != nil {
+					t.Fatalf("write equal-length invalid marker: %v", err)
+				}
+			},
+			verify: func(_, markerPath string) {
+				got, err := os.ReadFile(markerPath)
+				if err != nil || string(got) != equalLenInvalid {
+					t.Fatalf("expected equal-length invalid marker untouched, got %q err=%v", string(got), err)
+				}
+			},
+		},
+		{
+			name: "symlink-to-valid-marker",
+			setup: func(dir, markerPath string) {
+				target := filepath.Join(dir, "real-marker.txt")
+				if err := os.WriteFile(target, []byte(artifactMarkerContent), 0o600); err != nil {
+					t.Fatalf("write symlink target: %v", err)
+				}
+
+				if err := os.Symlink(target, markerPath); err != nil {
+					t.Fatalf("symlink marker: %v", err)
+				}
+			},
+			verify: func(_, markerPath string) {
+				info, err := os.Lstat(markerPath)
+				if err != nil || info.Mode()&os.ModeSymlink == 0 {
+					t.Fatalf("expected symlink marker untouched, info=%+v err=%v", info, err)
+				}
+			},
+		},
+		{
+			name: "symlink-to-zero-byte-file",
+			setup: func(dir, markerPath string) {
+				target := filepath.Join(dir, "empty-target.txt")
+				if err := os.WriteFile(target, nil, 0o600); err != nil {
+					t.Fatalf("write empty symlink target: %v", err)
+				}
+
+				if err := os.Symlink(target, markerPath); err != nil {
+					t.Fatalf("symlink empty marker: %v", err)
+				}
+			},
+			verify: func(_, markerPath string) {
+				info, err := os.Lstat(markerPath)
+				if err != nil || info.Mode()&os.ModeSymlink == 0 {
+					t.Fatalf("expected symlink-to-empty marker untouched, info=%+v err=%v", info, err)
+				}
+			},
+		},
+		{
+			name: "directory-marker",
+			setup: func(_, markerPath string) {
+				if err := os.MkdirAll(markerPath, 0o700); err != nil {
+					t.Fatalf("mkdir marker: %v", err)
+				}
+			},
+			verify: func(_, markerPath string) {
+				info, err := os.Lstat(markerPath)
+				if err != nil || !info.IsDir() {
+					t.Fatalf("expected directory marker untouched, info=%+v err=%v", info, err)
+				}
+			},
+		},
+	} {
+		dir := t.TempDir()
+		markerPath := filepath.Join(dir, artifactMarkerFilename)
+		tc.setup(dir, markerPath)
+
+		store, err := newArtifactStore(artifactStoreConfig{
+			Dir:          dir,
+			ReapInterval: time.Hour,
+		})
+		if !errors.Is(err, errArtifactDirConflict) {
+			if store != nil {
+				_ = store.Close()
+			}
+
+			t.Fatalf("%s: expected errArtifactDirConflict, got %v", tc.name, err)
+		}
+
+		tc.verify(dir, markerPath)
+		assertNoMarkerTempFiles(t, dir)
+	}
+}
+
+func TestArtifactStore_AtomicMarkerWriteHygieneAndSweep(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	store1, err := newArtifactStore(artifactStoreConfig{
+		Dir:          dir,
+		ReapInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("newArtifactStore store1: %v", err)
+	}
+
+	markerPath := filepath.Join(dir, artifactMarkerFilename)
+
+	markerInfo, err := os.Lstat(markerPath)
+	if err != nil {
+		_ = store1.Close()
+
+		t.Fatalf("lstat marker: %v", err)
+	}
+
+	if !markerInfo.Mode().IsRegular() {
+		_ = store1.Close()
+
+		t.Fatalf("expected regular marker, got %v", markerInfo.Mode())
+	}
+
+	if runtime.GOOS != "windows" && markerInfo.Mode().Perm() != 0o600 {
+		_ = store1.Close()
+
+		t.Fatalf("expected 0600 marker, got %v", markerInfo.Mode())
+	}
+
+	gotMarker, err := os.ReadFile(markerPath)
+	if err != nil || string(gotMarker) != artifactMarkerContent {
+		_ = store1.Close()
+
+		t.Fatalf("marker content mismatch: got %q err=%v", string(gotMarker), err)
+	}
+
+	assertNoMarkerTempFiles(t, dir)
+
+	if closeErr := store1.Close(); closeErr != nil {
+		t.Fatalf("store1 Close: %v", closeErr)
+	}
+
+	// Seed an abandoned regular .workit-marker-tmp-123 plus non-matching lookalikes.
+	abandonedMarkerTmp := filepath.Join(dir, ".workit-marker-tmp-123")
+	if writeErr := os.WriteFile(abandonedMarkerTmp, []byte("partial"), 0o600); writeErr != nil {
+		t.Fatalf("write abandoned marker tmp: %v", writeErr)
+	}
+
+	nonRegularTmpDir := filepath.Join(dir, ".workit-marker-tmp-999")
+	if mkdirErr := os.MkdirAll(nonRegularTmpDir, 0o700); mkdirErr != nil {
+		t.Fatalf("mkdir nonRegularTmpDir: %v", mkdirErr)
+	}
+
+	nonRegularKeep := filepath.Join(nonRegularTmpDir, "keep.txt")
+	if writeErr := os.WriteFile(nonRegularKeep, []byte("keep-dir"), 0o600); writeErr != nil {
+		t.Fatalf("write nonRegularKeep: %v", writeErr)
+	}
+
+	nonDigitTmp := filepath.Join(dir, ".workit-marker-tmp-abc")
+	if writeErr := os.WriteFile(nonDigitTmp, []byte("keep-nondigit"), 0o600); writeErr != nil {
+		t.Fatalf("write nonDigitTmp: %v", writeErr)
+	}
+
+	emptySuffixTmp := filepath.Join(dir, ".workit-marker-tmp-")
+	if writeErr := os.WriteFile(emptySuffixTmp, []byte("keep-empty"), 0o600); writeErr != nil {
+		t.Fatalf("write emptySuffixTmp: %v", writeErr)
+	}
+
+	store2, err := newArtifactStore(artifactStoreConfig{
+		Dir:          dir,
+		ReapInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("newArtifactStore store2: %v", err)
+	}
+
+	if _, statErr := os.Stat(abandonedMarkerTmp); !os.IsNotExist(statErr) {
+		_ = store2.Close()
+
+		t.Fatalf("expected abandoned .workit-marker-tmp-123 regular file to be swept, statErr=%v", statErr)
+	}
+
+	for path, want := range map[string]string{
+		nonRegularKeep: "keep-dir",
+		nonDigitTmp:    "keep-nondigit",
+		emptySuffixTmp: "keep-empty",
+	} {
+		got, readErr := os.ReadFile(path)
+		if readErr != nil || string(got) != want {
+			_ = store2.Close()
+
+			t.Fatalf("expected %s to survive sweep untouched, got %q err=%v", path, string(got), readErr)
+		}
+	}
+
+	if closeErr := store2.Close(); closeErr != nil {
+		t.Fatalf("store2 Close: %v", closeErr)
+	}
+}
+
+func assertNoMarkerTempFiles(t *testing.T, dir string) {
+	t.Helper()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", dir, err)
+	}
+
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), artifactMarkerTempPrefix) {
+			t.Fatalf("expected no leftover marker temp files in %s, found %q", dir, entry.Name())
+		}
+	}
 }
 
 func writeCustomZip(t *testing.T, dst string, fn func(zw *zip.Writer)) {
