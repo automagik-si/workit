@@ -25,7 +25,7 @@ Guidance for contributors and coding agents working in `automagik-si/workit`.
 - `internal/mcp/` — Streamable HTTP MCP 2025-03-26+ server, OAuth 2.1 AS/broker (RFC 9728 / RFC 8414 / RFC 7591 / CIMD), dual bearer validator, encrypted SQLite token store, provider connections, and browser UI.
 - `internal/automagikid/` — Automagik ID OIDC/PKCE/device-code client and `EdDSA` `at+jwt` verifier.
 - `internal/googleapi/`, `internal/googleauth/` — Google Workspace clients and local OAuth helpers.
-- `internal/m365/` — Microsoft 365 read-only pilot client (Outlook mail & calendar).
+- `internal/msauth/`, `internal/msgraph/` — Microsoft 365 OAuth helpers and read-only pilot Graph client (Outlook mail & calendar).
 - `internal/docx/`, `internal/sync/`, `internal/config/`, `internal/secrets/` — Local DOCX editing, Drive sync, JSON5 config, and keyring backends.
 - `plugins/workit/` — Agent plugin and 28 skill files.
 - `docs/` — User and operator documentation (`auth.md`, `apps-id-contract.md`, `google-oauth-verification.md`, `commands.md`, `agent.md`, `development.md`, `RELEASING.md`).

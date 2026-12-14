@@ -32,12 +32,23 @@ branch="${RELEASE_BRANCH:-dev}"
 remote="${RELEASE_REMOTE:-origin}"
 own="${RELEASE_TAG:-}"
 
-# When RELEASE_BRANCH is unset and the remote does not carry dev (for example
-# a legacy repository or test fixture initialized with main), fall back to main.
-if [ -z "${RELEASE_BRANCH:-}" ] \
-  && ! git ls-remote --exit-code --heads "$remote" "refs/heads/${branch}" >/dev/null 2>&1 \
-  && git ls-remote --exit-code --heads "$remote" "refs/heads/main" >/dev/null 2>&1; then
-  branch="main"
+# When RELEASE_BRANCH is unset and the remote does not carry dev (rc 2, for
+# example a legacy repository or test fixture initialized with main), fall back
+# to main. Propagate any other nonzero exit code (e.g. 128 network/repo error).
+if [ -z "${RELEASE_BRANCH:-}" ]; then
+  rc=0
+  git ls-remote --exit-code --heads "$remote" "refs/heads/${branch}" >/dev/null || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    main_rc=0
+    git ls-remote --exit-code --heads "$remote" "refs/heads/main" >/dev/null || main_rc=$?
+    if [ "$main_rc" -eq 0 ]; then
+      branch="main"
+    elif [ "$main_rc" -ne 2 ]; then
+      exit "$main_rc"
+    fi
+  elif [ "$rc" -ne 0 ]; then
+    exit "$rc"
+  fi
 fi
 
 git fetch --quiet --force --tags "$remote" "+refs/heads/${branch}:refs/remotes/${remote}/${branch}"

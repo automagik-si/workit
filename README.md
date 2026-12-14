@@ -219,12 +219,15 @@ Run your own `wk mcp serve` instance using the multi-arch `scratch` OCI image (`
 
 ```bash
 docker run --read-only \
+  -e WK_MCP_RESOURCE_URL=https://workit.example.com \
   -v workit-state:/var/lib/workit \
   -v /path/to/secrets:/run/arca-secrets:ro \
   -p 8080:8080 \
-  ghcr.io/automagik-si/workit:latest
+  ghcr.io/automagik-si/workit:dev
 ```
 
+- Published tags follow `dev`, release tags (`v*`), and commit SHAs (`sha-*`); pin a release tag or an immutable `@sha256:...` digest in production.
+- Set `WK_MCP_RESOURCE_URL` to your own public origin (otherwise it defaults to `https://workit.automagik.si`) and register that origin's OAuth callback URLs (`/oauth/callback` and `/connections/{provider}/callback`) with your identity and provider OAuth apps.
 - Runs as unprivileged user `10001:10001` with a read-only root filesystem and CA certificates only.
 - Persists encrypted SQLite token state in `/var/lib/workit/mcp_tokens.db` (`0600`).
 - Reads secrets file-first from `/run/arca-secrets/<KEY>` (`WK_MCP_MASTER_KEY`, `WK_MCP_WORKIT_CLIENT_SECRET`, `WK_CLIENT_ID`, `WK_CLIENT_SECRET`, `WK_M365_CLIENT_ID`, `WK_M365_TENANT_ID`), falling back to environment variables when a file is absent.
@@ -337,17 +340,17 @@ wk docx cat report.docx
 # Find and replace text
 wk docx replace report.docx "DRAFT" "FINAL" -o report.docx
 
-# Insert content at a bookmark
-wk docx insert report.docx --bookmark SECTION_1 --text "New paragraph."
+# Insert a paragraph after a heading or paragraph
+wk docx insert report.docx --after "heading:Summary" --text "New paragraph."
 
 # Add tracked changes (review mode)
-wk docx replace report.docx "old text" "new text" --tracked-changes
+wk docx track report.docx --replace "old text" --new "new text"
 
 # Rewrite document from markdown
-wk docx rewrite report.docx --from-markdown content.md
+wk docx rewrite report.docx --from content.md
 
-# Export to PDF
-wk docx export report.docx --format pdf -o report.pdf
+# Convert to PDF (via LibreOffice)
+wk docx to-pdf report.docx -o report.pdf
 ```
 
 See [docs/commands.md](docs/commands.md) for the full DOCX and Workspace command reference.

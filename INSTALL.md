@@ -202,15 +202,18 @@ wk auth service-account set impersonate@company.com --key /path/to/key.json
 
 ## 6. Self-Hosted MCP Server (OCI Container)
 
-Pull and run the multi-arch container image (`linux/amd64`, `linux/arm64`) from GHCR:
+Pull and run the multi-arch container image (`linux/amd64`, `linux/arm64`) from GHCR (use `:dev` or a `v*` release tag, or pin an immutable `@sha256:...` digest in production):
 
 ```bash
 docker run --read-only \
+  -e WK_MCP_RESOURCE_URL=https://workit.example.com \
   -v workit-state:/var/lib/workit \
   -v /path/to/secrets:/run/arca-secrets:ro \
   -p 8080:8080 \
-  ghcr.io/automagik-si/workit:latest
+  ghcr.io/automagik-si/workit:dev
 ```
+
+Set `WK_MCP_RESOURCE_URL` to your public HTTPS origin (otherwise the server advertises `https://workit.automagik.si` by default) and register that origin's OAuth callback URLs (`/oauth/callback` and `/connections/{provider}/callback`) with your identity and provider OAuth apps.
 
 See [docs/apps-id-contract.md](docs/apps-id-contract.md#6-self-hosted-oci-runtime-contract) for required secret files (`WK_MCP_MASTER_KEY`, OAuth client credentials) and proxy headers.
 

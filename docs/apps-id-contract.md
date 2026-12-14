@@ -239,15 +239,16 @@ Mount the directory read-only, preferably from memory-backed storage, with files
 ### 6.3 Network and Entrypoint
 
 - The container listens on `:8080` (plain HTTP). Terminate TLS in front of it as described in section 5.1 and forward to port `8080`.
-- Default command: `wk mcp serve` with no flags, which listens on `:8080` and uses `https://workit.automagik.si` as the resource URL. Set `WK_MCP_ADDR`, `WK_MCP_RESOURCE_URL` or `WK_MCP_BASE_URL` (or pass the matching flags) to serve under a different address or public URL.
+- Default command: `wk mcp serve` with no flags, which listens on `:8080` and uses `https://workit.automagik.si` as the resource URL. Set `WK_MCP_ADDR`, `WK_MCP_RESOURCE_URL` or `WK_MCP_BASE_URL` (or pass the matching flags) to serve under a different address or public URL. Self-hosted deployments must set `WK_MCP_RESOURCE_URL` to their own public origin and register that origin's OAuth callback URLs (`/oauth/callback` and `/connections/{provider}/callback`) with Automagik ID and the configured provider OAuth apps.
 - Liveness/readiness: `GET /healthz` returns `200 {"status":"ok"}` without authentication.
 
-Example with a generic container runtime:
+Example with a generic container runtime (use `:dev` or a `v*` release tag, or pin an immutable `@sha256:...` digest in production):
 
 ```sh
 docker run --read-only \
+  -e WK_MCP_RESOURCE_URL=https://workit.example.com \
   -v workit-state:/var/lib/workit \
   -v /path/to/secrets:/run/arca-secrets:ro \
   -p 8080:8080 \
-  ghcr.io/automagik-si/workit:latest
+  ghcr.io/automagik-si/workit:dev
 ```
