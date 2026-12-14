@@ -141,6 +141,11 @@ func NewServer(cfg Config) (*Server, error) {
 		})
 	}
 
+	var oauthState oauthStateStore
+	if persistent, ok := cfg.TokenStore.(oauthStateStore); ok {
+		oauthState = persistent
+	}
+
 	as, err := newOAuthAS(oauthASConfig{
 		BaseURL:              cfg.BaseURL,
 		ResourceURL:          cfg.ResourceURL,
@@ -154,6 +159,7 @@ func NewServer(cfg Config) (*Server, error) {
 		UpstreamJWKS:         upstreamJWKS,
 		HTTPClient:           cfg.HTTPClient,
 		CIMDClient:           cfg.CIMDClient,
+		StateStore:           oauthState,
 		Now:                  cfg.Now,
 	})
 	if err != nil {

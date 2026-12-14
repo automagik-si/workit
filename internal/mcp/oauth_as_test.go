@@ -12,7 +12,9 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -827,4 +829,1049 @@ func extractHTMLInputValue(t *testing.T, body, name string) string {
 	}
 
 	return rest[:end]
+}
+
+func TestMatchesRegisteredRedirectURI(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		registered []string
+		candidate  string
+		want       bool
+	}{
+		{
+			name:       "localhost dynamic port match",
+			registered: []string{"http://localhost:11111/callback"},
+			candidate:  "http://localhost:22222/callback",
+			want:       true,
+		},
+		{
+			name:       "localhost min and max canonical ports",
+			registered: []string{"http://localhost:11111/callback"},
+			candidate:  "http://localhost:65535/callback",
+			want:       true,
+		},
+		{
+			name:       "localhost registered without port matches ephemeral port",
+			registered: []string{"http://localhost/callback"},
+			candidate:  "http://localhost:54321/callback",
+			want:       true,
+		},
+		{
+			name:       "ipv4 loopback without port matches ephemeral port",
+			registered: []string{"http://127.0.0.1/callback"},
+			candidate:  "http://127.0.0.1:49152/callback",
+			want:       true,
+		},
+		{
+			name:       "ipv4 loopback with port matches without port",
+			registered: []string{"http://127.0.0.1:49152/callback"},
+			candidate:  "http://127.0.0.1/callback",
+			want:       true,
+		},
+		{
+			name:       "ipv6 loopback dynamic port match",
+			registered: []string{"http://[::1]:1111/cb"},
+			candidate:  "http://[::1]:2222/cb",
+			want:       true,
+		},
+		{
+			name:       "ipv6 loopback without port matches with port",
+			registered: []string{"http://[::1]/cb"},
+			candidate:  "http://[::1]:2222/cb",
+			want:       true,
+		},
+		{
+			name:       "loopback preserves exact query match",
+			registered: []string{"http://localhost:1111/cb?mode=mcp&v=1"},
+			candidate:  "http://localhost:2222/cb?mode=mcp&v=1",
+			want:       true,
+		},
+		{
+			name:       "reject cross-host localhost vs 127.0.0.1",
+			registered: []string{"http://localhost:1111/callback"},
+			candidate:  "http://127.0.0.1:1111/callback",
+			want:       false,
+		},
+		{
+			name:       "reject cross-host 127.0.0.1 vs localhost",
+			registered: []string{"http://127.0.0.1:1111/callback"},
+			candidate:  "http://localhost:2222/callback",
+			want:       false,
+		},
+		{
+			name:       "reject cross-host ipv6 vs ipv4",
+			registered: []string{"http://[::1]:1111/callback"},
+			candidate:  "http://127.0.0.1:2222/callback",
+			want:       false,
+		},
+		{
+			name:       "reject path mismatch other",
+			registered: []string{"http://localhost:1111/callback"},
+			candidate:  "http://localhost:2222/other",
+			want:       false,
+		},
+		{
+			name:       "reject path mismatch suffix",
+			registered: []string{"http://localhost:1111/callback"},
+			candidate:  "http://localhost:2222/callback/extra",
+			want:       false,
+		},
+		{
+			name:       "reject escaped path mismatch",
+			registered: []string{"http://localhost:1111/callback"},
+			candidate:  "http://localhost:2222/%63allback",
+			want:       false,
+		},
+		{
+			name:       "reject empty path vs slash path",
+			registered: []string{"http://localhost:1111"},
+			candidate:  "http://localhost:2222/",
+			want:       false,
+		},
+		{
+			name:       "reject query added",
+			registered: []string{"http://localhost:1111/callback"},
+			candidate:  "http://localhost:2222/callback?a=1",
+			want:       false,
+		},
+		{
+			name:       "reject query mismatch",
+			registered: []string{"http://localhost:1111/callback?a=1"},
+			candidate:  "http://localhost:2222/callback?a=2",
+			want:       false,
+		},
+		{
+			name:       "reject trailing empty question mark mismatch",
+			registered: []string{"http://localhost:1111/callback"},
+			candidate:  "http://localhost:2222/callback?",
+			want:       false,
+		},
+		{
+			name:       "reject port zero",
+			registered: []string{"http://localhost:1111/callback"},
+			candidate:  "http://localhost:0/callback",
+			want:       false,
+		},
+		{
+			name:       "reject port 65536",
+			registered: []string{"http://localhost:1111/callback"},
+			candidate:  "http://localhost:65536/callback",
+			want:       false,
+		},
+		{
+			name:       "reject non-canonical leading-zero port",
+			registered: []string{"http://localhost:1111/callback"},
+			candidate:  "http://localhost:08080/callback",
+			want:       false,
+		},
+		{
+			name:       "reject trailing colon empty port",
+			registered: []string{"http://localhost:1111/callback"},
+			candidate:  "http://localhost:/callback",
+			want:       false,
+		},
+		{
+			name:       "reject userinfo on loopback",
+			registered: []string{"http://localhost:1111/callback"},
+			candidate:  "http://user@localhost:2222/callback",
+			want:       false,
+		},
+		{
+			name:       "reject fragment on loopback",
+			registered: []string{"http://localhost:1111/callback"},
+			candidate:  "http://localhost:2222/callback#frag",
+			want:       false,
+		},
+		{
+			name:       "https exact match allowed",
+			registered: []string{"https://app.example:8443/callback"},
+			candidate:  "https://app.example:8443/callback",
+			want:       true,
+		},
+		{
+			name:       "reject https port variation on public host",
+			registered: []string{"https://app.example:8443/callback"},
+			candidate:  "https://app.example:9443/callback",
+			want:       false,
+		},
+		{
+			name:       "reject https adding default port",
+			registered: []string{"https://app.example/callback"},
+			candidate:  "https://app.example:443/callback",
+			want:       false,
+		},
+		{
+			name:       "reject https port variation even on localhost",
+			registered: []string{"https://localhost:8443/callback"},
+			candidate:  "https://localhost:9443/callback",
+			want:       false,
+		},
+		{
+			name:       "reject https port variation even on 127.0.0.1",
+			registered: []string{"https://127.0.0.1:8443/callback"},
+			candidate:  "https://127.0.0.1:9443/callback",
+			want:       false,
+		},
+		{
+			name:       "reject scheme downgrade from https to http",
+			registered: []string{"https://localhost:1111/callback"},
+			candidate:  "http://localhost:1111/callback",
+			want:       false,
+		},
+		{
+			name:       "reject scheme upgrade from http to https",
+			registered: []string{"http://localhost:1111/callback"},
+			candidate:  "https://localhost:1111/callback",
+			want:       false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := matchesRegisteredRedirectURI(tc.registered, tc.candidate)
+			if got != tc.want {
+				t.Fatalf("matchesRegisteredRedirectURI(%v, %q) = %v, want %v", tc.registered, tc.candidate, got, tc.want)
+			}
+		})
+	}
+}
+
+func newTestUpstreamIDP(t *testing.T, subject string) (*httptest.Server, func(url.Values)) {
+	t.Helper()
+
+	_, upstreamPriv, upstreamJWK := generateTestEdDSAKey(t, "up-k1")
+
+	var (
+		mu            sync.Mutex
+		lastAuthQuery url.Values
+	)
+
+	setAuthQuery := func(q url.Values) {
+		mu.Lock()
+		lastAuthQuery = q
+
+		mu.Unlock()
+	}
+
+	getAuthQuery := func() url.Values {
+		mu.Lock()
+		defer mu.Unlock()
+
+		return lastAuthQuery
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/jwks":
+			_ = json.NewEncoder(w).Encode(jwksDocument{Keys: []jwkEntry{upstreamJWK}})
+		case "/oauth2/token":
+			if err := r.ParseForm(); err != nil {
+				t.Fatalf("parse upstream token form: %v", err)
+			}
+
+			authQuery := getAuthQuery()
+			if authQuery != nil && !verifyPKCES256(r.Form.Get("code_verifier"), authQuery.Get("code_challenge")) {
+				t.Fatalf("upstream PKCE verification failed")
+			}
+
+			now := time.Now().UTC()
+			idTok, _ := signEdDSAJWT(upstreamPriv, map[string]string{
+				"alg": "EdDSA",
+				"typ": "JWT",
+				"kid": "up-k1",
+			}, map[string]any{
+				"iss": DefaultUpstreamIssuer,
+				"sub": subject,
+				"aud": "workit-mcp",
+				"iat": now.Unix(),
+				"exp": now.Add(5 * time.Minute).Unix(),
+			})
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "up-at",
+				"id_token":     idTok,
+				"token_type":   "Bearer",
+				"expires_in":   300,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	return srv, setAuthQuery
+}
+
+func registerTestDCRClient(t *testing.T, srv *Server, redirectURIs []string, authMethod string) (clientID, clientSecret string) {
+	t.Helper()
+
+	payload, err := json.Marshal(map[string]any{
+		"client_name":                "Loopback Test Client",
+		"redirect_uris":              redirectURIs,
+		"token_endpoint_auth_method": authMethod,
+	})
+	if err != nil {
+		t.Fatalf("marshal DCR payload: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/oauth/register", bytes.NewReader(payload))
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 from /oauth/register, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		ClientID     string `json:"client_id"`
+		ClientSecret string `json:"client_secret"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal DCR response: %v", err)
+	}
+
+	if resp.ClientID == "" {
+		t.Fatalf("empty client_id in DCR response")
+	}
+
+	return resp.ClientID, resp.ClientSecret
+}
+
+func approveTestConsent(t *testing.T, srv *Server, authQuery url.Values) url.Values {
+	t.Helper()
+
+	getReq := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+authQuery.Encode(), nil)
+	getRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(getRec, getReq)
+
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 HTML consent page, got %d (%s)", getRec.Code, getRec.Body.String())
+	}
+
+	csrfCookie := findCookie(getRec.Result().Cookies(), oauthCSRFCookieName)
+	if csrfCookie == nil {
+		t.Fatalf("missing CSRF cookie on GET /oauth/authorize")
+	}
+
+	bodyHTML := getRec.Body.String()
+	form := url.Values{
+		"consent_token": {extractHTMLInputValue(t, bodyHTML, "consent_token")},
+		"csrf_token":    {extractHTMLInputValue(t, bodyHTML, "csrf_token")},
+		"decision":      {"approve"},
+	}
+
+	postReq := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(form.Encode()))
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postReq.AddCookie(csrfCookie)
+	postRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(postRec, postReq)
+
+	if postRec.Code != http.StatusFound {
+		t.Fatalf("expected 302 after consent approval, got %d (%s)", postRec.Code, postRec.Body.String())
+	}
+
+	upRedirect, err := url.Parse(postRec.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse upstream redirect: %v", err)
+	}
+
+	return upRedirect.Query()
+}
+
+func TestOAuthAS_DynamicLoopbackPortAndExactTokenBinding(t *testing.T) {
+	t.Parallel()
+
+	upstreamSrv, setAuthQuery := newTestUpstreamIDP(t, "tenant-loopback")
+
+	store, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatalf("NewMemoryTokenStore: %v", err)
+	}
+
+	srv, err := NewServer(Config{
+		BaseURL:              "https://workit.automagik.si",
+		ResourceURL:          "https://workit.automagik.si",
+		UpstreamIssuer:       DefaultUpstreamIssuer,
+		UpstreamAuthURL:      upstreamSrv.URL + "/oauth2/authorize",
+		UpstreamTokenURL:     upstreamSrv.URL + "/oauth2/token",
+		UpstreamJWKSURL:      upstreamSrv.URL + "/jwks",
+		UpstreamClientID:     "workit-mcp",
+		UpstreamClientSecret: "workit-mcp-secret",
+		MasterKey:            testMasterKey(t),
+		TokenStore:           store,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	clientID, _ := registerTestDCRClient(t, srv, []string{"http://localhost:11111/callback"}, "none")
+
+	// Reject cross-host and path mismatch at /oauth/authorize.
+	for _, badRedirect := range []string{
+		"http://127.0.0.1:22222/callback",
+		"http://localhost:22222/other",
+		"http://localhost:22222/callback/extra",
+		"http://localhost:22222/callback?extra=1",
+		"http://localhost:0/callback",
+		"http://localhost:65536/callback",
+		"https://localhost:22222/callback",
+	} {
+		_, challenge, _ := newPKCEPair()
+		badQuery := url.Values{
+			"response_type":         {"code"},
+			"client_id":             {clientID},
+			"redirect_uri":          {badRedirect},
+			"code_challenge":        {challenge},
+			"code_challenge_method": {"S256"},
+			"state":                 {"s-bad"},
+		}
+		req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+badQuery.Encode(), nil)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid_redirect_uri") {
+			t.Fatalf("expected 400 invalid_redirect_uri for %q, got %d (%s)", badRedirect, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Reject HTTPS port variations at /oauth/authorize.
+	httpsClientID, _ := registerTestDCRClient(t, srv, []string{"https://app.example:8443/callback"}, "none")
+	_, httpsChallenge, _ := newPKCEPair()
+	httpsBadQuery := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {httpsClientID},
+		"redirect_uri":          {"https://app.example:9443/callback"},
+		"code_challenge":        {httpsChallenge},
+		"code_challenge_method": {"S256"},
+		"state":                 {"s-https"},
+	}
+	httpsReq := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+httpsBadQuery.Encode(), nil)
+	httpsRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(httpsRec, httpsReq)
+
+	if httpsRec.Code != http.StatusBadRequest || !strings.Contains(httpsRec.Body.String(), "invalid_redirect_uri") {
+		t.Fatalf("expected 400 invalid_redirect_uri for https port change, got %d (%s)", httpsRec.Code, httpsRec.Body.String())
+	}
+
+	// Helper to run authorize+consent+callback on ephemeral port 22222.
+	issueCodeForPort22222 := func() (verifier, code string) {
+		v, c, _ := newPKCEPair()
+		q := url.Values{
+			"response_type":         {"code"},
+			"client_id":             {clientID},
+			"redirect_uri":          {"http://localhost:22222/callback"},
+			"code_challenge":        {c},
+			"code_challenge_method": {"S256"},
+			"state":                 {"state-port-22222"},
+			"scope":                 {"workit:read"},
+		}
+		upQuery := approveTestConsent(t, srv, q)
+		setAuthQuery(upQuery)
+
+		cbReq := httptest.NewRequest(
+			http.MethodGet,
+			"/oauth/callback?code=up-code&state="+url.QueryEscape(upQuery.Get("state"))+
+				"&iss="+url.QueryEscape(DefaultUpstreamIssuer),
+			nil,
+		)
+		cbRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(cbRec, cbReq)
+
+		if cbRec.Code != http.StatusFound {
+			t.Fatalf("expected 302 on callback, got %d (%s)", cbRec.Code, cbRec.Body.String())
+		}
+
+		clientRedirect, parseErr := url.Parse(cbRec.Header().Get("Location"))
+		if parseErr != nil {
+			t.Fatalf("parse client redirect: %v", parseErr)
+		}
+
+		if clientRedirect.Host != "localhost:22222" || clientRedirect.Path != "/callback" {
+			t.Fatalf("unexpected callback redirect target: %s", clientRedirect.String())
+		}
+
+		return v, clientRedirect.Query().Get("code")
+	}
+
+	// RFC 6749 §4.1.3: /oauth/token MUST reject registered port 11111 when authorize used port 22222!
+	verifier1, code1 := issueCodeForPort22222()
+	mismatchForm := url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {clientID},
+		"code":          {code1},
+		"redirect_uri":  {"http://localhost:11111/callback"},
+		"code_verifier": {verifier1},
+	}
+	mismatchReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(mismatchForm.Encode()))
+	mismatchReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	mismatchRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(mismatchRec, mismatchReq)
+
+	if mismatchRec.Code != http.StatusBadRequest || !strings.Contains(mismatchRec.Body.String(), errCodeInvalidGrant) {
+		t.Fatalf("expected 400 invalid_grant on token redirect_uri port mismatch, got %d (%s)", mismatchRec.Code, mismatchRec.Body.String())
+	}
+
+	// Exact port 22222 at /oauth/token MUST succeed!
+	verifier2, code2 := issueCodeForPort22222()
+	matchForm := url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {clientID},
+		"code":          {code2},
+		"redirect_uri":  {"http://localhost:22222/callback"},
+		"code_verifier": {verifier2},
+	}
+	matchReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(matchForm.Encode()))
+	matchReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	matchRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(matchRec, matchReq)
+
+	if matchRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /oauth/token with exact port 22222, got %d (%s)", matchRec.Code, matchRec.Body.String())
+	}
+}
+
+func TestOAuthAS_SQLiteScaleToZeroRestartPersistence(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "mcp_tokens.db")
+	masterKey := testMasterKey(t)
+	upstreamSrv, setAuthQuery := newTestUpstreamIDP(t, "tenant-persistent")
+
+	bootServer := func() (*Server, *SQLiteTokenStore) {
+		store, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
+		if err != nil {
+			t.Fatalf("NewSQLiteTokenStore: %v", err)
+		}
+
+		srv, err := NewServer(Config{
+			BaseURL:              "https://workit.automagik.si",
+			ResourceURL:          "https://workit.automagik.si",
+			UpstreamIssuer:       DefaultUpstreamIssuer,
+			UpstreamAuthURL:      upstreamSrv.URL + "/oauth2/authorize",
+			UpstreamTokenURL:     upstreamSrv.URL + "/oauth2/token",
+			UpstreamJWKSURL:      upstreamSrv.URL + "/jwks",
+			UpstreamClientID:     "workit-mcp",
+			UpstreamClientSecret: "workit-mcp-secret",
+			MasterKey:            masterKey,
+			TokenStore:           store,
+		})
+		if err != nil {
+			_ = store.Close()
+
+			t.Fatalf("NewServer: %v", err)
+		}
+
+		return srv, store
+	}
+
+	// Server 1: Register DCR client with client_secret_post and loopback redirect URI, then shut down.
+	srv1, store1 := bootServer()
+
+	clientID, clientSecret := registerTestDCRClient(
+		t,
+		srv1,
+		[]string{"http://localhost:11111/callback"},
+		"client_secret_post",
+	)
+	if err := store1.Close(); err != nil {
+		t.Fatalf("close store1: %v", err)
+	}
+
+	// Server 2: Fresh instance boots on same SQLite DB; authorize on DIFFERENT loopback port 22222,
+	// approve consent, and complete callback (consuming upstream nonce and persisting downstream auth code).
+	srv2, store2 := bootServer()
+	clientVerifier, clientChallenge, _ := newPKCEPair()
+	authQuery := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {clientID},
+		"redirect_uri":          {"http://localhost:22222/callback"},
+		"code_challenge":        {clientChallenge},
+		"code_challenge_method": {"S256"},
+		"state":                 {"persist-state-1"},
+		"scope":                 {"workit:read workit:write"},
+	}
+
+	upQuery := approveTestConsent(t, srv2, authQuery)
+	setAuthQuery(upQuery)
+	consumedState := upQuery.Get("state")
+
+	cbReq := httptest.NewRequest(
+		http.MethodGet,
+		"/oauth/callback?code=up-code-persist&state="+url.QueryEscape(consumedState)+
+			"&iss="+url.QueryEscape(DefaultUpstreamIssuer),
+		nil,
+	)
+	cbRec := httptest.NewRecorder()
+	srv2.Handler().ServeHTTP(cbRec, cbReq)
+
+	if cbRec.Code != http.StatusFound {
+		t.Fatalf("Server 2 callback expected 302, got %d (%s)", cbRec.Code, cbRec.Body.String())
+	}
+
+	clientRedirect, err := url.Parse(cbRec.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse client redirect: %v", err)
+	}
+
+	downstreamCode := clientRedirect.Query().Get("code")
+	if downstreamCode == "" {
+		t.Fatalf("expected downstream code from Server 2 callback")
+	}
+
+	if err := store2.Close(); err != nil {
+		t.Fatalf("close store2: %v", err)
+	}
+
+	// Server 3: Fresh instance boots on same SQLite DB.
+	// (a) Replaying already-consumed upstream state nonce MUST fail.
+	// (b) Exchanging downstreamCode MUST succeed ONCE and second replay MUST fail with invalid_grant.
+	srv3, store3 := bootServer()
+
+	replayCBReq := httptest.NewRequest(
+		http.MethodGet,
+		"/oauth/callback?code=up-code-persist&state="+url.QueryEscape(consumedState)+
+			"&iss="+url.QueryEscape(DefaultUpstreamIssuer),
+		nil,
+	)
+	replayCBRec := httptest.NewRecorder()
+	srv3.Handler().ServeHTTP(replayCBRec, replayCBReq)
+
+	if replayCBRec.Code != http.StatusBadRequest {
+		t.Fatalf("Server 3 expected 400 on replayed upstream state nonce, got %d (%s)", replayCBRec.Code, replayCBRec.Body.String())
+	}
+
+	tokForm := url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {clientID},
+		"client_secret": {clientSecret},
+		"code":          {downstreamCode},
+		"redirect_uri":  {"http://localhost:22222/callback"},
+		"code_verifier": {clientVerifier},
+	}
+
+	tokReq1 := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(tokForm.Encode()))
+	tokReq1.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokRec1 := httptest.NewRecorder()
+	srv3.Handler().ServeHTTP(tokRec1, tokReq1)
+
+	if tokRec1.Code != http.StatusOK {
+		t.Fatalf("Server 3 expected 200 on first code exchange, got %d (%s)", tokRec1.Code, tokRec1.Body.String())
+	}
+
+	var tokResp1 struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	if unmarshalErr := json.Unmarshal(tokRec1.Body.Bytes(), &tokResp1); unmarshalErr != nil {
+		t.Fatalf("decode token response 1: %v", unmarshalErr)
+	}
+
+	if tokResp1.AccessToken == "" || tokResp1.RefreshToken == "" {
+		t.Fatalf("expected non-empty access_token and refresh_token, got %+v", tokResp1)
+	}
+
+	// Replay the same authorization code on Server 3 -> MUST fail with invalid_grant!
+	tokReq2 := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(tokForm.Encode()))
+	tokReq2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokRec2 := httptest.NewRecorder()
+	srv3.Handler().ServeHTTP(tokRec2, tokReq2)
+
+	if tokRec2.Code != http.StatusBadRequest || !strings.Contains(tokRec2.Body.String(), errCodeInvalidGrant) {
+		t.Fatalf("Server 3 expected 400 invalid_grant on auth code replay, got %d (%s)", tokRec2.Code, tokRec2.Body.String())
+	}
+
+	if err := store3.Close(); err != nil {
+		t.Fatalf("close store3: %v", err)
+	}
+
+	// Server 4: Rotate refresh token rt1 -> rt2 across restart!
+	srv4, store4 := bootServer()
+	rt1 := tokResp1.RefreshToken
+
+	rotForm1 := url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {clientID},
+		"client_secret": {clientSecret},
+		"refresh_token": {rt1},
+	}
+	rotReq1 := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(rotForm1.Encode()))
+	rotReq1.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rotRec1 := httptest.NewRecorder()
+	srv4.Handler().ServeHTTP(rotRec1, rotReq1)
+
+	if rotRec1.Code != http.StatusOK {
+		t.Fatalf("Server 4 expected 200 rotating persisted refresh token, got %d (%s)", rotRec1.Code, rotRec1.Body.String())
+	}
+
+	var rotResp1 struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	if unmarshalErr := json.Unmarshal(rotRec1.Body.Bytes(), &rotResp1); unmarshalErr != nil {
+		t.Fatalf("decode rotated token response: %v", unmarshalErr)
+	}
+
+	rt2 := rotResp1.RefreshToken
+	if rt2 == "" || rt2 == rt1 {
+		t.Fatalf("expected new rotated refresh token rt2 != rt1")
+	}
+
+	if err := store4.Close(); err != nil {
+		t.Fatalf("close store4: %v", err)
+	}
+
+	// Server 5: Replaying old rotated rt1 across another restart revokes the entire family!
+	srv5, store5 := bootServer()
+
+	reuseReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(rotForm1.Encode()))
+	reuseReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reuseRec := httptest.NewRecorder()
+	srv5.Handler().ServeHTTP(reuseRec, reuseReq)
+
+	if reuseRec.Code != http.StatusBadRequest || !strings.Contains(reuseRec.Body.String(), errCodeInvalidGrant) {
+		t.Fatalf("Server 5 expected 400 invalid_grant on rt1 replay, got %d (%s)", reuseRec.Code, reuseRec.Body.String())
+	}
+
+	if err := store5.Close(); err != nil {
+		t.Fatalf("close store5: %v", err)
+	}
+
+	// Server 6: Family revocation persisted across restart — rt2 MUST also be rejected!
+	srv6, store6 := bootServer()
+
+	defer func() { _ = store6.Close() }()
+
+	rotForm2 := url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {clientID},
+		"client_secret": {clientSecret},
+		"refresh_token": {rt2},
+	}
+	revokedReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(rotForm2.Encode()))
+	revokedReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	revokedRec := httptest.NewRecorder()
+	srv6.Handler().ServeHTTP(revokedRec, revokedReq)
+
+	if revokedRec.Code != http.StatusBadRequest || !strings.Contains(revokedRec.Body.String(), errCodeInvalidGrant) {
+		t.Fatalf("Server 6 expected 400 invalid_grant on revoked family rt2, got %d (%s)", revokedRec.Code, revokedRec.Body.String())
+	}
+}
+
+func TestSQLiteOAuthStateStore_EncryptionAADEvictionPruningAndConcurrency(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "oauth_state.db")
+	masterKey := testMasterKey(t)
+
+	store, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
+	if err != nil {
+		t.Fatalf("NewSQLiteTokenStore: %v", err)
+	}
+
+	defer func() { _ = store.Close() }()
+
+	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	// 1. Verify ciphertext encryption & AAD non-transplantability for clients.
+	clientA := registeredClient{
+		ClientID:                "mcp_client_a",
+		ClientSecret:            "mcs_super_secret_value",
+		ClientName:              "Secret Client A",
+		RedirectURIs:            []string{"http://localhost:12345/callback"},
+		TokenEndpointAuthMethod: "client_secret_post",
+		Scopes:                  []string{scopeRead},
+		IssuedAt:                t0.Unix(),
+	}
+	if saveErr := store.saveOAuthClient(ctx, clientA, t0); saveErr != nil {
+		t.Fatalf("saveOAuthClient: %v", saveErr)
+	}
+
+	var clientCT []byte
+	if scanErr := store.DB().QueryRowContext(
+		ctx,
+		`SELECT ciphertext FROM mcp_oauth_clients WHERE client_id = ?`,
+		clientA.ClientID,
+	).Scan(&clientCT); scanErr != nil {
+		t.Fatalf("scan client ciphertext: %v", scanErr)
+	}
+
+	if strings.Contains(string(clientCT), "mcs_super_secret_value") ||
+		strings.Contains(string(clientCT), "Secret Client A") {
+		t.Fatalf("mcp_oauth_clients ciphertext leaked plaintext")
+	}
+
+	// Transplant clientA ciphertext to mcp_client_b -> AAD mismatch MUST fail!
+	if _, execErr := store.DB().ExecContext(
+		ctx,
+		`INSERT INTO mcp_oauth_clients (client_id, ciphertext, created_at, last_used_at) VALUES (?, ?, ?, ?)`,
+		"mcp_client_b",
+		clientCT,
+		t0.UnixNano(),
+		t0.UnixNano(),
+	); execErr != nil {
+		t.Fatalf("transplant client ciphertext: %v", execErr)
+	}
+
+	if _, _, getErr := store.getOAuthClient(ctx, "mcp_client_b", t0); getErr == nil {
+		t.Fatalf("expected decrypt failure on transplanted client ciphertext")
+	}
+
+	// Clean up transplanted row before eviction test.
+	_, _ = store.DB().ExecContext(ctx, `DELETE FROM mcp_oauth_clients`)
+
+	// 2. Verify LRU eviction when DCR client cap is exceeded.
+	store.maxOAuthClients = 3
+
+	for i, id := range []string{"c1", "c2", "c3"} {
+		rec := registeredClient{
+			ClientID:                id,
+			RedirectURIs:            []string{"http://localhost:1111/cb"},
+			TokenEndpointAuthMethod: "none",
+		}
+		if saveErr := store.saveOAuthClient(ctx, rec, t0.Add(time.Duration(i)*time.Second)); saveErr != nil {
+			t.Fatalf("save client %s: %v", id, saveErr)
+		}
+	}
+
+	// Touch c1 so c2 becomes the oldest unused client.
+	if _, ok, getErr := store.getOAuthClient(ctx, "c1", t0.Add(10*time.Second)); getErr != nil || !ok {
+		t.Fatalf("touch c1 failed: ok=%v err=%v", ok, getErr)
+	}
+
+	// Save c4 -> must evict c2 while keeping c1, c3, c4.
+	if saveErr := store.saveOAuthClient(ctx, registeredClient{
+		ClientID:                "c4",
+		RedirectURIs:            []string{"http://localhost:1111/cb"},
+		TokenEndpointAuthMethod: "none",
+	}, t0.Add(11*time.Second)); saveErr != nil {
+		t.Fatalf("save c4: %v", saveErr)
+	}
+
+	if _, ok, getErr := store.getOAuthClient(ctx, "c2", t0.Add(12*time.Second)); getErr != nil || ok {
+		t.Fatalf("expected c2 to be evicted, ok=%v err=%v", ok, getErr)
+	}
+
+	for _, kept := range []string{"c1", "c3", "c4"} {
+		gotClient, ok, getErr := store.getOAuthClient(ctx, kept, t0.Add(12*time.Second))
+		if getErr != nil || !ok || gotClient.ClientID != kept {
+			t.Fatalf("expected %s to remain after eviction, got=%+v ok=%v err=%v", kept, gotClient, ok, getErr)
+		}
+	}
+
+	// 3. Verify lazy pruning of expired auth codes, nonces, and refresh tokens.
+	if saveErr := store.saveOAuthAuthCode(ctx, "expired-code", authCodeRecord{
+		ClientID:       "c1",
+		RedirectURI:    "http://localhost:1111/cb",
+		CodeChallenge:  "ch",
+		Subject:        "alice",
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		ExpiresAt:      t0.Add(1 * time.Minute),
+	}, t0); saveErr != nil {
+		t.Fatalf("save expired auth code: %v", saveErr)
+	}
+
+	if saveErr := store.saveOAuthAuthCode(ctx, "fresh-code", authCodeRecord{
+		ClientID:       "c1",
+		RedirectURI:    "http://localhost:1111/cb",
+		CodeChallenge:  "ch",
+		Subject:        "alice",
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		ExpiresAt:      t0.Add(10 * time.Minute),
+	}, t0.Add(2*time.Minute)); saveErr != nil {
+		t.Fatalf("save fresh auth code: %v", saveErr)
+	}
+
+	var codeCount int
+	if countErr := store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM mcp_oauth_auth_codes`).Scan(&codeCount); countErr != nil {
+		t.Fatalf("count auth codes: %v", countErr)
+	}
+
+	if codeCount != 1 {
+		t.Fatalf("expected expired auth code to be lazily pruned, got count=%d", codeCount)
+	}
+
+	ok, err := store.consumeOAuthNonce(ctx, "nonce-old", t0.Add(1*time.Minute), t0)
+	if err != nil || !ok {
+		t.Fatalf("consume old nonce: ok=%v err=%v", ok, err)
+	}
+
+	ok, err = store.consumeOAuthNonce(ctx, "nonce-new", t0.Add(10*time.Minute), t0.Add(2*time.Minute))
+	if err != nil || !ok {
+		t.Fatalf("consume new nonce: ok=%v err=%v", ok, err)
+	}
+
+	var nonceCount int
+	if countErr := store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM mcp_oauth_used_nonces`).Scan(&nonceCount); countErr != nil {
+		t.Fatalf("count nonces: %v", countErr)
+	}
+
+	if nonceCount != 1 {
+		t.Fatalf("expected expired nonce to be lazily pruned, got count=%d", nonceCount)
+	}
+
+	// 4. Verify refresh token ciphertext encryption + AAD family_id binding.
+	if createErr := store.createOAuthRefreshToken(ctx, "fam-a", "rt-secret-a", refreshTokenRecord{
+		FamilyID:       "fam-a",
+		ClientID:       "c1",
+		Subject:        "secret-subject-alice",
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		Scopes:         []string{scopeRead},
+		ExpiresAt:      t0.Add(30 * 24 * time.Hour),
+	}, t0); createErr != nil {
+		t.Fatalf("createOAuthRefreshToken: %v", createErr)
+	}
+
+	var rtCT []byte
+	if scanErr := store.DB().QueryRowContext(
+		ctx,
+		`SELECT ciphertext FROM mcp_oauth_refresh_tokens WHERE family_id = ?`,
+		"fam-a",
+	).Scan(&rtCT); scanErr != nil {
+		t.Fatalf("scan refresh ciphertext: %v", scanErr)
+	}
+
+	if strings.Contains(string(rtCT), "secret-subject-alice") || strings.Contains(string(rtCT), "rt-secret-a") {
+		t.Fatalf("mcp_oauth_refresh_tokens ciphertext leaked plaintext")
+	}
+
+	// Transplant refresh token row to a different family_id -> AAD MUST reject!
+	_, _ = store.DB().ExecContext(
+		ctx,
+		`INSERT INTO mcp_oauth_refresh_families (family_id, revoked, updated_at) VALUES (?, 0, ?)`,
+		"fam-b",
+		t0.UnixNano(),
+	)
+	_, _ = store.DB().ExecContext(
+		ctx,
+		`INSERT INTO mcp_oauth_refresh_tokens (token_hash, family_id, ciphertext, expires_at, used) VALUES (?, ?, ?, ?, 0)`,
+		sha256Hex("rt-transplanted"),
+		"fam-b",
+		rtCT,
+		t0.Add(24*time.Hour).UnixNano(),
+	)
+
+	if _, _, rotErr := store.rotateOAuthRefreshToken(
+		ctx,
+		"rt-transplanted",
+		"c1",
+		"rt-next",
+		t0.Add(48*time.Hour),
+		t0.Add(time.Minute),
+	); rotErr == nil {
+		t.Fatalf("expected decrypt failure on transplanted refresh token ciphertext")
+	}
+
+	// 5. Verify concurrent single-use auth code consumption & concurrent refresh rotation atomicity.
+	if saveErr := store.saveOAuthAuthCode(ctx, "race-code", authCodeRecord{
+		ClientID:       "c1",
+		RedirectURI:    "http://localhost:1111/cb",
+		CodeChallenge:  "ch",
+		Subject:        "alice",
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		ExpiresAt:      t0.Add(10 * time.Minute),
+	}, t0); saveErr != nil {
+		t.Fatalf("save race auth code: %v", saveErr)
+	}
+
+	var (
+		codeWins int
+		codeMu   sync.Mutex
+		wg       sync.WaitGroup
+	)
+
+	for range 8 {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			if _, consumed, consumeErr := store.consumeOAuthAuthCode(ctx, "race-code", t0.Add(time.Second)); consumeErr == nil && consumed {
+				codeMu.Lock()
+
+				codeWins++
+
+				codeMu.Unlock()
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	if codeWins != 1 {
+		t.Fatalf("expected exactly 1 winner for concurrent auth code consumption, got %d", codeWins)
+	}
+
+	// Concurrent refresh rotation on rt-secret-a: exactly 1 succeeds, loser detects reuse and revokes family!
+	var (
+		rotWins    int
+		rotRevoked int
+		rotMu      sync.Mutex
+	)
+
+	for i := range 2 {
+		wg.Add(1)
+
+		go func(idx int) {
+			defer wg.Done()
+
+			nextTok := "rt-race-next-a"
+			if idx == 1 {
+				nextTok = "rt-race-next-b"
+			}
+
+			gotRec, st, rotErr := store.rotateOAuthRefreshToken(
+				ctx,
+				"rt-secret-a",
+				"c1",
+				nextTok,
+				t0.Add(48*time.Hour),
+				t0.Add(2*time.Second),
+			)
+			if rotErr != nil {
+				t.Errorf("concurrent rotate error: %v", rotErr)
+				return
+			}
+
+			rotMu.Lock()
+
+			switch st {
+			case refreshRotateOK:
+				if gotRec.Subject != "secret-subject-alice" {
+					t.Errorf("unexpected rotated subject %q", gotRec.Subject)
+				}
+
+				rotWins++
+			case refreshRotateReusedOrRevoked:
+				rotRevoked++
+			}
+
+			rotMu.Unlock()
+		}(i)
+	}
+
+	wg.Wait()
+
+	if rotWins != 1 || rotRevoked != 1 {
+		t.Fatalf("expected 1 rotation win and 1 reuse revocation, got wins=%d revoked=%d", rotWins, rotRevoked)
+	}
+
+	var famRevoked int
+	if revErr := store.DB().QueryRowContext(
+		ctx,
+		`SELECT revoked FROM mcp_oauth_refresh_families WHERE family_id = ?`,
+		"fam-a",
+	).Scan(&famRevoked); revErr != nil {
+		t.Fatalf("query fam-a revoked: %v", revErr)
+	}
+
+	if famRevoked != 1 {
+		t.Fatalf("expected fam-a to be revoked after concurrent refresh token replay, got %d", famRevoked)
+	}
 }

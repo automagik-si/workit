@@ -25,7 +25,10 @@ import (
 	"modernc.org/sqlite"
 )
 
-const masterKeyLen = 32
+const (
+	masterKeyLen             = 32
+	maxPersistedOAuthClients = 10_000
+)
 
 // Provider identifies an external workspace OAuth provider.
 type Provider string
@@ -51,9 +54,10 @@ var (
 	// ErrInvalidMasterKey indicates the AEAD master key is missing or not 32 bytes.
 	ErrInvalidMasterKey = errors.New("mcp: master key must be 32 bytes (hex or base64)")
 	// ErrDecryptFailed indicates AES-256-GCM decryption or AAD authentication failed.
-	ErrDecryptFailed = errors.New("mcp: failed to decrypt credential")
-	errNilDatabase   = errors.New("mcp: sqlite database is not initialized")
-	errEmptyDBPath   = errors.New("mcp: sqlite db path is required")
+	ErrDecryptFailed      = errors.New("mcp: failed to decrypt credential")
+	errNilDatabase        = errors.New("mcp: sqlite database is not initialized")
+	errEmptyDBPath        = errors.New("mcp: sqlite db path is required")
+	errOAuthStateMismatch = errors.New("mcp: oauth state payload key mismatch")
 )
 
 // TenantKey uniquely isolates a caller by verified OIDC issuer and subject.
@@ -221,8 +225,12 @@ func decryptWithAAD(key, aad, ciphertext []byte) ([]byte, error) {
 
 // SQLiteTokenStore implements ProviderTokenStore backed by SQLite with AES-256-GCM encryption.
 type SQLiteTokenStore struct {
-	db        *sql.DB
-	masterKey []byte
+	db                *sql.DB
+	masterKey         []byte
+	oauthClientsKey   []byte
+	oauthAuthCodesKey []byte
+	oauthRefreshKey   []byte
+	maxOAuthClients   int
 }
 
 // NewSQLiteTokenStore opens or initializes a SQLite multi-tenant encrypted token store.
@@ -233,6 +241,21 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 	}
 
 	subkey, err := deriveSubkey(masterKey, "workit-mcp:tokenstore")
+	if err != nil {
+		return nil, err
+	}
+
+	oauthClientsKey, err := deriveSubkey(masterKey, "workit-mcp:oauth-clients")
+	if err != nil {
+		return nil, err
+	}
+
+	oauthAuthCodesKey, err := deriveSubkey(masterKey, "workit-mcp:oauth-auth-codes")
+	if err != nil {
+		return nil, err
+	}
+
+	oauthRefreshKey, err := deriveSubkey(masterKey, "workit-mcp:oauth-refresh-tokens")
 	if err != nil {
 		return nil, err
 	}
@@ -268,8 +291,12 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 	}
 
 	return &SQLiteTokenStore{
-		db:        db,
-		masterKey: subkey,
+		db:                db,
+		masterKey:         subkey,
+		oauthClientsKey:   oauthClientsKey,
+		oauthAuthCodesKey: oauthAuthCodesKey,
+		oauthRefreshKey:   oauthRefreshKey,
+		maxOAuthClients:   maxPersistedOAuthClients,
 	}, nil
 }
 
@@ -377,7 +404,45 @@ func initSQLiteTokenSchema(ctx context.Context, db *sql.DB) error {
 		refresh_token_ct BLOB NOT NULL,
 		updated_at TEXT NOT NULL,
 		PRIMARY KEY (issuer, subject, provider, account)
-	);`
+	);
+	CREATE TABLE IF NOT EXISTS mcp_oauth_clients (
+		client_id TEXT PRIMARY KEY,
+		ciphertext BLOB NOT NULL,
+		created_at INTEGER NOT NULL,
+		last_used_at INTEGER NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_mcp_oauth_clients_last_used
+		ON mcp_oauth_clients (last_used_at, created_at);
+	CREATE TABLE IF NOT EXISTS mcp_oauth_auth_codes (
+		code_hash TEXT PRIMARY KEY,
+		ciphertext BLOB NOT NULL,
+		expires_at INTEGER NOT NULL,
+		used INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE INDEX IF NOT EXISTS idx_mcp_oauth_auth_codes_expires
+		ON mcp_oauth_auth_codes (expires_at);
+	CREATE TABLE IF NOT EXISTS mcp_oauth_refresh_families (
+		family_id TEXT PRIMARY KEY,
+		revoked INTEGER NOT NULL DEFAULT 0,
+		updated_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS mcp_oauth_refresh_tokens (
+		token_hash TEXT PRIMARY KEY,
+		family_id TEXT NOT NULL,
+		ciphertext BLOB NOT NULL,
+		expires_at INTEGER NOT NULL,
+		used INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE INDEX IF NOT EXISTS idx_mcp_oauth_refresh_tokens_family
+		ON mcp_oauth_refresh_tokens (family_id);
+	CREATE INDEX IF NOT EXISTS idx_mcp_oauth_refresh_tokens_expires
+		ON mcp_oauth_refresh_tokens (expires_at);
+	CREATE TABLE IF NOT EXISTS mcp_oauth_used_nonces (
+		nonce_hash TEXT PRIMARY KEY,
+		expires_at INTEGER NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_mcp_oauth_used_nonces_expires
+		ON mcp_oauth_used_nonces (expires_at);`
 
 	if _, err := db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("create sqlite token table: %w", err)
@@ -945,4 +1010,957 @@ func normalizeAndValidateCred(cred StoredCredential) (StoredCredential, error) {
 		RefreshToken: cred.RefreshToken,
 		UpdatedAt:    updatedAt.UTC(),
 	}, nil
+}
+
+type refreshRotateStatus int
+
+const (
+	refreshRotateOK refreshRotateStatus = iota
+	refreshRotateNotFound
+	refreshRotateReusedOrRevoked
+	refreshRotateExpiredOrMismatch
+)
+
+type oauthStateStore interface {
+	saveOAuthClient(ctx context.Context, client registeredClient, now time.Time) error
+	getOAuthClient(ctx context.Context, clientID string, now time.Time) (registeredClient, bool, error)
+	consumeOAuthNonce(ctx context.Context, nonce string, expiresAt, now time.Time) (bool, error)
+	saveOAuthAuthCode(ctx context.Context, code string, rec authCodeRecord, now time.Time) error
+	consumeOAuthAuthCode(ctx context.Context, code string, now time.Time) (authCodeRecord, bool, error)
+	createOAuthRefreshToken(ctx context.Context, familyID, token string, rec refreshTokenRecord, now time.Time) error
+	rotateOAuthRefreshToken(
+		ctx context.Context,
+		oldToken string,
+		clientID string,
+		newToken string,
+		newExpiresAt time.Time,
+		now time.Time,
+	) (refreshTokenRecord, refreshRotateStatus, error)
+}
+
+func oauthClientAAD(clientID string) []byte {
+	return []byte("mcp_oauth_clients\x00" + clientID)
+}
+
+func oauthAuthCodeAAD(codeHash string) []byte {
+	return []byte("mcp_oauth_auth_codes\x00" + codeHash)
+}
+
+func oauthRefreshTokenAAD(tokenHash, familyID string) []byte {
+	return []byte("mcp_oauth_refresh_tokens\x00" + tokenHash + "\x00" + familyID)
+}
+
+func sha256Hex(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *SQLiteTokenStore) oauthClientLimit() int {
+	if s.maxOAuthClients > 0 {
+		return s.maxOAuthClients
+	}
+
+	return maxPersistedOAuthClients
+}
+
+func (s *SQLiteTokenStore) withImmediateTx(
+	ctx context.Context,
+	fn func(txCtx context.Context, conn *sql.Conn) error,
+) error {
+	if s == nil || s.db == nil {
+		return errNilDatabase
+	}
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire sqlite connection: %w", err)
+	}
+
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return fmt.Errorf("begin immediate sqlite tx: %w", err)
+	}
+
+	committed := false
+
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`)
+		}
+	}()
+
+	if err := fn(ctx, conn); err != nil {
+		return err
+	}
+
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return fmt.Errorf("commit sqlite tx: %w", err)
+	}
+
+	committed = true
+
+	return nil
+}
+
+func (s *SQLiteTokenStore) saveOAuthClient(ctx context.Context, client registeredClient, now time.Time) error {
+	if s == nil || s.db == nil {
+		return errNilDatabase
+	}
+
+	raw, err := json.Marshal(client)
+	if err != nil {
+		return fmt.Errorf("marshal oauth client: %w", err)
+	}
+
+	ct, err := encryptWithAAD(s.oauthClientsKey, oauthClientAAD(client.ClientID), raw)
+	if err != nil {
+		return err
+	}
+
+	nowNano := now.UTC().UnixNano()
+	limit := s.oauthClientLimit()
+
+	return s.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		const upsert = `
+		INSERT INTO mcp_oauth_clients (client_id, ciphertext, created_at, last_used_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT (client_id) DO UPDATE SET
+			ciphertext = excluded.ciphertext,
+			last_used_at = excluded.last_used_at;`
+
+		if _, err := conn.ExecContext(txCtx, upsert, client.ClientID, ct, nowNano, nowNano); err != nil {
+			return fmt.Errorf("upsert oauth client: %w", err)
+		}
+
+		var count int
+		if err := conn.QueryRowContext(txCtx, `SELECT COUNT(*) FROM mcp_oauth_clients`).Scan(&count); err != nil {
+			return fmt.Errorf("count oauth clients: %w", err)
+		}
+
+		if excess := count - limit; excess > 0 {
+			const evict = `
+			DELETE FROM mcp_oauth_clients
+			WHERE client_id IN (
+				SELECT client_id FROM mcp_oauth_clients
+				ORDER BY last_used_at ASC, created_at ASC, client_id ASC
+				LIMIT ?
+			);`
+
+			if _, err := conn.ExecContext(txCtx, evict, excess); err != nil {
+				return fmt.Errorf("evict oldest oauth clients: %w", err)
+			}
+		}
+
+		return nil
+	})
+}
+
+func (s *SQLiteTokenStore) getOAuthClient(
+	ctx context.Context,
+	clientID string,
+	now time.Time,
+) (registeredClient, bool, error) {
+	if s == nil || s.db == nil {
+		return registeredClient{}, false, errNilDatabase
+	}
+
+	var ct []byte
+
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT ciphertext FROM mcp_oauth_clients WHERE client_id = ?`,
+		clientID,
+	).Scan(&ct)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return registeredClient{}, false, nil
+		}
+
+		return registeredClient{}, false, fmt.Errorf("query oauth client: %w", err)
+	}
+
+	plain, err := decryptWithAAD(s.oauthClientsKey, oauthClientAAD(clientID), ct)
+	if err != nil {
+		return registeredClient{}, false, err
+	}
+
+	var rec registeredClient
+	if err := json.Unmarshal(plain, &rec); err != nil {
+		return registeredClient{}, false, fmt.Errorf("unmarshal oauth client: %w", err)
+	}
+
+	if rec.ClientID != clientID {
+		return registeredClient{}, false, errOAuthStateMismatch
+	}
+
+	if _, err := s.db.ExecContext(
+		ctx,
+		`UPDATE mcp_oauth_clients SET last_used_at = ? WHERE client_id = ?`,
+		now.UTC().UnixNano(),
+		clientID,
+	); err != nil {
+		return registeredClient{}, false, fmt.Errorf("update oauth client last_used_at: %w", err)
+	}
+
+	return rec, true, nil
+}
+
+func (s *SQLiteTokenStore) consumeOAuthNonce(
+	ctx context.Context,
+	nonce string,
+	expiresAt time.Time,
+	now time.Time,
+) (bool, error) {
+	nonceHash := sha256Hex(nonce)
+	nowNano := now.UTC().UnixNano()
+	expNano := expiresAt.UTC().UnixNano()
+
+	var consumed bool
+
+	err := s.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		if _, err := conn.ExecContext(
+			txCtx,
+			`DELETE FROM mcp_oauth_used_nonces WHERE expires_at < ?`,
+			nowNano,
+		); err != nil {
+			return fmt.Errorf("prune expired oauth nonces: %w", err)
+		}
+
+		res, err := conn.ExecContext(
+			txCtx,
+			`INSERT OR IGNORE INTO mcp_oauth_used_nonces (nonce_hash, expires_at) VALUES (?, ?)`,
+			nonceHash,
+			expNano,
+		)
+		if err != nil {
+			return fmt.Errorf("insert oauth used nonce: %w", err)
+		}
+
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("check oauth nonce insert: %w", err)
+		}
+
+		consumed = affected == 1
+
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+
+	return consumed, nil
+}
+
+func (s *SQLiteTokenStore) saveOAuthAuthCode(
+	ctx context.Context,
+	code string,
+	rec authCodeRecord,
+	now time.Time,
+) error {
+	if s == nil || s.db == nil {
+		return errNilDatabase
+	}
+
+	rec.Used = false
+
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("marshal oauth auth code: %w", err)
+	}
+
+	codeHash := sha256Hex(code)
+
+	ct, err := encryptWithAAD(s.oauthAuthCodesKey, oauthAuthCodeAAD(codeHash), raw)
+	if err != nil {
+		return err
+	}
+
+	nowNano := now.UTC().UnixNano()
+	expNano := rec.ExpiresAt.UTC().UnixNano()
+
+	return s.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		if _, err := conn.ExecContext(
+			txCtx,
+			`DELETE FROM mcp_oauth_auth_codes WHERE expires_at < ?`,
+			nowNano,
+		); err != nil {
+			return fmt.Errorf("prune expired oauth auth codes: %w", err)
+		}
+
+		if _, err := conn.ExecContext(
+			txCtx,
+			`INSERT INTO mcp_oauth_auth_codes (code_hash, ciphertext, expires_at, used) VALUES (?, ?, ?, 0)`,
+			codeHash,
+			ct,
+			expNano,
+		); err != nil {
+			return fmt.Errorf("insert oauth auth code: %w", err)
+		}
+
+		return nil
+	})
+}
+
+func (s *SQLiteTokenStore) consumeOAuthAuthCode(
+	ctx context.Context,
+	code string,
+	now time.Time,
+) (authCodeRecord, bool, error) {
+	codeHash := sha256Hex(code)
+	nowUTC := now.UTC()
+	nowNano := nowUTC.UnixNano()
+
+	var (
+		rec authCodeRecord
+		ok  bool
+	)
+
+	err := s.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		var (
+			ct        []byte
+			expiresAt int64
+			used      int
+		)
+
+		err := conn.QueryRowContext(
+			txCtx,
+			`SELECT ciphertext, expires_at, used FROM mcp_oauth_auth_codes WHERE code_hash = ?`,
+			codeHash,
+		).Scan(&ct, &expiresAt, &used)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+
+			return fmt.Errorf("query oauth auth code: %w", err)
+		}
+
+		if used != 0 {
+			return nil
+		}
+
+		res, err := conn.ExecContext(
+			txCtx,
+			`UPDATE mcp_oauth_auth_codes SET used = 1 WHERE code_hash = ? AND used = 0`,
+			codeHash,
+		)
+		if err != nil {
+			return fmt.Errorf("consume oauth auth code: %w", err)
+		}
+
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("check oauth auth code consumption: %w", err)
+		}
+
+		if affected != 1 {
+			return nil
+		}
+
+		plain, err := decryptWithAAD(s.oauthAuthCodesKey, oauthAuthCodeAAD(codeHash), ct)
+		if err != nil {
+			return err
+		}
+
+		var decoded authCodeRecord
+		if err := json.Unmarshal(plain, &decoded); err != nil {
+			return fmt.Errorf("unmarshal oauth auth code: %w", err)
+		}
+
+		if decoded.Used || nowNano > expiresAt || nowUTC.After(decoded.ExpiresAt) {
+			return nil
+		}
+
+		rec = decoded
+		ok = true
+
+		return nil
+	})
+	if err != nil {
+		return authCodeRecord{}, false, err
+	}
+
+	return rec, ok, nil
+}
+
+func (s *SQLiteTokenStore) createOAuthRefreshToken(
+	ctx context.Context,
+	familyID string,
+	token string,
+	rec refreshTokenRecord,
+	now time.Time,
+) error {
+	if s == nil || s.db == nil {
+		return errNilDatabase
+	}
+
+	rec.Token = ""
+	rec.FamilyID = familyID
+	rec.Used = false
+
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("marshal oauth refresh token: %w", err)
+	}
+
+	tokenHash := sha256Hex(token)
+
+	ct, err := encryptWithAAD(s.oauthRefreshKey, oauthRefreshTokenAAD(tokenHash, familyID), raw)
+	if err != nil {
+		return err
+	}
+
+	nowNano := now.UTC().UnixNano()
+	expNano := rec.ExpiresAt.UTC().UnixNano()
+
+	return s.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		if err := pruneExpiredRefreshState(txCtx, conn, now); err != nil {
+			return err
+		}
+
+		if _, err := conn.ExecContext(
+			txCtx,
+			`INSERT INTO mcp_oauth_refresh_families (family_id, revoked, updated_at) VALUES (?, 0, ?)`,
+			familyID,
+			nowNano,
+		); err != nil {
+			return fmt.Errorf("insert oauth refresh family: %w", err)
+		}
+
+		if _, err := conn.ExecContext(
+			txCtx,
+			`INSERT INTO mcp_oauth_refresh_tokens (token_hash, family_id, ciphertext, expires_at, used) VALUES (?, ?, ?, ?, 0)`,
+			tokenHash,
+			familyID,
+			ct,
+			expNano,
+		); err != nil {
+			return fmt.Errorf("insert oauth refresh token: %w", err)
+		}
+
+		return nil
+	})
+}
+
+func (s *SQLiteTokenStore) rotateOAuthRefreshToken(
+	ctx context.Context,
+	oldToken string,
+	clientID string,
+	newToken string,
+	newExpiresAt time.Time,
+	now time.Time,
+) (refreshTokenRecord, refreshRotateStatus, error) {
+	oldHash := sha256Hex(oldToken)
+	newHash := sha256Hex(newToken)
+	nowUTC := now.UTC()
+	nowNano := nowUTC.UnixNano()
+	newExpUTC := newExpiresAt.UTC()
+	newExpNano := newExpUTC.UnixNano()
+
+	var (
+		outRec refreshTokenRecord
+		status refreshRotateStatus
+	)
+
+	err := s.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		var (
+			familyID  string
+			ct        []byte
+			expiresAt int64
+			used      int
+		)
+
+		err := conn.QueryRowContext(
+			txCtx,
+			`SELECT family_id, ciphertext, expires_at, used FROM mcp_oauth_refresh_tokens WHERE token_hash = ?`,
+			oldHash,
+		).Scan(&familyID, &ct, &expiresAt, &used)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				status = refreshRotateNotFound
+				return nil
+			}
+
+			return fmt.Errorf("query oauth refresh token: %w", err)
+		}
+
+		var familyRevoked int
+
+		famErr := conn.QueryRowContext(
+			txCtx,
+			`SELECT revoked FROM mcp_oauth_refresh_families WHERE family_id = ?`,
+			familyID,
+		).Scan(&familyRevoked)
+		if famErr != nil {
+			if errors.Is(famErr, sql.ErrNoRows) {
+				familyRevoked = 1
+			} else {
+				return fmt.Errorf("query oauth refresh family: %w", famErr)
+			}
+		}
+
+		plain, decErr := decryptWithAAD(s.oauthRefreshKey, oauthRefreshTokenAAD(oldHash, familyID), ct)
+		if decErr != nil {
+			return decErr
+		}
+
+		var rec refreshTokenRecord
+		if unmarshalErr := json.Unmarshal(plain, &rec); unmarshalErr != nil {
+			return fmt.Errorf("unmarshal oauth refresh token: %w", unmarshalErr)
+		}
+
+		if rec.FamilyID != familyID {
+			return errOAuthStateMismatch
+		}
+
+		if used != 0 || rec.Used || familyRevoked != 0 {
+			if _, revErr := conn.ExecContext(
+				txCtx,
+				`UPDATE mcp_oauth_refresh_families SET revoked = 1, updated_at = ? WHERE family_id = ?`,
+				nowNano,
+				familyID,
+			); revErr != nil {
+				return fmt.Errorf("revoke oauth refresh family: %w", revErr)
+			}
+
+			if _, revTokErr := conn.ExecContext(
+				txCtx,
+				`UPDATE mcp_oauth_refresh_tokens SET used = 1 WHERE family_id = ?`,
+				familyID,
+			); revTokErr != nil {
+				return fmt.Errorf("revoke oauth refresh family tokens: %w", revTokErr)
+			}
+
+			status = refreshRotateReusedOrRevoked
+
+			return nil
+		}
+
+		if rec.ClientID != clientID || nowNano > expiresAt || nowUTC.After(rec.ExpiresAt) {
+			status = refreshRotateExpiredOrMismatch
+			return nil
+		}
+
+		res, updErr := conn.ExecContext(
+			txCtx,
+			`UPDATE mcp_oauth_refresh_tokens SET used = 1 WHERE token_hash = ? AND used = 0`,
+			oldHash,
+		)
+		if updErr != nil {
+			return fmt.Errorf("mark oauth refresh token used: %w", updErr)
+		}
+
+		affected, affErr := res.RowsAffected()
+		if affErr != nil {
+			return fmt.Errorf("check oauth refresh token update: %w", affErr)
+		}
+
+		if affected != 1 {
+			status = refreshRotateReusedOrRevoked
+			return nil
+		}
+
+		if pruneErr := pruneExpiredRefreshState(txCtx, conn, nowUTC); pruneErr != nil {
+			return pruneErr
+		}
+
+		if _, famUpdErr := conn.ExecContext(
+			txCtx,
+			`UPDATE mcp_oauth_refresh_families SET updated_at = ? WHERE family_id = ?`,
+			nowNano,
+			familyID,
+		); famUpdErr != nil {
+			return fmt.Errorf("update oauth refresh family timestamp: %w", famUpdErr)
+		}
+
+		nextRec := refreshTokenRecord{
+			FamilyID:       familyID,
+			ClientID:       rec.ClientID,
+			Subject:        rec.Subject,
+			UpstreamIssuer: rec.UpstreamIssuer,
+			Scopes:         append([]string(nil), rec.Scopes...),
+			ExpiresAt:      newExpUTC,
+		}
+
+		nextRaw, marshalErr := json.Marshal(nextRec)
+		if marshalErr != nil {
+			return fmt.Errorf("marshal rotated oauth refresh token: %w", marshalErr)
+		}
+
+		nextCT, encErr := encryptWithAAD(s.oauthRefreshKey, oauthRefreshTokenAAD(newHash, familyID), nextRaw)
+		if encErr != nil {
+			return encErr
+		}
+
+		if _, insErr := conn.ExecContext(
+			txCtx,
+			`INSERT INTO mcp_oauth_refresh_tokens (token_hash, family_id, ciphertext, expires_at, used) VALUES (?, ?, ?, ?, 0)`,
+			newHash,
+			familyID,
+			nextCT,
+			newExpNano,
+		); insErr != nil {
+			return fmt.Errorf("insert rotated oauth refresh token: %w", insErr)
+		}
+
+		outRec = nextRec
+		status = refreshRotateOK
+
+		return nil
+	})
+	if err != nil {
+		return refreshTokenRecord{}, refreshRotateNotFound, err
+	}
+
+	return outRec, status, nil
+}
+
+func pruneExpiredRefreshState(ctx context.Context, conn *sql.Conn, now time.Time) error {
+	nowNano := now.UTC().UnixNano()
+	if _, err := conn.ExecContext(
+		ctx,
+		`DELETE FROM mcp_oauth_refresh_tokens WHERE expires_at < ?`,
+		nowNano,
+	); err != nil {
+		return fmt.Errorf("prune expired oauth refresh tokens: %w", err)
+	}
+
+	staleCutoff := now.UTC().Add(-defaultRefreshTokenTTL).UnixNano()
+	if _, err := conn.ExecContext(
+		ctx,
+		`DELETE FROM mcp_oauth_refresh_families
+		WHERE updated_at < ?
+			AND NOT EXISTS (
+				SELECT 1 FROM mcp_oauth_refresh_tokens t
+				WHERE t.family_id = mcp_oauth_refresh_families.family_id
+			)`,
+		staleCutoff,
+	); err != nil {
+		return fmt.Errorf("prune expired oauth refresh families: %w", err)
+	}
+
+	return nil
+}
+
+type memoryOAuthClientEntry struct {
+	client     registeredClient
+	createdAt  time.Time
+	lastUsedAt time.Time
+}
+
+type memoryRefreshFamily struct {
+	revoked   bool
+	updatedAt time.Time
+}
+
+type memoryOAuthStateStore struct {
+	mu            sync.Mutex
+	maxClients    int
+	clients       map[string]*memoryOAuthClientEntry
+	usedNonces    map[string]time.Time
+	authCodes     map[string]*authCodeRecord
+	refreshTokens map[string]*refreshTokenRecord
+	families      map[string]*memoryRefreshFamily
+}
+
+func newMemoryOAuthStateStore() *memoryOAuthStateStore {
+	return &memoryOAuthStateStore{
+		maxClients:    maxPersistedOAuthClients,
+		clients:       make(map[string]*memoryOAuthClientEntry),
+		usedNonces:    make(map[string]time.Time),
+		authCodes:     make(map[string]*authCodeRecord),
+		refreshTokens: make(map[string]*refreshTokenRecord),
+		families:      make(map[string]*memoryRefreshFamily),
+	}
+}
+
+func (m *memoryOAuthStateStore) clientLimit() int {
+	if m.maxClients > 0 {
+		return m.maxClients
+	}
+
+	return maxPersistedOAuthClients
+}
+
+func cloneRegisteredClient(c registeredClient) registeredClient {
+	c.RedirectURIs = append([]string(nil), c.RedirectURIs...)
+	c.Scopes = append([]string(nil), c.Scopes...)
+
+	return c
+}
+
+func (m *memoryOAuthStateStore) saveOAuthClient(ctx context.Context, client registeredClient, now time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("save memory oauth client: %w", err)
+	}
+
+	nowUTC := now.UTC()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if existing, ok := m.clients[client.ClientID]; ok {
+		existing.client = cloneRegisteredClient(client)
+		existing.lastUsedAt = nowUTC
+	} else {
+		m.clients[client.ClientID] = &memoryOAuthClientEntry{
+			client:     cloneRegisteredClient(client),
+			createdAt:  nowUTC,
+			lastUsedAt: nowUTC,
+		}
+	}
+
+	limit := m.clientLimit()
+	for len(m.clients) > limit {
+		var (
+			victimID    string
+			victimEntry *memoryOAuthClientEntry
+		)
+
+		for id, entry := range m.clients {
+			if victimEntry == nil ||
+				entry.lastUsedAt.Before(victimEntry.lastUsedAt) ||
+				(entry.lastUsedAt.Equal(victimEntry.lastUsedAt) && entry.createdAt.Before(victimEntry.createdAt)) ||
+				(entry.lastUsedAt.Equal(victimEntry.lastUsedAt) && entry.createdAt.Equal(victimEntry.createdAt) && id < victimID) {
+				victimID = id
+				victimEntry = entry
+			}
+		}
+
+		delete(m.clients, victimID)
+	}
+
+	return nil
+}
+
+func (m *memoryOAuthStateStore) getOAuthClient(
+	ctx context.Context,
+	clientID string,
+	now time.Time,
+) (registeredClient, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return registeredClient{}, false, fmt.Errorf("get memory oauth client: %w", err)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	entry, ok := m.clients[clientID]
+	if !ok {
+		return registeredClient{}, false, nil
+	}
+
+	entry.lastUsedAt = now.UTC()
+
+	return cloneRegisteredClient(entry.client), true, nil
+}
+
+func (m *memoryOAuthStateStore) consumeOAuthNonce(
+	ctx context.Context,
+	nonce string,
+	expiresAt time.Time,
+	now time.Time,
+) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, fmt.Errorf("consume memory oauth nonce: %w", err)
+	}
+
+	nowUTC := now.UTC()
+	nonceHash := sha256Hex(nonce)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for n, exp := range m.usedNonces {
+		if nowUTC.After(exp) {
+			delete(m.usedNonces, n)
+		}
+	}
+
+	if _, used := m.usedNonces[nonceHash]; used {
+		return false, nil
+	}
+
+	m.usedNonces[nonceHash] = expiresAt.UTC()
+
+	return true, nil
+}
+
+func (m *memoryOAuthStateStore) saveOAuthAuthCode(
+	ctx context.Context,
+	code string,
+	rec authCodeRecord,
+	now time.Time,
+) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("save memory oauth auth code: %w", err)
+	}
+
+	nowUTC := now.UTC()
+	codeHash := sha256Hex(code)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for k, existing := range m.authCodes {
+		if nowUTC.After(existing.ExpiresAt) {
+			delete(m.authCodes, k)
+		}
+	}
+
+	recCopy := rec
+	recCopy.Scopes = append([]string(nil), rec.Scopes...)
+	recCopy.Used = false
+	m.authCodes[codeHash] = &recCopy
+
+	return nil
+}
+
+func (m *memoryOAuthStateStore) consumeOAuthAuthCode(
+	ctx context.Context,
+	code string,
+	now time.Time,
+) (authCodeRecord, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return authCodeRecord{}, false, fmt.Errorf("consume memory oauth auth code: %w", err)
+	}
+
+	nowUTC := now.UTC()
+	codeHash := sha256Hex(code)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	rec, ok := m.authCodes[codeHash]
+	if !ok || rec.Used {
+		return authCodeRecord{}, false, nil
+	}
+
+	out := *rec
+	out.Scopes = append([]string(nil), rec.Scopes...)
+	rec.Used = true
+
+	if nowUTC.After(rec.ExpiresAt) {
+		return authCodeRecord{}, false, nil
+	}
+
+	return out, true, nil
+}
+
+func (m *memoryOAuthStateStore) createOAuthRefreshToken(
+	ctx context.Context,
+	familyID string,
+	token string,
+	rec refreshTokenRecord,
+	now time.Time,
+) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("create memory oauth refresh token: %w", err)
+	}
+
+	nowUTC := now.UTC()
+	tokenHash := sha256Hex(token)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.pruneRefreshLocked(nowUTC)
+
+	m.families[familyID] = &memoryRefreshFamily{updatedAt: nowUTC}
+	recCopy := rec
+	recCopy.Token = ""
+	recCopy.FamilyID = familyID
+
+	recCopy.Scopes = append([]string(nil), rec.Scopes...)
+	recCopy.Used = false
+	m.refreshTokens[tokenHash] = &recCopy
+
+	return nil
+}
+
+func (m *memoryOAuthStateStore) rotateOAuthRefreshToken(
+	ctx context.Context,
+	oldToken string,
+	clientID string,
+	newToken string,
+	newExpiresAt time.Time,
+	now time.Time,
+) (refreshTokenRecord, refreshRotateStatus, error) {
+	if err := ctx.Err(); err != nil {
+		return refreshTokenRecord{}, refreshRotateNotFound, fmt.Errorf("rotate memory oauth refresh token: %w", err)
+	}
+
+	nowUTC := now.UTC()
+	oldHash := sha256Hex(oldToken)
+	newHash := sha256Hex(newToken)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	rec, ok := m.refreshTokens[oldHash]
+	if !ok {
+		return refreshTokenRecord{}, refreshRotateNotFound, nil
+	}
+
+	fam := m.families[rec.FamilyID]
+	if rec.Used || fam == nil || fam.revoked {
+		if fam != nil {
+			fam.revoked = true
+			fam.updatedAt = nowUTC
+		}
+
+		for _, tok := range m.refreshTokens {
+			if tok.FamilyID == rec.FamilyID {
+				tok.Used = true
+			}
+		}
+
+		return refreshTokenRecord{}, refreshRotateReusedOrRevoked, nil
+	}
+
+	if rec.ClientID != clientID || nowUTC.After(rec.ExpiresAt) {
+		return refreshTokenRecord{}, refreshRotateExpiredOrMismatch, nil
+	}
+
+	rec.Used = true
+	fam.updatedAt = nowUTC
+
+	m.pruneRefreshLocked(nowUTC)
+
+	nextRec := refreshTokenRecord{
+		FamilyID:       rec.FamilyID,
+		ClientID:       rec.ClientID,
+		Subject:        rec.Subject,
+		UpstreamIssuer: rec.UpstreamIssuer,
+		Scopes:         append([]string(nil), rec.Scopes...),
+		ExpiresAt:      newExpiresAt.UTC(),
+	}
+
+	nextCopy := nextRec
+	nextCopy.Scopes = append([]string(nil), nextRec.Scopes...)
+	m.refreshTokens[newHash] = &nextCopy
+
+	return nextRec, refreshRotateOK, nil
+}
+
+func (m *memoryOAuthStateStore) pruneRefreshLocked(nowUTC time.Time) {
+	activeFamilies := make(map[string]struct{})
+
+	for k, tok := range m.refreshTokens {
+		if nowUTC.After(tok.ExpiresAt) {
+			delete(m.refreshTokens, k)
+			continue
+		}
+
+		activeFamilies[tok.FamilyID] = struct{}{}
+	}
+
+	staleCutoff := nowUTC.Add(-defaultRefreshTokenTTL)
+	for famID, fam := range m.families {
+		if _, hasTokens := activeFamilies[famID]; !hasTokens && fam.updatedAt.Before(staleCutoff) {
+			delete(m.families, famID)
+		}
+	}
 }
