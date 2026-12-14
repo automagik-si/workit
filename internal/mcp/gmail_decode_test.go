@@ -19,7 +19,7 @@ func TestGmailDecode_ExactCapAndCapPlusOneAndMultipartBudget(t *testing.T) {
 	exactBody := strings.Repeat("a", maxDecodedBodyBytes-3) + "END"
 	rawExact := "From: sender@example.com\r\nSubject: Exact\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n" + exactBody
 
-	// Astra 6.3 reproduction: 524,291 bytes ending in END (cap + 3) and 524,289 bytes (cap + 1).
+	// Over-cap bodies: 524,291 bytes ending in END (cap + 3) and 524,289 bytes (cap + 1).
 	overBody := strings.Repeat("a", maxDecodedBodyBytes) + "END"
 	rawOver := "From: sender@example.com\r\nSubject: Over\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n" + overBody
 
@@ -196,7 +196,7 @@ func TestGmailDecode_ExactCapAndCapPlusOneAndMultipartBudget(t *testing.T) {
 		t.Fatalf("gmail_get exact cap must not set truncated: %+v", gmExact["truncated"])
 	}
 
-	// 2. gmail_get(format=raw) 524,291 bytes ending in END (Astra 6.3 repro) and cap+1:
+	// 2. gmail_get(format=raw) 524,291 bytes ending in END (cap + 3) and cap + 1:
 	// MUST explicitly signal truncated=true and attach artifact_ref.
 	for _, msgID := range []string{"m-over", "m-cap-plus-1", "m-mp-over", "m-b64-over"} {
 		gmOver := decodeStructuredResult(t, callMCPTool(t, h.srv, tok, sess, "gmail_get", map[string]any{
@@ -274,7 +274,7 @@ func TestGmailDecode_ExactCapAndCapPlusOneAndMultipartBudget(t *testing.T) {
 func TestGmailDecode_NonUTF8CharsetsAndUnsupportedWarning(t *testing.T) {
 	t.Parallel()
 
-	// ISO-8859-1 quoted-printable: "> caf=E9" -> exact "> café" (Astra 6.3 repro).
+	// ISO-8859-1 quoted-printable: "> caf=E9" -> exact "> café".
 	rawISOQP := strings.Join([]string{
 		"From: alice@example.com",
 		"Subject: Coffee",
@@ -1025,42 +1025,164 @@ func TestGmailDecode_RawMultipartErrorsAndMissingBoundary(t *testing.T) {
 		"",
 	}, "\r\n")
 
+	rawMismatchedDelimiter := strings.Join([]string{
+		"From: sender@example.com",
+		"Subject: Mismatched Delimiter",
+		"Content-Type: multipart/mixed; boundary=b",
+		"",
+		"--other",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"hello",
+		"--other--",
+		"",
+	}, "\r\n")
+
+	rawEmptyMultipart := strings.Join([]string{
+		"From: sender@example.com",
+		"Subject: Empty Multipart",
+		"Content-Type: multipart/mixed; boundary=b",
+		"",
+		"",
+	}, "\r\n")
+
+	rawPaddedBase64NoClosing := strings.Join([]string{
+		"From: sender@example.com",
+		"Subject: Padded Base64 Missing Closing",
+		"Content-Type: multipart/mixed; boundary=b",
+		"",
+		"--b",
+		"Content-Type: text/plain; charset=utf-8",
+		"Content-Transfer-Encoding: base64",
+		"",
+		base64.StdEncoding.EncodeToString([]byte("hello")),
+	}, "\r\n")
+
+	// Second part has only a single header line + CRLF and immediate EOF (no blank line).
+	rawMidHeaderEOF := strings.Join([]string{
+		"From: sender@example.com",
+		"Subject: Mid-Header EOF",
+		"Content-Type: multipart/mixed; boundary=b",
+		"",
+		"--b",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"hello",
+		"--b",
+		"Content-Type: text/plain",
+		"",
+	}, "\r\n")
+
+	makeMultipartWithBoundary := func(subject, boundary string, trailingNewline bool) string {
+		lines := []string{
+			"From: sender@example.com",
+			"Subject: " + subject,
+			`Content-Type: multipart/mixed; boundary="` + boundary + `"`,
+			"",
+			"--" + boundary,
+			"Content-Type: text/plain; charset=utf-8",
+			"",
+			"hello",
+			"--" + boundary + "--",
+		}
+		if trailingNewline {
+			lines = append(lines, "")
+		}
+
+		return strings.Join(lines, "\r\n")
+	}
+
+	rawInvalidBoundaryAt := makeMultipartWithBoundary("Invalid At", "bad@x", true)
+	rawInvalidBoundary71 := makeMultipartWithBoundary("Invalid 71", strings.Repeat("a", maxMIMEBoundaryLen+1), true)
+	rawInvalidBoundaryTrailingSpace := makeMultipartWithBoundary("Invalid Trailing Space", "bnd ", true)
+
+	validBoundary70 := "b0123456789'()+_,-./:=? ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrst"
+	if len(validBoundary70) != maxMIMEBoundaryLen {
+		t.Fatalf("validBoundary70 len=%d, want %d", len(validBoundary70), maxMIMEBoundaryLen)
+	}
+
+	rawValidNoTrailingNL := makeMultipartWithBoundary("Valid No Trailing NL", "b", false)
+	rawValidBoundary70 := makeMultipartWithBoundary("Valid 70-Char RFC2046 Boundary", validBoundary70, true)
+
+	rawMessages := map[string]string{
+		"m-mp-malformed":        rawMalformedSecondPart,
+		"m-mp-noboundary":       rawMissingBoundary,
+		"m-mp-mismatch":         rawMismatchedDelimiter,
+		"m-mp-empty":            rawEmptyMultipart,
+		"m-mp-b64-noclose":      rawPaddedBase64NoClosing,
+		"m-mp-midheader-eof":    rawMidHeaderEOF,
+		"m-mp-bad-at":           rawInvalidBoundaryAt,
+		"m-mp-bad-71":           rawInvalidBoundary71,
+		"m-mp-bad-trailspace":   rawInvalidBoundaryTrailingSpace,
+		"m-mp-valid-notrailnl":  rawValidNoTrailingNL,
+		"m-mp-valid-rfc2046-70": rawValidBoundary70,
+	}
+
 	h := newCatalogTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 
-		switch r.URL.Path {
-		case "/token":
+		if r.URL.Path == "/token" {
 			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "at", "token_type": "Bearer", "expires_in": 3600})
-		case "/gmail/v1/users/me/messages/m-mp-malformed", "/users/me/messages/m-mp-malformed":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":       "m-mp-malformed",
-				"threadId": "t-mp-1",
-				"raw":      base64.RawURLEncoding.EncodeToString([]byte(rawMalformedSecondPart)),
-			})
-		case "/gmail/v1/users/me/messages/m-mp-noboundary", "/users/me/messages/m-mp-noboundary":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":       "m-mp-noboundary",
-				"threadId": "t-mp-2",
-				"raw":      base64.RawURLEncoding.EncodeToString([]byte(rawMissingBoundary)),
-			})
-		default:
-			http.NotFound(w, r)
+			return
 		}
+
+		const (
+			gmailPrefix = "/gmail/v1/users/me/messages/"
+			sdkPrefix   = "/users/me/messages/"
+		)
+
+		var msgID string
+
+		switch {
+		case strings.HasPrefix(r.URL.Path, gmailPrefix):
+			msgID = strings.TrimPrefix(r.URL.Path, gmailPrefix)
+		case strings.HasPrefix(r.URL.Path, sdkPrefix):
+			msgID = strings.TrimPrefix(r.URL.Path, sdkPrefix)
+		}
+
+		if rawBody, ok := rawMessages[msgID]; ok {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       msgID,
+				"threadId": "t-" + msgID,
+				"raw":      base64.RawURLEncoding.EncodeToString([]byte(rawBody)),
+			})
+
+			return
+		}
+
+		http.NotFound(w, r)
 	})
 
 	h.seedGoogle(t, "alice", "alice@example.com", []string{"https://www.googleapis.com/auth/gmail.readonly"})
 	tok := mintTestDirectToken(t, h.priv, "alice", DefaultResourceURL, "workit:read")
 	sess := initializeTestSession(t, h.srv, tok)
 
-	// 1. gmail_get: both malformed multipart and missing boundary MUST warn, set truncated=true, and attach artifact_ref.
-	for _, tc := range []struct {
+	incompleteCases := []struct {
 		id       string
 		wantBody string
 		wantWarn string
 	}{
 		{"m-mp-malformed", "hello", "failed to parse multipart part"},
 		{"m-mp-noboundary", "", "missing boundary parameter"},
-	} {
+		{"m-mp-mismatch", "", "failed to parse multipart part"},
+		{"m-mp-empty", "", "failed to parse multipart part"},
+		{"m-mp-b64-noclose", "hello", "failed to parse multipart part"},
+		{"m-mp-midheader-eof", "hello", "missing closing boundary"},
+		{"m-mp-bad-at", "", "invalid boundary parameter"},
+		{"m-mp-bad-71", "", "invalid boundary parameter"},
+		{"m-mp-bad-trailspace", "", "invalid boundary parameter"},
+	}
+
+	validCases := []struct {
+		id       string
+		wantBody string
+	}{
+		{"m-mp-valid-notrailnl", "hello"},
+		{"m-mp-valid-rfc2046-70", "hello"},
+	}
+
+	// 1. gmail_get: incomplete cases MUST warn, set truncated=true, and attach artifact_ref.
+	for _, tc := range incompleteCases {
 		sc := decodeStructuredResult(t, callMCPTool(t, h.srv, tok, sess, "gmail_get", map[string]any{
 			"message_id": tc.id,
 			"format":     "raw",
@@ -1084,47 +1206,109 @@ func TestGmailDecode_RawMultipartErrorsAndMissingBoundary(t *testing.T) {
 		}
 	}
 
-	// 2. workit_read: both MUST set complete=false, truncated=true, artifact_ref!=nil, and emit warning + accurate hint.
-	env := decodeReadEnvelope(t, callMCPTool(t, h.srv, tok, sess, "workit_read", map[string]any{
-		"calls": []map[string]any{
-			{"id": "mp-malformed", "op": "gmail.users.messages.get", "args": map[string]any{"id": "m-mp-malformed", "format": "raw"}},
-			{"id": "mp-noboundary", "op": "gmail.users.messages.get", "args": map[string]any{"id": "m-mp-noboundary", "format": "raw"}},
-		},
+	// 2. gmail_get: valid controls MUST succeed without truncation, warnings, or artifact_ref.
+	for _, tc := range validCases {
+		sc := decodeStructuredResult(t, callMCPTool(t, h.srv, tok, sess, "gmail_get", map[string]any{
+			"message_id": tc.id,
+			"format":     "raw",
+		}))
+		if gotBody := sc["body_text"].(string); gotBody != tc.wantBody {
+			t.Fatalf("gmail_get(%s) body_text=%q, want %q", tc.id, gotBody, tc.wantBody)
+		}
+
+		if _, hasTrunc := sc["truncated"]; hasTrunc {
+			t.Fatalf("gmail_get(%s) expected no truncated flag, got %+v", tc.id, sc["truncated"])
+		}
+
+		if _, hasWarn := sc["warnings"]; hasWarn {
+			t.Fatalf("gmail_get(%s) expected 0 warnings, got %+v", tc.id, sc["warnings"])
+		}
+
+		if _, hasRef := sc["artifact_ref"]; hasRef {
+			t.Fatalf("gmail_get(%s) expected no artifact_ref, got %+v", tc.id, sc["artifact_ref"])
+		}
+	}
+
+	// 3. workit_read: incomplete cases MUST set complete=false, truncated=true, artifact_ref!=nil, and emit warning + hint.
+	// workit_read caps each batch at 8 calls, so run in bounded batches.
+	for start := 0; start < len(incompleteCases); start += maxWorkitReadCalls {
+		end := min(start+maxWorkitReadCalls, len(incompleteCases))
+		batch := incompleteCases[start:end]
+
+		calls := make([]map[string]any, 0, len(batch))
+		for _, tc := range batch {
+			calls = append(calls, map[string]any{
+				"id":   tc.id,
+				"op":   "gmail.users.messages.get",
+				"args": map[string]any{"id": tc.id, "format": "raw"},
+			})
+		}
+
+		env := decodeReadEnvelope(t, callMCPTool(t, h.srv, tok, sess, "workit_read", map[string]any{
+			"calls": calls,
+		}))
+
+		for i, tc := range batch {
+			res := env.Results[i]
+			if !res.Truncated || res.Complete || res.ArtifactRef == nil {
+				t.Fatalf("workit_read(%s) expected truncated=true, complete=false, artifact_ref!=nil, got %+v", res.ID, res)
+			}
+
+			if res.ArtifactRef.Schema != artifactRefSchema || len(res.ArtifactRef.SHA256) != 64 {
+				t.Fatalf("workit_read(%s) unexpected artifact_ref: %+v", res.ID, res.ArtifactRef)
+			}
+
+			if !strings.Contains(res.Hint, tc.wantWarn) {
+				t.Fatalf("workit_read(%s) expected hint containing %q, got %q", res.ID, tc.wantWarn, res.Hint)
+			}
+
+			decMap := res.Decoded.(map[string]any)
+			if decMap["truncated"] != true {
+				t.Fatalf("workit_read(%s) expected decoded.truncated=true, got %+v", res.ID, decMap["truncated"])
+			}
+
+			if gotBody := decMap["text_plain"].(string); gotBody != tc.wantBody {
+				t.Fatalf("workit_read(%s) text_plain=%q, want %q", res.ID, gotBody, tc.wantBody)
+			}
+
+			warns, ok := decMap["warnings"].([]any)
+			if !ok || len(warns) == 0 || !strings.Contains(warns[0].(string), tc.wantWarn) {
+				t.Fatalf("workit_read(%s) expected decoded warning containing %q, got %+v", res.ID, tc.wantWarn, decMap["warnings"])
+			}
+		}
+	}
+
+	// 4. workit_read: valid controls MUST set complete=true, truncated=false, artifact_ref=nil, 0 warnings.
+	validCalls := make([]map[string]any, 0, len(validCases))
+	for _, tc := range validCases {
+		validCalls = append(validCalls, map[string]any{
+			"id":   tc.id,
+			"op":   "gmail.users.messages.get",
+			"args": map[string]any{"id": tc.id, "format": "raw"},
+		})
+	}
+
+	validEnv := decodeReadEnvelope(t, callMCPTool(t, h.srv, tok, sess, "workit_read", map[string]any{
+		"calls": validCalls,
 	}))
 
-	for _, tc := range []struct {
-		idx      int
-		wantBody string
-		wantWarn string
-	}{
-		{0, "hello", "failed to parse multipart part"},
-		{1, "", "missing boundary parameter"},
-	} {
-		res := env.Results[tc.idx]
-		if !res.Truncated || res.Complete || res.ArtifactRef == nil {
-			t.Fatalf("workit_read(%s) expected truncated=true, complete=false, artifact_ref!=nil, got %+v", res.ID, res)
-		}
-
-		if res.ArtifactRef.Schema != artifactRefSchema || len(res.ArtifactRef.SHA256) != 64 {
-			t.Fatalf("workit_read(%s) unexpected artifact_ref: %+v", res.ID, res.ArtifactRef)
-		}
-
-		if !strings.Contains(res.Hint, tc.wantWarn) {
-			t.Fatalf("workit_read(%s) expected hint containing %q, got %q", res.ID, tc.wantWarn, res.Hint)
+	for i, tc := range validCases {
+		res := validEnv.Results[i]
+		if !res.Complete || res.Truncated || res.ArtifactRef != nil {
+			t.Fatalf("workit_read(%s) expected complete=true, truncated=false, artifact_ref=nil, got %+v", res.ID, res)
 		}
 
 		decMap := res.Decoded.(map[string]any)
-		if decMap["truncated"] != true {
-			t.Fatalf("workit_read(%s) expected decoded.truncated=true, got %+v", res.ID, decMap["truncated"])
-		}
-
 		if gotBody := decMap["text_plain"].(string); gotBody != tc.wantBody {
 			t.Fatalf("workit_read(%s) text_plain=%q, want %q", res.ID, gotBody, tc.wantBody)
 		}
 
-		warns, ok := decMap["warnings"].([]any)
-		if !ok || len(warns) == 0 || !strings.Contains(warns[0].(string), tc.wantWarn) {
-			t.Fatalf("workit_read(%s) expected decoded warning containing %q, got %+v", res.ID, tc.wantWarn, decMap["warnings"])
+		if _, hasTrunc := decMap["truncated"]; hasTrunc {
+			t.Fatalf("workit_read(%s) expected no decoded.truncated, got %+v", res.ID, decMap["truncated"])
+		}
+
+		if _, hasWarns := decMap["warnings"]; hasWarns {
+			t.Fatalf("workit_read(%s) expected 0 warnings, got %+v", res.ID, decMap["warnings"])
 		}
 	}
 }

@@ -26,6 +26,7 @@ import (
 const (
 	maxDecodedBodyBytes       = maxReadResponseBytes // 512 KiB shared message-wide text budget
 	maxMIMEDepth              = 8
+	maxMIMEBoundaryLen        = 70
 	mediaTypeTextHTML         = "text/html"
 	mediaTypeRFC822           = "message/rfc822"
 	mediaTypeMultipartPrefix  = "multipart/"
@@ -731,9 +732,16 @@ func parseRFC822Entity(
 	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
 
 	if strings.HasPrefix(mediaType, mediaTypeMultipartPrefix) {
-		boundary := strings.TrimSpace(params["boundary"])
-		if boundary == "" {
+		rawBoundary := params["boundary"]
+		if rawBoundary == "" {
 			state.addWarning(fmt.Sprintf("multipart part %s missing boundary parameter", partLabel))
+			state.budget.truncated = true
+
+			return
+		}
+
+		if !isValidMIMEBoundary(rawBoundary) {
+			state.addWarning(fmt.Sprintf("multipart part %s has invalid boundary parameter", partLabel))
 			state.budget.truncated = true
 
 			return
@@ -746,13 +754,18 @@ func parseRFC822Entity(
 			return
 		}
 
-		mr := multipart.NewReader(body, params["boundary"])
+		tracker := newMultipartClosingTracker(body, rawBoundary)
+		mr := multipart.NewReader(tracker, rawBoundary)
 
 		for idx := 0; ; idx++ {
 			part, nextErr := mr.NextPart()
 			if nextErr != nil {
-				if !errors.Is(nextErr, io.EOF) {
+				// mime/multipart wraps io.EOF on truncated streams; only bare io.EOF signals clean completion.
+				if nextErr != io.EOF {
 					state.addWarning(fmt.Sprintf("failed to parse multipart part %s: %v", childPartLabel(partLabel, idx), nextErr))
+					state.budget.truncated = true
+				} else if !tracker.sawClosingDelimiter() {
+					state.addWarning(fmt.Sprintf("multipart part %s missing closing boundary", partLabel))
 					state.budget.truncated = true
 				}
 
@@ -1116,6 +1129,129 @@ func childPartLabel(parent string, idx int) string {
 	}
 
 	return parent + "." + idxStr
+}
+
+type multipartLineState uint8
+
+const (
+	multipartLineMatching multipartLineState = iota
+	multipartLineTrailingLWSP
+	multipartLineAfterCR
+	multipartLineSkip
+)
+
+// isValidMIMEBoundary validates a multipart boundary per RFC 2046 section 5.1.1:
+// 1..70 ASCII bchars, with the final byte restricted to bcharsnospace.
+func isValidMIMEBoundary(b string) bool {
+	if len(b) == 0 || len(b) > maxMIMEBoundaryLen {
+		return false
+	}
+
+	if b[len(b)-1] == ' ' {
+		return false
+	}
+
+	for i := range len(b) {
+		c := b[i]
+		if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+			continue
+		}
+
+		switch c {
+		case '\'', '(', ')', '+', '_', ',', '-', '.', '/', ':', '=', '?', ' ':
+			continue
+		default:
+			return false
+		}
+	}
+
+	return true
+}
+
+// multipartClosingTracker wraps a multipart body reader with O(1) memory line
+// tracking to detect whether a valid closing delimiter (--<boundary>--) was
+// actually observed before EOF.
+type multipartClosingTracker struct {
+	r          io.Reader
+	closing    string
+	state      multipartLineState
+	matchIdx   int
+	sawClosing bool
+	sawEOF     bool
+}
+
+func newMultipartClosingTracker(r io.Reader, boundary string) *multipartClosingTracker {
+	return &multipartClosingTracker{
+		r:       r,
+		closing: "--" + boundary + "--",
+	}
+}
+
+func (t *multipartClosingTracker) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if n > 0 {
+		t.consume(p[:n])
+	}
+
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			t.sawEOF = true
+
+			return n, io.EOF
+		}
+
+		return n, fmt.Errorf("read multipart stream: %w", err)
+	}
+
+	return n, nil
+}
+
+func (t *multipartClosingTracker) consume(data []byte) {
+	for _, b := range data {
+		switch t.state {
+		case multipartLineMatching:
+			switch b {
+			case t.closing[t.matchIdx]:
+				t.matchIdx++
+				if t.matchIdx == len(t.closing) {
+					t.state = multipartLineTrailingLWSP
+				}
+			case '\n':
+				t.matchIdx = 0
+			default:
+				t.state = multipartLineSkip
+			}
+		case multipartLineTrailingLWSP:
+			switch b {
+			case ' ', '\t':
+			case '\r':
+				t.state = multipartLineAfterCR
+			case '\n':
+				t.sawClosing = true
+				t.state = multipartLineMatching
+				t.matchIdx = 0
+			default:
+				t.state = multipartLineSkip
+			}
+		case multipartLineAfterCR:
+			if b == '\n' {
+				t.sawClosing = true
+				t.state = multipartLineMatching
+				t.matchIdx = 0
+			} else {
+				t.state = multipartLineSkip
+			}
+		case multipartLineSkip:
+			if b == '\n' {
+				t.state = multipartLineMatching
+				t.matchIdx = 0
+			}
+		}
+	}
+}
+
+func (t *multipartClosingTracker) sawClosingDelimiter() bool {
+	return t.sawClosing || (t.sawEOF && t.state == multipartLineTrailingLWSP)
 }
 
 type rawCapReader struct {
