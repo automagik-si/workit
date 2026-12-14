@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1028,7 +1029,13 @@ func TestArtifactStore_ZeroByteMarkerSelfHeal(t *testing.T) {
 			t.Fatalf("withLock=%v: lstat healed marker: %v", withLock, err)
 		}
 
-		if !markerInfo.Mode().IsRegular() || markerInfo.Mode().Perm() != 0o600 {
+		if !markerInfo.Mode().IsRegular() {
+			_ = store.Close()
+
+			t.Fatalf("withLock=%v: unexpected healed marker mode: %v", withLock, markerInfo.Mode())
+		}
+
+		if runtime.GOOS != "windows" && markerInfo.Mode().Perm() != 0o600 {
 			_ = store.Close()
 
 			t.Fatalf("withLock=%v: unexpected healed marker mode: %v", withLock, markerInfo.Mode())
@@ -1345,10 +1352,16 @@ func TestArtifactStore_AtomicMarkerWriteHygieneAndSweep(t *testing.T) {
 		t.Fatalf("lstat marker: %v", err)
 	}
 
-	if !markerInfo.Mode().IsRegular() || markerInfo.Mode().Perm() != 0o600 {
+	if !markerInfo.Mode().IsRegular() {
 		_ = store1.Close()
 
-		t.Fatalf("expected regular 0600 marker, got %v", markerInfo.Mode())
+		t.Fatalf("expected regular marker, got %v", markerInfo.Mode())
+	}
+
+	if runtime.GOOS != "windows" && markerInfo.Mode().Perm() != 0o600 {
+		_ = store1.Close()
+
+		t.Fatalf("expected 0600 marker, got %v", markerInfo.Mode())
 	}
 
 	gotMarker, err := os.ReadFile(markerPath)

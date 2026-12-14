@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -415,6 +416,11 @@ func writeArtifactMarker(dir string) error {
 }
 
 func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		// Windows FlushFileBuffers rejects read-only directory handles with ACCESS_DENIED.
+		return nil
+	}
+
 	dirFile, err := os.Open(dir) //nolint:gosec // dir is the validated artifact store directory.
 	if err != nil {
 		return fmt.Errorf("open artifact dir for sync: %w", err)
