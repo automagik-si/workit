@@ -237,7 +237,7 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 		t.Fatalf("/llms-full.txt (%d bytes) should expand beyond /llms.txt (%d bytes)", len(fullBody), len(body))
 	}
 
-	for _, tool := range srv.tools.list() {
+	for _, tool := range srv.tools.list(mcpProfileFull) {
 		if !strings.Contains(fullBody, "`"+tool.Name+"`") {
 			t.Errorf("/llms-full.txt missing tool %q", tool.Name)
 		}
@@ -275,7 +275,7 @@ func TestGEO_MCPServerCard(t *testing.T) {
 	t.Parallel()
 
 	srv := newGEOTestServer(t, "https://selfhost.example.com", "https://mcp.example.com")
-	registered := srv.tools.list()
+	registered := srv.tools.list(mcpProfileFull)
 
 	for _, path := range []string{"/.well-known/mcp.json", "/.well-known/mcp/server-card.json"} {
 		t.Run(path, func(t *testing.T) {

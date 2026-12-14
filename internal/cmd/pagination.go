@@ -1,38 +1,5 @@
 package cmd
 
-// PaginationParamInfo describes how a Google API service names its pagination
-// parameters.  Different services use either "pageSize" or "maxResults" for
-// the page-size field, while all use "pageToken" for the continuation token.
-type PaginationParamInfo struct {
-	// MaxResultsParam is the API parameter name for page size.
-	// Empty string means the service does not support cursor-based pagination
-	// (e.g. Sheets is row-based).
-	MaxResultsParam string
-	// PageTokenParam is the API parameter name for the continuation token.
-	// Empty string when pagination is not applicable.
-	PageTokenParam string
-}
-
-// ServicePaginationParams maps Google Workspace service names to their
-// pagination parameter conventions.
-//
-//	Services using pageSize:   Drive, Classroom, People, Chat, Keep
-//	Services using maxResults: Calendar, Gmail, Admin, Tasks, Groups
-//	Sheets: N/A (row-based, pagination not applicable)
-var ServicePaginationParams = map[string]PaginationParamInfo{
-	"Calendar":  {MaxResultsParam: "maxResults", PageTokenParam: "pageToken"},
-	"Classroom": {MaxResultsParam: "pageSize", PageTokenParam: "pageToken"},
-	"Drive":     {MaxResultsParam: "pageSize", PageTokenParam: "pageToken"},
-	"Gmail":     {MaxResultsParam: "maxResults", PageTokenParam: "pageToken"},
-	"People":    {MaxResultsParam: "pageSize", PageTokenParam: "pageToken"},
-	"Admin":     {MaxResultsParam: "maxResults", PageTokenParam: "pageToken"},
-	"Tasks":     {MaxResultsParam: "maxResults", PageTokenParam: "pageToken"},
-	"Groups":    {MaxResultsParam: "maxResults", PageTokenParam: "pageToken"},
-	"Sheets":    {MaxResultsParam: "", PageTokenParam: ""},
-	"Chat":      {MaxResultsParam: "pageSize", PageTokenParam: "pageToken"},
-	"Keep":      {MaxResultsParam: "pageSize", PageTokenParam: "pageToken"},
-}
-
 // applyPagination resolves the effective maxResults and pageToken.
 //
 // Precedence for maxResults (intentional design):

@@ -1,11 +1,15 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/maphash"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -41,17 +45,18 @@ type providerFactoryConfig struct {
 }
 
 type providerFactory struct {
-	store              ProviderTokenStore
-	googleClientID     string
-	googleClientSecret string
-	googleTokenURL     string
-	googleAPIEndpoint  string
-	m365ClientID       string
-	m365TenantID       string
-	m365AuthBaseURL    string
-	m365GraphBaseURL   string
-	lockSeed           maphash.Seed
-	credentialLocks    [64]sync.Mutex
+	store               ProviderTokenStore
+	googleClientID      string
+	googleClientSecret  string
+	googleTokenURL      string
+	googleAPIEndpoint   string
+	googleBaseTransport *http.Transport
+	m365ClientID        string
+	m365TenantID        string
+	m365AuthBaseURL     string
+	m365GraphBaseURL    string
+	lockSeed            maphash.Seed
+	credentialLocks     [64]sync.Mutex
 }
 
 func newProviderFactory(cfg providerFactoryConfig) *providerFactory {
@@ -66,16 +71,17 @@ func newProviderFactory(cfg providerFactoryConfig) *providerFactory {
 	}
 
 	return &providerFactory{
-		store:              cfg.TokenStore,
-		lockSeed:           maphash.MakeSeed(),
-		googleClientID:     strings.TrimSpace(cfg.GoogleClientID),
-		googleClientSecret: strings.TrimSpace(cfg.GoogleClientSecret),
-		googleTokenURL:     strings.TrimSpace(cfg.GoogleTokenURL),
-		googleAPIEndpoint:  strings.TrimSpace(cfg.GoogleAPIEndpoint),
-		m365ClientID:       strings.TrimSpace(cfg.M365ClientID),
-		m365TenantID:       m365Tenant,
-		m365AuthBaseURL:    m365AuthBase,
-		m365GraphBaseURL:   strings.TrimRight(strings.TrimSpace(cfg.M365GraphBaseURL), "/"),
+		store:               cfg.TokenStore,
+		lockSeed:            maphash.MakeSeed(),
+		googleClientID:      strings.TrimSpace(cfg.GoogleClientID),
+		googleClientSecret:  strings.TrimSpace(cfg.GoogleClientSecret),
+		googleTokenURL:      strings.TrimSpace(cfg.GoogleTokenURL),
+		googleAPIEndpoint:   strings.TrimSpace(cfg.GoogleAPIEndpoint),
+		googleBaseTransport: googleapi.NewBaseTransport(),
+		m365ClientID:        strings.TrimSpace(cfg.M365ClientID),
+		m365TenantID:        m365Tenant,
+		m365AuthBaseURL:     m365AuthBase,
+		m365GraphBaseURL:    strings.TrimRight(strings.TrimSpace(cfg.M365GraphBaseURL), "/"),
 	}
 }
 
@@ -150,7 +156,9 @@ func (f *providerFactory) googleHTTPClient(
 		return nil, StoredCredential{}, err
 	}
 
-	var opts []googleapi.MCPClientOption
+	opts := []googleapi.MCPClientOption{
+		googleapi.WithMCPBaseTransport(f.googleBaseTransport),
+	}
 	if f.googleTokenURL != "" {
 		opts = append(opts, googleapi.WithMCPTokenURL(f.googleTokenURL))
 	}
@@ -168,6 +176,46 @@ func (f *providerFactory) googleHTTPClient(
 	}
 
 	return httpClient, cred, nil
+}
+
+// googleReadHTTPClient builds one request-scoped *http.Client backed by the
+// factory's shared credential-free base transport pool and a single reusable
+// TokenSource for concurrent reads within one workit_read batch.
+func (f *providerFactory) googleReadHTTPClient(
+	ctx context.Context,
+	cred StoredCredential,
+	checkRedirect func(*http.Request, []*http.Request) error,
+) (*http.Client, error) {
+	if f.googleClientID == "" || f.googleClientSecret == "" {
+		return nil, errProviderNotConfigured
+	}
+
+	opts := []googleapi.MCPClientOption{
+		googleapi.WithMCPBaseTransport(f.googleBaseTransport),
+	}
+	if f.googleTokenURL != "" {
+		opts = append(opts, googleapi.WithMCPTokenURL(f.googleTokenURL))
+	}
+
+	ts, err := googleapi.NewRefreshTokenSource(
+		ctx,
+		f.googleClientID,
+		f.googleClientSecret,
+		cred.RefreshToken,
+		cred.Scopes,
+		opts...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create google read token source: %w", err)
+	}
+
+	return &http.Client{
+		Transport: &oauth2.Transport{
+			Source: oauth2.ReuseTokenSource(nil, ts),
+			Base:   f.googleBaseTransport,
+		},
+		CheckRedirect: checkRedirect,
+	}, nil
 }
 
 func (f *providerFactory) driveService(ctx context.Context, tenant TenantKey, account string) (*drive.Service, StoredCredential, error) {
@@ -190,9 +238,30 @@ func (f *providerFactory) driveService(ctx context.Context, tenant TenantKey, ac
 }
 
 func (f *providerFactory) gmailService(ctx context.Context, tenant TenantKey, account string) (*gmail.Service, StoredCredential, error) {
+	return f.gmailServiceWithLimit(ctx, tenant, account, 0)
+}
+
+func (f *providerFactory) gmailServiceWithLimit(
+	ctx context.Context,
+	tenant TenantKey,
+	account string,
+	maxResponseBytes int,
+) (*gmail.Service, StoredCredential, error) {
 	hc, cred, err := f.googleHTTPClient(ctx, tenant, account)
 	if err != nil {
 		return nil, StoredCredential{}, err
+	}
+
+	if maxResponseBytes > 0 {
+		base := hc.Transport
+		if base == nil {
+			base = http.DefaultTransport
+		}
+
+		hc.Transport = &boundedResponseTransport{
+			base:     base,
+			maxBytes: maxResponseBytes,
+		}
 	}
 
 	opts := []option.ClientOption{option.WithHTTPClient(hc)}
@@ -206,6 +275,57 @@ func (f *providerFactory) gmailService(ctx context.Context, tenant TenantKey, ac
 	}
 
 	return svc, cred, nil
+}
+
+type responseCapExceededError struct {
+	sha256Hex        string
+	sizeBytesRead    int
+	exceededCapBytes int
+	mimeType         string
+}
+
+func (e *responseCapExceededError) Error() string {
+	return fmt.Sprintf("upstream response exceeded %d byte cap", e.exceededCapBytes)
+}
+
+type boundedResponseTransport struct {
+	base     http.RoundTripper
+	maxBytes int
+}
+
+func (t *boundedResponseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return nil, fmt.Errorf("bounded round trip: %w", err)
+	}
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(t.maxBytes)+1))
+	_ = resp.Body.Close()
+
+	if readErr != nil {
+		return nil, fmt.Errorf("read bounded response body: %w", readErr)
+	}
+
+	if len(body) > t.maxBytes {
+		sum := sha256.Sum256(body)
+
+		mimeType := normalizeMediaType(resp.Header.Get("Content-Type"))
+		if mimeType == "" {
+			mimeType = "application/json"
+		}
+
+		return nil, &responseCapExceededError{
+			sha256Hex:        hex.EncodeToString(sum[:]),
+			sizeBytesRead:    len(body),
+			exceededCapBytes: t.maxBytes,
+			mimeType:         mimeType,
+		}
+	}
+
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	resp.ContentLength = int64(len(body))
+
+	return resp, nil
 }
 
 func (f *providerFactory) calendarService(ctx context.Context, tenant TenantKey, account string) (*calendar.Service, StoredCredential, error) {

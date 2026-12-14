@@ -2,21 +2,26 @@ package mcp
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/mail"
 	"strings"
+	"time"
 
 	"google.golang.org/api/calendar/v3"
 	"google.golang.org/api/drive/v3"
 	"google.golang.org/api/gmail/v1"
+	gapi "google.golang.org/api/googleapi"
 )
 
 const (
 	maxDriveReadBytes      = 1 << 20
+	maxGmailGetHTTPBytes   = 1 << 20
 	defaultToolListLimit   = 10
 	maxToolListLimit       = 100
 	defaultGoogleExportDoc = "text/plain"
@@ -36,6 +41,7 @@ type mcpToolDefinition struct {
 	InputSchema map[string]any `json:"inputSchema"` //nolint:tagliatelle // MCP 2025-03-26 schema.
 	Requires    string         `json:"-"`
 	IsWrite     bool           `json:"-"`
+	Core        bool           `json:"-"`
 }
 
 type mcpToolContent struct {
@@ -53,15 +59,41 @@ type toolRegistry struct {
 	readOnly    bool
 	connections *connectionManager
 	providers   *providerFactory
+	catalog     *googleReadCatalog
+	cursors     *cursorCodec
+	nowFn       func() time.Time
 	defs        []mcpToolDefinition
 	handlers    map[string]func(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error)
 }
 
-func newToolRegistry(readOnly bool, conns *connectionManager, providers *providerFactory) *toolRegistry {
+func newToolRegistry(
+	readOnly bool,
+	masterKey []byte,
+	nowFn func() time.Time,
+	conns *connectionManager,
+	providers *providerFactory,
+) (*toolRegistry, error) {
+	cat, err := loadGoogleReadCatalog()
+	if err != nil {
+		return nil, err
+	}
+
+	cursors, err := newCursorCodec(masterKey)
+	if err != nil {
+		return nil, err
+	}
+
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
 	reg := &toolRegistry{
 		readOnly:    readOnly,
 		connections: conns,
 		providers:   providers,
+		catalog:     cat,
+		cursors:     cursors,
+		nowFn:       nowFn,
 	}
 
 	reg.defs = []mcpToolDefinition{
@@ -70,6 +102,7 @@ func newToolRegistry(readOnly bool, conns *connectionManager, providers *provide
 			Description: "List connected Google Workspace and Microsoft 365 accounts for the authenticated user (redacted).",
 			InputSchema: emptyObjectSchema(),
 			Requires:    scopeRead,
+			Core:        true,
 		},
 		{
 			Name:        "workit_connect_provider",
@@ -81,6 +114,42 @@ func newToolRegistry(readOnly bool, conns *connectionManager, providers *provide
 			}, "provider"),
 			// Same scope as POST /connections/{provider}/start, which this tool mirrors.
 			Requires: scopeWrite,
+			Core:     true,
+		},
+		{
+			Name:        "workit_describe",
+			Description: "Search or inspect compiled read-only Google Workspace API operations with parameter schemas and live per-caller grant status.",
+			InputSchema: objectSchema(map[string]any{
+				"account": map[string]any{"type": paramTypeString},
+				"query":   map[string]any{"type": paramTypeString},
+				"op":      map[string]any{"type": paramTypeString},
+				"service": map[string]any{"type": paramTypeString},
+				"limit":   map[string]any{"type": paramTypeInteger, "minimum": 1, "maximum": maxDescribeLimit},
+			}),
+			Requires: scopeRead,
+			Core:     true,
+		},
+		{
+			Name:        "workit_read",
+			Description: workitReadDescription,
+			InputSchema: objectSchema(map[string]any{
+				"account": map[string]any{"type": paramTypeString},
+				"calls": map[string]any{
+					"type":     "array",
+					"minItems": 1,
+					"maxItems": maxWorkitReadCalls,
+					"items": objectSchema(map[string]any{
+						"id":     map[string]any{"type": paramTypeString},
+						"op":     map[string]any{"type": paramTypeString},
+						"args":   map[string]any{"type": "object"},
+						"fields": map[string]any{"type": paramTypeString},
+						"cursor": map[string]any{"type": paramTypeString},
+						"decode": map[string]any{"type": paramTypeBoolean},
+					}, "id", "op"),
+				},
+			}, "calls"),
+			Requires: scopeRead,
+			Core:     true,
 		},
 		{
 			Name:        "drive_list",
@@ -230,6 +299,8 @@ func newToolRegistry(readOnly bool, conns *connectionManager, providers *provide
 	reg.handlers = map[string]func(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error){
 		"workit_connection_status": reg.toolConnectionStatus,
 		"workit_connect_provider":  reg.toolConnectProvider,
+		"workit_describe":          reg.toolWorkitDescribe,
+		"workit_read":              reg.toolWorkitRead,
 		"drive_list":               reg.toolDriveList,
 		"drive_search":             reg.toolDriveSearch,
 		"drive_get":                reg.toolDriveGet,
@@ -245,12 +316,18 @@ func newToolRegistry(readOnly bool, conns *connectionManager, providers *provide
 		"calendar_create_event":    reg.toolCalendarCreateEvent,
 	}
 
-	return reg
+	return reg, nil
 }
 
-func (r *toolRegistry) list() []mcpToolDefinition {
+func (r *toolRegistry) list(profile string) []mcpToolDefinition {
 	out := make([]mcpToolDefinition, 0, len(r.defs))
-	out = append(out, r.defs...)
+	for _, def := range r.defs {
+		if profile == mcpProfileCore && !def.Core {
+			continue
+		}
+
+		out = append(out, def)
+	}
 
 	return out
 }
@@ -258,6 +335,7 @@ func (r *toolRegistry) list() []mcpToolDefinition {
 func (r *toolRegistry) call(
 	ctx context.Context,
 	claims TokenClaims,
+	profile string,
 	name string,
 	rawArgs json.RawMessage,
 ) (mcpToolResult, int, error) {
@@ -270,7 +348,7 @@ func (r *toolRegistry) call(
 		}
 	}
 
-	if def == nil {
+	if def == nil || (profile == mcpProfileCore && !def.Core) {
 		return mcpToolResult{}, -32601, fmt.Errorf("%w: %s", errUnknownTool, name)
 	}
 
@@ -368,6 +446,52 @@ func (r *toolRegistry) toolConnectProvider(_ context.Context, claims TokenClaims
 	})
 }
 
+type driveFilesListRequest struct {
+	Account   string
+	Query     string
+	PageSize  int64
+	PageToken string
+	Fields    string
+}
+
+type driveFilesListResult struct {
+	Account       string
+	NextPageToken string
+	Files         []*drive.File
+}
+
+func (r *toolRegistry) listDriveFiles(
+	ctx context.Context,
+	tenant TenantKey,
+	req driveFilesListRequest,
+) (driveFilesListResult, error) {
+	svc, cred, err := r.providers.driveService(ctx, tenant, req.Account)
+	if err != nil {
+		return driveFilesListResult{}, err
+	}
+
+	call := svc.Files.List().
+		Q(req.Query).
+		PageSize(clampLimit(req.PageSize)).
+		Fields(gapi.Field(req.Fields)).
+		Context(ctx)
+
+	if tok := strings.TrimSpace(req.PageToken); tok != "" {
+		call = call.PageToken(tok)
+	}
+
+	res, err := call.Do()
+	if err != nil {
+		return driveFilesListResult{}, fmt.Errorf("drive files list: %w", err)
+	}
+
+	return driveFilesListResult{
+		Account:       cred.Account,
+		NextPageToken: res.NextPageToken,
+		Files:         res.Files,
+	}, nil
+}
+
 func (r *toolRegistry) toolDriveList(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
 	args, err := decodeToolArgs[struct {
 		Account   string `json:"account"`
@@ -379,33 +503,24 @@ func (r *toolRegistry) toolDriveList(ctx context.Context, claims TokenClaims, ra
 		return nil, err
 	}
 
-	svc, cred, err := r.providers.driveService(ctx, claims.TenantKey(), args.Account)
-	if err != nil {
-		return nil, err
+	driveQuery := strings.TrimSpace(args.Query)
+	if driveQuery == "" {
+		driveQuery = "trashed = false"
 	}
 
-	call := svc.Files.List().
-		PageSize(clampLimit(args.PageSize)).
-		Fields("nextPageToken, files(id, name, mimeType, size, modifiedTime, webViewLink)").
-		Context(ctx)
-
-	if q := strings.TrimSpace(args.Query); q != "" {
-		call = call.Q(q)
-	} else {
-		call = call.Q("trashed = false")
-	}
-
-	if tok := strings.TrimSpace(args.PageToken); tok != "" {
-		call = call.PageToken(tok)
-	}
-
-	res, err := call.Do()
+	res, err := r.listDriveFiles(ctx, claims.TenantKey(), driveFilesListRequest{
+		Account:   args.Account,
+		Query:     driveQuery,
+		PageSize:  args.PageSize,
+		PageToken: args.PageToken,
+		Fields:    "nextPageToken, files(id, name, mimeType, size, modifiedTime, webViewLink)",
+	})
 	if err != nil {
 		return nil, fmt.Errorf("drive list: %w", err)
 	}
 
 	return map[string]any{
-		"account":         cred.Account,
+		"account":         res.Account,
 		"next_page_token": res.NextPageToken,
 		"files":           summarizeDriveFiles(res.Files),
 	}, nil
@@ -426,29 +541,24 @@ func (r *toolRegistry) toolDriveSearch(ctx context.Context, claims TokenClaims, 
 		return nil, fmt.Errorf("%w: query is required", errInvalidToolArgs)
 	}
 
-	svc, cred, err := r.providers.driveService(ctx, claims.TenantKey(), args.Account)
-	if err != nil {
-		return nil, err
-	}
-
 	driveQuery := q
 	if !strings.Contains(q, "fullText") && !strings.Contains(q, "name ") && !strings.Contains(q, "trashed") {
 		escaped := strings.ReplaceAll(q, `'`, `\'`)
 		driveQuery = fmt.Sprintf("name contains '%s' and trashed = false", escaped)
 	}
 
-	res, err := svc.Files.List().
-		Q(driveQuery).
-		PageSize(clampLimit(args.PageSize)).
-		Fields("files(id, name, mimeType, size, modifiedTime, webViewLink)").
-		Context(ctx).
-		Do()
+	res, err := r.listDriveFiles(ctx, claims.TenantKey(), driveFilesListRequest{
+		Account:  args.Account,
+		Query:    driveQuery,
+		PageSize: args.PageSize,
+		Fields:   "files(id, name, mimeType, size, modifiedTime, webViewLink)",
+	})
 	if err != nil {
 		return nil, fmt.Errorf("drive search: %w", err)
 	}
 
 	return map[string]any{
-		"account": cred.Account,
+		"account": res.Account,
 		"files":   summarizeDriveFiles(res.Files),
 	}, nil
 }
@@ -537,7 +647,7 @@ func (r *toolRegistry) toolDriveRead(ctx context.Context, claims TokenClaims, ra
 
 		defer func() { _ = resp.Body.Close() }()
 
-		bodyBytes, err = io.ReadAll(io.LimitReader(resp.Body, maxDriveReadBytes))
+		bodyBytes, err = io.ReadAll(io.LimitReader(resp.Body, maxDriveReadBytes+1))
 		if err != nil {
 			return nil, fmt.Errorf("read drive export body: %w", err)
 		}
@@ -551,19 +661,44 @@ func (r *toolRegistry) toolDriveRead(ctx context.Context, claims TokenClaims, ra
 
 		defer func() { _ = resp.Body.Close() }()
 
-		bodyBytes, err = io.ReadAll(io.LimitReader(resp.Body, maxDriveReadBytes))
+		bodyBytes, err = io.ReadAll(io.LimitReader(resp.Body, maxDriveReadBytes+1))
 		if err != nil {
 			return nil, fmt.Errorf("read drive file body: %w", err)
 		}
 	}
 
-	return map[string]any{
+	truncated := len(bodyBytes) > maxDriveReadBytes
+	sizeRead := len(bodyBytes)
+	capped := bodyBytes
+
+	if truncated {
+		capped = bodyBytes[:maxDriveReadBytes]
+	}
+
+	out := map[string]any{
 		"account":   cred.Account,
 		"file_id":   meta.Id,
 		"name":      meta.Name,
 		"mime_type": exportMime,
-		"content":   string(bodyBytes),
-	}, nil
+		"content":   string(capped),
+	}
+
+	if truncated {
+		sum := sha256.Sum256(bodyBytes)
+		out["truncated"] = true
+		out["size_bytes"] = len(capped)
+		out["artifact_ref"] = artifactRef{
+			Schema:            artifactRefSchema,
+			SHA256:            hex.EncodeToString(sum[:]),
+			SizeBytesRead:     sizeRead,
+			ExceededCapBytes:  maxDriveReadBytes,
+			MimeType:          exportMime,
+			SourceOp:          "drive_read",
+			SourceArgsSummary: "file_id=" + meta.Id,
+		}
+	}
+
+	return out, nil
 }
 
 func (r *toolRegistry) toolGmailSearch(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
@@ -620,7 +755,7 @@ func (r *toolRegistry) toolGmailGet(ctx context.Context, claims TokenClaims, raw
 		return nil, fmt.Errorf("%w: message_id is required", errInvalidToolArgs)
 	}
 
-	svc, cred, err := r.providers.gmailService(ctx, claims.TenantKey(), args.Account)
+	svc, cred, err := r.providers.gmailServiceWithLimit(ctx, claims.TenantKey(), args.Account, maxGmailGetHTTPBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -632,6 +767,26 @@ func (r *toolRegistry) toolGmailGet(ctx context.Context, claims TokenClaims, raw
 
 	msg, err := svc.Users.Messages.Get("me", msgID).Format(format).Context(ctx).Do()
 	if err != nil {
+		var capErr *responseCapExceededError
+		if errors.As(err, &capErr) {
+			return map[string]any{
+				"account":   cred.Account,
+				"id":        msgID,
+				"complete":  false,
+				"truncated": true,
+				"artifact_ref": artifactRef{
+					Schema:            artifactRefSchema,
+					SHA256:            capErr.sha256Hex,
+					SizeBytesRead:     capErr.sizeBytesRead,
+					ExceededCapBytes:  capErr.exceededCapBytes,
+					MimeType:          capErr.mimeType,
+					SourceOp:          "gmail_get",
+					SourceArgsSummary: fmt.Sprintf("format=%s&message_id=%s", format, msgID),
+				},
+				"hint": "gmail response exceeded 1 MiB cap; retry with format=metadata or narrower workit_read fields projection",
+			}, nil
+		}
+
 		return nil, fmt.Errorf("gmail get: %w", err)
 	}
 
@@ -646,13 +801,45 @@ func (r *toolRegistry) toolGmailGet(ctx context.Context, claims TokenClaims, raw
 		}
 	}
 
-	return map[string]any{
+	out := map[string]any{
 		"account":   cred.Account,
 		"id":        msg.Id,
 		"thread_id": msg.ThreadId,
 		"snippet":   msg.Snippet,
 		"headers":   headers,
-	}, nil
+	}
+
+	if strings.EqualFold(format, "full") || strings.EqualFold(format, "raw") {
+		decoded := decodeGmailSDKMessage(msg)
+
+		if len(headers) == 0 {
+			for _, key := range []string{"from", "to", "cc", "subject", "date"} {
+				if val, ok := decoded.Headers[key]; ok {
+					headers[key] = val
+				}
+			}
+		}
+
+		out["body_text"] = decoded.TextPlain
+		out["body_html"] = decoded.TextHTML
+		out["attachments"] = decoded.Attachments
+
+		if len(decoded.Warnings) > 0 {
+			out["warnings"] = decoded.Warnings
+		}
+
+		if decoded.Truncated {
+			out["complete"] = false
+			out["truncated"] = true
+			out["artifact_ref"] = buildGmailDecodedArtifactRef(
+				decoded,
+				"gmail_get",
+				fmt.Sprintf("format=%s&message_id=%s", format, msgID),
+			)
+		}
+	}
+
+	return out, nil
 }
 
 func (r *toolRegistry) toolCalendarListEvents(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {

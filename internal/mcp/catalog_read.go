@@ -1,0 +1,1476 @@
+package mcp
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	maxWorkitReadCalls      = 8
+	maxConcurrentReads      = 4
+	maxReadResponseBytes    = 512 * 1024 // 512 KiB
+	maxRepeatedParamValues  = 100
+	cursorDomainLabel       = "workit-mcp-cursor-v1"
+	cursorVersion           = 1
+	cursorTTL               = 30 * time.Minute
+	artifactRefSchema       = "workit.artifact_ref.v1"
+	maxRedirectHops         = 3
+	maxErrorHintLen         = 240
+	maxArgsSummaryLen       = 160
+	workitReadToolDescLimit = 30
+	errCodeInvalidArguments = "invalid_arguments"
+	errCodeInvalidCursor    = "invalid_cursor"
+	paramLocPath            = "path"
+	paramLocQuery           = "query"
+	paramTypeString         = "string"
+	paramTypeInteger        = "integer"
+	paramTypeNumber         = "number"
+	paramTypeBoolean        = "boolean"
+)
+
+var (
+	errUnknownOperation    = errors.New("mcp: unknown operation")
+	errInvalidReadEnvelope = errors.New("mcp: invalid workit_read request")
+	errInvalidCursor       = errors.New("mcp: invalid or expired cursor")
+	errDisallowedRedirect  = errors.New("mcp: upstream redirect to unapproved host rejected")
+	errTooManyRedirects    = errors.New("mcp: upstream exceeded maximum redirect hops")
+	errInvalidPathParam    = errors.New("mcp: invalid path parameter")
+)
+
+const workitReadDescription = `Execute 1 to 8 read-only Google Workspace API calls in one bounded parallel batch.
+Use canonical op IDs below or call workit_describe for full parameter schemas and live grant status.
+
+Canonical read ops across all 8 services:
+- Gmail (userId="me" auto-injected): gmail.users.messages.list, gmail.users.messages.get, gmail.users.threads.list, gmail.users.threads.get, gmail.users.labels.list, gmail.users.drafts.list
+- Drive: drive.files.list, drive.files.get, drive.drives.list, drive.comments.list, drive.permissions.list
+- Calendar: calendar.calendarList.list, calendar.events.list, calendar.events.get
+- Docs: docs.documents.get
+- Sheets: sheets.spreadsheets.get, sheets.spreadsheets.values.get, sheets.spreadsheets.values.batchGet
+- Slides: slides.presentations.get, slides.presentations.pages.get
+- Tasks: tasks.tasklists.list, tasks.tasks.list
+- People: people.people.connections.list, people.people.searchContacts, people.people.get
+
+Options per call: fields (Google partial response projection), cursor (sealed next_cursor for paging), decode (default true on Gmail get ops for decoded headers/body/attachments).
+Example: {"calls":[{"id":"m1","op":"gmail.users.messages.list","args":{"q":"newer_than:7d","maxResults":10},"fields":"nextPageToken,messages(id,threadId)"}]}`
+
+type artifactRef struct {
+	Schema            string `json:"schema"`
+	SHA256            string `json:"sha256"`
+	SizeBytesRead     int    `json:"size_bytes_read"`
+	ExceededCapBytes  int    `json:"exceeded_cap_bytes"`
+	MimeType          string `json:"mime_type"`
+	SourceOp          string `json:"source_op"`
+	SourceArgsSummary string `json:"source_args_summary,omitempty"`
+}
+
+type readCallSource struct {
+	Provider string `json:"provider"`
+	Service  string `json:"service"`
+	Version  string `json:"version"`
+}
+
+type readCallError struct {
+	Code          string   `json:"code"`
+	Status        int      `json:"status,omitempty"`
+	Retryable     bool     `json:"retryable"`
+	RetryAfterSec *int     `json:"retry_after_sec,omitempty"`
+	MissingScopes []string `json:"missing_scopes,omitempty"`
+	Hint          string   `json:"hint,omitempty"`
+}
+
+type readCallResult struct {
+	ID          string          `json:"id"`
+	Op          string          `json:"op"`
+	Data        any             `json:"data,omitempty"`
+	Decoded     any             `json:"decoded,omitempty"`
+	NextCursor  string          `json:"next_cursor,omitempty"`
+	Complete    bool            `json:"complete"`
+	Truncated   bool            `json:"truncated,omitempty"`
+	ArtifactRef *artifactRef    `json:"artifact_ref,omitempty"`
+	Hint        string          `json:"hint,omitempty"`
+	Source      *readCallSource `json:"source,omitempty"`
+	Error       *readCallError  `json:"error,omitempty"`
+}
+
+type readEnvelopeRequest struct {
+	Account string            `json:"account"`
+	Calls   []readCallRequest `json:"calls"`
+}
+
+type readCallRequest struct {
+	ID     string         `json:"id"`
+	Op     string         `json:"op"`
+	Args   map[string]any `json:"args"`
+	Fields string         `json:"fields"`
+	Cursor string         `json:"cursor"`
+	Decode *bool          `json:"decode"`
+}
+
+type readEnvelopeResponse struct {
+	Account     string           `json:"account"`
+	CatalogHash string           `json:"catalog_hash"`
+	Results     []readCallResult `json:"results"`
+}
+
+type sealedCursorPayload struct {
+	V           int    `json:"v"`
+	Iss         string `json:"iss"`
+	Sub         string `json:"sub"`
+	Acct        string `json:"acct"`
+	Op          string `json:"op"`
+	ArgsHash    string `json:"args_hash"`
+	Fields      string `json:"fields"`
+	CatalogHash string `json:"catalog_hash"`
+	Tok         string `json:"tok"`
+	Exp         int64  `json:"exp"`
+}
+
+type cursorCodec struct {
+	key []byte
+}
+
+func newCursorCodec(masterKey []byte) (*cursorCodec, error) {
+	subkey, err := deriveSubkey(masterKey, cursorDomainLabel)
+	if err != nil {
+		return nil, err
+	}
+
+	return &cursorCodec{key: subkey}, nil
+}
+
+func (c *cursorCodec) seal(payload sealedCursorPayload) (string, error) {
+	rawPayload, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("marshal cursor payload: %w", err)
+	}
+
+	encodedPayload := base64.RawURLEncoding.EncodeToString(rawPayload)
+	sig := c.sign(encodedPayload)
+
+	return encodedPayload + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+func (c *cursorCodec) open(raw string) (sealedCursorPayload, error) {
+	trimmed := strings.TrimSpace(raw)
+	dot := strings.IndexByte(trimmed, '.')
+
+	if dot <= 0 || dot >= len(trimmed)-1 || strings.IndexByte(trimmed[dot+1:], '.') >= 0 {
+		return sealedCursorPayload{}, errInvalidCursor
+	}
+
+	encodedPayload := trimmed[:dot]
+	encodedSig := trimmed[dot+1:]
+
+	gotSig, err := base64.RawURLEncoding.Strict().DecodeString(encodedSig)
+	if err != nil {
+		return sealedCursorPayload{}, errInvalidCursor
+	}
+
+	wantSig := c.sign(encodedPayload)
+	if subtle.ConstantTimeCompare(gotSig, wantSig) != 1 {
+		return sealedCursorPayload{}, errInvalidCursor
+	}
+
+	payloadBytes, err := base64.RawURLEncoding.Strict().DecodeString(encodedPayload)
+	if err != nil {
+		return sealedCursorPayload{}, errInvalidCursor
+	}
+
+	var payload sealedCursorPayload
+	if err := json.Unmarshal(payloadBytes, &payload); err != nil {
+		return sealedCursorPayload{}, errInvalidCursor
+	}
+
+	if payload.V != cursorVersion || payload.Tok == "" {
+		return sealedCursorPayload{}, errInvalidCursor
+	}
+
+	return payload, nil
+}
+
+func (c *cursorCodec) sign(encodedPayload string) []byte {
+	mac := hmac.New(sha256.New, c.key)
+	_, _ = mac.Write([]byte(encodedPayload))
+
+	return mac.Sum(nil)
+}
+
+type googleGrantStatus struct {
+	connected bool
+	account   string
+	scopes    []string
+	reason    string
+}
+
+func (r *toolRegistry) resolveGoogleGrantStatus(
+	ctx context.Context,
+	tenant TenantKey,
+	account string,
+) googleGrantStatus {
+	if r.providers == nil {
+		return googleGrantStatus{connected: false, reason: "no_connected_account"}
+	}
+
+	cred, err := r.providers.resolveCredential(ctx, tenant, ProviderGoogle, account)
+	if err != nil {
+		if errors.Is(err, errMultipleConnectedAccounts) {
+			return googleGrantStatus{connected: false, reason: "multiple_connected_accounts"}
+		}
+
+		return googleGrantStatus{connected: false, reason: "no_connected_account"}
+	}
+
+	return googleGrantStatus{
+		connected: true,
+		account:   cred.Account,
+		scopes:    cred.Scopes,
+	}
+}
+
+func evalOpGrant(op *catalogOp, status googleGrantStatus) (authorized bool, missing []string) {
+	if !status.connected {
+		return false, append([]string(nil), op.Scopes...)
+	}
+
+	if hasAnyGoogleScope(status.scopes, op.Scopes) {
+		return true, nil
+	}
+
+	return false, append([]string(nil), op.Scopes...)
+}
+
+func hasAnyGoogleScope(granted, required []string) bool {
+	if len(required) == 0 {
+		return true
+	}
+
+	if len(granted) == 0 {
+		return false
+	}
+
+	grantedSet := make(map[string]struct{}, len(granted)+2)
+
+	for _, raw := range granted {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+
+		grantedSet[s] = struct{}{}
+
+		switch s {
+		case "email":
+			grantedSet["https://www.googleapis.com/auth/userinfo.email"] = struct{}{}
+		case "profile":
+			grantedSet["https://www.googleapis.com/auth/userinfo.profile"] = struct{}{}
+		}
+	}
+
+	for _, req := range required {
+		if _, ok := grantedSet[strings.TrimSpace(req)]; ok {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (r *toolRegistry) toolWorkitDescribe(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
+	args, err := decodeToolArgs[struct {
+		Account string `json:"account"`
+		Query   string `json:"query"`
+		Op      string `json:"op"`
+		Service string `json:"service"`
+		Limit   int    `json:"limit"`
+	}](rawArgs)
+	if err != nil {
+		return nil, err
+	}
+
+	if r.catalog == nil {
+		return nil, fmt.Errorf("%w: catalog unavailable", errUnknownOperation)
+	}
+
+	grant := r.resolveGoogleGrantStatus(ctx, claims.TenantKey(), args.Account)
+
+	if opID := strings.TrimSpace(args.Op); opID != "" {
+		op, ok := r.catalog.lookup(opID)
+		if !ok {
+			suggestions := r.catalog.closestOps(opID, 5)
+			return nil, fmt.Errorf("%w: %s (closest permitted ops: %s)", errUnknownOperation, opID, strings.Join(suggestions, ", "))
+		}
+
+		authorized, missing := evalOpGrant(op, grant)
+
+		paging := map[string]any{
+			"supported": op.isPaginated(),
+		}
+		if op.isPaginated() {
+			paging["page_token_param"] = op.PageTokenParam
+			if op.PageSizeParam != "" {
+				paging["page_size_param"] = op.PageSizeParam
+			}
+
+			paging["next_page_token_field"] = op.NextPageTokenField
+		}
+
+		resp := map[string]any{
+			"op":              op.ID,
+			"service":         op.Service,
+			"version":         op.Version,
+			"catalog_hash":    r.catalog.CatalogHash,
+			"description":     op.Description,
+			"http_method":     op.HTTPMethod,
+			"params":          op.Params,
+			"scopes":          op.Scopes,
+			"paging":          paging,
+			"supports_fields": op.SupportsFields,
+			"example":         op.Example,
+			"authorized":      authorized,
+		}
+
+		if grant.connected {
+			resp["account"] = grant.account
+			if !authorized {
+				resp["missing_scopes"] = missing
+			}
+		} else {
+			resp["reason"] = grant.reason
+			resp["missing_scopes"] = missing
+		}
+
+		return resp, nil
+	}
+
+	matches, total := r.catalog.search(args.Query, args.Service, args.Limit)
+	items := make([]map[string]any, 0, len(matches))
+
+	for _, op := range matches {
+		authorized, missing := evalOpGrant(op, grant)
+
+		item := map[string]any{
+			"op":              op.ID,
+			"service":         op.Service,
+			"description":     op.Description,
+			"required_params": op.requiredParamNames(),
+			"supports_fields": op.SupportsFields,
+			"paginated":       op.isPaginated(),
+			"authorized":      authorized,
+		}
+		if !authorized {
+			item["missing_scopes"] = missing
+		}
+
+		items = append(items, item)
+	}
+
+	out := map[string]any{
+		"catalog_hash":  r.catalog.CatalogHash,
+		"services":      r.catalog.services,
+		"total_matches": total,
+		"operations":    items,
+	}
+
+	if grant.connected {
+		out["account"] = grant.account
+	} else {
+		out["reason"] = grant.reason
+	}
+
+	return out, nil
+}
+
+type preparedReadCall struct {
+	index        int
+	req          readCallRequest
+	op           *catalogOp
+	finalURL     string
+	argsHash     string
+	normFields   string
+	argsSummary  string
+	cursorToken  string
+	decodeGmail  bool
+	allowedHost  string
+	allowedProto string
+}
+
+func (r *toolRegistry) toolWorkitRead(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
+	if r.catalog == nil || r.cursors == nil {
+		return nil, fmt.Errorf("%w: read catalog unavailable", errInvalidReadEnvelope)
+	}
+
+	var env readEnvelopeRequest
+
+	if len(strings.TrimSpace(string(rawArgs))) == 0 {
+		return nil, fmt.Errorf("%w: calls is required", errInvalidReadEnvelope)
+	}
+
+	if err := json.Unmarshal(rawArgs, &env); err != nil {
+		return nil, fmt.Errorf("%w: %w", errInvalidReadEnvelope, err)
+	}
+
+	if len(env.Calls) == 0 || len(env.Calls) > maxWorkitReadCalls {
+		return nil, fmt.Errorf("%w: calls must contain between 1 and %d items", errInvalidReadEnvelope, maxWorkitReadCalls)
+	}
+
+	seenIDs := make(map[string]struct{}, len(env.Calls))
+	for i := range env.Calls {
+		env.Calls[i].ID = strings.TrimSpace(env.Calls[i].ID)
+		env.Calls[i].Op = strings.TrimSpace(env.Calls[i].Op)
+
+		if env.Calls[i].ID == "" {
+			return nil, fmt.Errorf("%w: call at index %d requires non-empty id", errInvalidReadEnvelope, i)
+		}
+
+		if _, dup := seenIDs[env.Calls[i].ID]; dup {
+			return nil, fmt.Errorf("%w: duplicate call id %q", errInvalidReadEnvelope, env.Calls[i].ID)
+		}
+
+		seenIDs[env.Calls[i].ID] = struct{}{}
+
+		if env.Calls[i].Op == "" {
+			return nil, fmt.Errorf("%w: call %q requires non-empty op", errInvalidReadEnvelope, env.Calls[i].ID)
+		}
+	}
+
+	// Resolve caller's Google connection ONCE per envelope.
+	cred, err := r.providers.resolveCredential(ctx, claims.TenantKey(), ProviderGoogle, env.Account)
+	if err != nil {
+		return nil, err
+	}
+
+	now := r.nowFn().UTC()
+	tenant := claims.TenantKey().normalized()
+	results := make([]readCallResult, len(env.Calls))
+	dispatchList := make([]preparedReadCall, 0, len(env.Calls))
+
+	for i, call := range env.Calls {
+		prep, itemErr := r.prepareReadCall(i, call, tenant, cred, now)
+		if itemErr != nil {
+			res := readCallResult{
+				ID:       call.ID,
+				Op:       call.Op,
+				Complete: false,
+				Error:    itemErr,
+			}
+			if op, ok := r.catalog.lookup(call.Op); ok {
+				res.Source = &readCallSource{Provider: string(ProviderGoogle), Service: op.Service, Version: op.Version}
+			}
+
+			results[i] = res
+
+			continue
+		}
+
+		dispatchList = append(dispatchList, prep)
+	}
+
+	if len(dispatchList) > 0 {
+		httpClient, clientErr := r.providers.googleReadHTTPClient(ctx, cred, r.checkReadRedirect)
+		if clientErr != nil {
+			return nil, clientErr
+		}
+
+		sem := make(chan struct{}, maxConcurrentReads)
+		var wg sync.WaitGroup
+
+		for _, prep := range dispatchList {
+			wg.Add(1)
+
+			go func(p preparedReadCall) {
+				defer wg.Done()
+
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					results[p.index] = cancelledReadResult(p)
+					return
+				}
+
+				results[p.index] = r.executeReadCall(ctx, httpClient, tenant, cred.Account, p)
+			}(prep)
+		}
+
+		wg.Wait()
+	}
+
+	return readEnvelopeResponse{
+		Account:     cred.Account,
+		CatalogHash: r.catalog.CatalogHash,
+		Results:     results,
+	}, nil
+}
+
+func (r *toolRegistry) prepareReadCall(
+	idx int,
+	call readCallRequest,
+	tenant TenantKey,
+	cred StoredCredential,
+	now time.Time,
+) (preparedReadCall, *readCallError) {
+	op, ok := r.catalog.lookup(call.Op)
+	if !ok {
+		suggestions := r.catalog.closestOps(call.Op, 5)
+
+		return preparedReadCall{}, &readCallError{
+			Code:      "unknown_operation",
+			Retryable: false,
+			Hint:      "closest permitted ops: " + strings.Join(suggestions, ", "),
+		}
+	}
+
+	if !hasAnyGoogleScope(cred.Scopes, op.Scopes) {
+		return preparedReadCall{}, &readCallError{
+			Code:          "insufficient_grant",
+			Retryable:     false,
+			MissingScopes: append([]string(nil), op.Scopes...),
+			Hint:          "connected Google account lacks required scope; connect with workit_connect_provider",
+		}
+	}
+
+	normFields := strings.TrimSpace(call.Fields)
+	effectiveFields := normFields
+
+	if normFields != "" {
+		if !op.SupportsFields {
+			return preparedReadCall{}, &readCallError{
+				Code:      "field_unavailable",
+				Retryable: false,
+				Hint:      "operation does not support fields projection",
+			}
+		}
+
+		if !isValidFieldsSpec(normFields) {
+			return preparedReadCall{}, &readCallError{
+				Code:      errCodeInvalidArguments,
+				Retryable: false,
+				Hint:      "fields contains invalid characters or unbalanced parentheses",
+			}
+		}
+
+		if op.isPaginated() && op.NextPageTokenField != "" {
+			effectiveFields = ensureNextPageTokenField(normFields, op.NextPageTokenField)
+		}
+	}
+
+	// Validate arguments against catalog schema.
+	pathValues, queryValues, canonicalArgs, argErr := validateAndCollectArgs(op, call.Args)
+	if argErr != nil {
+		return preparedReadCall{}, argErr
+	}
+
+	argsHash, hashErr := hashCanonicalArgs(canonicalArgs)
+	if hashErr != nil {
+		return preparedReadCall{}, &readCallError{
+			Code:      errCodeInvalidArguments,
+			Retryable: false,
+			Hint:      "failed to canonicalize arguments",
+		}
+	}
+
+	// Validate sealed cursor if provided.
+	cursorToken := ""
+
+	if trimmedCursor := strings.TrimSpace(call.Cursor); trimmedCursor != "" {
+		if !op.isPaginated() {
+			return preparedReadCall{}, &readCallError{
+				Code:      errCodeInvalidCursor,
+				Retryable: false,
+				Hint:      "operation does not support cursor pagination",
+			}
+		}
+
+		if _, hasRawPT := call.Args[op.PageTokenParam]; hasRawPT {
+			return preparedReadCall{}, &readCallError{
+				Code:      errCodeInvalidCursor,
+				Retryable: false,
+				Hint:      "do not supply both cursor and " + op.PageTokenParam,
+			}
+		}
+
+		sealed, openErr := r.cursors.open(trimmedCursor)
+		if openErr != nil {
+			return preparedReadCall{}, &readCallError{
+				Code:      errCodeInvalidCursor,
+				Retryable: false,
+				Hint:      "cursor signature or format is invalid",
+			}
+		}
+
+		if now.Unix() > sealed.Exp {
+			return preparedReadCall{}, &readCallError{
+				Code:      errCodeInvalidCursor,
+				Retryable: false,
+				Hint:      "cursor has expired; restart the query from page 1",
+			}
+		}
+
+		if sealed.Iss != tenant.Issuer || sealed.Sub != tenant.Subject ||
+			!strings.EqualFold(sealed.Acct, cred.Account) ||
+			sealed.Op != op.ID ||
+			sealed.CatalogHash != r.catalog.CatalogHash ||
+			sealed.Fields != normFields ||
+			sealed.ArgsHash != argsHash {
+			return preparedReadCall{}, &readCallError{
+				Code:      errCodeInvalidCursor,
+				Retryable: false,
+				Hint:      "cursor does not match caller, account, operation, args, fields, or catalog version",
+			}
+		}
+
+		cursorToken = sealed.Tok
+		queryValues.Set(op.PageTokenParam, cursorToken)
+	}
+
+	if effectiveFields != "" {
+		queryValues.Set("fields", effectiveFields)
+	}
+
+	finalURL, parsedHost, parsedScheme, buildErr := buildCatalogRequestURL(op, r.providers.googleAPIEndpoint, pathValues, queryValues)
+	if buildErr != nil {
+		return preparedReadCall{}, &readCallError{
+			Code:      errCodeInvalidArguments,
+			Retryable: false,
+			Hint:      buildErr.Error(),
+		}
+	}
+
+	decodeGmail := call.Decode == nil || *call.Decode
+
+	return preparedReadCall{
+		index:        idx,
+		req:          call,
+		op:           op,
+		finalURL:     finalURL,
+		argsHash:     argsHash,
+		normFields:   normFields,
+		argsSummary:  summarizeArgs(canonicalArgs),
+		cursorToken:  cursorToken,
+		decodeGmail:  decodeGmail,
+		allowedHost:  parsedHost,
+		allowedProto: parsedScheme,
+	}, nil
+}
+
+func (r *toolRegistry) checkReadRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirectHops {
+		return errTooManyRedirects
+	}
+
+	if len(via) == 0 || via[0] == nil || via[0].URL == nil || req == nil || req.URL == nil {
+		return errDisallowedRedirect
+	}
+
+	orig := via[0].URL
+	if !strings.EqualFold(req.URL.Scheme, orig.Scheme) || !strings.EqualFold(req.URL.Host, orig.Host) {
+		return errDisallowedRedirect
+	}
+
+	if !isApprovedGoogleHost(req.URL.Host, r.providers.googleAPIEndpoint) {
+		return errDisallowedRedirect
+	}
+
+	return nil
+}
+
+func isApprovedGoogleHost(host, testEndpoint string) bool {
+	if strings.TrimSpace(testEndpoint) != "" {
+		if u, err := url.Parse(strings.TrimSpace(testEndpoint)); err == nil && u.Host != "" {
+			if strings.EqualFold(host, u.Host) {
+				return true
+			}
+		}
+	}
+
+	lower := strings.ToLower(strings.TrimSpace(host))
+
+	return lower == "googleapis.com" || strings.HasSuffix(lower, ".googleapis.com")
+}
+
+func cancelledReadResult(p preparedReadCall) readCallResult {
+	return readCallResult{
+		ID:       p.req.ID,
+		Op:       p.op.ID,
+		Complete: false,
+		Source:   &readCallSource{Provider: string(ProviderGoogle), Service: p.op.Service, Version: p.op.Version},
+		Error: &readCallError{
+			Code:      "cancelled",
+			Retryable: true,
+			Hint:      "request context cancelled before completion",
+		},
+	}
+}
+
+func (r *toolRegistry) executeReadCall(
+	ctx context.Context,
+	httpClient *http.Client,
+	tenant TenantKey,
+	account string,
+	p preparedReadCall,
+) readCallResult {
+	src := &readCallSource{
+		Provider: string(ProviderGoogle),
+		Service:  p.op.Service,
+		Version:  p.op.Version,
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.finalURL, nil)
+	if err != nil {
+		return readCallResult{
+			ID:       p.req.ID,
+			Op:       p.op.ID,
+			Complete: false,
+			Source:   src,
+			Error: &readCallError{
+				Code:      "request_build_error",
+				Retryable: false,
+				Hint:      "failed to build upstream request",
+			},
+		}
+	}
+
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return readCallResult{
+			ID:       p.req.ID,
+			Op:       p.op.ID,
+			Complete: false,
+			Source:   src,
+			Error:    classifyTransportError(err),
+		}
+	}
+
+	defer func() { _ = resp.Body.Close() }()
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxReadResponseBytes+1))
+	if readErr != nil {
+		return readCallResult{
+			ID:       p.req.ID,
+			Op:       p.op.ID,
+			Complete: false,
+			Source:   src,
+			Error: &readCallError{
+				Code:      "upstream_read_error",
+				Retryable: true,
+				Hint:      "failed to read upstream response body",
+			},
+		}
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return readCallResult{
+			ID:       p.req.ID,
+			Op:       p.op.ID,
+			Complete: false,
+			Source:   src,
+			Error:    classifyHTTPStatusError(resp.StatusCode, resp.Header, body),
+		}
+	}
+
+	if len(body) > maxReadResponseBytes {
+		sum := sha256.Sum256(body)
+		mimeType := normalizeMediaType(resp.Header.Get("Content-Type"))
+
+		if mimeType == "" {
+			mimeType = "application/json"
+		}
+
+		return readCallResult{
+			ID:        p.req.ID,
+			Op:        p.op.ID,
+			Complete:  false,
+			Truncated: true,
+			ArtifactRef: &artifactRef{
+				Schema:            artifactRefSchema,
+				SHA256:            hex.EncodeToString(sum[:]),
+				SizeBytesRead:     len(body),
+				ExceededCapBytes:  maxReadResponseBytes,
+				MimeType:          mimeType,
+				SourceOp:          p.op.ID,
+				SourceArgsSummary: p.argsSummary,
+			},
+			Hint:   "response exceeded 512 KiB cap; retry with narrower fields projection or smaller pageSize/maxResults/ranges",
+			Source: src,
+		}
+	}
+
+	var parsed any
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return readCallResult{
+			ID:       p.req.ID,
+			Op:       p.op.ID,
+			Complete: false,
+			Source:   src,
+			Error: &readCallError{
+				Code:      "invalid_upstream_json",
+				Retryable: false,
+				Hint:      "upstream response was not valid JSON",
+			},
+		}
+	}
+
+	res := readCallResult{
+		ID:       p.req.ID,
+		Op:       p.op.ID,
+		Data:     parsed,
+		Complete: true,
+		Source:   src,
+	}
+
+	dataMap, isObj := parsed.(map[string]any)
+	if isObj && p.op.isPaginated() && p.op.NextPageTokenField != "" {
+		if rawNext, ok := dataMap[p.op.NextPageTokenField].(string); ok && strings.TrimSpace(rawNext) != "" {
+			nextTok := strings.TrimSpace(rawNext)
+			if p.cursorToken != "" && nextTok == p.cursorToken {
+				res.Complete = false
+				res.Error = &readCallError{
+					Code:      "cursor_loop",
+					Retryable: false,
+					Hint:      "upstream returned the same pageToken as the previous page",
+				}
+
+				return res
+			}
+
+			sealed, sealErr := r.cursors.seal(sealedCursorPayload{
+				V:           cursorVersion,
+				Iss:         tenant.Issuer,
+				Sub:         tenant.Subject,
+				Acct:        account,
+				Op:          p.op.ID,
+				ArgsHash:    p.argsHash,
+				Fields:      p.normFields,
+				CatalogHash: r.catalog.CatalogHash,
+				Tok:         nextTok,
+				Exp:         r.nowFn().UTC().Add(cursorTTL).Unix(),
+			})
+			if sealErr == nil {
+				res.NextCursor = sealed
+				res.Complete = false
+			}
+		}
+	}
+
+	if isObj && p.decodeGmail {
+		switch p.op.ID {
+		case "gmail.users.messages.get":
+			if decoded, ok := decodeGmailMapMessage(dataMap); ok {
+				res.Decoded = decoded
+				if decoded.Truncated {
+					res.Truncated = true
+					res.Complete = false
+					ref := buildGmailDecodedArtifactRef(*decoded, p.op.ID, p.argsSummary)
+					res.ArtifactRef = &ref
+					res.Hint = gmailDecodeIncompleteHint("message", decoded.Warnings)
+				}
+			}
+		case "gmail.users.threads.get":
+			if decoded, ok := decodeGmailMapThread(dataMap); ok {
+				res.Decoded = decoded
+				if decoded.Truncated {
+					res.Truncated = true
+					res.Complete = false
+					ref := buildGmailThreadArtifactRef(*decoded, p.op.ID, p.argsSummary)
+					res.ArtifactRef = &ref
+					res.Hint = gmailDecodeIncompleteHint("thread", decoded.Warnings)
+				}
+			}
+		}
+	}
+
+	return res
+}
+
+func validateAndCollectArgs(
+	op *catalogOp,
+	rawArgs map[string]any,
+) (map[string]string, url.Values, map[string]any, *readCallError) {
+	pathVals := make(map[string]string)
+	queryVals := url.Values{}
+	canonical := make(map[string]any)
+
+	var unknown []string
+
+	for name := range rawArgs {
+		if _, ok := op.paramsByName[name]; !ok {
+			unknown = append(unknown, name)
+		}
+	}
+
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+
+		return nil, nil, nil, &readCallError{
+			Code:      errCodeInvalidArguments,
+			Retryable: false,
+			Hint: fmt.Sprintf(
+				"unknown parameter(s): %s; valid params: %s",
+				strings.Join(unknown, ", "),
+				strings.Join(op.validParamNames(), ", "),
+			),
+		}
+	}
+
+	var missing []string
+
+	for _, param := range op.Params {
+		val, provided := rawArgs[param.Name]
+
+		if param.ServerInjected != "" {
+			if provided {
+				strVal, ok := val.(string)
+				if !ok || strings.TrimSpace(strVal) != param.ServerInjected {
+					return nil, nil, nil, &readCallError{
+						Code:      errCodeInvalidArguments,
+						Retryable: false,
+						Hint:      fmt.Sprintf("parameter %q is server-injected as %q and cannot be overridden", param.Name, param.ServerInjected),
+					}
+				}
+			}
+
+			pathVals[param.Name] = param.ServerInjected
+
+			continue
+		}
+
+		if !provided {
+			if param.Required {
+				missing = append(missing, param.Name)
+			}
+
+			continue
+		}
+
+		formatted, normVal, errHint := coerceParamValues(param, val)
+		if errHint != "" {
+			return nil, nil, nil, &readCallError{
+				Code:      errCodeInvalidArguments,
+				Retryable: false,
+				Hint:      errHint,
+			}
+		}
+
+		switch param.Location {
+		case paramLocPath:
+			if len(formatted) != 1 {
+				return nil, nil, nil, &readCallError{
+					Code:      errCodeInvalidArguments,
+					Retryable: false,
+					Hint:      fmt.Sprintf("path parameter %q must be a single value", param.Name),
+				}
+			}
+
+			pathVals[param.Name] = formatted[0]
+		case paramLocQuery:
+			for _, item := range formatted {
+				queryVals.Add(param.Name, item)
+			}
+		}
+
+		if param.Name != op.PageTokenParam {
+			canonical[param.Name] = normVal
+		}
+	}
+
+	if len(missing) > 0 {
+		sort.Strings(missing)
+
+		return nil, nil, nil, &readCallError{
+			Code:      errCodeInvalidArguments,
+			Retryable: false,
+			Hint:      "missing required parameter(s): " + strings.Join(missing, ", "),
+		}
+	}
+
+	return pathVals, queryVals, canonical, nil
+}
+
+func coerceParamValues(param catalogParam, raw any) ([]string, any, string) {
+	if param.Repeated {
+		if arr, ok := raw.([]any); ok {
+			if len(arr) > maxRepeatedParamValues {
+				return nil, nil, fmt.Sprintf("parameter %q exceeds max %d values", param.Name, maxRepeatedParamValues)
+			}
+
+			out := make([]string, 0, len(arr))
+			for _, elem := range arr {
+				s, errHint := formatScalarParam(param, elem)
+				if errHint != "" {
+					return nil, nil, errHint
+				}
+
+				out = append(out, s)
+			}
+
+			return out, out, ""
+		}
+
+		s, errHint := formatScalarParam(param, raw)
+		if errHint != "" {
+			return nil, nil, errHint
+		}
+
+		return []string{s}, []string{s}, ""
+	}
+
+	if _, isArr := raw.([]any); isArr {
+		return nil, nil, fmt.Sprintf("parameter %q does not accept an array", param.Name)
+	}
+
+	s, errHint := formatScalarParam(param, raw)
+	if errHint != "" {
+		return nil, nil, errHint
+	}
+
+	return []string{s}, s, ""
+}
+
+func formatScalarParam(param catalogParam, raw any) (string, string) {
+	switch param.Type {
+	case paramTypeString:
+		s, ok := raw.(string)
+		if !ok {
+			return "", fmt.Sprintf("parameter %q must be a string", param.Name)
+		}
+
+		if len(param.Enum) > 0 && !containsString(param.Enum, s) {
+			return "", fmt.Sprintf("parameter %q must be one of: %s", param.Name, strings.Join(param.Enum, ", "))
+		}
+
+		return s, ""
+	case paramTypeInteger:
+		f, ok := raw.(float64)
+		if !ok || math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+			return "", fmt.Sprintf("parameter %q must be an integer", param.Name)
+		}
+
+		return strconv.FormatInt(int64(f), 10), ""
+	case paramTypeNumber:
+		f, ok := raw.(float64)
+		if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+			return "", fmt.Sprintf("parameter %q must be a number", param.Name)
+		}
+
+		return strconv.FormatFloat(f, 'f', -1, 64), ""
+	case paramTypeBoolean:
+		b, ok := raw.(bool)
+		if !ok {
+			return "", fmt.Sprintf("parameter %q must be a boolean", param.Name)
+		}
+
+		return strconv.FormatBool(b), ""
+	default:
+		s, ok := raw.(string)
+		if !ok {
+			return "", fmt.Sprintf("parameter %q must be a string", param.Name)
+		}
+
+		return s, ""
+	}
+}
+
+func buildCatalogRequestURL(
+	op *catalogOp,
+	endpointOverride string,
+	pathVals map[string]string,
+	queryVals url.Values,
+) (string, string, string, error) {
+	baseRaw := strings.TrimSpace(op.RootURL)
+	if override := strings.TrimSpace(endpointOverride); override != "" {
+		baseRaw = override
+	}
+
+	baseURL, err := url.Parse(baseRaw)
+	if err != nil || baseURL.Scheme == "" || baseURL.Host == "" {
+		return "", "", "", fmt.Errorf("%w: invalid catalog root_url", errInvalidPathParam)
+	}
+
+	expandedPath, err := expandCatalogPath(op, pathVals)
+	if err != nil {
+		return "", "", "", err
+	}
+
+	basePath := strings.TrimRight(baseURL.Path, "/")
+	servicePath := strings.Trim(op.ServicePath, "/")
+	relPath := strings.TrimLeft(expandedPath, "/")
+
+	var fullEscaped strings.Builder
+	if basePath != "" {
+		fullEscaped.WriteString(basePath)
+	}
+
+	if servicePath != "" {
+		fullEscaped.WriteByte('/')
+		fullEscaped.WriteString(servicePath)
+	}
+
+	fullEscaped.WriteByte('/')
+	fullEscaped.WriteString(relPath)
+
+	rawURL := baseURL.Scheme + "://" + baseURL.Host + fullEscaped.String()
+	if encoded := queryVals.Encode(); encoded != "" {
+		rawURL += "?" + encoded
+	}
+
+	return rawURL, baseURL.Host, baseURL.Scheme, nil
+}
+
+func expandCatalogPath(op *catalogOp, pathVals map[string]string) (string, error) {
+	tmpl := op.Path
+	var out strings.Builder
+
+	for len(tmpl) > 0 {
+		openIdx := strings.IndexByte(tmpl, '{')
+		if openIdx < 0 {
+			out.WriteString(tmpl)
+			break
+		}
+
+		out.WriteString(tmpl[:openIdx])
+		tmpl = tmpl[openIdx+1:]
+
+		closeIdx := strings.IndexByte(tmpl, '}')
+		if closeIdx < 0 {
+			return "", fmt.Errorf("%w: malformed path template", errInvalidPathParam)
+		}
+
+		expr := tmpl[:closeIdx]
+		tmpl = tmpl[closeIdx+1:]
+
+		reserved := false
+		paramName := expr
+
+		if strings.HasPrefix(expr, "+") {
+			reserved = true
+			paramName = expr[1:]
+		}
+
+		val, ok := pathVals[paramName]
+		if !ok {
+			return "", fmt.Errorf("%w: missing path parameter %q", errInvalidPathParam, paramName)
+		}
+
+		escaped, err := escapePathParamValue(op, paramName, val, reserved)
+		if err != nil {
+			return "", err
+		}
+
+		out.WriteString(escaped)
+	}
+
+	return out.String(), nil
+}
+
+func escapePathParamValue(op *catalogOp, paramName, val string, reserved bool) (string, error) {
+	if val == "" {
+		return "", fmt.Errorf("%w: path parameter %q cannot be empty", errInvalidPathParam, paramName)
+	}
+
+	for _, r := range val {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("%w: path parameter %q contains control characters", errInvalidPathParam, paramName)
+		}
+	}
+
+	lower := strings.ToLower(val)
+	if strings.Contains(val, "..") ||
+		strings.ContainsAny(val, `\?#`) ||
+		strings.Contains(lower, "%2e") ||
+		strings.Contains(lower, "%2f") ||
+		strings.Contains(lower, "%5c") ||
+		strings.Contains(lower, "%00") {
+		return "", fmt.Errorf("%w: path parameter %q contains disallowed path traversal or escape sequence", errInvalidPathParam, paramName)
+	}
+
+	if re, hasPattern := op.patternCache[paramName]; hasPattern {
+		if !re.MatchString(val) {
+			return "", fmt.Errorf("%w: path parameter %q does not match required pattern", errInvalidPathParam, paramName)
+		}
+	}
+
+	if !reserved {
+		if strings.ContainsRune(val, '/') {
+			return "", fmt.Errorf("%w: path parameter %q must not contain '/'", errInvalidPathParam, paramName)
+		}
+
+		return url.PathEscape(val), nil
+	}
+
+	segments := strings.Split(val, "/")
+	escapedSegs := make([]string, 0, len(segments))
+
+	for _, seg := range segments {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("%w: path parameter %q contains invalid path segment", errInvalidPathParam, paramName)
+		}
+
+		escapedSegs = append(escapedSegs, url.PathEscape(seg))
+	}
+
+	return strings.Join(escapedSegs, "/"), nil
+}
+
+func isValidFieldsSpec(spec string) bool {
+	if spec == "" {
+		return false
+	}
+
+	depth := 0
+
+	for _, r := range spec {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9'):
+		case r == '_' || r == '.' || r == ',' || r == '/' || r == '*' || r == '-' || r == ':' || r == ' ':
+		case r == '(':
+			depth++
+		case r == ')':
+			depth--
+			if depth < 0 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+
+	return depth == 0
+}
+
+func ensureNextPageTokenField(fields, tokenField string) string {
+	depth := 0
+	start := 0
+
+	checkPart := func(part string) bool {
+		trimmed := strings.TrimSpace(part)
+		return trimmed == tokenField || trimmed == "*"
+	}
+
+	for i := 0; i < len(fields); i++ {
+		switch fields[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case ',':
+			if depth == 0 {
+				if checkPart(fields[start:i]) {
+					return fields
+				}
+
+				start = i + 1
+			}
+		}
+	}
+
+	if checkPart(fields[start:]) {
+		return fields
+	}
+
+	return tokenField + "," + fields
+}
+
+func hashCanonicalArgs(canonical map[string]any) (string, error) {
+	if canonical == nil {
+		canonical = map[string]any{}
+	}
+
+	encoded, err := json.Marshal(canonical)
+	if err != nil {
+		return "", fmt.Errorf("marshal canonical args: %w", err)
+	}
+
+	sum := sha256.Sum256(encoded)
+
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func summarizeArgs(canonical map[string]any) string {
+	if len(canonical) == 0 {
+		return ""
+	}
+
+	keys := make([]string, 0, len(canonical))
+	for k := range canonical {
+		keys = append(keys, k)
+	}
+
+	sort.Strings(keys)
+
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		switch v := canonical[k].(type) {
+		case string:
+			parts = append(parts, k+"="+v)
+		case []string:
+			parts = append(parts, k+"=["+strings.Join(v, ",")+"]")
+		default:
+			parts = append(parts, fmt.Sprintf("%s=%v", k, v))
+		}
+	}
+
+	joined := strings.Join(parts, "&")
+	if len(joined) > maxArgsSummaryLen {
+		joined = joined[:maxArgsSummaryLen-3] + "..."
+	}
+
+	return joined
+}
+
+func classifyTransportError(err error) *readCallError {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return &readCallError{
+			Code:      "cancelled",
+			Retryable: true,
+			Hint:      "request cancelled or timed out",
+		}
+	}
+
+	if errors.Is(err, errDisallowedRedirect) || errors.Is(err, errTooManyRedirects) {
+		return &readCallError{
+			Code:      "disallowed_redirect",
+			Retryable: false,
+			Hint:      err.Error(),
+		}
+	}
+
+	return &readCallError{
+		Code:      "upstream_network_error",
+		Retryable: true,
+		Hint:      "upstream request failed",
+	}
+}
+
+func classifyHTTPStatusError(status int, header http.Header, body []byte) *readCallError {
+	retryAfter := parseRetryAfterSeconds(header.Get("Retry-After"))
+	msg := extractGoogleErrorMessage(body)
+
+	switch {
+	case status == http.StatusTooManyRequests:
+		if msg == "" {
+			msg = "upstream rate limited; retry after backoff"
+		}
+
+		return &readCallError{
+			Code:          "rate_limited",
+			Status:        status,
+			Retryable:     true,
+			RetryAfterSec: retryAfter,
+			Hint:          msg,
+		}
+	case status >= 500:
+		if msg == "" {
+			msg = "upstream Google API temporary server error"
+		}
+
+		return &readCallError{
+			Code:          "upstream_error",
+			Status:        status,
+			Retryable:     true,
+			RetryAfterSec: retryAfter,
+			Hint:          msg,
+		}
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		if msg == "" {
+			msg = "upstream Google API denied authorization"
+		}
+
+		return &readCallError{
+			Code:      "upstream_auth_error",
+			Status:    status,
+			Retryable: false,
+			Hint:      msg,
+		}
+	case status == http.StatusNotFound:
+		if msg == "" {
+			msg = "requested resource was not found"
+		}
+
+		return &readCallError{
+			Code:      "not_found",
+			Status:    status,
+			Retryable: false,
+			Hint:      msg,
+		}
+	default:
+		if msg == "" {
+			msg = fmt.Sprintf("upstream returned HTTP %d", status)
+		}
+
+		return &readCallError{
+			Code:      "upstream_client_error",
+			Status:    status,
+			Retryable: false,
+			Hint:      msg,
+		}
+	}
+}
+
+func parseRetryAfterSeconds(raw string) *int {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+
+	if secs, err := strconv.Atoi(trimmed); err == nil {
+		if secs < 0 {
+			secs = 0
+		}
+
+		return &secs
+	}
+
+	if t, err := http.ParseTime(trimmed); err == nil {
+		secs := int(math.Ceil(time.Until(t).Seconds()))
+		if secs < 0 {
+			secs = 0
+		}
+
+		return &secs
+	}
+
+	return nil
+}
+
+func extractGoogleErrorMessage(body []byte) string {
+	var envelope struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+
+	if err := json.Unmarshal(body, &envelope); err == nil {
+		msg := strings.TrimSpace(envelope.Error.Message)
+		if msg != "" {
+			if len(msg) > maxErrorHintLen {
+				msg = strings.TrimSpace(msg[:maxErrorHintLen-3]) + "..."
+			}
+
+			return msg
+		}
+	}
+
+	return ""
+}

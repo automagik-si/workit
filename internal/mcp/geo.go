@@ -468,7 +468,7 @@ func (s *Server) publicTools() []mcpPublicTool {
 		return []mcpPublicTool{}
 	}
 
-	defs := s.tools.list()
+	defs := s.tools.list(mcpProfileFull)
 	out := make([]mcpPublicTool, 0, len(defs))
 
 	for _, def := range defs {
