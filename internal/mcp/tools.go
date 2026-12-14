@@ -17,6 +17,8 @@ import (
 	"google.golang.org/api/drive/v3"
 	"google.golang.org/api/gmail/v1"
 	gapi "google.golang.org/api/googleapi"
+
+	"github.com/automagik-si/workit/internal/gmailmime"
 )
 
 const (
@@ -268,12 +270,14 @@ func newToolRegistry(
 			Name:        "gmail_send",
 			Description: "Send an email via Gmail (requires workit:write and non-read-only server).",
 			InputSchema: objectSchema(map[string]any{
-				"account":   map[string]any{"type": "string"},
-				"to":        map[string]any{"type": "string"},
-				"cc":        map[string]any{"type": "string"},
-				"subject":   map[string]any{"type": "string"},
-				"body":      map[string]any{"type": "string"},
-				"thread_id": map[string]any{"type": "string"},
+				"account":     map[string]any{"type": "string"},
+				"to":          map[string]any{"type": "string"},
+				"cc":          map[string]any{"type": "string"},
+				"subject":     map[string]any{"type": "string"},
+				"body":        map[string]any{"type": "string"},
+				"thread_id":   map[string]any{"type": "string"},
+				"in_reply_to": map[string]any{"type": "string"},
+				"references":  map[string]any{"type": "string"},
 			}, "to", "subject", "body"),
 			Requires: scopeWrite,
 			IsWrite:  true,
@@ -997,32 +1001,48 @@ func (r *toolRegistry) toolM365CalendarFreeBusy(ctx context.Context, claims Toke
 
 func (r *toolRegistry) toolGmailSend(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
 	args, err := decodeToolArgs[struct {
-		Account  string `json:"account"`
-		To       string `json:"to"`
-		Cc       string `json:"cc"`
-		Subject  string `json:"subject"`
-		Body     string `json:"body"`
-		ThreadID string `json:"thread_id"`
+		Account    string `json:"account"`
+		To         string `json:"to"`
+		Cc         string `json:"cc"`
+		Subject    string `json:"subject"`
+		Body       string `json:"body"`
+		ThreadID   string `json:"thread_id"`
+		InReplyTo  string `json:"in_reply_to"`
+		References string `json:"references"`
 	}](rawArgs)
 	if err != nil {
 		return nil, err
+	}
+
+	for _, hdr := range []string{args.To, args.Cc, args.Subject, args.InReplyTo, args.References} {
+		if valErr := gmailmime.ValidateHeaderValue(hdr); valErr != nil {
+			return nil, fmt.Errorf("%w: invalid header value: %w", errInvalidToolArgs, valErr)
+		}
 	}
 
 	to := strings.TrimSpace(args.To)
 	cc := strings.TrimSpace(args.Cc)
 	subject := strings.TrimSpace(args.Subject)
 	body := args.Body
+	inReplyTo := strings.TrimSpace(args.InReplyTo)
+	references := strings.TrimSpace(args.References)
 
 	if to == "" || subject == "" || strings.TrimSpace(body) == "" {
 		return nil, fmt.Errorf("%w: to, subject, and body are required", errInvalidToolArgs)
 	}
 
-	if hasCRLF(to) || hasCRLF(cc) || hasCRLF(subject) {
-		return nil, fmt.Errorf("%w: header values must not contain CR/LF", errInvalidToolArgs)
-	}
-
 	if _, parseErr := mail.ParseAddressList(to); parseErr != nil {
 		return nil, fmt.Errorf("%w: invalid to address: %w", errInvalidToolArgs, parseErr)
+	}
+
+	var ccList []string
+
+	if cc != "" {
+		if _, parseErr := mail.ParseAddressList(cc); parseErr != nil {
+			return nil, fmt.Errorf("%w: invalid cc address: %w", errInvalidToolArgs, parseErr)
+		}
+
+		ccList = []string{cc}
 	}
 
 	svc, cred, err := r.providers.gmailService(ctx, claims.TenantKey(), args.Account)
@@ -1030,21 +1050,21 @@ func (r *toolRegistry) toolGmailSend(ctx context.Context, claims TokenClaims, ra
 		return nil, err
 	}
 
-	var raw strings.Builder
-	raw.WriteString("From: " + cred.Account + "\r\n")
-	raw.WriteString("To: " + to + "\r\n")
-
-	if cc != "" {
-		raw.WriteString("Cc: " + cc + "\r\n")
+	raw, err := gmailmime.BuildRFC822(gmailmime.Options{
+		From:       cred.Account,
+		To:         []string{to},
+		Cc:         ccList,
+		Subject:    subject,
+		Body:       body,
+		InReplyTo:  inReplyTo,
+		References: references,
+	}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: build rfc822 message: %w", errInvalidToolArgs, err)
 	}
 
-	raw.WriteString("Subject: " + subject + "\r\n")
-	raw.WriteString("MIME-Version: 1.0\r\n")
-	raw.WriteString("Content-Type: text/plain; charset=utf-8\r\n\r\n")
-	raw.WriteString(body)
-
 	msg := &gmail.Message{
-		Raw:      base64.RawURLEncoding.EncodeToString([]byte(raw.String())),
+		Raw:      base64.RawURLEncoding.EncodeToString(raw),
 		ThreadId: strings.TrimSpace(args.ThreadID),
 	}
 
@@ -1168,10 +1188,6 @@ func summarizeCalendarEvent(ev *calendar.Event) map[string]any {
 	}
 
 	return out
-}
-
-func hasCRLF(s string) bool {
-	return strings.ContainsAny(s, "\r\n")
 }
 
 func emptyObjectSchema() map[string]any {

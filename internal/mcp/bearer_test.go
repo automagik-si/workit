@@ -261,6 +261,14 @@ func TestDualBearerValidator_BrokerAndDirectShareTenantKey(t *testing.T) {
 		t.Fatalf("unexpected canonical tenant key: %+v", brokerClaims.TenantKey())
 	}
 
+	if !brokerClaims.IsBrokerIssued() {
+		t.Fatalf("expected broker token to report IsBrokerIssued=true")
+	}
+
+	if directClaims.IsBrokerIssued() {
+		t.Fatalf("expected direct token to report IsBrokerIssued=false")
+	}
+
 	// Broker token without upstream_iss must be rejected.
 	forgedBrokerTok, _ := signEdDSAJWT(brokerPriv, map[string]string{"alg": "EdDSA", "typ": "at+jwt", "kid": "broker-k1"}, map[string]any{
 		"iss": DefaultResourceURL,

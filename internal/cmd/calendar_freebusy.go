@@ -8,6 +8,7 @@ import (
 
 	"google.golang.org/api/calendar/v3"
 
+	"github.com/automagik-si/workit/internal/googleapi"
 	"github.com/automagik-si/workit/internal/outfmt"
 	"github.com/automagik-si/workit/internal/ui"
 )
@@ -47,7 +48,7 @@ func (c *CalendarFreeBusyCmd) Run(ctx context.Context, flags *RootFlags) error {
 		req.Items = append(req.Items, &calendar.FreeBusyRequestItem{Id: id})
 	}
 
-	resp, err := svc.Freebusy.Query(req).Do()
+	resp, err := svc.Freebusy.Query(req).Context(googleapi.WithIdempotentRetry(ctx)).Do()
 	if err != nil {
 		return err
 	}
