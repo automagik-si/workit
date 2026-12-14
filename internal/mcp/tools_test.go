@@ -248,6 +248,8 @@ func TestTools_EndToEndGoogleAndM365AndScopeAndReadOnlyEnforcement(t *testing.T)
 			t.Fatalf("NewServer: %v", srvErr)
 		}
 
+		t.Cleanup(func() { _ = s.Close() })
+
 		return s
 	}
 
@@ -260,7 +262,7 @@ func TestTools_EndToEndGoogleAndM365AndScopeAndReadOnlyEnforcement(t *testing.T)
 	sessWrite := initializeTestSession(t, srvRW, tokAliceWrite)
 	sessBob := initializeTestSession(t, srvRW, tokBobWrite)
 
-	// Verify tools/list returns all 17 tools (15 legacy + workit_describe + workit_read)
+	// Verify tools/list returns all 21 tools (15 legacy + workit_describe + workit_read + 4 artifact/docx tools)
 	listReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`))
 	listReq.Header.Set("Authorization", "Bearer "+tokAliceRead)
 	listReq.Header.Set(headerMCPSessionID, sessRead)
@@ -274,8 +276,8 @@ func TestTools_EndToEndGoogleAndM365AndScopeAndReadOnlyEnforcement(t *testing.T)
 	}
 	_ = json.Unmarshal(listRec.Body.Bytes(), &listResp)
 
-	if len(listResp.Result.Tools) != 17 {
-		t.Fatalf("expected 17 tools, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 21 {
+		t.Fatalf("expected 21 tools, got %d", len(listResp.Result.Tools))
 	}
 
 	// Execute all read tools with workit:read token
@@ -461,6 +463,8 @@ func TestToolGmailSend_SharedMIMEUnicodeThreadingAndInjectionGuards(t *testing.T
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
+
+	t.Cleanup(func() { _ = srv.Close() })
 
 	tokWrite := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
 	sess := initializeTestSession(t, srv, tokWrite)

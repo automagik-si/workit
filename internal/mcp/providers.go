@@ -142,18 +142,59 @@ func (f *providerFactory) credentialLock(tenant TenantKey, provider Provider, ac
 	return &f.credentialLocks[maphash.Bytes(f.lockSeed, key)%uint64(len(f.credentialLocks))]
 }
 
-func (f *providerFactory) googleHTTPClient(
+func (f *providerFactory) snapshotGoogleCredential(
 	ctx context.Context,
 	tenant TenantKey,
 	account string,
-) (*http.Client, StoredCredential, error) {
+	captureGen func(account string) uint64,
+) (StoredCredential, uint64, error) {
 	if f.googleClientID == "" || f.googleClientSecret == "" {
-		return nil, StoredCredential{}, errProviderNotConfigured
+		return StoredCredential{}, 0, errProviderNotConfigured
 	}
 
-	cred, err := f.resolveCredential(ctx, tenant, ProviderGoogle, account)
+	targetAccount := strings.TrimSpace(account)
+	if targetAccount == "" {
+		resolved, err := f.resolveCredential(ctx, tenant, ProviderGoogle, "")
+		if err != nil {
+			return StoredCredential{}, 0, err
+		}
+
+		targetAccount = resolved.Account
+	}
+
+	lock := f.credentialLock(tenant, ProviderGoogle, targetAccount)
+
+	lock.Lock()
+	defer lock.Unlock()
+
+	cred, err := f.store.Get(ctx, tenant, ProviderGoogle, targetAccount)
 	if err != nil {
-		return nil, StoredCredential{}, err
+		if errors.Is(err, ErrCredentialNotFound) && strings.TrimSpace(account) == "" {
+			return StoredCredential{}, 0, fmt.Errorf(
+				"%w (%s): connect via /connections/%s/start or workit_connect_provider",
+				errNoConnectedAccount,
+				ProviderGoogle,
+				ProviderGoogle,
+			)
+		}
+
+		return StoredCredential{}, 0, fmt.Errorf("load %s credential for %s: %w", ProviderGoogle, targetAccount, err)
+	}
+
+	var expectedGen uint64
+	if captureGen != nil {
+		expectedGen = captureGen(cred.Account)
+	}
+
+	return cred, expectedGen, nil
+}
+
+func (f *providerFactory) googleHTTPClientFromCredential(
+	ctx context.Context,
+	cred StoredCredential,
+) (*http.Client, error) {
+	if f.googleClientID == "" || f.googleClientSecret == "" {
+		return nil, errProviderNotConfigured
 	}
 
 	opts := []googleapi.MCPClientOption{
@@ -172,7 +213,29 @@ func (f *providerFactory) googleHTTPClient(
 		opts...,
 	)
 	if err != nil {
-		return nil, StoredCredential{}, fmt.Errorf("create google http client: %w", err)
+		return nil, fmt.Errorf("create google http client: %w", err)
+	}
+
+	return httpClient, nil
+}
+
+func (f *providerFactory) googleHTTPClient(
+	ctx context.Context,
+	tenant TenantKey,
+	account string,
+) (*http.Client, StoredCredential, error) {
+	if f.googleClientID == "" || f.googleClientSecret == "" {
+		return nil, StoredCredential{}, errProviderNotConfigured
+	}
+
+	cred, err := f.resolveCredential(ctx, tenant, ProviderGoogle, account)
+	if err != nil {
+		return nil, StoredCredential{}, err
+	}
+
+	httpClient, err := f.googleHTTPClientFromCredential(ctx, cred)
+	if err != nil {
+		return nil, StoredCredential{}, err
 	}
 
 	return httpClient, cred, nil
@@ -218,10 +281,10 @@ func (f *providerFactory) googleReadHTTPClient(
 	}, nil
 }
 
-func (f *providerFactory) driveService(ctx context.Context, tenant TenantKey, account string) (*drive.Service, StoredCredential, error) {
-	hc, cred, err := f.googleHTTPClient(ctx, tenant, account)
+func (f *providerFactory) driveServiceFromCredential(ctx context.Context, cred StoredCredential) (*drive.Service, error) {
+	hc, err := f.googleHTTPClientFromCredential(ctx, cred)
 	if err != nil {
-		return nil, StoredCredential{}, err
+		return nil, err
 	}
 
 	opts := []option.ClientOption{option.WithHTTPClient(hc)}
@@ -231,7 +294,25 @@ func (f *providerFactory) driveService(ctx context.Context, tenant TenantKey, ac
 
 	svc, err := drive.NewService(ctx, opts...)
 	if err != nil {
-		return nil, StoredCredential{}, fmt.Errorf("create drive service: %w", err)
+		return nil, fmt.Errorf("create drive service: %w", err)
+	}
+
+	return svc, nil
+}
+
+func (f *providerFactory) driveService(ctx context.Context, tenant TenantKey, account string) (*drive.Service, StoredCredential, error) {
+	if f.googleClientID == "" || f.googleClientSecret == "" {
+		return nil, StoredCredential{}, errProviderNotConfigured
+	}
+
+	cred, err := f.resolveCredential(ctx, tenant, ProviderGoogle, account)
+	if err != nil {
+		return nil, StoredCredential{}, err
+	}
+
+	svc, err := f.driveServiceFromCredential(ctx, cred)
+	if err != nil {
+		return nil, StoredCredential{}, err
 	}
 
 	return svc, cred, nil
@@ -241,15 +322,14 @@ func (f *providerFactory) gmailService(ctx context.Context, tenant TenantKey, ac
 	return f.gmailServiceWithLimit(ctx, tenant, account, 0)
 }
 
-func (f *providerFactory) gmailServiceWithLimit(
+func (f *providerFactory) gmailServiceFromCredentialWithLimit(
 	ctx context.Context,
-	tenant TenantKey,
-	account string,
+	cred StoredCredential,
 	maxResponseBytes int,
-) (*gmail.Service, StoredCredential, error) {
-	hc, cred, err := f.googleHTTPClient(ctx, tenant, account)
+) (*gmail.Service, error) {
+	hc, err := f.googleHTTPClientFromCredential(ctx, cred)
 	if err != nil {
-		return nil, StoredCredential{}, err
+		return nil, err
 	}
 
 	if maxResponseBytes > 0 {
@@ -271,7 +351,30 @@ func (f *providerFactory) gmailServiceWithLimit(
 
 	svc, err := gmail.NewService(ctx, opts...)
 	if err != nil {
-		return nil, StoredCredential{}, fmt.Errorf("create gmail service: %w", err)
+		return nil, fmt.Errorf("create gmail service: %w", err)
+	}
+
+	return svc, nil
+}
+
+func (f *providerFactory) gmailServiceWithLimit(
+	ctx context.Context,
+	tenant TenantKey,
+	account string,
+	maxResponseBytes int,
+) (*gmail.Service, StoredCredential, error) {
+	if f.googleClientID == "" || f.googleClientSecret == "" {
+		return nil, StoredCredential{}, errProviderNotConfigured
+	}
+
+	cred, err := f.resolveCredential(ctx, tenant, ProviderGoogle, account)
+	if err != nil {
+		return nil, StoredCredential{}, err
+	}
+
+	svc, err := f.gmailServiceFromCredentialWithLimit(ctx, cred, maxResponseBytes)
+	if err != nil {
+		return nil, StoredCredential{}, err
 	}
 
 	return svc, cred, nil

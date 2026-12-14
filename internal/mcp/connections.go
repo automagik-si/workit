@@ -718,6 +718,7 @@ func (m *connectionManager) handleDeleteConnection(
 	claims TokenClaims,
 	provider Provider,
 	account string,
+	beforeNoContent func(),
 ) {
 	if r.Method != http.MethodDelete {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -727,6 +728,9 @@ func (m *connectionManager) handleDeleteConnection(
 	lock := m.providers.credentialLock(claims.TenantKey(), provider, account)
 	lock.Lock()
 	err := m.store.Delete(r.Context(), claims.TenantKey(), provider, account)
+	if err == nil && beforeNoContent != nil {
+		beforeNoContent()
+	}
 
 	lock.Unlock()
 	if err != nil {

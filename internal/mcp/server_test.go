@@ -39,6 +39,8 @@ func newTestServerWithDirectKeys(t *testing.T, readOnly bool, allowedOrigins ...
 		t.Fatalf("NewServer: %v", err)
 	}
 
+	t.Cleanup(func() { _ = srv.Close() })
+
 	return srv, priv
 }
 
@@ -142,6 +144,8 @@ func TestServer_HealthzAndOfficialLegalPages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
+
+	t.Cleanup(func() { _ = srv.Close() })
 
 	// /healthz
 	rec := httptest.NewRecorder()
