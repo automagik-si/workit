@@ -613,7 +613,7 @@ func TestConnectionsTokenBrokerAuthorizationAndIsolation(t *testing.T) {
 
 	seed(tenant, "Workspace+Primary@example.test", readScope, "fixture-google-read")
 
-	brokerBearer, err := srv.oauthAS.signAccessToken("test-client", tenant.Subject, tenant.Issuer, []string{scopeRead, scopeWrite})
+	brokerBearer, err := srv.oauthAS.signAccessToken("test-client", tenant.Subject, tenant.Issuer, "fam-test-1", []string{scopeRead, scopeWrite})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -960,7 +960,7 @@ func TestConnectionsToken_BrokerTokenExecutionOnlyIsolation(t *testing.T) {
 		t.Fatal(putErr)
 	}
 
-	brokerToken, err := srv.oauthAS.signAccessToken("mcp-host-client", tenant.Subject, tenant.Issuer, []string{scopeRead, scopeWrite})
+	brokerToken, err := srv.oauthAS.signAccessToken("mcp-host-client", tenant.Subject, tenant.Issuer, "fam-test-2", []string{scopeRead, scopeWrite})
 	if err != nil {
 		t.Fatalf("sign broker access token: %v", err)
 	}

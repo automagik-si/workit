@@ -787,7 +787,7 @@ func TestOAuthAS_DeterministicSubkeysRestartContinuity(t *testing.T) {
 		t.Fatalf("expected deterministic JWKS across restarts: %s != %s", jwks1.Body.String(), jwks2.Body.String())
 	}
 
-	tok, err := srv1.oauthAS.signAccessToken("mcp-c1", "alice", DefaultUpstreamIssuer, []string{scopeRead})
+	tok, err := srv1.oauthAS.signAccessToken("mcp-c1", "alice", DefaultUpstreamIssuer, "fam-test-1", []string{scopeRead})
 	if err != nil {
 		t.Fatalf("signAccessToken: %v", err)
 	}

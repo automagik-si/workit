@@ -81,6 +81,7 @@ var readOnlyAllowedLeaves = map[string]map[string]bool{
 // them is a write verb.
 var writeCommandPaths = map[string]bool{
 	"auth connections disconnect":       true,
+	"auth sessions revoke":              true,
 	"chat dm space":                     true, // finds or creates a DM space
 	"classroom announcements assignees": true,
 	"classroom coursework assignees":    true,
