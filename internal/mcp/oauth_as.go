@@ -16,7 +16,6 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -61,6 +60,7 @@ type oauthASConfig struct {
 	UpstreamJWKS         *EdDSAJWKSValidator
 	HTTPClient           *http.Client
 	CIMDClient           *http.Client
+	StateStore           oauthStateStore
 	Now                  func() time.Time
 }
 
@@ -80,23 +80,17 @@ type oauthAS struct {
 	httpClient           *http.Client
 	cimdClient           *http.Client
 	nowFn                func() time.Time
-
-	mu            sync.Mutex
-	dcrClients    map[string]registeredClient
-	usedNonces    map[string]time.Time
-	authCodes     map[string]authCodeRecord
-	refreshTokens map[string]*refreshTokenRecord
-	families      map[string]*refreshFamily
+	stateStore           oauthStateStore
 }
 
 type registeredClient struct {
-	ClientID                string
-	ClientSecret            string
-	ClientName              string
-	RedirectURIs            []string
-	TokenEndpointAuthMethod string
-	Scopes                  []string
-	IssuedAt                int64
+	ClientID                string   `json:"client_id"`
+	ClientSecret            string   `json:"client_secret,omitempty"`
+	ClientName              string   `json:"client_name,omitempty"`
+	RedirectURIs            []string `json:"redirect_uris"`
+	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+	Scopes                  []string `json:"scopes,omitempty"`
+	IssuedAt                int64    `json:"issued_at"`
 }
 
 type consentPendingState struct {
@@ -123,30 +117,25 @@ type upstreamPendingState struct {
 }
 
 type authCodeRecord struct {
-	ClientID       string
-	RedirectURI    string
-	CodeChallenge  string
-	Scopes         []string
-	Subject        string
-	UpstreamIssuer string
-	ExpiresAt      time.Time
-	Used           bool
-}
-
-type refreshFamily struct {
-	ID      string
-	Revoked bool
+	ClientID       string    `json:"client_id"`
+	RedirectURI    string    `json:"redirect_uri"`
+	CodeChallenge  string    `json:"code_challenge"`
+	Scopes         []string  `json:"scopes,omitempty"`
+	Subject        string    `json:"subject"`
+	UpstreamIssuer string    `json:"upstream_issuer"`
+	ExpiresAt      time.Time `json:"expires_at"`
+	Used           bool      `json:"used,omitempty"`
 }
 
 type refreshTokenRecord struct {
-	Token          string
-	FamilyID       string
-	ClientID       string
-	Subject        string
-	UpstreamIssuer string
-	Scopes         []string
-	ExpiresAt      time.Time
-	Used           bool
+	Token          string    `json:"token,omitempty"`
+	FamilyID       string    `json:"family_id"`
+	ClientID       string    `json:"client_id"`
+	Subject        string    `json:"subject"`
+	UpstreamIssuer string    `json:"upstream_issuer"`
+	Scopes         []string  `json:"scopes,omitempty"`
+	ExpiresAt      time.Time `json:"expires_at"`
+	Used           bool      `json:"used,omitempty"`
 }
 
 func newOAuthAS(cfg oauthASConfig) (*oauthAS, error) {
@@ -188,6 +177,11 @@ func newOAuthAS(cfg oauthASConfig) (*oauthAS, error) {
 		nowFn = time.Now
 	}
 
+	stateStore := cfg.StateStore
+	if stateStore == nil {
+		stateStore = newMemoryOAuthStateStore()
+	}
+
 	return &oauthAS{
 		baseURL:              strings.TrimRight(cfg.BaseURL, "/"),
 		resourceURL:          strings.TrimRight(cfg.ResourceURL, "/"),
@@ -204,11 +198,7 @@ func newOAuthAS(cfg oauthASConfig) (*oauthAS, error) {
 		httpClient:           httpClient,
 		cimdClient:           cimdClient,
 		nowFn:                nowFn,
-		dcrClients:           make(map[string]registeredClient),
-		usedNonces:           make(map[string]time.Time),
-		authCodes:            make(map[string]authCodeRecord),
-		refreshTokens:        make(map[string]*refreshTokenRecord),
-		families:             make(map[string]*refreshFamily),
+		stateStore:           stateStore,
 	}, nil
 }
 
@@ -362,7 +352,8 @@ func (a *oauthAS) handleRegister(w http.ResponseWriter, r *http.Request) {
 		clientSecret = "mcs_" + sec
 	}
 
-	issuedAt := a.nowFn().Unix()
+	now := a.nowFn().UTC()
+	issuedAt := now.Unix()
 	rec := registeredClient{
 		ClientID:                clientID,
 		ClientSecret:            clientSecret,
@@ -373,9 +364,10 @@ func (a *oauthAS) handleRegister(w http.ResponseWriter, r *http.Request) {
 		IssuedAt:                issuedAt,
 	}
 
-	a.mu.Lock()
-	a.dcrClients[clientID] = rec
-	a.mu.Unlock()
+	if err := a.stateStore.saveOAuthClient(r.Context(), rec, now); err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to persist client registration")
+		return
+	}
 
 	resp := map[string]any{
 		"client_id":                  rec.ClientID,
@@ -426,11 +418,16 @@ func (a *oauthAS) handleAuthorizeGet(w http.ResponseWriter, r *http.Request) {
 
 	clientRec, err := a.resolveClientForAuthorize(r.Context(), clientID)
 	if err != nil {
-		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidClient, err.Error())
+		if errors.Is(err, errCIMDInvalidDocument) || errors.Is(err, errCIMDFetchBlocked) || errors.Is(err, errInvalidRedirectURI) {
+			writeOAuthError(w, http.StatusBadRequest, errCodeInvalidClient, err.Error())
+			return
+		}
+
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to load client registration")
 		return
 	}
 
-	if !containsString(clientRec.RedirectURIs, redirectURI) {
+	if !matchesRegisteredRedirectURI(clientRec.RedirectURIs, redirectURI) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "redirect_uri is not registered for client")
 		return
 	}
@@ -522,9 +519,14 @@ func (a *oauthAS) handleAuthorizePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	consent, err := a.openAndConsumeConsentState(rawConsent, formCSRF)
+	consent, err := a.openAndConsumeConsentState(r.Context(), rawConsent, formCSRF)
 	if err != nil {
-		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, err.Error())
+		if errors.Is(err, errReplayState) {
+			writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, err.Error())
+			return
+		}
+
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to verify consent state")
 		return
 	}
 
@@ -645,7 +647,7 @@ func (a *oauthAS) sealConsentState(st consentPendingState) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(ct), nil
 }
 
-func (a *oauthAS) openAndConsumeConsentState(token, csrfToken string) (consentPendingState, error) {
+func (a *oauthAS) openAndConsumeConsentState(ctx context.Context, token, csrfToken string) (consentPendingState, error) {
 	ct, err := base64.RawURLEncoding.DecodeString(token)
 	if err != nil {
 		return consentPendingState{}, errReplayState
@@ -671,20 +673,14 @@ func (a *oauthAS) openAndConsumeConsentState(token, csrfToken string) (consentPe
 		return consentPendingState{}, errReplayState
 	}
 
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	for n, exp := range a.usedNonces {
-		if now.After(exp) {
-			delete(a.usedNonces, n)
-		}
+	consumed, err := a.stateStore.consumeOAuthNonce(ctx, "consent:"+st.Nonce, st.ExpiresAt, now)
+	if err != nil {
+		return consentPendingState{}, err
 	}
 
-	if _, used := a.usedNonces[st.Nonce]; used {
+	if !consumed {
 		return consentPendingState{}, errReplayState
 	}
-
-	a.usedNonces[st.Nonce] = st.ExpiresAt
 
 	return st, nil
 }
@@ -708,9 +704,14 @@ func (a *oauthAS) handleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pending, err := a.openAndConsumeUpstreamState(rawState)
+	pending, err := a.openAndConsumeUpstreamState(r.Context(), rawState)
 	if err != nil {
-		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, err.Error())
+		if errors.Is(err, errReplayState) {
+			writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, err.Error())
+			return
+		}
+
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to verify upstream state")
 		return
 	}
 
@@ -752,9 +753,7 @@ func (a *oauthAS) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := a.nowFn().UTC()
-
-	a.mu.Lock()
-	a.authCodes[downstreamCode] = authCodeRecord{
+	codeRec := authCodeRecord{
 		ClientID:       pending.ClientID,
 		RedirectURI:    pending.RedirectURI,
 		CodeChallenge:  pending.ClientCodeChallenge,
@@ -763,7 +762,11 @@ func (a *oauthAS) handleCallback(w http.ResponseWriter, r *http.Request) {
 		UpstreamIssuer: a.upstreamIssuer,
 		ExpiresAt:      now.Add(defaultAuthCodeTTL),
 	}
-	a.mu.Unlock()
+
+	if err := a.stateStore.saveOAuthAuthCode(r.Context(), downstreamCode, codeRec, now); err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to persist authorization code")
+		return
+	}
 
 	redirectOK := buildRedirectWithParams(pending.RedirectURI, map[string]string{
 		"code":  downstreamCode,
@@ -796,8 +799,13 @@ func (a *oauthAS) handleToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := a.authenticateTokenClient(clientID, clientSecret); err != nil {
-		writeOAuthError(w, http.StatusUnauthorized, errCodeInvalidClient, err.Error())
+	if err := a.authenticateTokenClient(r.Context(), clientID, clientSecret); err != nil {
+		if errors.Is(err, errCIMDInvalidDocument) || errors.Is(err, ErrInvalidToken) {
+			writeOAuthError(w, http.StatusUnauthorized, errCodeInvalidClient, err.Error())
+			return
+		}
+
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to authenticate client")
 		return
 	}
 
@@ -824,14 +832,11 @@ func (a *oauthAS) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Re
 
 	now := a.nowFn().UTC()
 
-	a.mu.Lock()
-
-	rec, ok := a.authCodes[code]
-	if ok {
-		delete(a.authCodes, code)
+	rec, ok, err := a.stateStore.consumeOAuthAuthCode(r.Context(), code, now)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to verify authorization code")
+		return
 	}
-
-	a.mu.Unlock()
 
 	if !ok || rec.Used || now.After(rec.ExpiresAt) {
 		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidGrant, "invalid or expired authorization code")
@@ -848,7 +853,7 @@ func (a *oauthAS) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	a.issueBrokerTokenPair(w, clientID, rec.Subject, rec.UpstreamIssuer, rec.Scopes, "")
+	a.issueNewBrokerTokenPair(r.Context(), w, clientID, rec.Subject, rec.UpstreamIssuer, rec.Scopes)
 }
 
 func (a *oauthAS) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request, clientID string) {
@@ -858,55 +863,56 @@ func (a *oauthAS) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	newRefresh, err := randomURLToken(32)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to generate refresh token")
+		return
+	}
+
 	now := a.nowFn().UTC()
 
-	a.mu.Lock()
+	rec, status, err := a.stateStore.rotateOAuthRefreshToken(
+		r.Context(),
+		rawRefresh,
+		clientID,
+		newRefresh,
+		now.Add(defaultRefreshTokenTTL),
+		now,
+	)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to rotate refresh token")
+		return
+	}
 
-	rec, ok := a.refreshTokens[rawRefresh]
-	if !ok {
-		a.mu.Unlock()
+	switch status {
+	case refreshRotateNotFound:
 		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidGrant, "invalid refresh_token")
-
 		return
-	}
-
-	fam := a.families[rec.FamilyID]
-	if rec.Used || (fam != nil && fam.Revoked) {
-		if fam != nil {
-			fam.Revoked = true
-		}
-
-		a.mu.Unlock()
+	case refreshRotateReusedOrRevoked:
 		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidGrant, "refresh_token reuse detected; family revoked")
-
 		return
-	}
-
-	if rec.ClientID != clientID || now.After(rec.ExpiresAt) {
-		a.mu.Unlock()
+	case refreshRotateExpiredOrMismatch:
 		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidGrant, "refresh_token expired or client mismatch")
+		return
+	case refreshRotateOK:
+	}
 
+	accessToken, err := a.signAccessToken(clientID, rec.Subject, rec.UpstreamIssuer, rec.Scopes)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to sign access token")
 		return
 	}
 
-	rec.Used = true
-	subject := rec.Subject
-	upstreamIss := rec.UpstreamIssuer
-	scopes := append([]string(nil), rec.Scopes...)
-	familyID := rec.FamilyID
-
-	a.mu.Unlock()
-
-	a.issueBrokerTokenPair(w, clientID, subject, upstreamIss, scopes, familyID)
+	writeBrokerTokenResponse(w, accessToken, newRefresh, rec.Scopes)
 }
 
-func (a *oauthAS) issueBrokerTokenPair(
+func (a *oauthAS) issueNewBrokerTokenPair(
+	ctx context.Context,
 	w http.ResponseWriter,
 	clientID string,
 	subject string,
 	upstreamIssuer string,
 	scopes []string,
-	existingFamilyID string,
 ) {
 	accessToken, err := a.signAccessToken(clientID, subject, upstreamIssuer, scopes)
 	if err != nil {
@@ -920,27 +926,14 @@ func (a *oauthAS) issueBrokerTokenPair(
 		return
 	}
 
-	now := a.nowFn().UTC()
-
-	a.mu.Lock()
-
-	familyID := existingFamilyID
-	if familyID == "" {
-		var famErr error
-
-		familyID, famErr = randomURLToken(16)
-		if famErr != nil {
-			a.mu.Unlock()
-			writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to create token family")
-
-			return
-		}
-
-		a.families[familyID] = &refreshFamily{ID: familyID}
+	familyID, err := randomURLToken(16)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to create token family")
+		return
 	}
 
-	a.refreshTokens[newRefresh] = &refreshTokenRecord{
-		Token:          newRefresh,
+	now := a.nowFn().UTC()
+	rec := refreshTokenRecord{
 		FamilyID:       familyID,
 		ClientID:       clientID,
 		Subject:        subject,
@@ -949,13 +942,20 @@ func (a *oauthAS) issueBrokerTokenPair(
 		ExpiresAt:      now.Add(defaultRefreshTokenTTL),
 	}
 
-	a.mu.Unlock()
+	if err := a.stateStore.createOAuthRefreshToken(ctx, familyID, newRefresh, rec, now); err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to persist refresh token")
+		return
+	}
 
+	writeBrokerTokenResponse(w, accessToken, newRefresh, scopes)
+}
+
+func writeBrokerTokenResponse(w http.ResponseWriter, accessToken, refreshToken string, scopes []string) {
 	resp := map[string]any{
 		"access_token":  accessToken,
 		"token_type":    "Bearer",
 		"expires_in":    int(defaultBrokerTokenTTL.Seconds()),
-		"refresh_token": newRefresh,
+		"refresh_token": refreshToken,
 		"scope":         strings.Join(scopes, " "),
 	}
 
@@ -1015,9 +1015,10 @@ func (a *oauthAS) resolveClientForAuthorize(ctx context.Context, clientID string
 		return a.fetchCIMDClient(ctx, clientID)
 	}
 
-	a.mu.Lock()
-	rec, ok := a.dcrClients[clientID]
-	a.mu.Unlock()
+	rec, ok, err := a.stateStore.getOAuthClient(ctx, clientID, a.nowFn().UTC())
+	if err != nil {
+		return registeredClient{}, err
+	}
 
 	if !ok {
 		return registeredClient{}, errCIMDInvalidDocument
@@ -1026,15 +1027,16 @@ func (a *oauthAS) resolveClientForAuthorize(ctx context.Context, clientID string
 	return rec, nil
 }
 
-func (a *oauthAS) authenticateTokenClient(clientID, clientSecret string) error {
+func (a *oauthAS) authenticateTokenClient(ctx context.Context, clientID, clientSecret string) error {
 	if strings.HasPrefix(clientID, "https://") {
 		// CIMD clients are public clients authenticated via PKCE.
 		return nil
 	}
 
-	a.mu.Lock()
-	rec, ok := a.dcrClients[clientID]
-	a.mu.Unlock()
+	rec, ok, err := a.stateStore.getOAuthClient(ctx, clientID, a.nowFn().UTC())
+	if err != nil {
+		return err
+	}
 
 	if !ok {
 		return errCIMDInvalidDocument
@@ -1141,7 +1143,7 @@ func (a *oauthAS) sealUpstreamState(st upstreamPendingState) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(ct), nil
 }
 
-func (a *oauthAS) openAndConsumeUpstreamState(token string) (upstreamPendingState, error) {
+func (a *oauthAS) openAndConsumeUpstreamState(ctx context.Context, token string) (upstreamPendingState, error) {
 	ct, err := base64.RawURLEncoding.DecodeString(token)
 	if err != nil {
 		return upstreamPendingState{}, errReplayState
@@ -1162,20 +1164,14 @@ func (a *oauthAS) openAndConsumeUpstreamState(token string) (upstreamPendingStat
 		return upstreamPendingState{}, errReplayState
 	}
 
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	for n, exp := range a.usedNonces {
-		if now.After(exp) {
-			delete(a.usedNonces, n)
-		}
+	consumed, err := a.stateStore.consumeOAuthNonce(ctx, "upstream:"+st.Nonce, st.ExpiresAt, now)
+	if err != nil {
+		return upstreamPendingState{}, err
 	}
 
-	if _, used := a.usedNonces[st.Nonce]; used {
+	if !consumed {
 		return upstreamPendingState{}, errReplayState
 	}
-
-	a.usedNonces[st.Nonce] = st.ExpiresAt
 
 	return st, nil
 }
@@ -1259,6 +1255,88 @@ func (a *oauthAS) exchangeUpstreamCode(ctx context.Context, code, codeVerifier s
 	}
 
 	return "", fmt.Errorf("%w: missing upstream tokens", errUpstreamExchange)
+}
+
+type loopbackRedirectURI struct {
+	host        string
+	path        string
+	escapedPath string
+	rawQuery    string
+	forceQuery  bool
+}
+
+// matchesRegisteredRedirectURI matches a candidate redirect_uri against registered URIs.
+// Exact string equality is checked first for every registered URI (preserving
+// compatibility with previously accepted URIs, including non-canonical ports and https://).
+// Per RFC 8252 §7.3, canonical loopback http:// redirect URIs additionally allow any
+// canonical port while requiring exact matches on canonical loopback host, path, escaped
+// path, and query.
+func matchesRegisteredRedirectURI(registered []string, candidate string) bool {
+	if candidate == "" || candidate != strings.TrimSpace(candidate) {
+		return false
+	}
+
+	if err := validateClientRedirectURI(candidate); err != nil {
+		return false
+	}
+
+	candLoopback, candIsLoopback := parseLoopbackRedirectURI(candidate)
+
+	for _, reg := range registered {
+		if reg == "" || reg != strings.TrimSpace(reg) {
+			continue
+		}
+
+		if reg == candidate {
+			return true
+		}
+
+		if !candIsLoopback {
+			continue
+		}
+
+		regLoopback, ok := parseLoopbackRedirectURI(reg)
+		if ok && regLoopback == candLoopback {
+			return true
+		}
+	}
+
+	return false
+}
+
+func parseLoopbackRedirectURI(raw string) (loopbackRedirectURI, bool) {
+	if raw == "" || raw != strings.TrimSpace(raw) || strings.Contains(raw, "#") {
+		return loopbackRedirectURI{}, false
+	}
+
+	if err := validateClientRedirectURI(raw); err != nil {
+		return loopbackRedirectURI{}, false
+	}
+
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" || u.Opaque != "" || u.User != nil || u.Fragment != "" {
+		return loopbackRedirectURI{}, false
+	}
+
+	host := strings.ToLower(u.Hostname())
+	switch host {
+	case "127.0.0.1", "::1", "localhost":
+	default:
+		return loopbackRedirectURI{}, false
+	}
+
+	port := u.Port()
+	if port != "" && (port[0] == '0' || !isValidRedirectPort(port)) {
+		return loopbackRedirectURI{}, false
+	}
+
+	return loopbackRedirectURI{
+		host:        host,
+		path:        u.Path,
+		escapedPath: u.EscapedPath(),
+		rawQuery:    u.RawQuery,
+		forceQuery:  u.ForceQuery,
+	}, true
 }
 
 func validateClientRedirectURI(raw string) error {
