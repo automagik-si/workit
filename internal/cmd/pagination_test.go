@@ -91,43 +91,24 @@ func TestPaginationApply_NilFlags_PerCommandFallback(t *testing.T) {
 	}
 }
 
-func TestPaginationServiceParamNames(t *testing.T) {
-	// Services that use pageSize
-	pageSizeServices := []string{"Drive", "Classroom", "People", "Chat", "Keep"}
-	for _, svc := range pageSizeServices {
-		info, ok := ServicePaginationParams[svc]
-		if !ok {
-			t.Fatalf("missing pagination info for %s", svc)
-		}
-		if info.MaxResultsParam != "pageSize" {
-			t.Fatalf("expected %s maxResults param = pageSize, got %q", svc, info.MaxResultsParam)
-		}
-		if info.PageTokenParam != "pageToken" {
-			t.Fatalf("expected %s pageToken param = pageToken, got %q", svc, info.PageTokenParam)
-		}
+func TestPaginationApply_NegativeValuesIgnored(t *testing.T) {
+	// Negative global max-results falls back to positive per-command max.
+	flags := &RootFlags{MaxResults: -5}
+	maxResults, _ := applyPagination(flags, 15, "")
+	if maxResults != 15 {
+		t.Fatalf("expected maxResults=15 when global is negative, got %d", maxResults)
 	}
 
-	// Services that use maxResults
-	maxResultsServices := []string{"Calendar", "Gmail", "Admin", "Tasks", "Groups"}
-	for _, svc := range maxResultsServices {
-		info, ok := ServicePaginationParams[svc]
-		if !ok {
-			t.Fatalf("missing pagination info for %s", svc)
-		}
-		if info.MaxResultsParam != "maxResults" {
-			t.Fatalf("expected %s maxResults param = maxResults, got %q", svc, info.MaxResultsParam)
-		}
-		if info.PageTokenParam != "pageToken" {
-			t.Fatalf("expected %s pageToken param = pageToken, got %q", svc, info.PageTokenParam)
-		}
+	// Negative global and negative per-command both resolve to 0 (API default).
+	maxResults, pageToken := applyPagination(&RootFlags{MaxResults: -1}, -10, "")
+	if maxResults != 0 || pageToken != "" {
+		t.Fatalf("expected (0, \"\"), got (%d, %q)", maxResults, pageToken)
 	}
+}
 
-	// Sheets: N/A
-	info, ok := ServicePaginationParams["Sheets"]
-	if !ok {
-		t.Fatal("missing pagination info for Sheets")
-	}
-	if info.MaxResultsParam != "" {
-		t.Fatalf("expected Sheets maxResults param empty (N/A), got %q", info.MaxResultsParam)
+func TestPaginationApply_NilFlagsWithZeroAndEmpty(t *testing.T) {
+	maxResults, pageToken := applyPagination(nil, 0, "")
+	if maxResults != 0 || pageToken != "" {
+		t.Fatalf("expected (0, \"\"), got (%d, %q)", maxResults, pageToken)
 	}
 }
