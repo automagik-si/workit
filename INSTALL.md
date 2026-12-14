@@ -1,18 +1,46 @@
-# workit — Installation Guide
+# Workit by Automagik — Installation Guide
 
-> Give your agent full access to Google Workspace (Gmail, Calendar, Drive, Docs, Sheets, Contacts, Tasks, and more) via CLI.
+> Give your terminal and AI agents access to Google Workspace, Microsoft 365 (read-only pilot), and local DOCX editing via the `wk` CLI or the hosted Streamable HTTP MCP server (`https://workit.automagik.si/mcp`).
+> Workit is a product of [Automagik](https://automagik.si) (Namastex Labs).
 
 ---
 
-## 1. Quick Install (Recommended)
+## 0. Zero-Install Option: Hosted MCP Server
 
-Install the latest release binary and Claude Code skill in one command:
+If you only need Workit inside an MCP-compatible AI client (Antigravity, Claude Code, Codex, Cursor), you do not need to install a binary or configure Google Cloud:
+
+- **Endpoint:** `https://workit.automagik.si/mcp` (MCP 2025-03-26+ Streamable HTTP, OAuth 2.1 + RFC 9728)
+- **Sign-in:** [Automagik ID](https://id.automagik.si)
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/automagik-si/workit/main/install.sh | sh
+# Claude Code
+claude mcp add --transport http workit https://workit.automagik.si/mcp
+
+# Codex
+codex mcp add workit --url https://workit.automagik.si/mcp
 ```
 
-This downloads the pre-built binary for your platform from GitHub Releases and installs it to `~/.local/bin/wk`.
+For Antigravity (`mcp_config.json`) or Cursor (`mcp.json`), add a remote server entry pointing to `https://workit.automagik.si/mcp` (see [README.md](README.md#hosted-mcp-server)).
+
+---
+
+## 1. Quick CLI Install (Recommended)
+
+Install the latest release binary and agent skills in one command:
+
+### macOS / Linux
+
+```bash
+curl -sSL https://raw.githubusercontent.com/automagik-si/workit/dev/install.sh | sh
+```
+
+### Windows (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/automagik-si/workit/dev/install.ps1 | iex
+```
+
+This downloads the pre-built binary for your platform from GitHub Releases, verifies its SHA-256 checksum, and installs it to `~/.local/bin/wk` (or `%LOCALAPPDATA%\workit\bin\wk.exe` on Windows).
 
 ### Installer Flags
 
@@ -20,19 +48,19 @@ Pass flags after a `--` separator when piping to `sh`:
 
 ```bash
 # Force overwrite an existing installation
-curl -sSL https://raw.githubusercontent.com/automagik-si/workit/main/install.sh | sh -s -- --force
+curl -sSL https://raw.githubusercontent.com/automagik-si/workit/dev/install.sh | sh -s -- --force
 
 # Install a specific version
-curl -sSL https://raw.githubusercontent.com/automagik-si/workit/main/install.sh | sh -s -- --version v0.5.0
+curl -sSL https://raw.githubusercontent.com/automagik-si/workit/dev/install.sh | sh -s -- --version v2.261211.1
 
 # Show installer help
-curl -sSL https://raw.githubusercontent.com/automagik-si/workit/main/install.sh | sh -s -- --help
+curl -sSL https://raw.githubusercontent.com/automagik-si/workit/dev/install.sh | sh -s -- --help
 ```
 
 | Flag | Description |
 |------|-------------|
 | `--force` | Overwrite existing installation without prompting |
-| `--version VERSION` | Install a specific release tag (e.g. `v0.5.0`) |
+| `--version VERSION` | Install a specific release tag (e.g. `v2.261211.1`) |
 | `--help` | Show installer usage |
 
 ### Environment Variables
@@ -51,23 +79,20 @@ wk update
 
 ## 2. What Gets Installed
 
-The installer places the following on your system:
+The Unix installer places the following on your system:
 
 | Path | Description |
 |------|-------------|
 | `~/.local/bin/wk` | The `wk` CLI binary |
-| `~/.workit/plugin/` | Plugin directory containing 28 skills |
-| `~/.claude/plugins/workit` | Symlink registering the plugin with Claude Code |
-
-The Claude Code symlink means Claude Code automatically picks up the `wk` skills — no manual configuration required.
+| `~/.workit/plugin/` | Plugin directory containing 28 skill files |
+| `~/.claude/plugins/workit` | Plugin link for Claude Code |
+| `~/.agents/skills/workit` | Skills link for Codex |
 
 ---
 
-## 3. Authentication
+## 3. Authentication (Zero GCP Setup)
 
-Sign in with Automagik ID at `id.automagik.si`, then connect Google through
-`workit.automagik.si`. This flow requires no Google Cloud project. The former
-shared relay at `auth.automagik.dev` is retired.
+Sign in with Automagik ID at `https://id.automagik.si`, then connect Google Workspace (and optionally Microsoft 365 read-only pilot) through `https://workit.automagik.si`. This flow requires no Google Cloud project. The former shared relay at `auth.automagik.dev` is retired.
 
 ### Interactive (default)
 
@@ -78,6 +103,13 @@ wk auth connect google
 
 Follow the browser prompts to sign in and grant Google Workspace access.
 
+### Optional: Microsoft 365 (read-only pilot)
+
+```bash
+wk auth connect m365
+wk m365 outlook search --read-only --query invoice
+```
+
 ### Headless (agents and servers without a browser)
 
 ```bash
@@ -85,8 +117,7 @@ wk auth id-login --device-code
 wk auth connect google --no-browser
 ```
 
-Open the links on a device with a browser and complete each prompt. The CLI
-waits for login and consent.
+Open the printed links on any device with a browser and complete each prompt. The CLI waits for login and consent.
 
 ### Check Auth Status
 
@@ -102,23 +133,29 @@ wk auth connections
 
 ## 4. Advanced: BYO GCP Credentials (Optional)
 
-Use your own Google Cloud OAuth client for local authorization.
+Use your own Google Cloud OAuth client to store Google tokens locally without Workit cloud connections.
 
 ### Steps
 
-1. Go to [Google Cloud Console](https://console.cloud.google.com/) and create an OAuth 2.0 client ID (Desktop app type).
+1. Go to [Google Cloud Console](https://console.cloud.google.com/apis/credentials) and create an OAuth 2.0 client ID (**Desktop app** type).
 2. Download the `client_secret_*.json` file.
 3. Register it with `wk`:
 
 ```bash
-wk auth credentials set ~/path/to/client_secret.json
+wk auth credentials ~/path/to/client_secret.json
+```
+
+4. Authorize your account locally:
+
+```bash
+wk auth add user@example.com --no-relay
 ```
 
 For environments with multiple OAuth clients:
 
 ```bash
 # Register and name a specific client
-wk --client my-project auth credentials set ~/path/to/client_secret.json
+wk --client my-project auth credentials ~/path/to/client_secret.json
 
 # List registered credential sets
 wk auth credentials list
@@ -127,51 +164,65 @@ wk auth credentials list
 wk --client my-project auth add user@example.com --no-relay
 ```
 
-After registering credentials, run `wk auth add user@example.com --no-relay`.
-For an optional self-hosted callback server with `--callback-server`, see
-[headless authentication](docs/headless-auth.md).
+For an optional self-hosted callback server with `--callback-server`, see [docs/headless-auth.md](docs/headless-auth.md).
 
 ---
 
 ## 5. Keyring Configuration
 
-`wk` stores tokens in the system keyring. The default backend is chosen automatically:
+`wk` stores local session tokens in the system keyring. The default backend is chosen automatically:
 
 | Platform | Default Backend |
 |----------|----------------|
 | macOS | macOS Keychain |
-| Linux (desktop) | GNOME Keyring |
+| Linux (desktop) | GNOME Keyring / Secret Service |
 | Windows | Windows Credential Manager |
-| Linux (headless) | File backend (see below) |
+| Linux (headless) | Encrypted file backend |
 
 ### File Backend (Headless / Server Environments)
 
-On servers without a desktop keyring, use the file backend:
+On servers without a desktop keyring, you can configure the file backend explicitly:
 
 ```bash
 export WK_KEYRING_BACKEND=file
 export WK_KEYRING_PASSWORD="your-secure-passphrase"
 ```
 
-Add these to your shell profile or systemd environment to persist across sessions.
+Add these to your shell profile or service environment to persist across sessions.
 
-### Service Account
+### Service Account (Google Workspace Only)
 
-For server-to-server automation without interactive login:
+For server-to-server automation via domain-wide delegation without interactive login:
 
 ```bash
-wk auth service-account set --key /path/to/key.json impersonate@company.com
+wk auth service-account set impersonate@company.com --key /path/to/key.json
 ```
 
 ---
 
-## 6. Build from Source (Developer / Contributor)
+## 6. Self-Hosted MCP Server (OCI Container)
 
-If you want to contribute to workit or build a custom binary, you need Go 1.21+ and GNU Make.
+Pull and run the multi-arch container image (`linux/amd64`, `linux/arm64`) from GHCR:
+
+```bash
+docker run --read-only \
+  -v workit-state:/var/lib/workit \
+  -v /path/to/secrets:/run/arca-secrets:ro \
+  -p 8080:8080 \
+  ghcr.io/automagik-si/workit:latest
+```
+
+See [docs/apps-id-contract.md](docs/apps-id-contract.md#6-self-hosted-oci-runtime-contract) for required secret files (`WK_MCP_MASTER_KEY`, OAuth client credentials) and proxy headers.
+
+---
+
+## 7. Build from Source (Developer / Contributor)
+
+If you want to contribute to Workit or build a custom binary, you need Go 1.25+ and GNU Make.
 
 ### Requirements
 
-- Go 1.21 or newer — [go.dev/doc/install](https://go.dev/doc/install)
+- Go 1.25 or newer — [go.dev/doc/install](https://go.dev/doc/install) (matches `go.mod`)
 - GNU Make
 
 ### Steps
@@ -189,20 +240,21 @@ make build
 |--------|-------------|
 | `make build` | Build binary to `bin/wk` |
 | `make test` | Run test suite |
-| `make lint` | Run linter |
-| `make install` | Install `bin/wk` to `~/.local/bin` |
+| `make fmt-check` | Verify formatting (`goimports` + `gofumpt`) |
+| `make lint` | Run `golangci-lint` against `origin/dev` |
+| `make ci` | Run full local CI gate |
 
-After building from source, authenticate using `wk auth manage` or the headless flow described in [Authentication](#3-authentication).
+After building from source, authenticate using `wk auth id-login` and `wk auth connect google` (or the headless flow) as described in [Authentication](#3-authentication-zero-gcp-setup).
 
 ---
 
 ## TL;DR for Agents
 
-Copy-paste block to get up and running immediately. Uses relay auth — no GCP setup or credential env vars needed.
+Copy-paste block to get up and running immediately using Automagik ID and Workit cloud connections — no GCP setup or credential env vars needed.
 
 ```bash
 # Install
-curl -sSL https://raw.githubusercontent.com/automagik-si/workit/main/install.sh | sh
+curl -sSL https://raw.githubusercontent.com/automagik-si/workit/dev/install.sh | sh
 
 # Ensure wk is on PATH (add to shell profile if needed)
 export PATH="$HOME/.local/bin:$PATH"
@@ -223,3 +275,7 @@ wk gmail search "is:unread" --account user@example.com --json
 wk drive ls --account user@example.com --json
 wk calendar events --account user@example.com --json
 ```
+
+---
+
+Legal: [Automagik Privacy Policy](https://automagik.si/privacy/) &middot; [Automagik Terms of Service](https://automagik.si/terms/)

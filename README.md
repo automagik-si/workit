@@ -1,52 +1,119 @@
-# workit -- your office, from the terminal.
+# Workit by Automagik
+
+> Your workspace, from the terminal or any MCP client. A product of [Automagik](https://automagik.si) (Namastex Labs).
 
 <p align="center">
-  <a href="https://github.com/automagik-si/workit/blob/main/LICENSE"><img src="https://img.shields.io/github/license/automagik-si/workit" alt="License"></a>
+  <a href="https://github.com/automagik-si/workit/blob/dev/LICENSE"><img src="https://img.shields.io/github/license/automagik-si/workit" alt="License"></a>
   <a href="https://github.com/automagik-si/workit/releases"><img src="https://img.shields.io/github/v/release/automagik-si/workit" alt="Release"></a>
   <a href="https://golang.org"><img src="https://img.shields.io/github/go-mod/go-version/automagik-si/workit" alt="Go"></a>
 </p>
 
 <p align="center">
-  Agent-native CLI for Google Workspace. 18+ services, headless OAuth, local DOCX editing, JSON-first output — one binary.
+  Agent-native Go CLI (<code>wk</code>) and hosted Streamable HTTP MCP server (<code>https://workit.automagik.si/mcp</code>) for Google Workspace, Microsoft 365 (read-only pilot), and local DOCX editing — zero Google Cloud setup required.
 </p>
 
 <p align="center">
-  <a href="#install">Install</a> &middot;
+  <a href="#hosted-mcp-server">Hosted MCP</a> &middot;
+  <a href="#cli-install">CLI Install</a> &middot;
   <a href="#quick-start">Quick Start</a> &middot;
+  <a href="#self-hosted-oci-container">Self-Host</a> &middot;
   <a href="#services">Services</a> &middot;
   <a href="#agent-features">Agent Features</a> &middot;
   <a href="#docx-editing">DOCX Editing</a> &middot;
-  <a href="#skills--plugin">Skills</a> &middot;
   <a href="#documentation">Docs</a>
 </p>
 
 ---
 
-## Why workit?
+Workit is built and maintained by **[Automagik](https://automagik.si)** (Namastex Labs). It ships in two complementary ways from a single Go binary (`v2.261211+`):
 
-| | |
-|---|---|
-| **Agent-native** | JSON-first output, field discovery (`--select ""`), input templates (`--generate-input`), predictable exit codes |
-| **No GCP setup** | Sign in with Automagik ID and connect Google through Workit |
-| **Headless OAuth** | Authorize on any device, run on any server — no tunnels, no browser required on the server |
-| **18+ services** | Gmail, Calendar, Drive, Docs, Sheets, Slides, Chat, DOCX editing and more — one binary |
-| **Agent safety** | `--read-only`, `--dry-run`, `--command-tier`, `--enable-commands` sandboxing |
-| **Multi-account** | Named aliases, multiple OAuth clients, per-domain configuration |
-| **Least-privilege** | Per-service scopes, runtime read-only flag, file-only Drive scope |
+1. **Hosted Streamable HTTP MCP server** at `https://workit.automagik.si/mcp` (MCP 2025-03-26+, OAuth 2.1 + RFC 9728, signed in with [Automagik ID](https://id.automagik.si)). Connect Antigravity, Claude Code, Codex, or Cursor in one step — no local binary or GCP project required.
+2. **Native Go CLI (`wk`)** for terminal workflows, scripts, CI, and coding agents — 18+ Google Workspace services, optional read-only Microsoft 365 pilot, local DOCX editing, and JSON-first safety controls in one binary.
+
+Both share the same Automagik ID identity (`https://id.automagik.si`) and encrypted cloud connections at `https://workit.automagik.si`, so connecting Google or Microsoft 365 once works across both the CLI and MCP.
 
 ---
 
-## Install
+## Why Workit?
 
-### One Command (recommended)
+| | |
+|---|---|
+| **CLI + Hosted MCP** | Use the `wk` binary in your shell or connect directly to `https://workit.automagik.si/mcp` over Streamable HTTP (MCP 2025-03-26+) |
+| **Zero GCP setup** | Sign in with [Automagik ID](https://id.automagik.si) and connect Google (or Microsoft 365 read-only pilot) through Workit — no OAuth app or Cloud Console needed |
+| **Standards-based OAuth 2.1** | RFC 9728 Protected Resource Metadata, RFC 8414 AS Metadata, RFC 7591 DCR, CIMD, and mandatory `S256` PKCE |
+| **Headless ready** | Device-code login and `--no-browser` provider consent work on any server or container without tunnels |
+| **18+ services + DOCX** | Gmail, Calendar, Drive, Docs, Sheets, Slides, Chat, Classroom, Tasks, Contacts, Keep, M365 read-only pilot, and offline DOCX editing |
+| **Agent-native UX** | JSON-first output, field discovery (`--select ""`), input templates (`--generate-input`), and deterministic exit codes |
+| **Agent safety** | `--read-only`, `--dry-run`, `--command-tier`, and `--enable-commands` sandboxing |
+| **Self-hostable** | Multi-arch `scratch` OCI image (`ghcr.io/automagik-si/workit`) for `linux/amd64` and `linux/arm64` |
+
+---
+
+## Hosted MCP Server
+
+Connect any MCP 2025-03-26+ client to **`https://workit.automagik.si/mcp`**. The server implements OAuth 2.1 with RFC 9728 Protected Resource Metadata and federates sign-in to [Automagik ID](https://id.automagik.si) — no Google Cloud project or static API keys required.
+
+### Claude Code
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/automagik-si/workit/main/install.sh | sh
+claude mcp add --transport http workit https://workit.automagik.si/mcp
+```
+
+### Codex
+
+```bash
+codex mcp add workit --url https://workit.automagik.si/mcp
+```
+
+### Antigravity
+
+Add to `~/.gemini/antigravity/mcp_config.json` (or your workspace MCP config):
+
+```json
+{
+  "mcpServers": {
+    "workit": {
+      "serverUrl": "https://workit.automagik.si/mcp"
+    }
+  }
+}
+```
+
+### Cursor
+
+Add to `~/.cursor/mcp.json` (or `.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "workit": {
+      "url": "https://workit.automagik.si/mcp"
+    }
+  }
+}
+```
+
+On first connection, your MCP client completes OAuth 2.1 sign-in with Automagik ID (`id.automagik.si`), then you can connect Google Workspace or Microsoft 365 (read-only pilot) via the `workit_connect_provider` tool or `wk auth connect`.
+
+---
+
+## CLI Install
+
+### One Command (macOS / Linux)
+
+```bash
+curl -sSL https://raw.githubusercontent.com/automagik-si/workit/dev/install.sh | sh
+```
+
+### Windows (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/automagik-si/workit/dev/install.ps1 | iex
 ```
 
 This installs:
-- The `wk` binary to `~/.local/bin/wk`
-- The Claude Code plugin (28 skill files) to `~/.workit/plugin/` with a symlink at `~/.claude/plugins/workit`
+- The `wk` binary to `~/.local/bin/wk` (or `%LOCALAPPDATA%\workit\bin\wk.exe` on Windows)
+- The Workit plugin (28 skill files) to `~/.workit/plugin/`, linked for Claude Code (`~/.claude/plugins/workit`) and Codex (`~/.agents/skills/workit`)
 
 ### Update
 
@@ -54,12 +121,12 @@ This installs:
 wk update
 ```
 
-See [INSTALL.md](INSTALL.md) for detailed install options.
+See [INSTALL.md](INSTALL.md) for installer flags, keyring setup, and platform notes.
 
 <details>
 <summary>Build from source</summary>
 
-Requires Go 1.21+.
+Requires Go 1.25+ (see `go.mod`).
 
 ```bash
 git clone https://github.com/automagik-si/workit.git
@@ -74,33 +141,35 @@ make build
 
 ## Quick Start
 
-Sign in at `id.automagik.si` and grant Google Workspace access through
-`workit.automagik.si`. The former shared relay at `auth.automagik.dev` is retired.
+Sign in with Automagik ID at `https://id.automagik.si` and connect Google Workspace through `https://workit.automagik.si` — zero Google Cloud setup required. (The legacy shared relay at `auth.automagik.dev` is retired.)
 
-### 1. Check auth status
-
-```bash
-wk auth status
-```
-
-### 2. Authorize your account
+### 1. Sign in and connect Google
 
 ```bash
 wk auth id-login
 wk auth connect google
 ```
 
-On a headless or remote machine, open the displayed links in a browser on another device.
+On a headless or remote machine, open the printed links in a browser on any device:
 
 ```bash
 wk auth id-login --device-code
 wk auth connect google --no-browser
 ```
 
-### 3. First query
+### 2. Optional: Connect Microsoft 365 (read-only pilot)
 
 ```bash
-export WK_ACCOUNT=you@gmail.com
+wk auth connect m365
+wk m365 outlook search --read-only --query invoice
+wk m365 calendar events --read-only
+```
+
+### 3. Verify and run your first queries
+
+```bash
+wk auth status
+wk auth connections
 
 # Search recent emails
 wk gmail search 'newer_than:7d' --json --select "id,snippet"
@@ -108,45 +177,60 @@ wk gmail search 'newer_than:7d' --json --select "id,snippet"
 # List Drive files
 wk drive ls --json --select "name,id,mimeType"
 
-# Edit a local DOCX (no auth needed)
+# Edit a local DOCX (no account or network needed)
 wk docx cat report.docx
 wk docx replace report.docx "DRAFT" "FINAL" -o report.docx
 ```
 
----
-
 <details>
-<summary>Quick Start -- BYO GCP (bring your own OAuth client)</summary>
+<summary>Optional: BYO local Google OAuth credentials (no cloud connection)</summary>
 
-Use your own Google Cloud project and OAuth client to store Google credentials locally.
+Use your own Google Cloud project and Desktop OAuth client to store Google tokens locally without Workit cloud connections.
 
-### 1. Create OAuth credentials
-
-In [Google Cloud Console](https://console.cloud.google.com/apis/credentials), create a Desktop app OAuth client and download the JSON file.
-
-### 2. Store credentials
+1. In [Google Cloud Console](https://console.cloud.google.com/apis/credentials), create a **Desktop app** OAuth 2.0 client and download the JSON file.
+2. Store the credentials:
 
 ```bash
 wk auth credentials ~/Downloads/client_secret_....json
 ```
 
-### 3. Authorize your account
+3. Authorize your account locally:
 
 ```bash
 wk auth add you@gmail.com --no-relay
 ```
 
-### 4. First query
+4. Run a query:
 
 ```bash
 export WK_ACCOUNT=you@gmail.com
 wk gmail search 'newer_than:7d' --json
 ```
 
-For named clients or a self-hosted relay with `--callback-server`, see
-[OAuth client configuration](docs/auth-clients.md) and [headless authentication](docs/headless-auth.md).
+For named clients, domain mapping, or an optional self-hosted `--callback-server`, see [docs/auth-clients.md](docs/auth-clients.md) and [docs/headless-auth.md](docs/headless-auth.md).
 
 </details>
+
+---
+
+## Self-Hosted OCI Container
+
+Run your own `wk mcp serve` instance using the multi-arch `scratch` OCI image (`linux/amd64`, `linux/arm64`) published to GitHub Container Registry:
+
+```bash
+docker run --read-only \
+  -v workit-state:/var/lib/workit \
+  -v /path/to/secrets:/run/arca-secrets:ro \
+  -p 8080:8080 \
+  ghcr.io/automagik-si/workit:latest
+```
+
+- Runs as unprivileged user `10001:10001` with a read-only root filesystem and CA certificates only.
+- Persists encrypted SQLite token state in `/var/lib/workit/mcp_tokens.db` (`0600`).
+- Reads secrets file-first from `/run/arca-secrets/<KEY>` (`WK_MCP_MASTER_KEY`, `WK_MCP_WORKIT_CLIENT_SECRET`, `WK_CLIENT_ID`, `WK_CLIENT_SECRET`, `WK_M365_CLIENT_ID`, `WK_M365_TENANT_ID`), falling back to environment variables when a file is absent.
+- Exposes `GET /healthz` (`200 {"status":"ok"}`) for liveness/readiness probes.
+
+Full runtime and OAuth contract: [docs/apps-id-contract.md](docs/apps-id-contract.md).
 
 ---
 
@@ -169,8 +253,9 @@ For named clients or a self-hosted relay with `--callback-server`, see
 | **Contacts** | Search, create, update, Workspace directory, other contacts |
 | **Tasks** | Tasklists, create/update/complete/undo, repeat schedules |
 | **People** | Profile information, directory |
-| **Keep** | List/get/search notes, download attachments (Workspace, service account) |
+| **Keep** | List/get/search notes, download attachments (Workspace) |
 | **Groups** | List groups, view members (Workspace) |
+| **Microsoft 365** | Read-only pilot for Outlook mail search/read and Calendar events/free-busy (`wk auth connect m365`) |
 | **Templates** | Manage reusable DOCX templates, inspect placeholders, fill from JSON |
 | **Time** | Local/UTC time display for scripts and agents |
 
@@ -224,7 +309,7 @@ wk --read-only --command-tier core --enable-commands drive,calendar drive ls
 | `--read-only` | Blocks all write, delete, and send operations |
 | `--dry-run` | Previews the operation without executing |
 | `--command-tier core\|extended\|complete` | Restricts available commands by tier |
-| `--enable-commands <list>` | Whitelist specific services or commands |
+| `--enable-commands <list>` | Allowlists specific services or commands |
 | `--no-input` | Fails instead of prompting for missing input |
 | `--generate-input` | Prints a JSON input template for the command |
 
@@ -265,26 +350,17 @@ wk docx rewrite report.docx --from-markdown content.md
 wk docx export report.docx --format pdf -o report.pdf
 ```
 
-Key capabilities: find/replace, insert at bookmarks, tracked changes, comments, table manipulation, rewrite from markdown, PDF export. See [docs/commands.md](docs/commands.md) for full reference.
+See [docs/commands.md](docs/commands.md) for the full DOCX and Workspace command reference.
 
 ---
 
 ## Skills & Plugin
 
-The `install.sh` script automatically installs the Claude Code plugin alongside the `wk` binary. No manual marketplace setup required.
+`install.sh` and `install.ps1` install the Workit plugin alongside the `wk` binary:
 
-**What gets installed:**
-- 28 skill files covering all Google services and DOCX editing
-- Installed to `~/.workit/plugin/` with a symlink at `~/.claude/plugins/workit`
-- Loaded automatically by Claude Code on startup
-
-**What the skills provide:**
-- Intent-based routing: describe what you want, the router loads the right playbook
-- Safety defaults: `--read-only` for reads, `--dry-run` preview before writes
-- Full DOCX coverage: read, edit, create, tracked changes, tables, PDF export
-- Per-service reference: flags, examples, and gotchas for each Google API
-
-Once installed, invoke with `/wk` in Claude Code. The router auto-loads the right playbook based on intent.
+- 28 skill files covering Google Workspace services, authentication, safety defaults, and local DOCX editing
+- Installed to `~/.workit/plugin/`, linked to `~/.claude/plugins/workit` (Claude Code) and `~/.agents/skills/workit` (Codex)
+- Intent-based routing with read-only and dry-run safety defaults
 
 ---
 
@@ -308,39 +384,26 @@ export WK_ACCOUNT=you@gmail.com
 
 ### Keyring backends
 
-Credentials are stored in your OS keychain by default:
-- macOS: Keychain
-- Linux: GNOME Keyring / libsecret
-- Windows: Credential Manager
-
-For headless environments (servers, CI, agents):
+Local session credentials are stored in your OS keychain by default (macOS Keychain, Linux GNOME Keyring/libsecret, Windows Credential Manager). For headless servers or CI:
 
 ```bash
 export WK_KEYRING_BACKEND=file
 export WK_KEYRING_PASSWORD=your-encryption-passphrase
 ```
 
-### Headless auth
-
-For environments where a browser cannot open:
-
-```bash
-wk auth id-login --device-code
-wk auth connect google --no-browser
-```
-
-Full details: [docs/headless-auth.md](docs/headless-auth.md)
+Full details: [docs/configuration.md](docs/configuration.md) and [docs/headless-auth.md](docs/headless-auth.md).
 
 ---
 
-## Security
+## Security & Privacy
 
-- Credentials are stored in your OS keychain via [keyring](https://github.com/99designs/keyring). For headless environments, use the encrypted file backend with `WK_KEYRING_BACKEND=file` and `WK_KEYRING_PASSWORD`.
-- OAuth scopes are requested per-service — only the services you use request permissions.
-- Use `--read-only` at runtime to prevent accidental writes during exploration or agent execution.
-- Never commit OAuth client credential JSON files to version control.
+- Cloud provider refresh tokens are encrypted at rest per `(issuer, subject)` tenant using AES-256-GCM; the CLI receives short-lived access tokens only.
+- Local CLI tokens are stored via [99designs/keyring](https://github.com/99designs/keyring) (OS keychain or encrypted file backend).
+- OAuth scopes are least-privilege and per-service; use `--read-only` to enforce read-only execution at runtime.
+- Never commit OAuth client credential JSON files or secret files to version control.
+- Legal policies: [Automagik Privacy Policy](https://automagik.si/privacy/) &middot; [Automagik Terms of Service](https://automagik.si/terms/).
 
-Full details: [docs/auth.md](docs/auth.md)
+Full details: [docs/auth.md](docs/auth.md) and [docs/google-oauth-verification.md](docs/google-oauth-verification.md).
 
 ---
 
@@ -348,19 +411,25 @@ Full details: [docs/auth.md](docs/auth.md)
 
 | Topic | Link |
 |-------|------|
-| Authentication | [docs/auth.md](docs/auth.md) |
-| OAuth Clients | [docs/auth-clients.md](docs/auth-clients.md) |
+| Installation Guide | [INSTALL.md](INSTALL.md) |
+| Authentication & Secrets | [docs/auth.md](docs/auth.md) |
+| Automagik ID & MCP Contract | [docs/apps-id-contract.md](docs/apps-id-contract.md) |
+| OAuth Clients (BYO GCP) | [docs/auth-clients.md](docs/auth-clients.md) |
 | Headless Auth | [docs/headless-auth.md](docs/headless-auth.md) |
 | Command Reference | [docs/commands.md](docs/commands.md) |
 | Service Scopes | [docs/services.md](docs/services.md) |
 | Configuration | [docs/configuration.md](docs/configuration.md) |
 | Agent Features | [docs/agent.md](docs/agent.md) |
 | Drive Sync | [docs/sync.md](docs/sync.md) |
-| Email Tracking | [docs/email-tracking.md](docs/email-tracking.md) |
+| OAuth Verification Runbook | [docs/google-oauth-verification.md](docs/google-oauth-verification.md) |
 | Development | [docs/development.md](docs/development.md) |
+| Releasing | [docs/RELEASING.md](docs/RELEASING.md) |
 
 ---
 
 <p align="center">
-  MIT License &middot; <a href="https://github.com/automagik-si/workit">github.com/automagik-si/workit</a>
+  A product of <a href="https://automagik.si">Automagik</a> (Namastex Labs) &middot;
+  <a href="https://github.com/automagik-si/workit/blob/dev/LICENSE">MIT License</a> &middot;
+  <a href="https://automagik.si/privacy/">Privacy</a> &middot;
+  <a href="https://automagik.si/terms/">Terms</a>
 </p>

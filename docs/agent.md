@@ -140,14 +140,14 @@ Contract (`wk version --json`):
 
 ```json
 {
-  "version": "v0.12.0",
-  "branch": "main",
+  "version": "v2.261211.1",
+  "branch": "dev",
   "commit": "abc123def456",
-  "date": "2026-02-18T20:03:00Z"
+  "date": "2026-12-11T20:03:00Z"
 }
 ```
 
-- `version`: semantic version tag for releases, or dev auto-version for non-main builds.
+- `version`: calver release tag for `dev` releases, or `dev-<branch>-<sha>` auto-version for non-`dev` builds.
 - `branch`: git branch used for the build.
 - `commit`: short commit SHA (12 chars).
 - `date`: UTC build timestamp (RFC3339).

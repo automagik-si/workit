@@ -25,7 +25,7 @@ GOIMPORTS := $(TOOLS_DIR)/goimports
 DEADCODE := $(TOOLS_DIR)/deadcode
 DEADCODE_BASELINE := .deadcode-baseline.txt
 GOLANGCI_LINT := $(TOOLS_DIR)/golangci-lint
-LINT_NEW_FROM ?= origin/main
+LINT_NEW_FROM ?= origin/dev
 
 # Canonical build-time env contract uses WK_*.
 # Legacy fallback: honor GOG_* only when WK_* is unset.

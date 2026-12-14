@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Point GitHub's "Latest" release at the newest published release on main.
+# Point GitHub's "Latest" release at the newest published release on dev.
 #
 # Release runs publish in parallel, so the order they finish in says nothing
 # about which release is newest. This script ignores that order. It walks
-# main's first-parent history from the tip and marks Latest on the first
+# dev's first-parent history from the tip and marks Latest on the first
 # release tag whose release is published. It never moves Latest backwards:
 # the walk stops at the commit of the current Latest.
 #
@@ -13,7 +13,7 @@
 # so a non-draft GoReleaser release already has all of its assets. A build
 # that fails mid-upload leaves a draft, which is never promoted.
 #
-# A newer tag on main whose release is missing, a draft or incomplete is
+# A newer tag on dev whose release is missing, a draft or incomplete is
 # skipped with a ::warning:: naming it, and Latest falls back to the newest
 # published release. The run fails when its own tag (RELEASE_TAG) is among
 # those skipped: after GoReleaser succeeded, its release must be published.
@@ -24,13 +24,21 @@
 #
 # Env: GITHUB_REPOSITORY (owner/repo, required), GH_TOKEN (for gh),
 #      RELEASE_TAG (the calling run's tag, optional),
-#      RELEASE_BRANCH (default main), RELEASE_REMOTE (default origin).
+#      RELEASE_BRANCH (default dev), RELEASE_REMOTE (default origin).
 set -euo pipefail
 
 repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
-branch="${RELEASE_BRANCH:-main}"
+branch="${RELEASE_BRANCH:-dev}"
 remote="${RELEASE_REMOTE:-origin}"
 own="${RELEASE_TAG:-}"
+
+# When RELEASE_BRANCH is unset and the remote does not carry dev (for example
+# a legacy repository or test fixture initialized with main), fall back to main.
+if [ -z "${RELEASE_BRANCH:-}" ] \
+  && ! git ls-remote --exit-code --heads "$remote" "refs/heads/${branch}" >/dev/null 2>&1 \
+  && git ls-remote --exit-code --heads "$remote" "refs/heads/main" >/dev/null 2>&1; then
+  branch="main"
+fi
 
 git fetch --quiet --force --tags "$remote" "+refs/heads/${branch}:refs/remotes/${remote}/${branch}"
 head="$(git rev-parse "${remote}/${branch}^{commit}")"

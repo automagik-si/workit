@@ -30,10 +30,19 @@ These are convenient shortcuts for the most common operations:
 ## Authentication
 
 ```bash
-wk auth credentials <path>           # Store OAuth client credentials
+wk auth id-login                     # Sign in with Automagik ID (id.automagik.si)
+wk auth id-login --device-code       # Headless Automagik ID login (RFC 8628 device flow)
+wk auth id-status                    # Show Automagik ID session status
+wk auth id-logout                    # Remove Automagik ID session
+wk auth connect google               # Connect Google Workspace via workit.automagik.si
+wk auth connect google --no-browser  # Print Google consent link for headless auth
+wk auth connect m365                 # Connect Microsoft 365 (read-only pilot)
+wk auth connections                  # List cloud provider connections
+wk auth connections disconnect google <email>  # Disconnect a cloud connection
+wk auth credentials <path>           # Store BYO OAuth client credentials locally
 wk auth credentials list             # List stored OAuth client credentials
 wk --client work auth credentials <path>  # Store named OAuth client credentials
-wk auth add <email>                  # Authorize and store refresh token
+wk auth add <email> --no-relay       # Authorize local BYO OAuth refresh token
 wk auth service-account set <email> --key <path>  # Configure service account impersonation (Workspace only)
 wk auth service-account status <email>            # Show service account status
 wk auth service-account unset <email>             # Remove service account
@@ -41,15 +50,26 @@ wk auth keep <email> --key <path>                 # Legacy alias (Keep)
 wk auth keyring [backend]            # Show/set keyring backend (auto|keychain|file)
 wk auth status                       # Show current auth state/services
 wk auth services                     # List available services and OAuth scopes
-wk auth list                         # List stored accounts
+wk auth list                         # List stored local accounts
 wk auth list --check                 # Validate stored refresh tokens
 wk auth scopes --json                # Scopes Google actually granted (refreshes once)
-wk auth remove <email>               # Remove a stored refresh token
-wk auth manage                       # Open accounts manager in browser
+wk auth remove <email>               # Remove a stored local refresh token
+wk auth manage                       # Open local accounts manager in browser (BYO OAuth)
 wk auth tokens                       # Manage stored refresh tokens
 ```
 
-See [docs/auth.md](auth.md) for full authentication documentation.
+See [docs/auth.md](auth.md) and [docs/apps-id-contract.md](apps-id-contract.md) for full authentication and MCP details.
+
+---
+
+## MCP Server
+
+```bash
+wk mcp serve                         # Start the Streamable HTTP MCP server (default :8080)
+wk mcp serve --help                  # Show MCP server flags and env vars
+```
+
+See [docs/apps-id-contract.md](apps-id-contract.md) for the hosted endpoint (`https://workit.automagik.si/mcp`), OAuth 2.1 metadata, and OCI container contract.
 
 ---
 
@@ -159,7 +179,7 @@ wk gmail track opens --to recipient@example.com
 wk gmail track status
 ```
 
-Docs: [docs/email-tracking.md](email-tracking.md) (setup/deploy) + [docs/email-tracking-worker.md](email-tracking-worker.md) (internals).
+Run `wk gmail track --help` for full setup and worker deployment flags.
 
 **Notes:** `--track` requires exactly 1 recipient (no cc/bcc) and an HTML body (`--body-html` or `--quote`). Use `--track-split` to send per-recipient messages with individual tracking ids. The tracking worker stores IP/user-agent + coarse geo by default.
 

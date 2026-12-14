@@ -2,7 +2,7 @@
 # workit one-command installer
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/automagik-si/workit/main/scripts/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/automagik-si/workit/dev/scripts/install.sh | bash
 
 set -euo pipefail
 

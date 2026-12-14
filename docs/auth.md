@@ -282,7 +282,8 @@ export WK_KEYRING_BACKEND=file
 On Linux headless environments (servers, containers, WSL without a desktop), `wk` automatically configures the `file` keyring backend and sets up an encryption password — no manual `WK_KEYRING_PASSWORD` required for typical use:
 
 ```bash
-wk auth manage
+wk auth id-login --device-code
+wk auth connect google --no-browser
 ```
 
 For fully non-interactive CI runs where you want to supply the password explicitly:
@@ -316,7 +317,7 @@ If no OS keychain backend is available (e.g., Linux/WSL/container), keyring fall
 
 ## Advanced: BYO GCP Credentials (Optional)
 
-> This section is for advanced users who want to use their own Google Cloud project and OAuth client instead of the default relay. Most users do not need this.
+> This section is for advanced users who want to use their own Google Cloud project and OAuth client instead of Automagik ID and Workit cloud connections. Most users do not need this.
 
 ### Create OAuth Credentials (Google Cloud Console)
 

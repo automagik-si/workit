@@ -4,6 +4,8 @@
 
 ## Build from Source
 
+Requires Go 1.25+ (matching `go.mod`) and GNU Make.
+
 ```bash
 git clone https://github.com/automagik-si/workit.git
 cd workit
@@ -30,7 +32,7 @@ Run:
 ### One command
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/automagik-si/workit/main/scripts/install.sh | bash
+curl -sSL https://raw.githubusercontent.com/automagik-si/workit/dev/install.sh | sh
 ```
 
 ### Update
@@ -142,18 +144,18 @@ Optional env:
 
 CI runs format checks, tests, lint, deadcode, race, and coverage gates on push/PR.
 
-Required checks for protected branches (`main`, `dev`) should include at least:
+Required checks for the protected `dev` branch should include at least:
 
 - `ci / test`
-- `ci / darwin-cgo-build`
 - `version / version-artifact`
+- `Secret Scanning / Scan for secrets`
 
 ### Branch Protection Recommendation
 
-- Require pull requests before merge.
+- Require pull requests targeting `dev` before merge.
 - Require all required checks to pass.
-- Restrict direct pushes to `main`.
-- Use `dev` as the integration branch and merge `dev -> main` for release promotion.
+- Restrict direct pushes to `dev`.
+- Use `dev` as the default and release branch (pushes to `dev` run `auto-release.yml` and `oci.yml`).
 
 ## Version Info
 

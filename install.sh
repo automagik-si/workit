@@ -5,7 +5,7 @@
 # Downloads and installs the wk binary and workit plugin from GitHub Releases.
 #
 # Usage:
-#   curl -sSL https://raw.githubusercontent.com/automagik-si/workit/main/install.sh | sh
+#   curl -sSL https://raw.githubusercontent.com/automagik-si/workit/dev/install.sh | sh
 #   sh install.sh [--force] [--version VERSION] [--help]
 #
 # Environment overrides:
@@ -14,7 +14,7 @@
 # ---------------------------------------------------------------------------
 
 # Windows users: use install.ps1 instead:
-#   irm https://raw.githubusercontent.com/automagik-si/workit/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/automagik-si/workit/dev/install.ps1 | iex
 
 set -e
 
@@ -186,7 +186,7 @@ case "$OS_RAW" in
     MINGW*|MSYS*|CYGWIN*)
         warn "Detected Windows shell environment (MSYS/Git Bash)."
         warn "For native Windows install, use PowerShell:"
-        warn "  irm https://raw.githubusercontent.com/automagik-si/workit/main/install.ps1 | iex"
+        warn "  irm https://raw.githubusercontent.com/automagik-si/workit/dev/install.ps1 | iex"
         warn "Continuing with Unix-style install..."
         OS="linux" ;;
     *)      fail "Unsupported OS: ${OS_RAW}. Only linux and darwin are supported." ;;

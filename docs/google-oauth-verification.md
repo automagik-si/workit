@@ -1,6 +1,6 @@
 # Official Google OAuth Verification & Entra Publisher Runbook
 
-This runbook documents the exact steps required to complete **official Google OAuth App Verification** (eliminating the `"Google hasn't verified this app"` warning screen) and **Microsoft Entra ID Verified Publisher** setup for **Workit** (`https://workit.automagik.si`).
+This runbook documents the exact steps required to complete **official Google OAuth App Verification** (eliminating the `"Google hasn't verified this app"` warning screen) and **Microsoft Entra ID Verified Publisher** setup for **Workit** (`https://workit.automagik.si`), a product of [Automagik](https://automagik.si) (Namastex Labs).
 
 > **Stop-Gate Notice:** Do not submit live Google Cloud Console verification requests, modify DNS/production secrets, or strip release build injection flags without explicit maintainer approval.
 
@@ -14,7 +14,7 @@ Google OAuth App Verification and CASA assessments forbid shipping embedded OAut
 2. **Server-Side OAuth Exchange in `wk mcp serve` (Cloudflare-Fronted):**
    - Hosted multi-tenant Google OAuth exchanges occur strictly server-side inside `wk mcp serve` (`POST /connections/google/start` -> `GET`/`POST /connections/google/begin` identity confirmation -> `GET /connections/google/callback`) using server-side environment variables (`WK_CLIENT_ID`, `WK_CLIENT_SECRET`, `WK_MCP_MASTER_KEY`).
    - `https://workit.automagik.si` is targeted for **Cloudflare-fronted hosting** (aligned with `id.automagik.si`); ensure Cloudflare passes `X-Forwarded-Proto: https` and TLS `Full (strict)` so `Secure` CSRF and browser-binding cookies work reliably end to end.
-   - Legacy `auth.automagik.dev` on Vercel is being retired (no Vercel redeploys or Vercel KV investment).
+   - Legacy `auth.automagik.dev` is retired and replaced by `id.automagik.si` and `workit.automagik.si`.
    - Refresh tokens are encrypted per `(iss, sub)` tenant using AES-256-GCM bound with tenant Associated Data (`issuer\0subject\0provider\0account`).
 3. **BYO Credentials for Local CLI Users:**
    - Local CLI users configure their own OAuth client via `wk auth credentials set <credentials.json>` or `WK_CLIENT_ID` / `WK_CLIENT_SECRET`.
@@ -46,7 +46,7 @@ Configure the **External** OAuth consent screen using the exact URLs served on t
 | Authorized domains | `automagik.si`, `automagik.dev` |
 | Developer contact email | `support@automagik.dev` |
 
-`wk mcp serve` serves `/`, `/privacy`, and `/terms` unauthenticated on the same origin as the OAuth callback, and `/privacy` includes explicit **Google API Services User Data Policy & Limited Use** disclosures, encryption-at-rest details, and user revocation instructions (`DELETE /connections/google/{account}` and Google Account permissions).
+`wk mcp serve` serves `/`, `/privacy`, and `/terms` unauthenticated on the same origin as the OAuth callback, and `/privacy` includes explicit **Google API Services User Data Policy & Limited Use** disclosures, encryption-at-rest details, and user revocation instructions (`DELETE /connections/google/{account}` and Google Account permissions). Canonical Automagik policies are published at [https://automagik.si/privacy/](https://automagik.si/privacy/) and [https://automagik.si/terms/](https://automagik.si/terms/).
 
 ### 2.3 Authorized Redirect URIs (Web OAuth Client)
 
@@ -56,7 +56,7 @@ In **Google Cloud Console -> APIs & Services -> Credentials -> OAuth 2.0 Client 
 - **Authorized redirect URIs:**
   - `https://workit.automagik.si/connections/google/callback`
 
-*(Note: The legacy Vercel relay `https://auth.automagik.dev/callback` is being retired and is not part of the official `workit.automagik.si` verification scope.)*
+*(Note: The legacy shared relay `https://auth.automagik.dev/callback` is retired and is not part of the official `workit.automagik.si` verification scope.)*
 
 ---
 
