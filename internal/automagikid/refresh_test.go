@@ -263,6 +263,121 @@ func TestRefreshSessionJWKSPrewarmZeroUsableKeysNeverCallsToken(t *testing.T) {
 	}
 }
 
+func TestRefreshSessionJWKSPrewarmPaddedKidFreshAndCachedNeverCallsToken(t *testing.T) {
+	setupRefreshKeyring(t)
+
+	paddedKey := newTestKeyPair(t, " kid-1 ")
+
+	jwksPayload, err := json.Marshal(jwkSet{Keys: []jwkKey{paddedKey.jwk()}})
+	if err != nil {
+		t.Fatalf("marshal padded jwks: %v", err)
+	}
+
+	var tokenCalls atomic.Int32
+	var jwksCalls atomic.Int32
+
+	var server *httptest.Server
+
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(DiscoveryDocument{
+				Issuer:                server.URL,
+				AuthorizationEndpoint: server.URL + "/authorize",
+				TokenEndpoint:         server.URL + "/oauth2/token",
+				JWKSURI:               server.URL + "/api/auth/jwks",
+			})
+		case "/api/auth/jwks":
+			jwksCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(jwksPayload)
+		case "/oauth2/token":
+			tokenCalls.Add(1)
+			http.Error(w, "should not be called", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	fixedNow := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
+	validator, err := NewJWKSValidator(JWKSValidatorConfig{
+		JWKSURI:          server.URL + "/api/auth/jwks",
+		ExpectedIssuer:   server.URL,
+		ExpectedResource: DefaultResourceURL,
+		HTTPClient:       server.Client(),
+		CacheTTL:         5 * time.Minute,
+		Now:              func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("NewJWKSValidator: %v", err)
+	}
+
+	t.Run("fresh warm rejects padded kid", func(t *testing.T) {
+		warmErr := validator.Warm(context.Background())
+		if !errors.Is(warmErr, ErrJWKSFetchFailed) {
+			t.Fatalf("expected ErrJWKSFetchFailed on fresh warm, got %v", warmErr)
+		}
+
+		if isTransientJWKSFetchError(warmErr) {
+			t.Fatalf("expected non-transient error on fresh warm, got %v", warmErr)
+		}
+	})
+
+	t.Run("cached warm within TTL still rejects padded kid", func(t *testing.T) {
+		warmErr := validator.Warm(context.Background())
+		if !errors.Is(warmErr, ErrJWKSFetchFailed) {
+			t.Fatalf("expected ErrJWKSFetchFailed on cached warm, got %v", warmErr)
+		}
+
+		if isTransientJWKSFetchError(warmErr) {
+			t.Fatalf("expected non-transient error on cached warm, got %v", warmErr)
+		}
+	})
+
+	store, err := secrets.OpenDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const subject = "subject-1"
+	saveExpiredSession(t, store, server.URL, subject)
+
+	for _, phase := range []string{"fresh refresh", "repeat refresh"} {
+		t.Run(phase, func(t *testing.T) {
+			_, refreshErr := RefreshSession(context.Background(), store, SessionOptions{
+				Subject:    subject,
+				HTTPClient: server.Client(),
+			})
+			if !errors.Is(refreshErr, ErrJWKSFetchFailed) {
+				t.Fatalf("expected ErrJWKSFetchFailed, got %v", refreshErr)
+			}
+
+			if isTransientJWKSFetchError(refreshErr) {
+				t.Fatalf("expected non-transient JWKS fetch error, got %v", refreshErr)
+			}
+
+			persisted, getErr := GetSession(store, subject)
+			if getErr != nil {
+				t.Fatal(getErr)
+			}
+
+			if persisted.RefreshToken != "fixture-id-refresh-1" || persisted.AccessToken != "fixture-expired" {
+				t.Fatalf("expected original session untouched, got rt=%q at=%q", persisted.RefreshToken, persisted.AccessToken)
+			}
+		})
+	}
+
+	if got := jwksCalls.Load(); got != 4 {
+		t.Fatalf("expected 4 JWKS fetches across fresh/cached warms and refreshes, got %d", got)
+	}
+
+	if got := tokenCalls.Load(); got != 0 {
+		t.Fatalf("expected /oauth2/token never to be called, got %d", got)
+	}
+}
+
 func TestRefreshSessionDedicatedValidationTimeoutAfterSlowToken(t *testing.T) {
 	setupRefreshKeyring(t)
 
@@ -670,12 +785,34 @@ func TestRefreshSessionPermanentJWKSFailureAfterRotationNeverPersistsRotatedToke
 	for _, tc := range []struct {
 		name          string
 		writeResponse func(w http.ResponseWriter)
+		wantErr       error
 	}{
 		{
 			name: "permanent HTTP 404",
 			writeResponse: func(w http.ResponseWriter) {
 				http.Error(w, "jwks not found", http.StatusNotFound)
 			},
+		},
+		{
+			name: "truncated HTTP 404",
+			writeResponse: func(w http.ResponseWriter) {
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Error("response writer does not support hijacking")
+					return
+				}
+
+				conn, buf, err := hj.Hijack()
+				if err != nil {
+					t.Errorf("hijack connection: %v", err)
+					return
+				}
+
+				_, _ = buf.WriteString("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 64\r\nConnection: close\r\n\r\nshort")
+				_ = buf.Flush()
+				_ = conn.Close()
+			},
+			wantErr: io.ErrUnexpectedEOF,
 		},
 		{
 			name: "malformed JSON",
@@ -741,6 +878,10 @@ func TestRefreshSessionPermanentJWKSFailureAfterRotationNeverPersistsRotatedToke
 			})
 			if !errors.Is(err, ErrJWKSFetchFailed) {
 				t.Fatalf("expected ErrJWKSFetchFailed, got %v", err)
+			}
+
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("expected error wrapping %v, got %v", tc.wantErr, err)
 			}
 
 			if isTransientJWKSFetchError(err) {

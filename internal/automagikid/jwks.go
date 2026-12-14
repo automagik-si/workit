@@ -518,6 +518,10 @@ func (v *JWKSValidator) fetchJWKS(ctx context.Context) (map[string]ed25519.Publi
 
 	body, err := readBoundedBody(resp.Body)
 	if err != nil {
+		if resp.StatusCode != http.StatusOK && !isTransientJWKSStatus(resp.StatusCode) {
+			return nil, fmt.Errorf("%w: HTTP %d: read response: %w", ErrJWKSFetchFailed, resp.StatusCode, err)
+		}
+
 		readErr := fmt.Errorf("%w: read response: %w", ErrJWKSFetchFailed, err)
 		if errors.Is(err, errResponseTooLarge) {
 			return nil, readErr
@@ -542,7 +546,7 @@ func (v *JWKSValidator) fetchJWKS(ctx context.Context) (map[string]ed25519.Publi
 
 	keys := make(map[string]ed25519.PublicKey, len(set.Keys))
 	for _, k := range set.Keys {
-		if k.Kty != jwkKtyOKP || k.Crv != jwkCrvEd25519 || strings.TrimSpace(k.Kid) == "" {
+		if k.Kty != jwkKtyOKP || k.Crv != jwkCrvEd25519 || k.Kid == "" || k.Kid != strings.TrimSpace(k.Kid) {
 			continue
 		}
 
