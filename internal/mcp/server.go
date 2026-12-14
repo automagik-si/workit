@@ -532,12 +532,11 @@ func (s *Server) handleConnectionsSubpath(w http.ResponseWriter, r *http.Request
 		}
 
 		provider := Provider(strings.ToLower(parts[0]))
-		rec := &statusCaptureWriter{ResponseWriter: w}
-		s.connections.handleDeleteConnection(rec, r, claims, provider, account)
-
-		if rec.status == http.StatusNoContent && s.artifacts != nil {
-			s.artifacts.PurgeAccount(claims.TenantKey(), provider, account)
-		}
+		s.connections.handleDeleteConnection(w, r, claims, provider, account, func() {
+			if s.artifacts != nil {
+				s.artifacts.PurgeAccount(claims.TenantKey(), provider, account)
+			}
+		})
 
 		return
 	}

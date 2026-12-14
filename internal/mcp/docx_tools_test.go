@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -547,7 +548,7 @@ func TestDOCXArtifacts_FullEndToEndRoundTripAndSecurity(t *testing.T) {
 		Provider: ProviderGoogle,
 		Filename: "evil.docx",
 		MimeType: docxMimeType,
-	}, bytes.NewReader(slipBuf.Bytes()))
+	}, 0, bytes.NewReader(slipBuf.Bytes()))
 	if err != nil {
 		t.Fatalf("Put zip-slip artifact: %v", err)
 	}
@@ -864,5 +865,474 @@ func TestDOCXTools_CoreProfileRemainsStrictlyFourTools(t *testing.T) {
 	callResp := callMCPTool(t, srv, tok, sessID, "workit_artifact_fetch", map[string]any{"source": "drive", "file_id": "x"})
 	if callResp.Error == nil || callResp.Error.Code != -32601 {
 		t.Fatalf("expected -32601 for workit_artifact_fetch in core profile, got %+v", callResp)
+	}
+}
+
+func buildCustomDOCXBytes(t *testing.T, documentXML string) []byte {
+	t.Helper()
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+
+	parts := map[string]string{
+		"[Content_Types].xml": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`,
+		"_rels/.rels": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`,
+		"word/document.xml": documentXML,
+	}
+
+	for name, content := range parts {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create %s: %v", name, err)
+		}
+
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatalf("zip write %s: %v", name, err)
+		}
+	}
+
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+
+	return buf.Bytes()
+}
+
+func TestDOCXTrackReplace_SingleRunMultiMatchRevisionBoundariesAndBudget(t *testing.T) {
+	t.Parallel()
+
+	pub, priv, _ := generateTestEdDSAKey(t, "test-k1")
+
+	store, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatalf("NewMemoryTokenStore: %v", err)
+	}
+
+	srv, err := NewServer(Config{
+		BaseURL:        "https://workit.automagik.si",
+		ResourceURL:    "https://workit.automagik.si",
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		MasterKey:      testMasterKey(t),
+		TokenStore:     store,
+		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+			StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	t.Cleanup(func() { _ = srv.Close() })
+
+	aliceTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}
+	tokAliceRead := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read")
+	sessAlice := initializeTestSession(t, srv, tokAliceRead)
+
+	// 1. Single-run repeated occurrences ("er" twice in "Master Services Agreement") -> both exact & mismatch, zero panics.
+	singleRunDOCX := buildCustomDOCXBytes(t, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Master Services Agreement</w:t></w:r></w:p>
+  </w:body>
+</w:document>`)
+
+	singleMeta, err := srv.artifacts.Put(aliceTenant, artifactPutParams{
+		Account:  "alice@example.com",
+		Provider: ProviderGoogle,
+		Filename: "msa.docx",
+		MimeType: docxMimeType,
+	}, 0, bytes.NewReader(singleRunDOCX))
+	if err != nil {
+		t.Fatalf("Put singleRunDOCX: %v", err)
+	}
+
+	// Mismatch (expected_count: 1 when actual is 2) returns structured mismatch without panic.
+	mmResp := callMCPTool(t, srv, tokAliceRead, sessAlice, "workit_docx_track_replace", map[string]any{
+		"artifact_id": singleMeta.ID,
+		"edits": []map[string]any{
+			{"old": "er", "new": "ER", "expected_count": 1},
+		},
+	})
+
+	_, isErr, mmText := decodeStructuredToolResult(t, mmResp)
+	if !isErr || !strings.Contains(mmText, `"expected_count":1`) || !strings.Contains(mmText, `"actual_count":2`) {
+		t.Fatalf("expected mismatch 1 vs 2 without panic, got isErr=%v text=%q", isErr, mmText)
+	}
+
+	// Exact match (expected_count: 2) succeeds and passes exact round-trip verification.
+	okResp := callMCPTool(t, srv, tokAliceRead, sessAlice, "workit_docx_track_replace", map[string]any{
+		"artifact_id": singleMeta.ID,
+		"edits": []map[string]any{
+			{"old": "er", "new": "ER", "expected_count": 2},
+		},
+	})
+
+	okData, isErr, okText := decodeStructuredToolResult(t, okResp)
+	if isErr {
+		t.Fatalf("single-run expected_count=2 failed: %s", okText)
+	}
+
+	if okData["output_artifact_id"] == "" {
+		t.Fatalf("missing output_artifact_id: %+v", okData)
+	}
+
+	// 2. Existing <w:ins>B</w:ins> between plain A and plain C MUST act as a hard boundary.
+	boundaryDOCX := buildCustomDOCXBytes(t, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t>A</w:t></w:r>
+      <w:ins w:id="1" w:author="Prior" w:date="2026-12-01T00:00:00Z">
+        <w:r><w:t>B</w:t></w:r>
+      </w:ins>
+      <w:r><w:t>C</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>`)
+
+	boundaryMeta, err := srv.artifacts.Put(aliceTenant, artifactPutParams{
+		Account:  "alice@example.com",
+		Provider: ProviderGoogle,
+		Filename: "boundary.docx",
+		MimeType: docxMimeType,
+	}, 0, bytes.NewReader(boundaryDOCX))
+	if err != nil {
+		t.Fatalf("Put boundaryDOCX: %v", err)
+	}
+
+	crossResp := callMCPTool(t, srv, tokAliceRead, sessAlice, "workit_docx_track_replace", map[string]any{
+		"artifact_id": boundaryMeta.ID,
+		"edits": []map[string]any{
+			{"old": "AC", "new": "XYZ", "expected_count": 1},
+		},
+	})
+
+	_, isErr, crossText := decodeStructuredToolResult(t, crossResp)
+	if !isErr || !strings.Contains(crossText, `"actual_count":0`) {
+		t.Fatalf("expected actual_count:0 when matching across <w:ins>, got isErr=%v text=%q", isErr, crossText)
+	}
+
+	// Editing plain text adjacent to <w:ins>B</w:ins> preserves B and passes exact accepted verification.
+	adjResp := callMCPTool(t, srv, tokAliceRead, sessAlice, "workit_docx_track_replace", map[string]any{
+		"artifact_id": boundaryMeta.ID,
+		"edits": []map[string]any{
+			{"old": "C", "new": "D", "expected_count": 1},
+		},
+	})
+
+	adjData, isErr, adjText := decodeStructuredToolResult(t, adjResp)
+	if isErr {
+		t.Fatalf("edit adjacent to prior <w:ins> failed: %s", adjText)
+	}
+
+	// Confirm accepted output is literally "ABD".
+	adjOutID, _ := adjData["output_artifact_id"].(string)
+
+	_, adjOutPath, relAdj, err := srv.artifacts.OpenVerified(aliceTenant, adjOutID)
+	if err != nil {
+		t.Fatalf("OpenVerified adjOutID: %v", err)
+	}
+
+	verifyWork := filepath.Join(t.TempDir(), "adj-accept.docx")
+	_ = copyFilePrivate(adjOutPath, verifyWork)
+
+	relAdj()
+
+	accSess, err := docx.Open(verifyWork)
+	if err != nil {
+		t.Fatalf("docx.Open verifyWork: %v", err)
+	}
+
+	if accErr := docx.AcceptChanges(accSess); accErr != nil {
+		_ = accSess.Close()
+
+		t.Fatalf("AcceptChanges: %v", accErr)
+	}
+
+	accMD, err := docx.ReadAsMarkdown(accSess)
+	_ = accSess.Close()
+
+	if err != nil {
+		t.Fatalf("ReadAsMarkdown: %v", err)
+	}
+
+	if strings.TrimSpace(accMD) != "ABD" {
+		t.Fatalf("expected exact accepted text 'ABD', got %q", strings.TrimSpace(accMD))
+	}
+
+	// 3. Pre-mutation expansion budget rejection: cumulative expected_count * len(new) > 16 MiB rejected BEFORE mutation.
+	bigNew := strings.Repeat("X", 512*1024) // 512 KiB per match * 40 matches = 20 MiB > 16 MiB budget
+	budgetResp := callMCPTool(t, srv, tokAliceRead, sessAlice, "workit_docx_track_replace", map[string]any{
+		"artifact_id": singleMeta.ID,
+		"edits": []map[string]any{
+			{"old": "Master", "new": bigNew, "expected_count": 40},
+		},
+	})
+
+	_, isErr, budgetText := decodeStructuredToolResult(t, budgetResp)
+	if !isErr || !strings.Contains(budgetText, "docx_edit_budget_exceeded") {
+		t.Fatalf("expected docx_edit_budget_exceeded before mutation, got isErr=%v text=%q", isErr, budgetText)
+	}
+
+	// Total match count budget rejection (> maxTotalDOCXMatches).
+	matchCapResp := callMCPTool(t, srv, tokAliceRead, sessAlice, "workit_docx_track_replace", map[string]any{
+		"artifact_id": singleMeta.ID,
+		"edits": []map[string]any{
+			{"old": "a", "new": "b", "expected_count": maxTotalDOCXMatches + 1},
+		},
+	})
+
+	_, isErr, matchCapText := decodeStructuredToolResult(t, matchCapResp)
+	if !isErr || !strings.Contains(matchCapText, "docx_edit_budget_exceeded") {
+		t.Fatalf("expected docx_edit_budget_exceeded for match cap, got isErr=%v text=%q", isErr, matchCapText)
+	}
+}
+
+func TestDOCXArtifacts_InFlightFetchAndTrackReplaceRaceAgainstDisconnect(t *testing.T) {
+	t.Parallel()
+
+	contractBytes := buildTestContractDOCXBytes(t)
+	downloadEntered := make(chan struct{})
+	downloadRelease := make(chan struct{})
+
+	var downloadOnce sync.Once
+
+	googleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/token":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "g-test-token",
+				"token_type":   "Bearer",
+				"expires_in":   3600,
+			})
+		case (r.URL.Path == "/files/drv-slow" || r.URL.Path == "/drive/v3/files/drv-slow") && r.URL.Query().Get("alt") == "media":
+			downloadOnce.Do(func() {
+				close(downloadEntered)
+				<-downloadRelease
+			})
+			w.Header().Set("Content-Type", docxMimeType)
+			_, _ = w.Write(contractBytes)
+		case r.URL.Path == "/files/drv-slow" || r.URL.Path == "/drive/v3/files/drv-slow":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       "drv-slow",
+				"name":     "Slow.docx",
+				"mimeType": docxMimeType,
+				"size":     strconv.Itoa(len(contractBytes)),
+			})
+		case r.URL.Path == "/files/gdoc-pdf" || r.URL.Path == "/drive/v3/files/gdoc-pdf":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       "gdoc-pdf",
+				"name":     "Deck",
+				"mimeType": googleDocMimeType,
+			})
+		case r.URL.Path == "/files/gdoc-pdf/export" || r.URL.Path == "/drive/v3/files/gdoc-pdf/export":
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = w.Write([]byte("%PDF-1.7\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer googleSrv.Close()
+
+	pub, priv, _ := generateTestEdDSAKey(t, "test-k1")
+
+	store, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatalf("NewMemoryTokenStore: %v", err)
+	}
+
+	aliceTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}
+	_ = store.Put(context.Background(), StoredCredential{
+		Tenant:       aliceTenant,
+		Provider:     ProviderGoogle,
+		Account:      "alice@example.com",
+		Scopes:       []string{"https://www.googleapis.com/auth/drive.readonly"},
+		RefreshToken: "alice-rt",
+	})
+
+	srv, err := NewServer(Config{
+		BaseURL:            "https://workit.automagik.si",
+		ResourceURL:        "https://workit.automagik.si",
+		UpstreamIssuer:     DefaultUpstreamIssuer,
+		GoogleClientID:     "cid",
+		GoogleClientSecret: "csec",
+		GoogleTokenURL:     googleSrv.URL + "/token",
+		GoogleAPIEndpoint:  googleSrv.URL,
+		MasterKey:          testMasterKey(t),
+		TokenStore:         store,
+		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+			StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	t.Cleanup(func() { _ = srv.Close() })
+
+	tokAliceRead := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read")
+	tokAliceWrite := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+	sessAlice := initializeTestSession(t, srv, tokAliceRead)
+
+	// Verify non-DOCX workspace export does NOT attach the DOCX-specific derivative note.
+	pdfResp := callMCPTool(t, srv, tokAliceRead, sessAlice, "workit_artifact_fetch", map[string]any{
+		"account":          "alice@example.com",
+		"source":           "drive",
+		"file_id":          "gdoc-pdf",
+		"export_mime_type": "application/pdf",
+	})
+
+	pdfData, isErr, pdfText := decodeStructuredToolResult(t, pdfResp)
+	if isErr {
+		t.Fatalf("non-DOCX export failed: %s", pdfText)
+	}
+
+	if pdfData["is_derivative_export"] != true {
+		t.Fatalf("expected is_derivative_export=true for PDF export, got %+v", pdfData)
+	}
+
+	if _, hasNote := pdfData["note"]; hasNote {
+		t.Fatalf("expected no DOCX-specific note on PDF export, got %v", pdfData["note"])
+	}
+
+	// Pre-seed a source DOCX artifact and hold an OpenVerified ref to simulate an in-flight track_replace.
+	srcMeta, err := srv.artifacts.Put(aliceTenant, artifactPutParams{
+		Account:  "alice@example.com",
+		Provider: ProviderGoogle,
+		Filename: "inflight.docx",
+		MimeType: docxMimeType,
+	}, srv.artifacts.CaptureGeneration(aliceTenant, ProviderGoogle, "alice@example.com"), bytes.NewReader(contractBytes))
+	if err != nil {
+		t.Fatalf("Put srcMeta: %v", err)
+	}
+
+	openedMeta, _, releaseSrc, err := srv.artifacts.OpenVerified(aliceTenant, srcMeta.ID)
+	if err != nil {
+		t.Fatalf("OpenVerified srcMeta: %v", err)
+	}
+	defer releaseSrc()
+
+	// Start slow Drive fetch in background goroutine.
+	fetchDone := make(chan jsonRPCResponse, 1)
+
+	go func() {
+		fetchDone <- callMCPTool(t, srv, tokAliceRead, sessAlice, "workit_artifact_fetch", map[string]any{
+			"account": "alice@example.com",
+			"source":  "drive",
+			"file_id": "drv-slow",
+		})
+	}()
+
+	<-downloadEntered
+
+	// Execute DELETE /connections/google/alice@example.com while BOTH fetch and track_replace are in-flight!
+	delReq := httptest.NewRequest(http.MethodDelete, "/connections/google/alice@example.com", nil)
+	delReq.Header.Set("Authorization", "Bearer "+tokAliceWrite)
+	delRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(delRec, delReq)
+
+	if delRec.Code != http.StatusNoContent {
+		close(downloadRelease)
+		t.Fatalf("DELETE expected 204, got %d: %s", delRec.Code, delRec.Body.String())
+	}
+
+	// Unblock slow Drive fetch -> MUST fail with revoked error and NOT publish any readable artifact!
+	close(downloadRelease)
+
+	fetchResp := <-fetchDone
+
+	_, fetchIsErr, fetchErrText := decodeStructuredToolResult(t, fetchResp)
+	if !fetchIsErr || !strings.Contains(fetchErrText, "artifact account revoked") {
+		t.Fatalf("expected revoked error for in-flight fetch racing DELETE, got isErr=%v text=%q", fetchIsErr, fetchErrText)
+	}
+
+	// In-flight track_replace finishing after DELETE 204 with captured openedMeta.accountGen MUST ALSO be rejected!
+	if _, derivedErr := srv.artifacts.Put(aliceTenant, artifactPutParams{
+		Account:       openedMeta.Account,
+		Provider:      openedMeta.Provider,
+		SourceOp:      "workit_docx_track_replace",
+		Filename:      "inflight-redlined.docx",
+		MimeType:      docxMimeType,
+		DerivedFromID: openedMeta.ID,
+	}, openedMeta.accountGen, bytes.NewReader(contractBytes)); !errors.Is(derivedErr, errArtifactAccountRevoked) {
+		t.Fatalf("expected errArtifactAccountRevoked for in-flight track_replace racing DELETE, got %v", derivedErr)
+	}
+
+	// Confirm ZERO artifacts for alice@example.com remain readable after 204.
+	srv.artifacts.mu.Lock()
+	remaining := len(srv.artifacts.items)
+	srv.artifacts.mu.Unlock()
+
+	if remaining != 0 {
+		t.Fatalf("expected 0 artifacts remaining after disconnect purge, got %d", remaining)
+	}
+}
+
+func TestDOCXInspect_BoundsAuthorsAndMetadata(t *testing.T) {
+	t.Parallel()
+
+	var sb strings.Builder
+	sb.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`)
+	sb.WriteString(`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>`)
+
+	longAuthorSuffix := strings.Repeat("A", 300)
+
+	for i := 0; i < maxTrackedChangeAuthors+20; i++ {
+		sb.WriteString(`<w:ins w:id="`)
+		sb.WriteString(strconv.Itoa(i + 1))
+		sb.WriteString(`" w:author="author-`)
+		sb.WriteString(strconv.Itoa(i))
+		sb.WriteString(`-`)
+		sb.WriteString(longAuthorSuffix)
+		sb.WriteString(`" w:date="2026-12-01T00:00:00Z"><w:r><w:t>x</w:t></w:r></w:ins>`)
+	}
+
+	sb.WriteString(`</w:p></w:body></w:document>`)
+
+	docxBytes := buildCustomDOCXBytes(t, sb.String())
+
+	tmpPath := filepath.Join(t.TempDir(), "many-authors.docx")
+	if err := os.WriteFile(tmpPath, docxBytes, 0o600); err != nil {
+		t.Fatalf("write docx: %v", err)
+	}
+
+	sess, err := docx.Open(tmpPath)
+	if err != nil {
+		t.Fatalf("docx.Open: %v", err)
+	}
+	defer sess.Close()
+
+	summary, err := summarizeTrackedChanges(sess)
+	if err != nil {
+		t.Fatalf("summarizeTrackedChanges: %v", err)
+	}
+
+	if summary.Total != maxTrackedChangeAuthors+20 {
+		t.Fatalf("total = %d, want %d", summary.Total, maxTrackedChangeAuthors+20)
+	}
+
+	if len(summary.Authors) > maxTrackedChangeAuthors {
+		t.Fatalf("authors count = %d exceeds cap %d", len(summary.Authors), maxTrackedChangeAuthors)
+	}
+
+	for _, a := range summary.Authors {
+		if len([]rune(a)) > maxTrackedChangeMetaRunes {
+			t.Fatalf("author rune len = %d exceeds cap %d", len([]rune(a)), maxTrackedChangeMetaRunes)
+		}
+	}
+
+	if len(summary.Items) > maxTrackedChangePreviewItems {
+		t.Fatalf("items count = %d exceeds cap %d", len(summary.Items), maxTrackedChangePreviewItems)
 	}
 }

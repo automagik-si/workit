@@ -58,6 +58,38 @@ func TrackReplace(session *EditSession, old, newText, author string) (int, error
 	return count, nil
 }
 
+// CountTrackReplaceMatches counts all non-overlapping occurrences of old text
+// that TrackReplace would modify (body paragraphs and table cells, without
+// matching across tracked-revision boundaries) without mutating the document.
+func CountTrackReplaceMatches(session *EditSession, old string) (int, error) {
+	if old == "" {
+		return 0, errOldTextEmpty
+	}
+
+	doc, err := session.Part("word/document.xml")
+	if err != nil {
+		return 0, err
+	}
+
+	body := findBody(doc)
+	if body == nil {
+		return 0, errNoBody
+	}
+
+	count := 0
+
+	for _, child := range body.ChildElements() {
+		switch child.Tag {
+		case "p":
+			count += countTrackReplaceParagraph(child, old)
+		case tagTbl:
+			count += countTrackReplaceInTable(child, old)
+		}
+	}
+
+	return count, nil
+}
+
 // AcceptChanges accepts all tracked changes in the document.
 // It removes <w:del> elements entirely and unwraps <w:ins> (keeping their content).
 func AcceptChanges(session *EditSession) error {
@@ -122,66 +154,182 @@ func trackReplaceInTable(tbl *etree.Element, old, newText, author, date string, 
 	return count
 }
 
-// trackReplaceParagraph handles tracked replacement within a single paragraph.
-func trackReplaceParagraph(p *etree.Element, old, newText, author, date string, nextID *int) int {
-	type runInfo struct {
-		elem     *etree.Element
-		text     string
-		startPos int
+type trackRunInfo struct {
+	elem     *etree.Element
+	text     string
+	startPos int
+}
+
+type plannedTrackMatch struct {
+	start       int
+	end         int
+	firstRunIdx int
+	lastRunIdx  int
+}
+
+// isTrackRunBoundary returns true for paragraph child elements that separate
+// plain text runs into distinct matchable segments (such as tracked revisions
+// or inline containers that may hold intervening visible text).
+func isTrackRunBoundary(tag string) bool {
+	switch tag {
+	case tagDel, tagIns, "moveFrom", "moveTo", "hyperlink", "fldSimple", "sdt", "smartTag":
+		return true
+	default:
+		return false
+	}
+}
+
+// runHasBreak returns true if a run contains a structural break element
+// (line break, carriage return, or tab) that separates adjacent text.
+func runHasBreak(r *etree.Element) bool {
+	for _, child := range r.ChildElements() {
+		switch child.Tag {
+		case "br", "cr", "tab":
+			return true
+		}
 	}
 
-	var runs []runInfo
+	return false
+}
 
-	pos := 0
+// collectParagraphRunSegments groups contiguous plain <w:r> elements in p into
+// matchable segments, treating tracked revisions (<w:ins>, <w:del>, etc.) and
+// inline containers as hard text-run boundaries.
+func collectParagraphRunSegments(p *etree.Element) [][]trackRunInfo {
+	var (
+		segments [][]trackRunInfo
+		current  []trackRunInfo
+		pos      int
+	)
+
+	flush := func() {
+		if len(current) > 0 {
+			segments = append(segments, current)
+			current = nil
+			pos = 0
+		}
+	}
 
 	for _, child := range p.ChildElements() {
+		if isTrackRunBoundary(child.Tag) {
+			flush()
+
+			continue
+		}
+
 		if child.Tag != "r" {
 			continue
 		}
 
 		text := runText(child)
-		runs = append(runs, runInfo{elem: child, text: text, startPos: pos})
+		if text == "" {
+			if runHasBreak(child) {
+				flush()
+			}
+
+			continue
+		}
+
+		current = append(current, trackRunInfo{elem: child, text: text, startPos: pos})
 		pos += len(text)
 	}
 
+	flush()
+
+	return segments
+}
+
+func countTrackReplaceInTable(tbl *etree.Element, old string) int {
+	count := 0
+
+	for _, tr := range tbl.ChildElements() {
+		if tr.Tag != "tr" {
+			continue
+		}
+
+		for _, tc := range tr.ChildElements() {
+			if tc.Tag != "tc" {
+				continue
+			}
+
+			for _, p := range tc.ChildElements() {
+				if p.Tag == "p" {
+					count += countTrackReplaceParagraph(p, old)
+				}
+			}
+		}
+	}
+
+	return count
+}
+
+func countTrackReplaceParagraph(p *etree.Element, old string) int {
+	count := 0
+
+	for _, seg := range collectParagraphRunSegments(p) {
+		count += len(findAllOccurrences(concatTrackRuns(seg), old))
+	}
+
+	return count
+}
+
+func concatTrackRuns(runs []trackRunInfo) string {
+	if len(runs) == 0 {
+		return ""
+	}
+
+	last := runs[len(runs)-1]
+	buf := make([]byte, 0, last.startPos+len(last.text))
+
+	for _, r := range runs {
+		buf = append(buf, r.text...)
+	}
+
+	return string(buf)
+}
+
+// trackReplaceParagraph handles tracked replacement within a single paragraph.
+func trackReplaceParagraph(p *etree.Element, old, newText, author, date string, nextID *int) int {
+	segments := collectParagraphRunSegments(p)
+	total := 0
+
+	for _, seg := range segments {
+		total += trackReplaceSegment(p, seg, old, newText, author, date, nextID)
+	}
+
+	return total
+}
+
+// trackReplaceSegment plans all non-overlapping matches across a contiguous
+// plain-run segment before mutating XML, grouping overlapping run spans into
+// disjoint clusters so no detached run is ever mutated or re-indexed.
+func trackReplaceSegment(p *etree.Element, runs []trackRunInfo, old, newText, author, date string, nextID *int) int {
 	if len(runs) == 0 {
 		return 0
 	}
 
-	fullText := make([]byte, 0, pos)
-
-	for _, r := range runs {
-		fullText = append(fullText, r.text...)
-	}
-
-	matches := findAllOccurrences(string(fullText), old)
+	matches := findAllOccurrences(concatTrackRuns(runs), old)
 	if len(matches) == 0 {
 		return 0
 	}
 
-	// Process matches in reverse order so positions remain valid.
-	for i := len(matches) - 1; i >= 0; i-- {
-		matchStart := matches[i]
-		matchEnd := matchStart + len(old)
+	planned := make([]plannedTrackMatch, 0, len(matches))
 
-		// Find which runs this match spans.
+	for _, matchStart := range matches {
+		matchEnd := matchStart + len(old)
 		firstRunIdx := -1
 		lastRunIdx := -1
 
 		for j, r := range runs {
 			runEnd := r.startPos + len(r.text)
-			if firstRunIdx == -1 && matchStart < runEnd && matchStart >= r.startPos {
+			if firstRunIdx == -1 && matchStart >= r.startPos && matchStart < runEnd {
 				firstRunIdx = j
 			}
 
-			if matchEnd <= runEnd && matchEnd > r.startPos {
+			if matchEnd > r.startPos && matchEnd <= runEnd {
 				lastRunIdx = j
 
 				break
-			}
-
-			if matchEnd > runEnd && j == len(runs)-1 {
-				lastRunIdx = j
 			}
 		}
 
@@ -189,92 +337,139 @@ func trackReplaceParagraph(p *etree.Element, old, newText, author, date string, 
 			continue
 		}
 
-		// Extract the formatting (w:rPr) from the first matching run.
-		rPr := cloneRunProperties(runs[firstRunIdx].elem)
-
-		// Determine text before, the match, and text after across runs.
-		firstRun := runs[firstRunIdx]
-		lastRun := runs[lastRunIdx]
-		localStart := matchStart - firstRun.startPos
-		localEnd := matchEnd - lastRun.startPos
-
-		textBefore := firstRun.text[:localStart]
-		textAfter := lastRun.text[localEnd:]
-
-		// Build the <w:del> element.
-		delID := *nextID
-		*nextID++
-		del := etree.NewElement("w:del")
-		del.CreateAttr("w:id", strconv.Itoa(delID))
-		del.CreateAttr("w:author", author)
-		del.CreateAttr("w:date", date)
-		delRun := del.CreateElement("w:r")
-
-		if rPr != nil {
-			delRun.AddChild(rPr.Copy())
-		}
-
-		delText := delRun.CreateElement("w:delText")
-		delText.CreateAttr("xml:space", "preserve")
-		delText.SetText(old)
-
-		// Build the <w:ins> element.
-		insID := *nextID
-		*nextID++
-		ins := etree.NewElement("w:ins")
-		ins.CreateAttr("w:id", strconv.Itoa(insID))
-		ins.CreateAttr("w:author", author)
-		ins.CreateAttr("w:date", date)
-		insRun := ins.CreateElement("w:r")
-
-		if rPr != nil {
-			insRun.AddChild(rPr.Copy())
-		}
-
-		insT := insRun.CreateElement("w:t")
-		insT.CreateAttr("xml:space", "preserve")
-		insT.SetText(newText)
-
-		// Now replace the runs. We insert:
-		//   [textBefore run (if non-empty)] [del] [ins] [textAfter run (if non-empty)]
-		// and remove the original runs that the match spanned.
-
-		// Find insertion point: the first matching run's position.
-		refElem := firstRun.elem
-
-		// Build replacement nodes.
-		var newNodes []*etree.Element
-
-		if textBefore != "" {
-			beforeRun := firstRun.elem.Copy()
-			setRunText(beforeRun, textBefore)
-			newNodes = append(newNodes, beforeRun)
-		}
-
-		newNodes = append(newNodes, del, ins)
-
-		if textAfter != "" {
-			afterRun := lastRun.elem.Copy()
-			setRunText(afterRun, textAfter)
-			newNodes = append(newNodes, afterRun)
-		}
-
-		// Insert new nodes before the first matching run.
-		refIndex := refElem.Index()
-
-		for k, node := range newNodes {
-			p.InsertChildAt(refIndex+k, node)
-		}
-
-		// Remove the original runs that were part of the match.
-		for j := firstRunIdx; j <= lastRunIdx; j++ {
-			p.RemoveChild(runs[j].elem)
-		}
-
-		// Rebuild runs slice (we don't need to process further; reverse order handles it).
+		planned = append(planned, plannedTrackMatch{
+			start:       matchStart,
+			end:         matchEnd,
+			firstRunIdx: firstRunIdx,
+			lastRunIdx:  lastRunIdx,
+		})
 	}
 
-	return len(matches)
+	if len(planned) == 0 {
+		return 0
+	}
+
+	// Group consecutive matches that share any run into disjoint run clusters.
+	for i := 0; i < len(planned); {
+		clusterFirstRun := planned[i].firstRunIdx
+		clusterLastRun := planned[i].lastRunIdx
+		j := i + 1
+
+		for j < len(planned) && planned[j].firstRunIdx <= clusterLastRun {
+			if planned[j].lastRunIdx > clusterLastRun {
+				clusterLastRun = planned[j].lastRunIdx
+			}
+
+			j++
+		}
+
+		applyTrackMatchCluster(p, runs, clusterFirstRun, clusterLastRun, planned[i:j], old, newText, author, date, nextID)
+		i = j
+	}
+
+	return len(planned)
+}
+
+func applyTrackMatchCluster(
+	p *etree.Element,
+	runs []trackRunInfo,
+	clusterFirstRun int,
+	clusterLastRun int,
+	cluster []plannedTrackMatch,
+	old string,
+	newText string,
+	author string,
+	date string,
+	nextID *int,
+) {
+	refIndex := runs[clusterFirstRun].elem.Index()
+	if refIndex < 0 {
+		return
+	}
+
+	clusterEnd := runs[clusterLastRun].startPos + len(runs[clusterLastRun].text)
+	cursor := runs[clusterFirstRun].startPos
+
+	var newNodes []*etree.Element
+
+	appendUnmatched := func(fromPos, toPos int) {
+		if fromPos >= toPos {
+			return
+		}
+
+		for j := clusterFirstRun; j <= clusterLastRun; j++ {
+			r := runs[j]
+			rStart := r.startPos
+			rEnd := r.startPos + len(r.text)
+
+			s := max(fromPos, rStart)
+			e := min(toPos, rEnd)
+
+			if e > s {
+				segRun := r.elem.Copy()
+				setRunText(segRun, r.text[s-rStart:e-rStart])
+				newNodes = append(newNodes, segRun)
+			}
+		}
+	}
+
+	for _, pm := range cluster {
+		appendUnmatched(cursor, pm.start)
+
+		rPr := cloneRunProperties(runs[pm.firstRunIdx].elem)
+		del, ins := buildTrackRevisionPair(old, newText, author, date, rPr, nextID)
+		newNodes = append(newNodes, del, ins)
+
+		cursor = pm.end
+	}
+
+	appendUnmatched(cursor, clusterEnd)
+
+	for k, node := range newNodes {
+		p.InsertChildAt(refIndex+k, node)
+	}
+
+	for j := clusterFirstRun; j <= clusterLastRun; j++ {
+		p.RemoveChild(runs[j].elem)
+	}
+}
+
+func buildTrackRevisionPair(old, newText, author, date string, rPr *etree.Element, nextID *int) (*etree.Element, *etree.Element) {
+	delID := *nextID
+	*nextID++
+
+	del := etree.NewElement("w:del")
+	del.CreateAttr("w:id", strconv.Itoa(delID))
+	del.CreateAttr("w:author", author)
+	del.CreateAttr("w:date", date)
+
+	delRun := del.CreateElement("w:r")
+	if rPr != nil {
+		delRun.AddChild(rPr.Copy())
+	}
+
+	delText := delRun.CreateElement("w:delText")
+	delText.CreateAttr("xml:space", "preserve")
+	delText.SetText(old)
+
+	insID := *nextID
+	*nextID++
+
+	ins := etree.NewElement("w:ins")
+	ins.CreateAttr("w:id", strconv.Itoa(insID))
+	ins.CreateAttr("w:author", author)
+	ins.CreateAttr("w:date", date)
+
+	insRun := ins.CreateElement("w:r")
+	if rPr != nil {
+		insRun.AddChild(rPr.Copy())
+	}
+
+	insT := insRun.CreateElement("w:t")
+	insT.CreateAttr("xml:space", "preserve")
+	insT.SetText(newText)
+
+	return del, ins
 }
 
 // acceptInElement recursively processes an element, accepting tracked changes.

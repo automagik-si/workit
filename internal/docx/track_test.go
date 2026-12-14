@@ -1,6 +1,7 @@
 package docx_test
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -374,6 +375,184 @@ func TestTrackReplaceRoundTrip(t *testing.T) {
 
 	if !strings.Contains(md, "The slow red fox") {
 		t.Errorf("expected 'The slow red fox', got:\n%s", md)
+	}
+}
+
+func TestTrackReplaceRepeatedInSingleRun(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), "repeated-single-run.docx")
+	buildMinimalDOCX(t, tmp, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r>
+        <w:rPr><w:b/></w:rPr>
+        <w:t>Master Services Agreement</w:t>
+      </w:r>
+    </w:p>
+  </w:body>
+</w:document>`)
+
+	session, err := docx.Open(tmp)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer session.Close()
+
+	preCount, err := docx.CountTrackReplaceMatches(session, "er")
+	if err != nil {
+		t.Fatalf("CountTrackReplaceMatches: %v", err)
+	}
+
+	if preCount != 2 {
+		t.Fatalf("preCount = %d, want 2", preCount)
+	}
+
+	n, err := docx.TrackReplace(session, "er", "ER", "Reviewer")
+	if err != nil {
+		t.Fatalf("TrackReplace: %v", err)
+	}
+
+	if n != 2 {
+		t.Fatalf("replacements = %d, want 2", n)
+	}
+
+	if saveErr := session.SaveInPlace(); saveErr != nil {
+		t.Fatalf("Save: %v", saveErr)
+	}
+
+	session.Close()
+
+	// Verify AcceptChanges produces exact expected text.
+	accPath := filepath.Join(t.TempDir(), "accepted.docx")
+
+	accSession, err := docx.Open(tmp)
+	if err != nil {
+		t.Fatalf("re-Open accept: %v", err)
+	}
+	defer accSession.Close()
+
+	if accErr := docx.AcceptChanges(accSession); accErr != nil {
+		t.Fatalf("AcceptChanges: %v", accErr)
+	}
+
+	if saveErr := accSession.Save(accPath); saveErr != nil {
+		t.Fatalf("Save accepted: %v", saveErr)
+	}
+
+	accMD, err := docx.ReadAsMarkdown(accSession)
+	if err != nil {
+		t.Fatalf("ReadAsMarkdown accepted: %v", err)
+	}
+
+	if strings.TrimSpace(accMD) != "MastER SERvices Agreement" {
+		t.Fatalf("accepted text = %q, want %q", strings.TrimSpace(accMD), "MastER SERvices Agreement")
+	}
+
+	// Verify RejectChanges recovers exact original text.
+	rejSession, err := docx.Open(tmp)
+	if err != nil {
+		t.Fatalf("re-Open reject: %v", err)
+	}
+	defer rejSession.Close()
+
+	if rejErr := docx.RejectChanges(rejSession); rejErr != nil {
+		t.Fatalf("RejectChanges: %v", rejErr)
+	}
+
+	rejMD, err := docx.ReadAsMarkdown(rejSession)
+	if err != nil {
+		t.Fatalf("ReadAsMarkdown rejected: %v", err)
+	}
+
+	if strings.TrimSpace(rejMD) != "Master Services Agreement" {
+		t.Fatalf("rejected text = %q, want %q", strings.TrimSpace(rejMD), "Master Services Agreement")
+	}
+}
+
+func TestTrackReplaceRespectsRevisionBoundaries(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), "revision-boundary.docx")
+	buildMinimalDOCX(t, tmp, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t>A</w:t></w:r>
+      <w:ins w:id="1" w:author="Prior" w:date="2026-12-01T00:00:00Z">
+        <w:r><w:t>B</w:t></w:r>
+      </w:ins>
+      <w:r><w:t>C</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>X</w:t></w:r>
+      <w:del w:id="2" w:author="Prior" w:date="2026-12-01T00:00:00Z">
+        <w:r><w:delText>Y</w:delText></w:r>
+      </w:del>
+      <w:r><w:t>Z</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>`)
+
+	session, err := docx.Open(tmp)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer session.Close()
+
+	// Must NOT match "AC" across <w:ins>B</w:ins>.
+	if n, trErr := docx.TrackReplace(session, "AC", "XYZ", "Reviewer"); trErr != nil || n != 0 {
+		t.Fatalf("TrackReplace(AC) = (%d, %v), want (0, nil)", n, trErr)
+	}
+
+	// Must NOT match "XZ" across <w:del>Y</w:del>.
+	if n, trErr := docx.TrackReplace(session, "XZ", "QRS", "Reviewer"); trErr != nil || n != 0 {
+		t.Fatalf("TrackReplace(XZ) = (%d, %v), want (0, nil)", n, trErr)
+	}
+
+	// Replacing text adjacent to <w:ins>B</w:ins> works and preserves B.
+	if n, trErr := docx.TrackReplace(session, "C", "D", "Reviewer"); trErr != nil || n != 1 {
+		t.Fatalf("TrackReplace(C->D) = (%d, %v), want (1, nil)", n, trErr)
+	}
+
+	if accErr := docx.AcceptChanges(session); accErr != nil {
+		t.Fatalf("AcceptChanges: %v", accErr)
+	}
+
+	md, err := docx.ReadAsMarkdown(session)
+	if err != nil {
+		t.Fatalf("ReadAsMarkdown: %v", err)
+	}
+
+	if !strings.Contains(md, "ABD") {
+		t.Fatalf("expected accepted paragraph 'ABD', got:\n%s", md)
+	}
+}
+
+func TestSaveBounded_EnforcesCompressedAndUncompressedLimits(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), "bounded.docx")
+	buildMinimalDOCX(t, tmp, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>`+strings.Repeat("payload ", 200)+`</w:t></w:r></w:p>
+  </w:body>
+</w:document>`)
+
+	session, err := docx.Open(tmp)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer session.Close()
+
+	if _, err := docx.TrackReplace(session, "payload", "changed", "Author"); err != nil {
+		t.Fatalf("TrackReplace: %v", err)
+	}
+
+	outUncomp := filepath.Join(t.TempDir(), "too-big-uncomp.docx")
+	if err := session.SaveBounded(outUncomp, 0, 512); !errors.Is(err, docx.ErrOutputTooLarge) {
+		t.Fatalf("expected ErrOutputTooLarge for uncompressed cap, got %v", err)
+	}
+
+	outComp := filepath.Join(t.TempDir(), "too-big-comp.docx")
+	if err := session.SaveBounded(outComp, 128, 0); !errors.Is(err, docx.ErrOutputTooLarge) {
+		t.Fatalf("expected ErrOutputTooLarge for compressed cap, got %v", err)
 	}
 }
 

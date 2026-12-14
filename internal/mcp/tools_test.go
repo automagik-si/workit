@@ -245,6 +245,8 @@ func TestTools_EndToEndGoogleAndM365AndScopeAndReadOnlyEnforcement(t *testing.T)
 			t.Fatalf("NewServer: %v", srvErr)
 		}
 
+		t.Cleanup(func() { _ = s.Close() })
+
 		return s
 	}
 

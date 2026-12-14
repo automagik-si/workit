@@ -18,7 +18,12 @@ import (
 )
 
 // Sentinel errors for session operations.
-var errPartNotFound = errors.New("part not found in docx")
+var (
+	errPartNotFound = errors.New("part not found in docx")
+	// ErrOutputTooLarge is returned by SaveBounded when compressed or uncompressed
+	// output exceeds the configured byte budget.
+	ErrOutputTooLarge = errors.New("docx output exceeds size limit")
+)
 
 // xmlDoc holds both the raw bytes and parsed DOM for a single ZIP entry.
 type xmlDoc struct {
@@ -118,9 +123,36 @@ func (s *EditSession) MarkDirty(name string) {
 // errDirtyPartNoParsed is returned when a dirty part has no parsed document.
 var errDirtyPartNoParsed = errors.New("dirty part has no parsed document")
 
+type boundedWriter struct {
+	w       io.Writer
+	written int64
+	limit   int64
+}
+
+func (bw *boundedWriter) Write(p []byte) (int, error) {
+	if bw.limit > 0 && bw.written+int64(len(p)) > bw.limit {
+		return 0, ErrOutputTooLarge
+	}
+
+	n, err := bw.w.Write(p)
+	bw.written += int64(n)
+
+	if err != nil {
+		return n, fmt.Errorf("write bounded output: %w", err)
+	}
+
+	return n, nil
+}
+
 // Save writes the DOCX to outputPath. Unmodified entries are copied verbatim
 // from the original ZIP. Dirty parts are serialized from their cached DOM.
 func (s *EditSession) Save(outputPath string) error {
+	return s.SaveBounded(outputPath, 0, 0)
+}
+
+// SaveBounded writes the DOCX to outputPath while enforcing optional positive
+// limits on the total compressed ZIP size and total uncompressed entry bytes.
+func (s *EditSession) SaveBounded(outputPath string, maxCompressedBytes, maxUncompressedBytes int64) error {
 	// Write to a temp file first, then rename for atomicity.
 	dir := filepath.Dir(outputPath)
 
@@ -130,82 +162,102 @@ func (s *EditSession) Save(outputPath string) error {
 	}
 
 	tmpPath := tmp.Name()
+	cleanup := true
 
-	zw := zip.NewWriter(tmp)
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	compWriter := &boundedWriter{w: tmp, limit: maxCompressedBytes}
+	zw := zip.NewWriter(compWriter)
 
 	// Collect entry names in a deterministic order.
 	names := s.ListParts()
+
+	var totalUncompressed int64
 
 	for _, name := range names {
 		w, err := zw.Create(name)
 		if err != nil {
 			_ = zw.Close()
 			_ = tmp.Close()
-			_ = os.Remove(tmpPath)
 
 			return fmt.Errorf("create zip entry %s: %w", name, err)
 		}
 
 		if s.dirty[name] {
-			// Serialize the modified DOM.
+			// Stream-serialize the modified DOM directly into the bounded ZIP entry.
 			xd, ok := s.parts[name]
 			if !ok || xd.doc == nil {
 				_ = zw.Close()
 				_ = tmp.Close()
-				_ = os.Remove(tmpPath)
 
 				return fmt.Errorf("%w: %s", errDirtyPartNoParsed, name)
 			}
 
+			var entryLimit int64
+			if maxUncompressedBytes > 0 {
+				entryLimit = maxUncompressedBytes - totalUncompressed
+				if entryLimit <= 0 {
+					_ = zw.Close()
+					_ = tmp.Close()
+
+					return fmt.Errorf("serialize %s: %w", name, ErrOutputTooLarge)
+				}
+			}
+
 			xd.doc.Indent(2)
 
-			b, err := xd.doc.WriteToBytes()
+			entryWriter := &boundedWriter{w: w, limit: entryLimit}
+
+			n, err := xd.doc.WriteTo(entryWriter)
 			if err != nil {
 				_ = zw.Close()
 				_ = tmp.Close()
-				_ = os.Remove(tmpPath)
 
 				return fmt.Errorf("serialize %s: %w", name, err)
 			}
 
-			if _, err := w.Write(b); err != nil {
-				_ = zw.Close()
-				_ = tmp.Close()
-				_ = os.Remove(tmpPath)
-
-				return fmt.Errorf("write %s: %w", name, err)
-			}
+			totalUncompressed += n
 		} else {
-			// Copy unmodified entry verbatim.
-			if _, err := w.Write(s.rawData[name]); err != nil {
+			raw := s.rawData[name]
+			if maxUncompressedBytes > 0 && totalUncompressed+int64(len(raw)) > maxUncompressedBytes {
 				_ = zw.Close()
 				_ = tmp.Close()
-				_ = os.Remove(tmpPath)
+
+				return fmt.Errorf("copy %s: %w", name, ErrOutputTooLarge)
+			}
+
+			// Copy unmodified entry verbatim.
+			if _, err := w.Write(raw); err != nil {
+				_ = zw.Close()
+				_ = tmp.Close()
 
 				return fmt.Errorf("copy %s: %w", name, err)
 			}
+
+			totalUncompressed += int64(len(raw))
 		}
 	}
 
 	if err := zw.Close(); err != nil {
 		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
 
 		return fmt.Errorf("close zip writer: %w", err)
 	}
 
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-
 		return fmt.Errorf("close temp file: %w", err)
 	}
 
 	// Atomic rename.
 	if err := os.Rename(tmpPath, outputPath); err != nil {
-		_ = os.Remove(tmpPath)
-
 		return fmt.Errorf("rename to %s: %w", outputPath, err)
 	}
+
+	cleanup = false
 
 	return nil
 }

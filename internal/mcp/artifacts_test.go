@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -51,7 +52,7 @@ func TestArtifactStore_PermissionsLifecycleAndTenantIsolation(t *testing.T) {
 		SourceRevision: "rev-7",
 		Filename:       "../../evil/contract.docx",
 		MimeType:       docxMimeType,
-	}, bytes.NewReader(payload))
+	}, 0, bytes.NewReader(payload))
 	if err != nil {
 		t.Fatalf("Put: %v", err)
 	}
@@ -157,35 +158,37 @@ func TestArtifactStore_OversizeAndPerTenantQuotasAndExpiry(t *testing.T) {
 	tenantB := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "bob"}
 
 	oversize := bytes.Repeat([]byte("a"), maxArtifactBytes+1)
-	if _, putErr := defaultStore.Put(tenantA, artifactPutParams{Filename: "huge.bin"}, bytes.NewReader(oversize)); !errors.Is(putErr, errArtifactTooLarge) {
+	if _, putErr := defaultStore.Put(tenantA, artifactPutParams{Filename: "huge.bin"}, 0, bytes.NewReader(oversize)); !errors.Is(putErr, errArtifactTooLarge) {
 		t.Fatalf("expected errArtifactTooLarge for 16 MiB + 1, got %v", putErr)
 	}
 
-	// Verify no leftover temp files in artifact dir after oversize rejection.
+	// Verify no leftover temp or artifact files in artifact dir after oversize rejection.
 	entries, err := os.ReadDir(defaultStore.workDir())
 	if err != nil {
 		t.Fatalf("readdir: %v", err)
 	}
 
-	if len(entries) != 0 {
-		t.Fatalf("expected 0 leftover files after oversize rejection, got %d", len(entries))
+	for _, entry := range entries {
+		if isOwnedArtifactEntry(entry.Name()) {
+			t.Fatalf("expected 0 leftover artifact/temp files after oversize rejection, found %q", entry.Name())
+		}
 	}
 
 	// 2. Count quota (32 per tenant) + independent tenant B quota.
 	for i := 0; i < maxArtifactsPerTenant; i++ {
 		if _, putErr := defaultStore.Put(tenantA, artifactPutParams{
 			Filename: fmt.Sprintf("doc-%d.bin", i),
-		}, strings.NewReader("ok")); putErr != nil {
+		}, 0, strings.NewReader("ok")); putErr != nil {
 			t.Fatalf("Put %d: %v", i, putErr)
 		}
 	}
 
-	if _, putErr := defaultStore.Put(tenantA, artifactPutParams{Filename: "overflow.bin"}, strings.NewReader("ok")); !errors.Is(putErr, errArtifactQuotaExceeded) {
+	if _, putErr := defaultStore.Put(tenantA, artifactPutParams{Filename: "overflow.bin"}, 0, strings.NewReader("ok")); !errors.Is(putErr, errArtifactQuotaExceeded) {
 		t.Fatalf("expected errArtifactQuotaExceeded on 33rd artifact, got %v", putErr)
 	}
 
 	// Tenant B is unaffected by Tenant A's quota.
-	if _, putErr := defaultStore.Put(tenantB, artifactPutParams{Filename: "bob.bin"}, strings.NewReader("ok")); putErr != nil {
+	if _, putErr := defaultStore.Put(tenantB, artifactPutParams{Filename: "bob.bin"}, 0, strings.NewReader("ok")); putErr != nil {
 		t.Fatalf("tenantB Put should succeed independently: %v", putErr)
 	}
 
@@ -195,7 +198,7 @@ func TestArtifactStore_OversizeAndPerTenantQuotasAndExpiry(t *testing.T) {
 
 	clockMu.Unlock()
 
-	freshMeta, err := defaultStore.Put(tenantA, artifactPutParams{Filename: "after-ttl.bin"}, strings.NewReader("fresh"))
+	freshMeta, err := defaultStore.Put(tenantA, artifactPutParams{Filename: "after-ttl.bin"}, 0, strings.NewReader("fresh"))
 	if err != nil {
 		t.Fatalf("Put after TTL expiry should evict expired and succeed, got %v", err)
 	}
@@ -216,11 +219,11 @@ func TestArtifactStore_OversizeAndPerTenantQuotasAndExpiry(t *testing.T) {
 
 	defer func() { _ = byteStore.Close() }()
 
-	if _, putErr := byteStore.Put(tenantA, artifactPutParams{Filename: "one.bin"}, bytes.NewReader(bytes.Repeat([]byte("x"), 100))); putErr != nil {
+	if _, putErr := byteStore.Put(tenantA, artifactPutParams{Filename: "one.bin"}, 0, bytes.NewReader(bytes.Repeat([]byte("x"), 100))); putErr != nil {
 		t.Fatalf("byteStore Put 1: %v", putErr)
 	}
 
-	if _, putErr := byteStore.Put(tenantA, artifactPutParams{Filename: "two.bin"}, bytes.NewReader(bytes.Repeat([]byte("y"), 51))); !errors.Is(putErr, errArtifactQuotaExceeded) {
+	if _, putErr := byteStore.Put(tenantA, artifactPutParams{Filename: "two.bin"}, 0, bytes.NewReader(bytes.Repeat([]byte("y"), 51))); !errors.Is(putErr, errArtifactQuotaExceeded) {
 		t.Fatalf("expected errArtifactQuotaExceeded on byte quota, got %v", putErr)
 	}
 
@@ -274,7 +277,7 @@ func TestArtifactStore_BackgroundReaperAndPurgeAccount(t *testing.T) {
 		Account:  "Alice@Example.com",
 		Provider: ProviderGoogle,
 		Filename: "one.docx",
-	}, strings.NewReader("payload-1"))
+	}, 0, strings.NewReader("payload-1"))
 	if err != nil {
 		t.Fatalf("Put 1: %v", err)
 	}
@@ -284,7 +287,7 @@ func TestArtifactStore_BackgroundReaperAndPurgeAccount(t *testing.T) {
 		Provider:      ProviderGoogle,
 		Filename:      "one-redlined.docx",
 		DerivedFromID: meta1.ID,
-	}, strings.NewReader("payload-2"))
+	}, 0, strings.NewReader("payload-2"))
 	if err != nil {
 		t.Fatalf("Put 2: %v", err)
 	}
@@ -293,7 +296,7 @@ func TestArtifactStore_BackgroundReaperAndPurgeAccount(t *testing.T) {
 		Account:  "work@example.com",
 		Provider: ProviderGoogle,
 		Filename: "other.docx",
-	}, strings.NewReader("payload-3"))
+	}, 0, strings.NewReader("payload-3"))
 	if err != nil {
 		t.Fatalf("Put 3: %v", err)
 	}
@@ -421,6 +424,264 @@ func TestValidateDOCXZipSafety_RejectsZipSlipBombAndEntryOverflow(t *testing.T) 
 
 	if err := validateDOCXZipSafety(bombPath); !errors.Is(err, errDOCXUnsafeArchive) {
 		t.Fatalf("expected errDOCXUnsafeArchive for zip bomb, got %v", err)
+	}
+
+	// 5. Non-traversing interior backslash (word\document.xml) MUST be rejected.
+	backslashPath := filepath.Join(tmpDir, "backslash.docx")
+	writeCustomZip(t, backslashPath, func(zw *zip.Writer) {
+		w, err := zw.Create(`word\document.xml`)
+		if err != nil {
+			t.Fatalf("create backslash entry: %v", err)
+		}
+
+		_, _ = w.Write([]byte("<w:document/>"))
+	})
+
+	if err := validateDOCXZipSafety(backslashPath); !errors.Is(err, errDOCXUnsafeArchive) {
+		t.Fatalf("expected errDOCXUnsafeArchive for interior backslash path, got %v", err)
+	}
+}
+
+type blockingReader struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+	data    *bytes.Reader
+}
+
+func (b *blockingReader) Read(p []byte) (int, error) {
+	b.once.Do(func() {
+		close(b.entered)
+		<-b.release
+	})
+
+	n, err := b.data.Read(p)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return n, io.EOF
+		}
+
+		return n, fmt.Errorf("blocking reader read: %w", err)
+	}
+
+	return n, nil
+}
+
+func TestArtifactStore_DelayedPutRacingWithPurgeAccountIsRejected(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	store, err := newArtifactStore(artifactStoreConfig{
+		Dir:          dir,
+		ReapInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("newArtifactStore: %v", err)
+	}
+
+	defer func() { _ = store.Close() }()
+
+	tenantA := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}
+	gen := store.CaptureGeneration(tenantA, ProviderGoogle, "alice@example.com")
+
+	reader := &blockingReader{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		data:    bytes.NewReader([]byte("secret-document-bytes")),
+	}
+
+	type putResult struct {
+		meta artifactMeta
+		err  error
+	}
+
+	resCh := make(chan putResult, 1)
+
+	go func() {
+		m, putErr := store.Put(tenantA, artifactPutParams{
+			Account:  "alice@example.com",
+			Provider: ProviderGoogle,
+			Filename: "contract.docx",
+			MimeType: docxMimeType,
+		}, gen, reader)
+		resCh <- putResult{meta: m, err: putErr}
+	}()
+
+	<-reader.entered
+
+	// Purge account while Put is in-flight.
+	store.PurgeAccount(tenantA, ProviderGoogle, "alice@example.com")
+
+	// Let Put resume and attempt to publish.
+	close(reader.release)
+
+	res := <-resCh
+	if !errors.Is(res.err, errArtifactAccountRevoked) {
+		t.Fatalf("expected errArtifactAccountRevoked for late Put after purge, got meta=%+v err=%v", res.meta, res.err)
+	}
+
+	// Verify no owned artifact or temp files leaked on disk.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir: %v", err)
+	}
+
+	for _, entry := range entries {
+		if isOwnedArtifactEntry(entry.Name()) {
+			t.Fatalf("unexpected leftover artifact/temp entry %q after revoked Put", entry.Name())
+		}
+	}
+
+	// Subsequent Put capturing the new generation after reconnect succeeds.
+	newGen := store.CaptureGeneration(tenantA, ProviderGoogle, "alice@example.com")
+	if newGen <= gen {
+		t.Fatalf("expected generation to advance after purge: before=%d after=%d", gen, newGen)
+	}
+
+	fresh, err := store.Put(tenantA, artifactPutParams{
+		Account:  "alice@example.com",
+		Provider: ProviderGoogle,
+		Filename: "fresh.docx",
+		MimeType: docxMimeType,
+	}, newGen, strings.NewReader("fresh-bytes"))
+	if err != nil {
+		t.Fatalf("Put with fresh generation failed: %v", err)
+	}
+
+	_, _, rel, err := store.OpenVerified(tenantA, fresh.ID)
+	if err != nil {
+		t.Fatalf("OpenVerified fresh artifact failed: %v", err)
+	}
+
+	rel()
+}
+
+func TestArtifactStore_StartupReclaimAndExclusiveDirectoryLock(t *testing.T) {
+	t.Parallel()
+
+	parentDir := t.TempDir()
+
+	siblingDB := filepath.Join(parentDir, "mcp_tokens.db")
+	if err := os.WriteFile(siblingDB, []byte("sqlite-db-placeholder"), 0o600); err != nil {
+		t.Fatalf("write sibling db: %v", err)
+	}
+
+	artDir := filepath.Join(parentDir, "artifacts")
+	if err := os.MkdirAll(artDir, 0o700); err != nil {
+		t.Fatalf("mkdir artDir: %v", err)
+	}
+
+	// Seed abandoned files from a simulated crashed process plus an unrelated user file.
+	staleArt := filepath.Join(artDir, "art_0123456789abcdef0123456789abcdef.bin")
+	staleTmp := filepath.Join(artDir, ".art-tmp-abandoned")
+	staleTmp2 := filepath.Join(artDir, "tmp-abandoned")
+	staleWork := filepath.Join(artDir, "work-abandoned")
+	staleWork2 := filepath.Join(artDir, ".docx-work-abandoned")
+	unrelatedFile := filepath.Join(artDir, "keep-user-notes.txt")
+
+	for _, p := range []string{staleArt, staleTmp, staleTmp2, unrelatedFile} {
+		if err := os.WriteFile(p, []byte("data"), 0o600); err != nil {
+			t.Fatalf("seed %s: %v", p, err)
+		}
+	}
+
+	for _, d := range []string{staleWork, staleWork2} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+
+		if err := os.WriteFile(filepath.Join(d, "work.docx"), []byte("stale"), 0o600); err != nil {
+			t.Fatalf("seed nested %s: %v", d, err)
+		}
+	}
+
+	// (a) Starting store reclaims abandoned store files while preserving unrelated files & sibling DB.
+	store1, err := newArtifactStore(artifactStoreConfig{
+		Dir:          artDir,
+		ReapInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("newArtifactStore store1: %v", err)
+	}
+
+	for _, gone := range []string{staleArt, staleTmp, staleTmp2, staleWork, staleWork2} {
+		if _, statErr := os.Stat(gone); !os.IsNotExist(statErr) {
+			t.Fatalf("expected abandoned entry %s to be reclaimed on startup, statErr=%v", gone, statErr)
+		}
+	}
+
+	if _, statErr := os.Stat(filepath.Join(artDir, artifactMarkerFilename)); statErr != nil {
+		t.Fatalf("expected marker file %s to exist, got %v", artifactMarkerFilename, statErr)
+	}
+
+	if _, statErr := os.Stat(unrelatedFile); statErr != nil {
+		t.Fatalf("expected unrelated user file to be preserved, got %v", statErr)
+	}
+
+	if _, statErr := os.Stat(siblingDB); statErr != nil {
+		t.Fatalf("expected sibling SQLite DB to be preserved, got %v", statErr)
+	}
+
+	// Put a live artifact in store1.
+	tenantA := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}
+
+	liveMeta, err := store1.Put(tenantA, artifactPutParams{
+		Account:  "alice@example.com",
+		Provider: ProviderGoogle,
+		Filename: "live.docx",
+	}, 0, strings.NewReader("live-bytes"))
+	if err != nil {
+		t.Fatalf("store1 Put: %v", err)
+	}
+
+	// (b) A second store opening the same locked dir fails and MUST NOT wipe store1's live files!
+	store2, err := newArtifactStore(artifactStoreConfig{
+		Dir:          artDir,
+		ReapInterval: time.Hour,
+	})
+	if !errors.Is(err, errArtifactDirLocked) {
+		if store2 != nil {
+			_ = store2.Close()
+		}
+
+		t.Fatalf("expected errArtifactDirLocked for second store on locked dir, got %v", err)
+	}
+
+	// Verify store1's live artifact is untouched and readable, AND hold a ref across Close().
+	_, livePath, relLive, err := store1.OpenVerified(tenantA, liveMeta.ID)
+	if err != nil {
+		t.Fatalf("store1 OpenVerified after second store attempt: %v", err)
+	}
+
+	if closeErr := store1.Close(); closeErr != nil {
+		relLive()
+		t.Fatalf("store1 Close: %v", closeErr)
+	}
+
+	// Live reader's file stays intact until release() is called.
+	if _, statErr := os.Stat(livePath); statErr != nil {
+		relLive()
+		t.Fatalf("expected referenced file to survive Close() until release(), got %v", statErr)
+	}
+
+	relLive()
+
+	if _, statErr := os.Stat(livePath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected referenced file to be removed after release(), got %v", statErr)
+	}
+
+	// After Close() + release(), the lock is released and a restarted store opens cleanly.
+	store3, err := newArtifactStore(artifactStoreConfig{
+		Dir:          artDir,
+		ReapInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("newArtifactStore store3 after close: %v", err)
+	}
+
+	if err := store3.Close(); err != nil {
+		t.Fatalf("store3 Close: %v", err)
 	}
 }
 

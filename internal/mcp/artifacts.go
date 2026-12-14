@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path"
 	"path/filepath"
@@ -17,6 +16,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/gofrs/flock"
 )
 
 const (
@@ -30,15 +31,19 @@ const (
 	maxArtifactFilenameRunes    = 200
 	maxDOCXZipEntries           = 1000
 	maxDOCXUncompressedBytes    = 64 << 20 // 64 MiB total decompressed limit
+	artifactLockFilename        = ".workit-artifacts.lock"
+	artifactMarkerFilename      = ".workit-artifact-store-v1"
 )
 
 var (
-	errArtifactNotFound      = errors.New("mcp: artifact not found")
-	errArtifactTooLarge      = errors.New("mcp: artifact_too_large")
-	errArtifactQuotaExceeded = errors.New("mcp: artifact_quota_exceeded")
-	errArtifactIntegrity     = errors.New("mcp: artifact integrity verification failed")
-	errArtifactStoreClosed   = errors.New("mcp: artifact store is closed")
-	errDOCXUnsafeArchive     = errors.New("mcp: unsafe docx archive")
+	errArtifactNotFound       = errors.New("mcp: artifact not found")
+	errArtifactTooLarge       = errors.New("mcp: artifact_too_large")
+	errArtifactQuotaExceeded  = errors.New("mcp: artifact_quota_exceeded")
+	errArtifactIntegrity      = errors.New("mcp: artifact integrity verification failed")
+	errArtifactStoreClosed    = errors.New("mcp: artifact store is closed")
+	errArtifactAccountRevoked = errors.New("mcp: artifact account revoked")
+	errArtifactDirLocked      = errors.New("mcp: artifact directory is locked by another instance")
+	errDOCXUnsafeArchive      = errors.New("mcp: unsafe docx archive")
 )
 
 type artifactStoreConfig struct {
@@ -68,6 +73,21 @@ type artifactMeta struct {
 	DerivedFromID      string    `json:"derived_from_id,omitempty"`
 	Immutable          bool      `json:"immutable"`
 	IsDerivativeExport bool      `json:"is_derivative_export,omitempty"`
+	accountGen         uint64
+}
+
+type artifactAccountKey struct {
+	tenant   TenantKey
+	provider Provider
+	account  string
+}
+
+func makeArtifactAccountKey(tenant TenantKey, provider Provider, account string) artifactAccountKey {
+	return artifactAccountKey{
+		tenant:   tenant.normalized(),
+		provider: Provider(strings.ToLower(strings.TrimSpace(string(provider)))),
+		account:  normalizeAccount(account),
+	}
 }
 
 type artifactPutParams struct {
@@ -92,6 +112,7 @@ type artifactEntry struct {
 type artifactStore struct {
 	dir                string
 	ownedDir           bool
+	dirLock            *flock.Flock
 	ttl                time.Duration
 	reapInterval       time.Duration
 	maxArtifactBytes   int64
@@ -99,13 +120,16 @@ type artifactStore struct {
 	maxTenantBytes     int64
 	nowFn              func() time.Time
 
-	mu     sync.Mutex
-	closed bool
-	items  map[string]*artifactEntry
+	mu         sync.Mutex
+	closed     bool
+	activeRefs int
+	items      map[string]*artifactEntry
+	accountGen map[artifactAccountKey]uint64
 
-	stopCh    chan struct{}
-	doneCh    chan struct{}
-	closeOnce sync.Once
+	stopCh       chan struct{}
+	doneCh       chan struct{}
+	closeOnce    sync.Once
+	finalizeOnce sync.Once
 }
 
 func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
@@ -126,12 +150,51 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 		}
 	}
 
-	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // private directory requires 0700 traverse bit.
+	cleanupDir := func() {
 		if ownedDir {
 			_ = os.RemoveAll(dir)
 		}
+	}
+
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // private directory requires 0700 traverse bit.
+		cleanupDir()
 
 		return nil, fmt.Errorf("chmod artifact dir: %w", err)
+	}
+
+	lockPath := filepath.Join(dir, artifactLockFilename)
+	dirLock := flock.New(lockPath)
+
+	locked, err := dirLock.TryLock()
+	if err != nil {
+		cleanupDir()
+
+		return nil, fmt.Errorf("lock artifact dir: %w", err)
+	}
+
+	if !locked {
+		cleanupDir()
+
+		return nil, errArtifactDirLocked
+	}
+
+	_ = os.Chmod(lockPath, 0o600)
+
+	markerPath := filepath.Join(dir, artifactMarkerFilename)
+	if err := os.WriteFile(markerPath, []byte("workit-artifact-store-v1\n"), 0o600); err != nil {
+		_ = dirLock.Unlock()
+
+		cleanupDir()
+
+		return nil, fmt.Errorf("write artifact store marker: %w", err)
+	}
+
+	if err := sweepOwnedArtifactEntries(dir); err != nil {
+		_ = dirLock.Unlock()
+
+		cleanupDir()
+
+		return nil, fmt.Errorf("sweep abandoned artifacts: %w", err)
 	}
 
 	ttl := cfg.TTL
@@ -167,6 +230,7 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 	store := &artifactStore{
 		dir:                dir,
 		ownedDir:           ownedDir,
+		dirLock:            dirLock,
 		ttl:                ttl,
 		reapInterval:       reapInterval,
 		maxArtifactBytes:   maxBytes,
@@ -174,6 +238,7 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 		maxTenantBytes:     maxTenantBytes,
 		nowFn:              nowFn,
 		items:              make(map[string]*artifactEntry),
+		accountGen:         make(map[artifactAccountKey]uint64),
 		stopCh:             make(chan struct{}),
 		doneCh:             make(chan struct{}),
 	}
@@ -181,6 +246,37 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 	go store.reaperLoop()
 
 	return store, nil
+}
+
+func isOwnedArtifactEntry(name string) bool {
+	if strings.HasPrefix(name, artifactIDPrefix) && strings.HasSuffix(name, ".bin") {
+		return true
+	}
+
+	return strings.HasPrefix(name, ".art-tmp-") ||
+		strings.HasPrefix(name, "tmp-") ||
+		strings.HasPrefix(name, ".docx-work-") ||
+		strings.HasPrefix(name, "work-")
+}
+
+func sweepOwnedArtifactEntries(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("read artifact dir: %w", err)
+	}
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if !isOwnedArtifactEntry(name) {
+			continue
+		}
+
+		if err := os.RemoveAll(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove abandoned artifact entry %s: %w", name, err)
+		}
+	}
+
+	return nil
 }
 
 func (s *artifactStore) reaperLoop() {
@@ -221,29 +317,64 @@ func (s *artifactStore) Close() error {
 		s.closed = true
 
 		for id, entry := range s.items {
-			entry.removed = true
-			_ = os.Remove(entry.path)
-
-			delete(s.items, id)
+			s.deleteEntryLocked(id, entry)
 		}
 
+		canFinalize := s.activeRefs == 0
 		s.mu.Unlock()
 
-		if s.ownedDir {
-			if err := os.RemoveAll(s.dir); err != nil {
-				closeErr = fmt.Errorf("remove ephemeral artifact dir: %w", err)
-			}
+		if canFinalize {
+			closeErr = s.finalizeDirAndLock()
 		}
 	})
 
 	return closeErr
 }
 
+func (s *artifactStore) finalizeDirAndLock() error {
+	var retErr error
+
+	s.finalizeOnce.Do(func() {
+		if s.ownedDir {
+			if s.dirLock != nil {
+				_ = s.dirLock.Unlock()
+			}
+
+			if err := os.RemoveAll(s.dir); err != nil {
+				retErr = fmt.Errorf("remove ephemeral artifact dir: %w", err)
+			}
+
+			return
+		}
+
+		if err := sweepOwnedArtifactEntries(s.dir); err != nil {
+			retErr = fmt.Errorf("clean artifact dir on close: %w", err)
+		}
+
+		if s.dirLock != nil {
+			if err := s.dirLock.Unlock(); err != nil && retErr == nil {
+				retErr = fmt.Errorf("unlock artifact dir: %w", err)
+			}
+		}
+	})
+
+	return retErr
+}
+
 func (s *artifactStore) workDir() string {
 	return s.dir
 }
 
-func (s *artifactStore) Put(tenant TenantKey, params artifactPutParams, r io.Reader) (artifactMeta, error) {
+func (s *artifactStore) CaptureGeneration(tenant TenantKey, provider Provider, account string) uint64 {
+	key := makeArtifactAccountKey(tenant, provider, account)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.accountGen[key]
+}
+
+func (s *artifactStore) Put(tenant TenantKey, params artifactPutParams, expectedGen uint64, r io.Reader) (artifactMeta, error) {
 	if err := tenant.Validate(); err != nil {
 		return artifactMeta{}, err
 	}
@@ -273,12 +404,19 @@ func (s *artifactStore) Put(tenant TenantKey, params artifactPutParams, r io.Rea
 	}()
 
 	finalPath := filepath.Join(s.dir, id+".bin")
+	acctKey := makeArtifactAccountKey(normTenant, params.Provider, params.Account)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.closed {
 		return artifactMeta{}, errArtifactStoreClosed
+	}
+
+	if acctKey.provider != "" && acctKey.account != "" {
+		if s.accountGen[acctKey] != expectedGen {
+			return artifactMeta{}, errArtifactAccountRevoked
+		}
 	}
 
 	now := s.nowFn().UTC()
@@ -431,7 +569,9 @@ func (s *artifactStore) OpenVerified(tenant TenantKey, id string) (artifactMeta,
 	}
 
 	entry.refs++
+	s.activeRefs++
 	meta := entry.meta
+	meta.accountGen = s.accountGen[makeArtifactAccountKey(entry.meta.Tenant, entry.meta.Provider, entry.meta.Account)]
 	filePath := entry.path
 
 	s.mu.Unlock()
@@ -442,13 +582,19 @@ func (s *artifactStore) OpenVerified(tenant TenantKey, id string) (artifactMeta,
 			s.mu.Lock()
 
 			entry.refs--
+			s.activeRefs--
 			shouldRemove := entry.removed && entry.refs == 0
+			shouldFinalize := s.closed && s.activeRefs == 0
 			p := entry.path
 
 			s.mu.Unlock()
 
 			if shouldRemove {
 				_ = os.Remove(p)
+			}
+
+			if shouldFinalize {
+				_ = s.finalizeDirAndLock()
 			}
 		})
 	}
@@ -462,21 +608,46 @@ func (s *artifactStore) OpenVerified(tenant TenantKey, id string) (artifactMeta,
 }
 
 func (s *artifactStore) PurgeAccount(tenant TenantKey, provider Provider, account string) int {
-	normTenant := tenant.normalized()
-	normAccount := normalizeAccount(account)
+	key := makeArtifactAccountKey(tenant, provider, account)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.accountGen[key]++
+
+	purgedIDs := make(map[string]struct{})
 	purged := 0
 
 	for id, entry := range s.items {
-		if entry.meta.Tenant == normTenant &&
-			entry.meta.Provider == provider &&
-			normalizeAccount(entry.meta.Account) == normAccount {
+		entryKey := makeArtifactAccountKey(entry.meta.Tenant, entry.meta.Provider, entry.meta.Account)
+		if entryKey == key {
 			s.deleteEntryLocked(id, entry)
+			purgedIDs[id] = struct{}{}
 
 			purged++
+		}
+	}
+
+	// Transitively invalidate any derived artifact referencing a purged source.
+	for len(purgedIDs) > 0 {
+		added := false
+
+		for id, entry := range s.items {
+			if entry.meta.Tenant != key.tenant {
+				continue
+			}
+
+			if _, parentPurged := purgedIDs[entry.meta.DerivedFromID]; parentPurged {
+				s.deleteEntryLocked(id, entry)
+				purgedIDs[id] = struct{}{}
+
+				purged++
+				added = true
+			}
+		}
+
+		if !added {
+			break
 		}
 	}
 
@@ -633,23 +804,26 @@ func validateZipEntryPath(name string) error {
 		return fmt.Errorf("%w: zip entry contains NUL byte", errDOCXUnsafeArchive)
 	}
 
-	if strings.HasPrefix(name, "/") || strings.HasPrefix(name, `\`) || filepath.IsAbs(name) {
+	if strings.Contains(name, `\`) {
+		return fmt.Errorf("%w: backslash in zip entry path %q rejected", errDOCXUnsafeArchive, name)
+	}
+
+	if strings.HasPrefix(name, "/") || filepath.IsAbs(name) {
 		return fmt.Errorf("%w: absolute zip entry path %q rejected", errDOCXUnsafeArchive, name)
 	}
 
-	// Reject Windows drive-prefixed paths like C:\foo or C:foo.
+	// Reject Windows drive-prefixed paths like C:foo.
 	if len(name) >= 2 && name[1] == ':' && ((name[0] >= 'a' && name[0] <= 'z') || (name[0] >= 'A' && name[0] <= 'Z')) {
 		return fmt.Errorf("%w: drive-prefixed zip entry path %q rejected", errDOCXUnsafeArchive, name)
 	}
 
-	normalized := strings.ReplaceAll(name, `\`, "/")
-	for _, seg := range strings.Split(normalized, "/") {
+	for _, seg := range strings.Split(name, "/") {
 		if seg == ".." {
 			return fmt.Errorf("%w: path traversal zip entry %q rejected", errDOCXUnsafeArchive, name)
 		}
 	}
 
-	cleaned := path.Clean(normalized)
+	cleaned := path.Clean(name)
 	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
 		return fmt.Errorf("%w: path traversal zip entry %q rejected", errDOCXUnsafeArchive, name)
 	}
@@ -707,14 +881,4 @@ func sanitizeArtifactFilename(raw, fallback string) string {
 	}
 
 	return cleaned
-}
-
-type statusCaptureWriter struct {
-	http.ResponseWriter
-	status int
-}
-
-func (w *statusCaptureWriter) WriteHeader(code int) {
-	w.status = code
-	w.ResponseWriter.WriteHeader(code)
 }
