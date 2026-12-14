@@ -7,8 +7,12 @@ changelog:
 
 before:
   hooks:
-    - mkdir -p _plugin_dist
-    - tar -czf _plugin_dist/workit-plugin_{{ .Version }}.tar.gz -C plugins workit
+    - rm -rf _plugin_dist
+    - mkdir -p _plugin_dist/stage
+    - cp -R plugins/workit _plugin_dist/stage/workit
+    - cp LICENSE NOTICE _plugin_dist/stage/workit/
+    - tar -czf _plugin_dist/workit-plugin_{{ .Version }}.tar.gz -C _plugin_dist/stage workit
+    - rm -rf _plugin_dist/stage
 
 builds:
   - id: wk
@@ -53,6 +57,10 @@ archives:
       - wk_darwin
     format: tar.gz
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - NOTICE
+      - README.md
     format_overrides:
       - goos: windows
         format: zip

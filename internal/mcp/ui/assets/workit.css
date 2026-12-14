@@ -513,6 +513,27 @@ code {
   margin-top: 8px;
 }
 
+.prose ul {
+  display: grid;
+  gap: 8px;
+  padding-left: 20px;
+}
+
+.prose pre {
+  margin: 0;
+  padding: 12px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--sunk);
+  overflow-x: auto;
+}
+
+.prose pre code {
+  font-size: .86rem;
+  line-height: 1.5;
+  overflow-wrap: normal;
+}
+
 .document-nav {
   display: flex;
   flex-wrap: wrap;

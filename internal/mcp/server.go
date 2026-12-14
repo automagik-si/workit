@@ -299,6 +299,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/privacy", s.handlePrivacyPage)
 	s.mux.HandleFunc("/terms", s.handleTermsPage)
 	s.mux.HandleFunc("/", s.handleRootOrNotFound)
+	s.registerGEORoutes(s.mux)
 
 	s.mux.HandleFunc("/.well-known/oauth-protected-resource", s.oauthAS.handleProtectedResourceMetadata)
 	s.mux.HandleFunc("/.well-known/oauth-protected-resource/mcp", s.oauthAS.handleProtectedResourceMetadata)
@@ -427,13 +428,7 @@ func (s *Server) writeDocument(w http.ResponseWriter, r *http.Request, name, tit
 		return
 	}
 
-	writeBrowserPage(w, http.StatusOK, name, documentPage{
-		pageHeading:  pageHeading{Title: title, Document: true},
-		AppName:      s.cfg.AppName,
-		BaseURL:      s.cfg.BaseURL,
-		OperatorName: s.cfg.OperatorName,
-		SupportEmail: s.cfg.SupportEmail,
-	}, false)
+	writeBrowserPage(w, http.StatusOK, name, s.newDocumentPage(name, title), false)
 }
 
 func (s *Server) handleConnectionsRoot(w http.ResponseWriter, r *http.Request) {

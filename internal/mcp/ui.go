@@ -59,9 +59,14 @@ func serveAsset(w http.ResponseWriter, r *http.Request) {
 }
 
 type pageHeading struct {
-	Title      string
-	Document   bool
-	RefreshURL string
+	Title        string
+	Document     bool
+	NoIndex      bool
+	RefreshURL   string
+	Description  string
+	CanonicalURL string
+	OGImageURL   string
+	JSONLD       template.JS
 }
 
 type providerConsentPage struct {
@@ -102,6 +107,8 @@ type documentPage struct {
 	pageHeading
 	AppName      string
 	BaseURL      string
+	ResourceURL  string
+	MCPEndpoint  string
 	OperatorName string
 	SupportEmail string
 }
