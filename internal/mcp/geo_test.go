@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"crypto/ed25519"
 	"encoding/json"
 	"encoding/xml"
 	"net/http"
@@ -746,6 +747,10 @@ func TestGEO_RepoMetadataAndLicense(t *testing.T) {
 		t.Errorf("server.json name/title = %q / %q", manifest.Name, manifest.Title)
 	}
 
+	if manifest.Version != serverCardVersion {
+		t.Errorf("server.json version = %q, want %q", manifest.Version, serverCardVersion)
+	}
+
 	if len(manifest.Description) == 0 || len(manifest.Description) > 100 {
 		t.Errorf("server.json description length = %d, want 1..100", len(manifest.Description))
 	}
@@ -837,6 +842,7 @@ func TestGEO_RepoMetadataAndLicense(t *testing.T) {
 	for _, rel := range []string{
 		filepath.Join("plugins", "workit", "openclaw.plugin.json"),
 		filepath.Join("plugins", "workit", "package.json"),
+		filepath.Join(".claude-plugin", "marketplace.json"),
 	} {
 		raw, readErr := os.ReadFile(filepath.Join(repoRoot, rel))
 		if readErr != nil {
@@ -847,6 +853,30 @@ func TestGEO_RepoMetadataAndLicense(t *testing.T) {
 		if parseErr := json.Unmarshal(raw, &obj); parseErr != nil {
 			t.Fatalf("parse %s: %v", rel, parseErr)
 		}
+	}
+
+	claudePluginBytes, err := os.ReadFile(filepath.Join(repoRoot, ".claude-plugin", "plugin.json"))
+	if err != nil {
+		t.Fatalf("read .claude-plugin/plugin.json: %v", err)
+	}
+
+	var claudePluginMeta struct {
+		License  string   `json:"license"`
+		Keywords []string `json:"keywords"`
+		Skills   []string `json:"skills"`
+		Commands []string `json:"commands"`
+	}
+
+	if unmarshalErr := json.Unmarshal(claudePluginBytes, &claudePluginMeta); unmarshalErr != nil {
+		t.Fatalf("parse .claude-plugin/plugin.json: %v", unmarshalErr)
+	}
+
+	if claudePluginMeta.License != "Apache-2.0" {
+		t.Errorf(".claude-plugin/plugin.json license = %q, want Apache-2.0", claudePluginMeta.License)
+	}
+
+	if !slices.Contains(claudePluginMeta.Keywords, "mcp") || len(claudePluginMeta.Skills) == 0 || len(claudePluginMeta.Commands) == 0 {
+		t.Errorf(".claude-plugin/plugin.json missing expected MCP keywords or skills/commands: %+v", claudePluginMeta)
 	}
 
 	// 6. Validate .goreleaser.yaml bundles LICENSE and NOTICE in both binary archives and plugin tarball.
@@ -928,5 +958,79 @@ func TestGEO_RepoMetadataAndLicense(t *testing.T) {
 		if !strings.Contains(ociWorkflowText, wantFragment) {
 			t.Errorf(".github/workflows/oci.yml missing %q", wantFragment)
 		}
+	}
+}
+
+func TestGEO_ServerVersionSyncAndOverride(t *testing.T) {
+	t.Parallel()
+
+	pub, priv, _ := generateTestEdDSAKey(t, "test-k1")
+
+	store, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatalf("NewMemoryTokenStore: %v", err)
+	}
+
+	srv, err := NewServer(Config{
+		BaseURL:        DefaultResourceURL,
+		ResourceURL:    DefaultResourceURL,
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		ServerVersion:  "v2.261214.9",
+		MasterKey:      testMasterKey(t),
+		TokenStore:     store,
+		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+			StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// 1. /.well-known/mcp.json reflects injected version without leading 'v'.
+	cardRec := tokenBrokerRequest(srv, http.MethodGet, "/.well-known/mcp.json", "")
+	if cardRec.Code != http.StatusOK {
+		t.Fatalf("GET /.well-known/mcp.json = %d, want 200", cardRec.Code)
+	}
+
+	var card mcpServerCard
+	if unmarshalErr := json.Unmarshal(cardRec.Body.Bytes(), &card); unmarshalErr != nil {
+		t.Fatalf("decode server card: %v", unmarshalErr)
+	}
+
+	if card.Version != "2.261214.9" {
+		t.Fatalf("server card version = %q, want 2.261214.9", card.Version)
+	}
+
+	// 2. Landing page JSON-LD softwareVersion matches injected version.
+	homeRec := tokenBrokerRequest(srv, http.MethodGet, "/", "")
+	if homeRec.Code != http.StatusOK || !strings.Contains(homeRec.Body.String(), `"softwareVersion":"2.261214.9"`) {
+		t.Fatalf("landing JSON-LD missing injected softwareVersion 2.261214.9")
+	}
+
+	// 3. MCP initialize serverInfo.version matches injected version.
+	tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read")
+	initReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`))
+	initReq.Header.Set("Authorization", "Bearer "+tok)
+
+	initRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(initRec, initReq)
+
+	if initRec.Code != http.StatusOK {
+		t.Fatalf("POST /mcp initialize = %d (%s)", initRec.Code, initRec.Body.String())
+	}
+
+	var initResp struct {
+		Result struct {
+			ServerInfo struct {
+				Version string `json:"version"`
+			} `json:"serverInfo"`
+		} `json:"result"`
+	}
+	if unmarshalErr := json.Unmarshal(initRec.Body.Bytes(), &initResp); unmarshalErr != nil {
+		t.Fatalf("decode initialize response: %v", unmarshalErr)
+	}
+
+	if initResp.Result.ServerInfo.Version != "2.261214.9" {
+		t.Fatalf("initialize serverInfo.version = %q, want 2.261214.9", initResp.Result.ServerInfo.Version)
 	}
 }

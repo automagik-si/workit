@@ -8,7 +8,7 @@
     "url": "https://github.com/automagik-si/workit",
     "source": "github"
   },
-  "version": "2.261214.2",
+  "version": "2.261214.4",
   "remotes": [
     {
       "type": "streamable-http",

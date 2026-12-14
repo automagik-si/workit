@@ -13,7 +13,7 @@ import (
 const (
 	serverCardName                 = "io.github.automagik-si/workit"
 	serverCardTitle                = "Workit by Automagik"
-	serverCardVersion              = "2.261214.2"
+	serverCardVersion              = "2.261214.4"
 	serverCardLicense              = "Apache-2.0"
 	workitRepoURL                  = "https://github.com/automagik-si/workit"
 	workitOCIImage                 = "ghcr.io/automagik-si/workit"
@@ -70,6 +70,14 @@ func (s *Server) registerGEORoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/llms-full.txt", s.handleLLMsFullTxt)
 	mux.HandleFunc("/.well-known/mcp.json", s.handleMCPServerCard)
 	mux.HandleFunc("/.well-known/mcp/server-card.json", s.handleMCPServerCard)
+}
+
+func (s *Server) serverVersion() string {
+	if v := strings.TrimPrefix(strings.TrimSpace(s.cfg.ServerVersion), "v"); v != "" {
+		return v
+	}
+
+	return serverCardVersion
 }
 
 func (s *Server) mcpEndpointURL() string {
@@ -176,7 +184,7 @@ func (s *Server) buildHomeJSONLD() template.JS {
 				"alternateName":       serverCardTitle,
 				"applicationCategory": "DeveloperApplication",
 				"operatingSystem":     "Linux, macOS, Windows, Web",
-				"softwareVersion":     serverCardVersion,
+				"softwareVersion":     s.serverVersion(),
 				"license":             "https://www.apache.org/licenses/LICENSE-2.0",
 				"url":                 baseURL,
 				"codeRepository":      workitRepoURL,
@@ -492,7 +500,7 @@ func (s *Server) handleMCPServerCard(w http.ResponseWriter, r *http.Request) {
 		Name:            serverCardName,
 		Title:           serverCardTitle,
 		Description:     workitDescription,
-		Version:         serverCardVersion,
+		Version:         s.serverVersion(),
 		ProtocolVersion: mcpProtocolVersion,
 		Endpoint:        s.mcpEndpointURL(),
 		Transport:       "streamable-http",
