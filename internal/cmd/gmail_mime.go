@@ -1,8 +1,10 @@
 package cmd
 
 import (
+	"mime"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/automagik-si/workit/internal/gmailmime"
 )
@@ -47,12 +49,18 @@ func buildRFC822(opts mailOptions, cfg *rfc822Config) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
+
 			data = readData
+		}
+
+		mimeType := a.MIMEType
+		if mimeType == "" && a.Path != "" {
+			mimeType = mime.TypeByExtension(strings.ToLower(filepath.Ext(filename)))
 		}
 
 		atts = append(atts, gmailmime.Attachment{
 			Filename: filename,
-			MIMEType: a.MIMEType,
+			MIMEType: mimeType,
 			Data:     data,
 		})
 	}

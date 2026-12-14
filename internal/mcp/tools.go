@@ -1014,6 +1014,12 @@ func (r *toolRegistry) toolGmailSend(ctx context.Context, claims TokenClaims, ra
 		return nil, err
 	}
 
+	for _, hdr := range []string{args.To, args.Cc, args.Subject, args.InReplyTo, args.References} {
+		if valErr := gmailmime.ValidateHeaderValue(hdr); valErr != nil {
+			return nil, fmt.Errorf("%w: invalid header value: %w", errInvalidToolArgs, valErr)
+		}
+	}
+
 	to := strings.TrimSpace(args.To)
 	cc := strings.TrimSpace(args.Cc)
 	subject := strings.TrimSpace(args.Subject)
@@ -1023,12 +1029,6 @@ func (r *toolRegistry) toolGmailSend(ctx context.Context, claims TokenClaims, ra
 
 	if to == "" || subject == "" || strings.TrimSpace(body) == "" {
 		return nil, fmt.Errorf("%w: to, subject, and body are required", errInvalidToolArgs)
-	}
-
-	for _, hdr := range []string{to, cc, subject, inReplyTo, references} {
-		if valErr := gmailmime.ValidateHeaderValue(hdr); valErr != nil {
-			return nil, fmt.Errorf("%w: header values must not contain CR/LF", errInvalidToolArgs)
-		}
 	}
 
 	if _, parseErr := mail.ParseAddressList(to); parseErr != nil {

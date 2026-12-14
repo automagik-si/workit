@@ -1,12 +1,14 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/mail"
 	"os"
 	"path/filepath"
 	"strings"
@@ -523,16 +525,66 @@ func TestToolGmailSend_SharedMIMEUnicodeThreadingAndInjectionGuards(t *testing.T
 		}
 	}
 
-	// 2. CRLF header injection and invalid Cc must be rejected before calling Gmail API.
+	// 2. Quoted local-part recipients in To and Cc must survive RFC 5322 round-trip parsing.
+	quotedResp := callMCPTool(t, srv, tokWrite, sess, "gmail_send", map[string]any{
+		"to":      `"Case Study"@example.com`,
+		"cc":      `"Case Study"@example.com, Alice Müller <"Team Lead"@example.com>`,
+		"subject": "Quoted local-part",
+		"body":    "Body",
+	})
+	if quotedResp.Error != nil {
+		t.Fatalf("quoted local-part gmail_send returned JSON-RPC error: %+v", quotedResp.Error)
+	}
+
+	quotedResRaw, _ := json.Marshal(quotedResp.Result)
+	if strings.Contains(string(quotedResRaw), `"isError":true`) {
+		t.Fatalf("quoted local-part gmail_send failed: %s", quotedResRaw)
+	}
+
+	if len(sentPayloads) != 2 {
+		t.Fatalf("expected 2 Gmail send requests, got %d", len(sentPayloads))
+	}
+
+	quotedRaw, err := base64.RawURLEncoding.DecodeString(sentPayloads[1].Raw)
+	if err != nil {
+		t.Fatalf("decode quoted raw RFC822: %v", err)
+	}
+
+	quotedMsg, err := mail.ReadMessage(bytes.NewReader(quotedRaw))
+	if err != nil {
+		t.Fatalf("mail.ReadMessage quoted RFC822: %v\n%s", err, quotedRaw)
+	}
+
+	quotedTo, err := quotedMsg.Header.AddressList("To")
+	if err != nil || len(quotedTo) != 1 || quotedTo[0].Address != "Case Study@example.com" {
+		t.Fatalf("unexpected quoted To round-trip: %+v (err=%v, header=%q)", quotedTo, err, quotedMsg.Header.Get("To"))
+	}
+
+	quotedCc, err := quotedMsg.Header.AddressList("Cc")
+	if err != nil || len(quotedCc) != 2 || quotedCc[0].Address != "Case Study@example.com" || quotedCc[1].Address != "Team Lead@example.com" || quotedCc[1].Name != "Alice Müller" {
+		t.Fatalf("unexpected quoted Cc round-trip: %+v (err=%v, header=%q)", quotedCc, err, quotedMsg.Header.Get("Cc"))
+	}
+
+	// 3. CRLF/NUL header injection (including leading/trailing whitespace before trim) and invalid Cc must be rejected before calling Gmail API.
 	invalidCases := []struct {
 		name string
 		args map[string]any
 	}{
 		{"to CRLF", map[string]any{"to": "bob@example.com\r\nBcc: evil@example.com", "subject": "Hi", "body": "Body"}},
+		{"to trailing CRLF", map[string]any{"to": "bob@example.com\r\n", "subject": "Hi", "body": "Body"}},
+		{"to NUL", map[string]any{"to": "bob\x00@example.com", "subject": "Hi", "body": "Body"}},
 		{"cc LF", map[string]any{"to": "bob@example.com", "cc": "c@example.com\nBcc: evil@example.com", "subject": "Hi", "body": "Body"}},
+		{"cc whitespace-only CRLF", map[string]any{"to": "bob@example.com", "cc": "\r\n", "subject": "Hi", "body": "Body"}},
+		{"cc NUL", map[string]any{"to": "bob@example.com", "cc": "c\x00@example.com", "subject": "Hi", "body": "Body"}},
 		{"subject CRLF", map[string]any{"to": "bob@example.com", "subject": "Hi\r\nBcc: evil@example.com", "body": "Body"}},
+		{"subject trailing LF", map[string]any{"to": "bob@example.com", "subject": "Hi\n", "body": "Body"}},
+		{"subject NUL", map[string]any{"to": "bob@example.com", "subject": "Hi\x00", "body": "Body"}},
 		{"in_reply_to CRLF", map[string]any{"to": "bob@example.com", "subject": "Hi", "body": "Body", "in_reply_to": "<id>\r\nX-Evil: 1"}},
+		{"in_reply_to trailing CR", map[string]any{"to": "bob@example.com", "subject": "Hi", "body": "Body", "in_reply_to": "\r"}},
+		{"in_reply_to NUL", map[string]any{"to": "bob@example.com", "subject": "Hi", "body": "Body", "in_reply_to": "<id\x00>"}},
 		{"references LF", map[string]any{"to": "bob@example.com", "subject": "Hi", "body": "Body", "references": "<id>\nX-Evil: 1"}},
+		{"references trailing LF", map[string]any{"to": "bob@example.com", "subject": "Hi", "body": "Body", "references": "\n"}},
+		{"references NUL", map[string]any{"to": "bob@example.com", "subject": "Hi", "body": "Body", "references": "<id\x00>"}},
 		{"invalid cc", map[string]any{"to": "bob@example.com", "cc": "not-an-address", "subject": "Hi", "body": "Body"}},
 	}
 
@@ -547,7 +599,7 @@ func TestToolGmailSend_SharedMIMEUnicodeThreadingAndInjectionGuards(t *testing.T
 		})
 	}
 
-	if len(sentPayloads) != 1 {
+	if len(sentPayloads) != 2 {
 		t.Fatalf("expected rejected requests not to invoke Gmail send API, got %d total sends", len(sentPayloads))
 	}
 }

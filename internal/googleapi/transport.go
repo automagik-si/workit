@@ -13,8 +13,10 @@ import (
 	"time"
 )
 
-// MaxReplayableBodyBytes is the maximum request body size buffered in memory
-// to enable safe HTTP retries. Larger bodies stream directly in a single attempt.
+// MaxReplayableBodyBytes is the maximum request body size newly buffered in memory
+// to enable safe HTTP retries when req.GetBody is nil. Larger non-replayable bodies
+// stream directly in a single attempt, while requests with a pre-existing req.GetBody
+// remain replayable without re-buffering regardless of size.
 const MaxReplayableBodyBytes int64 = 4 << 20
 
 type idempotentRetryContextKey struct{}
@@ -86,18 +88,25 @@ func (t *RetryTransport) canRetry5xx(req *http.Request) bool {
 // RoundTrip implements http.RoundTripper with retry logic.
 func (t *RetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if t.CircuitBreaker != nil && t.CircuitBreaker.IsOpen() {
+		if req != nil {
+			closeRequestBody(req.Body)
+		}
+
 		return nil, &CircuitBreakerError{}
 	}
 
 	canRetry429 := t.MaxRetries429 > 0
 	canRetry5xx := t.canRetry5xx(req)
 
+	// Prepare replay state on a clone so the caller's *http.Request is never mutated.
+	baseReq := req.Clone(req.Context())
+
 	if canRetry429 || canRetry5xx {
 		var bodyErr error
 		if t.MaxReplayableBodyBytes > 0 {
-			bodyErr = ensureReplayableBodyWithLimit(req, t.MaxReplayableBodyBytes)
+			bodyErr = ensureReplayableBodyWithLimit(baseReq, t.MaxReplayableBodyBytes)
 		} else {
-			bodyErr = ensureReplayableBody(req)
+			bodyErr = ensureReplayableBody(baseReq)
 		}
 
 		if bodyErr != nil {
@@ -105,7 +114,13 @@ func (t *RetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 
-	bodyReplayable := req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
+	getBody := baseReq.GetBody
+	initialBody := baseReq.Body
+	bodyReplayable := initialBody == nil || initialBody == http.NoBody || getBody != nil
+
+	if initialBody != http.NoBody {
+		baseReq.Body = nil
+	}
 
 	var resp *http.Response
 	var err error
@@ -113,20 +128,20 @@ func (t *RetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	retries5xx := 0
 
 	for attempt := 0; ; attempt++ {
-		// Reset body for retry attempts.
-		if attempt > 0 && req.GetBody != nil {
-			if req.Body != nil {
-				_ = req.Body.Close()
+		attemptReq := baseReq.Clone(req.Context())
+		if attempt == 0 {
+			attemptReq.Body = initialBody
+		} else if getBody != nil {
+			body, getErr := getBody()
+			if getErr != nil {
+				return nil, fmt.Errorf("reset request body: %w", getErr)
 			}
 
-			if body, getErr := req.GetBody(); getErr != nil {
-				return nil, fmt.Errorf("reset request body: %w", getErr)
-			} else {
-				req.Body = body
-			}
+			attemptReq.Body = body
 		}
 
-		resp, err = t.Base.RoundTrip(req)
+		// Ownership of attemptReq.Body transfers solely to t.Base.RoundTrip.
+		resp, err = t.Base.RoundTrip(attemptReq)
 		if err != nil {
 			return nil, fmt.Errorf("round trip: %w", err)
 		}
@@ -271,6 +286,9 @@ func ensureReplayableBody(req *http.Request) error {
 	return ensureReplayableBodyWithLimit(req, MaxReplayableBodyBytes)
 }
 
+// ensureReplayableBodyWithLimit buffers up to maxBytes of a non-replayable request body
+// so retries can recreate it via req.GetBody. Requests that already provide req.GetBody
+// are left untouched and may replay larger payloads without additional buffering.
 func ensureReplayableBodyWithLimit(req *http.Request, maxBytes int64) error {
 	if req == nil || req.Body == nil || req.Body == http.NoBody || req.GetBody != nil {
 		return nil
@@ -288,6 +306,8 @@ func ensureReplayableBodyWithLimit(req *http.Request, maxBytes int64) error {
 
 	prefix, err := io.ReadAll(io.LimitReader(origBody, maxBytes+1))
 	if err != nil {
+		closeRequestBody(origBody)
+
 		return fmt.Errorf("read request body: %w", err)
 	}
 
@@ -301,7 +321,7 @@ func ensureReplayableBodyWithLimit(req *http.Request, maxBytes int64) error {
 		return nil
 	}
 
-	_ = origBody.Close()
+	closeRequestBody(origBody)
 
 	req.GetBody = func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(prefix)), nil
@@ -309,6 +329,12 @@ func ensureReplayableBodyWithLimit(req *http.Request, maxBytes int64) error {
 	req.Body = io.NopCloser(bytes.NewReader(prefix))
 
 	return nil
+}
+
+func closeRequestBody(body io.ReadCloser) {
+	if body != nil {
+		_ = body.Close()
+	}
 }
 
 func drainAndClose(body io.ReadCloser) {
