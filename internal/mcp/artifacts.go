@@ -33,6 +33,7 @@ const (
 	maxDOCXUncompressedBytes    = 64 << 20 // 64 MiB total decompressed limit
 	artifactLockFilename        = ".workit-artifacts.lock"
 	artifactMarkerFilename      = ".workit-artifact-store-v1"
+	artifactMarkerContent       = "workit-artifact-store-v1\n"
 )
 
 var (
@@ -43,6 +44,7 @@ var (
 	errArtifactStoreClosed    = errors.New("mcp: artifact store is closed")
 	errArtifactAccountRevoked = errors.New("mcp: artifact account revoked")
 	errArtifactDirLocked      = errors.New("mcp: artifact directory is locked by another instance")
+	errArtifactDirConflict    = errors.New("mcp: artifact directory contains pre-existing conflicting files")
 	errDOCXUnsafeArchive      = errors.New("mcp: unsafe docx archive")
 )
 
@@ -120,11 +122,12 @@ type artifactStore struct {
 	maxTenantBytes     int64
 	nowFn              func() time.Time
 
-	mu         sync.Mutex
-	closed     bool
-	activeRefs int
-	items      map[string]*artifactEntry
-	accountGen map[artifactAccountKey]uint64
+	mu              sync.Mutex
+	closed          bool
+	activeRefs      int
+	items           map[string]*artifactEntry
+	accountGen      map[artifactAccountKey]uint64
+	trackedWorkDirs map[string]struct{}
 
 	stopCh       chan struct{}
 	doneCh       chan struct{}
@@ -182,33 +185,37 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 
 	markerPath := filepath.Join(dir, artifactMarkerFilename)
 
-	markerInfo, markerErr := os.Lstat(markerPath)
-	if markerErr != nil && !os.IsNotExist(markerErr) {
+	alreadyMarked, markerErr := validateArtifactMarker(markerPath)
+	if markerErr != nil {
 		_ = dirLock.Unlock()
 
 		cleanupDir()
 
-		return nil, fmt.Errorf("stat artifact store marker: %w", markerErr)
+		return nil, markerErr
 	}
 
-	alreadyMarked := markerErr == nil && markerInfo.Mode().IsRegular()
-
-	if err := os.WriteFile(markerPath, []byte("workit-artifact-store-v1\n"), 0o600); err != nil {
-		_ = dirLock.Unlock()
-
-		cleanupDir()
-
-		return nil, fmt.Errorf("write artifact store marker: %w", err)
-	}
-
-	if alreadyMarked {
-		if err := sweepOwnedArtifactEntries(dir); err != nil {
+	if !alreadyMarked {
+		if conflictErr := checkUnmarkedArtifactDirConflicts(dir); conflictErr != nil {
 			_ = dirLock.Unlock()
 
 			cleanupDir()
 
-			return nil, fmt.Errorf("sweep abandoned artifacts: %w", err)
+			return nil, conflictErr
 		}
+
+		if writeErr := writeArtifactMarker(markerPath); writeErr != nil {
+			_ = dirLock.Unlock()
+
+			cleanupDir()
+
+			return nil, writeErr
+		}
+	} else if sweepErr := sweepOwnedArtifactEntries(dir); sweepErr != nil {
+		_ = dirLock.Unlock()
+
+		cleanupDir()
+
+		return nil, fmt.Errorf("sweep abandoned artifacts: %w", sweepErr)
 	}
 
 	ttl := cfg.TTL
@@ -253,6 +260,7 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 		nowFn:              nowFn,
 		items:              make(map[string]*artifactEntry),
 		accountGen:         make(map[artifactAccountKey]uint64),
+		trackedWorkDirs:    make(map[string]struct{}),
 		stopCh:             make(chan struct{}),
 		doneCh:             make(chan struct{}),
 	}
@@ -300,6 +308,81 @@ func isOwnedDOCXWorkDirName(name string) bool {
 	return isASCIIDigits(strings.TrimPrefix(name, ".docx-work-"))
 }
 
+func validateArtifactMarker(markerPath string) (bool, error) {
+	info, err := os.Lstat(markerPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+
+		return false, fmt.Errorf("stat artifact store marker: %w", err)
+	}
+
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("%w: marker %s is not a regular file", errArtifactDirConflict, artifactMarkerFilename)
+	}
+
+	if info.Size() != int64(len(artifactMarkerContent)) {
+		return false, fmt.Errorf("%w: marker %s has invalid content", errArtifactDirConflict, artifactMarkerFilename)
+	}
+
+	data, err := os.ReadFile(markerPath) //nolint:gosec // markerPath is inside validated artifact dir.
+	if err != nil {
+		return false, fmt.Errorf("read artifact store marker: %w", err)
+	}
+
+	if string(data) != artifactMarkerContent {
+		return false, fmt.Errorf("%w: marker %s has invalid content", errArtifactDirConflict, artifactMarkerFilename)
+	}
+
+	return true, nil
+}
+
+func writeArtifactMarker(markerPath string) error {
+	f, err := os.OpenFile(markerPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // markerPath is inside validated artifact dir.
+	if err != nil {
+		return fmt.Errorf("create artifact store marker: %w", err)
+	}
+
+	_, writeErr := io.WriteString(f, artifactMarkerContent)
+	closeErr := f.Close()
+
+	if writeErr != nil {
+		_ = os.Remove(markerPath)
+
+		return fmt.Errorf("write artifact store marker: %w", writeErr)
+	}
+
+	if closeErr != nil {
+		_ = os.Remove(markerPath)
+
+		return fmt.Errorf("close artifact store marker: %w", closeErr)
+	}
+
+	return nil
+}
+
+func isOwnedGeneratedName(name string) bool {
+	return isOwnedArtifactFileName(name) ||
+		isOwnedArtifactTempFileName(name) ||
+		isOwnedDOCXWorkDirName(name)
+}
+
+func checkUnmarkedArtifactDirConflicts(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("read artifact dir: %w", err)
+	}
+
+	for _, entry := range entries {
+		if isOwnedGeneratedName(entry.Name()) {
+			return fmt.Errorf("%w: pre-existing entry %q in unmarked directory", errArtifactDirConflict, entry.Name())
+		}
+	}
+
+	return nil
+}
+
 func isOwnedArtifactEntry(entry os.DirEntry) bool {
 	name := entry.Name()
 	mode := entry.Type()
@@ -315,29 +398,14 @@ func isOwnedArtifactEntry(entry os.DirEntry) bool {
 	return false
 }
 
-func isOwnedTempEntry(entry os.DirEntry) bool {
-	name := entry.Name()
-	mode := entry.Type()
-
-	if mode.IsRegular() {
-		return isOwnedArtifactTempFileName(name)
-	}
-
-	if mode.IsDir() {
-		return isOwnedDOCXWorkDirName(name)
-	}
-
-	return false
-}
-
-func sweepDirEntries(dir string, match func(os.DirEntry) bool) error {
+func sweepOwnedArtifactEntries(dir string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("read artifact dir: %w", err)
 	}
 
 	for _, entry := range entries {
-		if !match(entry) {
+		if !isOwnedArtifactEntry(entry) {
 			continue
 		}
 
@@ -356,14 +424,6 @@ func sweepDirEntries(dir string, match func(os.DirEntry) bool) error {
 	}
 
 	return nil
-}
-
-func sweepOwnedArtifactEntries(dir string) error {
-	return sweepDirEntries(dir, isOwnedArtifactEntry)
-}
-
-func sweepOwnedTempEntries(dir string) error {
-	return sweepDirEntries(dir, isOwnedTempEntry)
 }
 
 func (s *artifactStore) reaperLoop() {
@@ -434,8 +494,20 @@ func (s *artifactStore) finalizeDirAndLock() error {
 			return
 		}
 
-		if err := sweepOwnedTempEntries(s.dir); err != nil {
-			retErr = fmt.Errorf("clean artifact dir on close: %w", err)
+		s.mu.Lock()
+
+		workDirs := make([]string, 0, len(s.trackedWorkDirs))
+		for p := range s.trackedWorkDirs {
+			workDirs = append(workDirs, p)
+		}
+
+		clear(s.trackedWorkDirs)
+		s.mu.Unlock()
+
+		for _, p := range workDirs {
+			if err := os.RemoveAll(p); err != nil && !os.IsNotExist(err) && retErr == nil {
+				retErr = fmt.Errorf("remove tracked work dir: %w", err)
+			}
 		}
 
 		if s.dirLock != nil {
@@ -448,8 +520,51 @@ func (s *artifactStore) finalizeDirAndLock() error {
 	return retErr
 }
 
-func (s *artifactStore) workDir() string {
-	return s.dir
+func (s *artifactStore) createWorkDir() (string, func(), error) {
+	s.mu.Lock()
+
+	if s.closed {
+		s.mu.Unlock()
+		return "", nil, errArtifactStoreClosed
+	}
+
+	s.mu.Unlock()
+
+	tmpDir, err := os.MkdirTemp(s.dir, ".docx-work-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("create docx work dir: %w", err)
+	}
+
+	if chmodErr := os.Chmod(tmpDir, 0o700); chmodErr != nil { //nolint:gosec // private directory requires 0700 traverse bit.
+		_ = os.RemoveAll(tmpDir)
+
+		return "", nil, fmt.Errorf("chmod docx work dir: %w", chmodErr)
+	}
+
+	s.mu.Lock()
+
+	if s.closed {
+		s.mu.Unlock()
+		_ = os.RemoveAll(tmpDir)
+
+		return "", nil, errArtifactStoreClosed
+	}
+
+	s.trackedWorkDirs[tmpDir] = struct{}{}
+	s.mu.Unlock()
+
+	var once sync.Once
+	cleanup := func() {
+		once.Do(func() {
+			s.mu.Lock()
+			delete(s.trackedWorkDirs, tmpDir)
+			s.mu.Unlock()
+
+			_ = os.RemoveAll(tmpDir)
+		})
+	}
+
+	return tmpDir, cleanup, nil
 }
 
 func (s *artifactStore) CaptureGeneration(tenant TenantKey, provider Provider, account string) uint64 {

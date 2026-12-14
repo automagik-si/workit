@@ -1790,13 +1790,14 @@ func TestDOCXTrackReplace_MixedRunsWhitespaceBudgetAndPointerNew(t *testing.T) {
 		t.Fatalf("expected docx_edit_budget_exceeded for XML-escaping expansion, got isErr=%v text=%q", isErr, escBudgetText)
 	}
 
-	// 5. Copied <w:rPr> budget rejects large <w:rPr> multiplied by expected_count before mutation.
+	// 5. Copied <w:rPr> budget (including 3rd copy on split unmatched runs) rejects ~128 KiB <w:rPr>
+	// across 50 matches (~19.5 MiB > 16 MiB) before mutation with 0 new artifacts published.
 	hugeRPrDOCX := buildCustomDOCXBytes(t, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:body>
     <w:p>
       <w:r>
-        <w:rPr><w:rFonts w:ascii="`+strings.Repeat("F", 200*1024)+`"/></w:rPr>
+        <w:rPr><w:rFonts w:ascii="`+strings.Repeat("F", 128*1024)+`"/></w:rPr>
         <w:t>`+strings.Repeat("x ", 50)+`</w:t>
       </w:r>
     </w:p>
@@ -1813,6 +1814,10 @@ func TestDOCXTrackReplace_MixedRunsWhitespaceBudgetAndPointerNew(t *testing.T) {
 		t.Fatalf("Put hugeRPrDOCX: %v", err)
 	}
 
+	srv.artifacts.mu.Lock()
+	artifactsBefore := len(srv.artifacts.items)
+	srv.artifacts.mu.Unlock()
+
 	rprBudgetResp := callMCPTool(t, srv, tokAliceRead, sessAlice, "workit_docx_track_replace", map[string]any{
 		"artifact_id": hugeRPrMeta.ID,
 		"edits": []map[string]any{
@@ -1823,6 +1828,14 @@ func TestDOCXTrackReplace_MixedRunsWhitespaceBudgetAndPointerNew(t *testing.T) {
 	_, isErr, rprBudgetText := decodeStructuredToolResult(t, rprBudgetResp)
 	if !isErr || !strings.Contains(rprBudgetText, "docx_edit_budget_exceeded") {
 		t.Fatalf("expected docx_edit_budget_exceeded for large <w:rPr> cloning, got isErr=%v text=%q", isErr, rprBudgetText)
+	}
+
+	srv.artifacts.mu.Lock()
+	artifactsAfter := len(srv.artifacts.items)
+	srv.artifacts.mu.Unlock()
+
+	if artifactsAfter != artifactsBefore {
+		t.Fatalf("expected 0 artifacts published on budget rejection, before=%d after=%d", artifactsBefore, artifactsAfter)
 	}
 
 	// 6. 256 KiB paragraph with 262,144 matches of "a" rejects cleanly before mutation when expected_count is 1.

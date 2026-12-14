@@ -39,7 +39,8 @@ const (
 	maxTrackReplaceTextBytes       = 1 << 20 // 1 MiB per edit old/new text
 	maxTrackReplaceAuthorBytes     = 256
 	maxDOCXEditExpansionBytes      = 16 << 20 // 16 MiB cumulative projected XML expansion
-	trackReplaceXMLOverheadBytes   = 256      // conservative per-match <w:del>/<w:ins> wrapper overhead
+	trackReplaceXMLOverheadBytes   = 320      // conservative per-match <w:del>/<w:ins>/split-<w:r> wrapper overhead
+	trackReplaceRunWrapperBytes    = 64       // conservative trailing unmatched <w:r><w:t> wrapper overhead
 	maxTrackedChangePreviewItems   = 50
 	maxTrackedChangePreviewRunes   = 200
 	maxTrackedChangeAuthors        = 50
@@ -606,7 +607,7 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 		return nil, fmt.Errorf("%w: artifact_id is required", errInvalidToolArgs)
 	}
 
-	if budgetErr := validateTrackReplaceBudget(args.Edits, args.Author, 0); budgetErr != nil {
+	if budgetErr := validateTrackReplaceBudget(args.Edits, args.Author, 0, 0); budgetErr != nil {
 		return nil, budgetErr
 	}
 
@@ -617,7 +618,7 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 	defer release()
 
 	author := resolveTrackReplaceAuthor(args.Author, inputMeta.Account)
-	if budgetErr := validateTrackReplaceBudget(args.Edits, author, 0); budgetErr != nil {
+	if budgetErr := validateTrackReplaceBudget(args.Edits, author, 0, 0); budgetErr != nil {
 		return nil, budgetErr
 	}
 
@@ -625,16 +626,11 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 		return nil, zipErr
 	}
 
-	tmpDir, err := os.MkdirTemp(r.artifacts.workDir(), ".docx-work-*")
+	tmpDir, cleanupWorkDir, err := r.artifacts.createWorkDir()
 	if err != nil {
-		return nil, fmt.Errorf("create docx work dir: %w", err)
+		return nil, err
 	}
-
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-
-	if chmodErr := os.Chmod(tmpDir, 0o700); chmodErr != nil { //nolint:gosec // private directory requires 0700 traverse bit.
-		return nil, fmt.Errorf("chmod docx work dir: %w", chmodErr)
-	}
+	defer cleanupWorkDir()
 
 	origRejected, err := extractRejectedSnapshot(
 		origPath,
@@ -662,7 +658,12 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 		return nil, fmt.Errorf("read working word/document.xml: %w", err)
 	}
 
-	if budgetErr := validateTrackReplaceBudget(args.Edits, author, maxBodyRunRPrBytes(workDoc)); budgetErr != nil {
+	origDocBytes, err := workDoc.WriteTo(io.Discard)
+	if err != nil {
+		return nil, fmt.Errorf("measure working word/document.xml: %w", err)
+	}
+
+	if budgetErr := validateTrackReplaceBudget(args.Edits, author, maxBodyRunRPrBytes(workDoc), origDocBytes); budgetErr != nil {
 		return nil, budgetErr
 	}
 
@@ -713,6 +714,20 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 			New:   newText,
 			Count: actualCount,
 		})
+	}
+
+	editedDocBytes, err := workDoc.WriteTo(io.Discard)
+	if err != nil {
+		return nil, fmt.Errorf("measure edited word/document.xml: %w", err)
+	}
+
+	if growth := editedDocBytes - origDocBytes; growth > maxDOCXEditExpansionBytes {
+		return nil, fmt.Errorf(
+			"%w: serialized word/document.xml growth %d exceeds %d byte budget",
+			errDOCXEditBudgetExceeded,
+			growth,
+			maxDOCXEditExpansionBytes,
+		)
 	}
 
 	editedPath := filepath.Join(tmpDir, "edited.docx")
@@ -988,35 +1003,35 @@ func xmlEscapedByteLen(s string) int64 {
 	return total
 }
 
-func estimateElementXMLBytes(el *etree.Element) int64 {
+type xmlByteCounter int64
+
+func (c *xmlByteCounter) Write(p []byte) (int, error) {
+	*c += xmlByteCounter(len(p))
+
+	return len(p), nil
+}
+
+func (c *xmlByteCounter) WriteString(s string) (int, error) {
+	*c += xmlByteCounter(len(s))
+
+	return len(s), nil
+}
+
+func (c *xmlByteCounter) WriteByte(_ byte) error {
+	*c++
+
+	return nil
+}
+
+func serializedElementXMLBytes(el *etree.Element, settings *etree.WriteSettings) int64 {
 	if el == nil {
 		return 0
 	}
 
-	tagLen := int64(len(el.Tag))
-	if el.Space != "" {
-		tagLen += int64(len(el.Space)) + 1
-	}
+	var count xmlByteCounter
+	el.WriteTo(&count, settings)
 
-	total := 2*tagLen + 5
-
-	for _, attr := range el.Attr {
-		total += int64(len(attr.Key)) + xmlEscapedByteLen(attr.Value) + 4
-		if attr.Space != "" {
-			total += int64(len(attr.Space)) + 1
-		}
-	}
-
-	for _, tok := range el.Child {
-		switch c := tok.(type) {
-		case *etree.Element:
-			total += estimateElementXMLBytes(c)
-		case *etree.CharData:
-			total += xmlEscapedByteLen(c.Data)
-		}
-	}
-
-	return total
+	return int64(count)
 }
 
 func maxBodyRunRPrBytes(doc *etree.Document) int64 {
@@ -1033,12 +1048,22 @@ func maxBodyRunRPrBytes(doc *etree.Document) int64 {
 				continue
 			}
 
+			var runBytes int64
+			for _, attr := range child.Attr {
+				runBytes += int64(len(attr.Key)) + xmlEscapedByteLen(attr.Value) + 4
+				if attr.Space != "" {
+					runBytes += int64(len(attr.Space)) + 1
+				}
+			}
+
 			for _, rc := range child.ChildElements() {
 				if rc.Tag == "rPr" {
-					if n := estimateElementXMLBytes(rc); n > maxBytes {
-						maxBytes = n
-					}
+					runBytes += serializedElementXMLBytes(rc, &doc.WriteSettings)
 				}
+			}
+
+			if runBytes > maxBytes {
+				maxBytes = runBytes
 			}
 		}
 	})
@@ -1046,7 +1071,7 @@ func maxBodyRunRPrBytes(doc *etree.Document) int64 {
 	return maxBytes
 }
 
-func validateTrackReplaceBudget(edits []trackReplaceEditArg, author string, maxRPrBytes int64) error {
+func validateTrackReplaceBudget(edits []trackReplaceEditArg, author string, maxRPrBytes, origDocBytes int64) error {
 	if len(edits) == 0 || len(edits) > maxTrackReplaceEdits {
 		return fmt.Errorf("%w: edits must contain between 1 and %d items", errInvalidToolArgs, maxTrackReplaceEdits)
 	}
@@ -1061,7 +1086,19 @@ func validateTrackReplaceBudget(edits []trackReplaceEditArg, author string, maxR
 	)
 
 	authorBytes := xmlEscapedByteLen(author)
-	rPrOverhead := 2 * max(maxRPrBytes, 0)
+	clampedRPr := max(maxRPrBytes, 0)
+
+	if clampedRPr > maxDOCXEditExpansionBytes/3 {
+		return fmt.Errorf(
+			"%w: run properties size %d exceeds %d byte budget",
+			errDOCXEditBudgetExceeded,
+			clampedRPr,
+			maxDOCXEditExpansionBytes,
+		)
+	}
+
+	// Each match can clone <w:rPr> three times: <w:del>, <w:ins>, and a split unmatched run fragment.
+	rPrOverhead := 3 * clampedRPr
 
 	for i, edit := range edits {
 		if edit.Old == "" {
@@ -1096,7 +1133,19 @@ func validateTrackReplaceBudget(edits []trackReplaceEditArg, author string, maxR
 
 		totalExpected += int64(edit.ExpectedCount)
 
-		perMatch := xmlEscapedByteLen(edit.Old) + xmlEscapedByteLen(newText) + 2*authorBytes + trackReplaceXMLOverheadBytes + rPrOverhead
+		// Account for the trailing split unmatched run fragment per edit.
+		editBaseline := clampedRPr + trackReplaceRunWrapperBytes
+		if editBaseline > maxDOCXEditExpansionBytes-projectedExpansion {
+			return fmt.Errorf(
+				"%w: projected XML expansion exceeds %d byte budget",
+				errDOCXEditBudgetExceeded,
+				maxDOCXEditExpansionBytes,
+			)
+		}
+
+		projectedExpansion += editBaseline
+
+		perMatch := xmlEscapedByteLen(edit.Old) + xmlEscapedByteLen(newText) + 3*authorBytes + trackReplaceXMLOverheadBytes + rPrOverhead
 		remaining := maxDOCXEditExpansionBytes - projectedExpansion
 
 		if perMatch > 0 && int64(edit.ExpectedCount) > remaining/perMatch {
@@ -1117,6 +1166,14 @@ func validateTrackReplaceBudget(edits []trackReplaceEditArg, author string, maxR
 				maxDOCXEditExpansionBytes,
 			)
 		}
+	}
+
+	if origDocBytes > 0 && (origDocBytes > maxDOCXUncompressedBytes || projectedExpansion > maxDOCXUncompressedBytes-origDocBytes) {
+		return fmt.Errorf(
+			"%w: projected document.xml size exceeds %d byte uncompressed budget",
+			errDOCXEditBudgetExceeded,
+			maxDOCXUncompressedBytes,
+		)
 	}
 
 	return nil

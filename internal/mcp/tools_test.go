@@ -464,6 +464,8 @@ func TestToolGmailSend_SharedMIMEUnicodeThreadingAndInjectionGuards(t *testing.T
 		t.Fatalf("NewServer: %v", err)
 	}
 
+	t.Cleanup(func() { _ = srv.Close() })
+
 	tokWrite := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
 	sess := initializeTestSession(t, srv, tokWrite)
 
