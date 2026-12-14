@@ -41,17 +41,18 @@ type providerFactoryConfig struct {
 }
 
 type providerFactory struct {
-	store              ProviderTokenStore
-	googleClientID     string
-	googleClientSecret string
-	googleTokenURL     string
-	googleAPIEndpoint  string
-	m365ClientID       string
-	m365TenantID       string
-	m365AuthBaseURL    string
-	m365GraphBaseURL   string
-	lockSeed           maphash.Seed
-	credentialLocks    [64]sync.Mutex
+	store               ProviderTokenStore
+	googleClientID      string
+	googleClientSecret  string
+	googleTokenURL      string
+	googleAPIEndpoint   string
+	googleBaseTransport *http.Transport
+	m365ClientID        string
+	m365TenantID        string
+	m365AuthBaseURL     string
+	m365GraphBaseURL    string
+	lockSeed            maphash.Seed
+	credentialLocks     [64]sync.Mutex
 }
 
 func newProviderFactory(cfg providerFactoryConfig) *providerFactory {
@@ -66,16 +67,17 @@ func newProviderFactory(cfg providerFactoryConfig) *providerFactory {
 	}
 
 	return &providerFactory{
-		store:              cfg.TokenStore,
-		lockSeed:           maphash.MakeSeed(),
-		googleClientID:     strings.TrimSpace(cfg.GoogleClientID),
-		googleClientSecret: strings.TrimSpace(cfg.GoogleClientSecret),
-		googleTokenURL:     strings.TrimSpace(cfg.GoogleTokenURL),
-		googleAPIEndpoint:  strings.TrimSpace(cfg.GoogleAPIEndpoint),
-		m365ClientID:       strings.TrimSpace(cfg.M365ClientID),
-		m365TenantID:       m365Tenant,
-		m365AuthBaseURL:    m365AuthBase,
-		m365GraphBaseURL:   strings.TrimRight(strings.TrimSpace(cfg.M365GraphBaseURL), "/"),
+		store:               cfg.TokenStore,
+		lockSeed:            maphash.MakeSeed(),
+		googleClientID:      strings.TrimSpace(cfg.GoogleClientID),
+		googleClientSecret:  strings.TrimSpace(cfg.GoogleClientSecret),
+		googleTokenURL:      strings.TrimSpace(cfg.GoogleTokenURL),
+		googleAPIEndpoint:   strings.TrimSpace(cfg.GoogleAPIEndpoint),
+		googleBaseTransport: googleapi.NewBaseTransport(),
+		m365ClientID:        strings.TrimSpace(cfg.M365ClientID),
+		m365TenantID:        m365Tenant,
+		m365AuthBaseURL:     m365AuthBase,
+		m365GraphBaseURL:    strings.TrimRight(strings.TrimSpace(cfg.M365GraphBaseURL), "/"),
 	}
 }
 
@@ -150,7 +152,9 @@ func (f *providerFactory) googleHTTPClient(
 		return nil, StoredCredential{}, err
 	}
 
-	var opts []googleapi.MCPClientOption
+	opts := []googleapi.MCPClientOption{
+		googleapi.WithMCPBaseTransport(f.googleBaseTransport),
+	}
 	if f.googleTokenURL != "" {
 		opts = append(opts, googleapi.WithMCPTokenURL(f.googleTokenURL))
 	}
@@ -168,6 +172,46 @@ func (f *providerFactory) googleHTTPClient(
 	}
 
 	return httpClient, cred, nil
+}
+
+// googleReadHTTPClient builds one request-scoped *http.Client backed by the
+// factory's shared credential-free base transport pool and a single reusable
+// TokenSource for concurrent reads within one workit_read batch.
+func (f *providerFactory) googleReadHTTPClient(
+	ctx context.Context,
+	cred StoredCredential,
+	checkRedirect func(*http.Request, []*http.Request) error,
+) (*http.Client, error) {
+	if f.googleClientID == "" || f.googleClientSecret == "" {
+		return nil, errProviderNotConfigured
+	}
+
+	opts := []googleapi.MCPClientOption{
+		googleapi.WithMCPBaseTransport(f.googleBaseTransport),
+	}
+	if f.googleTokenURL != "" {
+		opts = append(opts, googleapi.WithMCPTokenURL(f.googleTokenURL))
+	}
+
+	ts, err := googleapi.NewRefreshTokenSource(
+		ctx,
+		f.googleClientID,
+		f.googleClientSecret,
+		cred.RefreshToken,
+		cred.Scopes,
+		opts...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create google read token source: %w", err)
+	}
+
+	return &http.Client{
+		Transport: &oauth2.Transport{
+			Source: oauth2.ReuseTokenSource(nil, ts),
+			Base:   f.googleBaseTransport,
+		},
+		CheckRedirect: checkRedirect,
+	}, nil
 }
 
 func (f *providerFactory) driveService(ctx context.Context, tenant TenantKey, account string) (*drive.Service, StoredCredential, error) {

@@ -17,7 +17,8 @@ var (
 )
 
 type mcpClientConfig struct {
-	tokenURL string
+	tokenURL      string
+	baseTransport http.RoundTripper
 }
 
 // MCPClientOption configures NewHTTPClientFromRefreshTokenWithOptions.
@@ -59,7 +60,13 @@ func NewHTTPClientFromRefreshTokenWithOptions(
 		return nil, err
 	}
 
-	baseTransport := newBaseTransport()
+	cfg := resolveMCPClientConfig(opts)
+
+	baseTransport := cfg.baseTransport
+	if baseTransport == nil {
+		baseTransport = newBaseTransport()
+	}
+
 	retryTransport := NewRetryTransport(&oauth2.Transport{
 		Source: ts,
 		Base:   baseTransport,
@@ -84,13 +91,7 @@ func NewRefreshTokenSource(
 		return nil, errMissingMCPRefreshToken
 	}
 
-	cfg := mcpClientConfig{}
-
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
+	cfg := resolveMCPClientConfig(opts)
 
 	endpoint := google.Endpoint
 	if cfg.tokenURL != "" {
@@ -104,8 +105,42 @@ func NewRefreshTokenSource(
 		Scopes:       append([]string(nil), scopes...),
 	}
 
-	// Ensure refresh-token exchanges don't hang forever.
-	tokenCtx := context.WithValue(ctx, oauth2.HTTPClient, &http.Client{Timeout: defaultHTTPTimeout})
+	// Ensure refresh-token exchanges don't hang forever while reusing any
+	// shared credential-free base transport pool.
+	tokenClient := &http.Client{Timeout: defaultHTTPTimeout}
+	if cfg.baseTransport != nil {
+		tokenClient.Transport = cfg.baseTransport
+	}
+
+	tokenCtx := context.WithValue(ctx, oauth2.HTTPClient, tokenClient)
 
 	return oauthCfg.TokenSource(tokenCtx, &oauth2.Token{RefreshToken: refreshToken}), nil
+}
+
+// NewBaseTransport returns a cloned credential-free *http.Transport suitable
+// for reuse across request-scoped OAuth clients.
+func NewBaseTransport() *http.Transport {
+	return newBaseTransport()
+}
+
+// WithMCPBaseTransport reuses a shared credential-free base transport for both
+// OAuth token refreshes and upstream Google API requests.
+func WithMCPBaseTransport(rt http.RoundTripper) MCPClientOption {
+	return func(cfg *mcpClientConfig) {
+		if rt != nil {
+			cfg.baseTransport = rt
+		}
+	}
+}
+
+func resolveMCPClientConfig(opts []MCPClientOption) mcpClientConfig {
+	var cfg mcpClientConfig
+
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	return cfg
 }

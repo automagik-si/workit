@@ -32,6 +32,9 @@ const (
 	defaultHeartbeat      = 15 * time.Second
 	sessionIDRandomBytes  = 32
 	headerMCPSessionID    = "Mcp-Session-Id"
+	headerMCPProfile      = "X-Workit-MCP-Profile"
+	mcpProfileFull        = "full"
+	mcpProfileCore        = "core"
 )
 
 var (
@@ -81,6 +84,7 @@ type Config struct {
 type mcpSession struct {
 	ID         string
 	Tenant     TenantKey
+	Profile    string
 	CreatedAt  time.Time
 	LastSeenAt time.Time
 	done       chan struct{}
@@ -198,7 +202,10 @@ func NewServer(cfg Config) (*Server, error) {
 
 	conns.providers = providers
 
-	tools := newToolRegistry(cfg.ReadOnly, conns, providers)
+	tools, err := newToolRegistry(cfg.ReadOnly, cfg.MasterKey, cfg.Now, conns, providers)
+	if err != nil {
+		return nil, err
+	}
 
 	allowedOrigin := make(map[string]struct{}, len(cfg.AllowedOrigins))
 	for _, orig := range cfg.AllowedOrigins {
@@ -675,7 +682,18 @@ func (s *Server) handleMCPPost(w http.ResponseWriter, r *http.Request, claims To
 			return
 		}
 
-		sess, sessErr := s.createSession(tenant)
+		profile, profErr := resolveMCPProfile(r)
+		if profErr != nil {
+			writeJSONResponse(w, http.StatusBadRequest, jsonRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &jsonRPCError{Code: -32602, Message: profErr.Error()},
+			})
+
+			return
+		}
+
+		sess, sessErr := s.createSession(tenant, profile)
 		if sessErr != nil {
 			http.Error(w, "failed to create session", http.StatusInternalServerError)
 			return
@@ -702,7 +720,8 @@ func (s *Server) handleMCPPost(w http.ResponseWriter, r *http.Request, claims To
 		return
 	}
 
-	if _, ok := s.requireOwnedSession(w, r, tenant); !ok {
+	sess, ok := s.requireOwnedSession(w, r, tenant)
+	if !ok {
 		return
 	}
 
@@ -712,7 +731,7 @@ func (s *Server) handleMCPPost(w http.ResponseWriter, r *http.Request, claims To
 		return
 	}
 
-	resp := s.dispatchJSONRPC(r.Context(), claims, req)
+	resp := s.dispatchJSONRPC(r.Context(), claims, sess.Profile, req)
 	s.writeMCPResponse(w, r, resp)
 }
 
@@ -763,7 +782,7 @@ func (s *Server) handleMCPDelete(w http.ResponseWriter, r *http.Request, claims 
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) dispatchJSONRPC(ctx context.Context, claims TokenClaims, req jsonRPCRequest) jsonRPCResponse {
+func (s *Server) dispatchJSONRPC(ctx context.Context, claims TokenClaims, profile string, req jsonRPCRequest) jsonRPCResponse {
 	switch req.Method {
 	case "ping":
 		return jsonRPCResponse{
@@ -776,7 +795,7 @@ func (s *Server) dispatchJSONRPC(ctx context.Context, claims TokenClaims, req js
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
-				"tools": s.tools.list(),
+				"tools": s.tools.list(profile),
 			},
 		}
 	case "tools/call":
@@ -793,7 +812,7 @@ func (s *Server) dispatchJSONRPC(ctx context.Context, claims TokenClaims, req js
 			}
 		}
 
-		res, errCode, err := s.tools.call(ctx, claims, strings.TrimSpace(params.Name), params.Arguments)
+		res, errCode, err := s.tools.call(ctx, claims, profile, strings.TrimSpace(params.Name), params.Arguments)
 		if err != nil {
 			return jsonRPCResponse{
 				JSONRPC: "2.0",
@@ -838,16 +857,21 @@ func (s *Server) writeMCPResponse(w http.ResponseWriter, r *http.Request, resp j
 	writeJSONResponse(w, http.StatusOK, resp)
 }
 
-func (s *Server) createSession(tenant TenantKey) (*mcpSession, error) {
+func (s *Server) createSession(tenant TenantKey, profile string) (*mcpSession, error) {
 	id, err := randomURLToken(sessionIDRandomBytes)
 	if err != nil {
 		return nil, err
+	}
+
+	if profile == "" {
+		profile = mcpProfileFull
 	}
 
 	now := s.nowFn().UTC()
 	sess := &mcpSession{
 		ID:         id,
 		Tenant:     tenant.normalized(),
+		Profile:    profile,
 		CreatedAt:  now,
 		LastSeenAt: now,
 		done:       make(chan struct{}),
@@ -859,6 +883,33 @@ func (s *Server) createSession(tenant TenantKey) (*mcpSession, error) {
 	s.sessionMu.Unlock()
 
 	return sess, nil
+}
+
+var errInvalidMCPProfile = errors.New("mcp: invalid profile")
+
+func resolveMCPProfile(r *http.Request) (string, error) {
+	hdr := strings.ToLower(strings.TrimSpace(r.Header.Get(headerMCPProfile)))
+	qry := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("profile")))
+
+	if hdr != "" && qry != "" && hdr != qry {
+		return "", fmt.Errorf("%w: conflicting header and query profile values", errInvalidMCPProfile)
+	}
+
+	chosen := hdr
+	if chosen == "" {
+		chosen = qry
+	}
+
+	if chosen == "" {
+		return mcpProfileFull, nil
+	}
+
+	switch chosen {
+	case mcpProfileFull, mcpProfileCore:
+		return chosen, nil
+	default:
+		return "", fmt.Errorf("%w: %q (expected %q or %q)", errInvalidMCPProfile, chosen, mcpProfileFull, mcpProfileCore)
+	}
 }
 
 func (s *Server) requireOwnedSession(w http.ResponseWriter, r *http.Request, caller TenantKey) (*mcpSession, bool) {
