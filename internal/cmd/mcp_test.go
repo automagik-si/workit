@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -268,4 +269,226 @@ func TestMCPServerVersion(t *testing.T) {
 			t.Errorf("mcpServerVersion() with version=%q = %q, want %q", tc.buildVer, got, tc.want)
 		}
 	}
+}
+
+func runMCPServeDryRunJSON(t *testing.T, args ...string) map[string]any {
+	t.Helper()
+
+	fullArgs := append([]string{"--json", "--dry-run", "mcp", "serve"}, args...)
+	out := captureStdout(t, func() {
+		_ = captureStderr(t, func() {
+			if err := Execute(fullArgs); err != nil {
+				t.Fatalf("Execute(%v): %v", fullArgs, err)
+			}
+		})
+	})
+
+	var payload struct {
+		DryRun  bool           `json:"dry_run"`
+		Op      string         `json:"op"`
+		Request map[string]any `json:"request"`
+	}
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("unmarshal dry-run JSON: %v\nout=%q", err, out)
+	}
+	if !payload.DryRun || payload.Op != "mcp.serve" {
+		t.Fatalf("unexpected dry-run payload: %+v", payload)
+	}
+
+	return payload.Request
+}
+
+func unsetEnvForTest(t *testing.T, keys ...string) {
+	t.Helper()
+
+	for _, key := range keys {
+		prev, existed := os.LookupEnv(key)
+		_ = os.Unsetenv(key)
+		t.Cleanup(func() {
+			if existed {
+				_ = os.Setenv(key, prev)
+			} else {
+				_ = os.Unsetenv(key)
+			}
+		})
+	}
+}
+
+func TestMCPServe_ArtifactFlagsPrecedenceDryRunAndEphemeralValidation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
+	t.Setenv("WK_MCP_MASTER_KEY", testMCPMasterKeyHex)
+	unsetEnvForTest(t, "WK_ARTIFACT_DIR", "WK_ARTIFACT_MAX_TOTAL_BYTES", "WK_MCP_REQUIRE_EPHEMERAL_ARTIFACTS")
+
+	t.Run("db-sibling fallback and default max total bytes", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "state", "mcp_tokens.db")
+		req := runMCPServeDryRunJSON(t, "--db-path", dbPath)
+
+		wantDir := filepath.Clean(filepath.Join(filepath.Dir(dbPath), "artifacts"))
+		if got := req["artifact_dir"]; got != wantDir {
+			t.Fatalf("artifact_dir = %v, want %q", got, wantDir)
+		}
+		if got := req["artifact_dir_source"]; got != "db-sibling" {
+			t.Fatalf("artifact_dir_source = %v, want db-sibling", got)
+		}
+		if got, ok := req["artifact_max_total_bytes"].(float64); !ok || int64(got) != mcp.DefaultArtifactMaxTotalBytes {
+			t.Fatalf("artifact_max_total_bytes = %v, want %d", req["artifact_max_total_bytes"], mcp.DefaultArtifactMaxTotalBytes)
+		}
+		if got, ok := req["require_ephemeral_artifacts"].(bool); !ok || got {
+			t.Fatalf("require_ephemeral_artifacts = %v, want false", req["require_ephemeral_artifacts"])
+		}
+	})
+
+	t.Run("in-memory DB fallback uses temp source", func(t *testing.T) {
+		req := runMCPServeDryRunJSON(t, "--db-path", ":memory:")
+
+		if got := req["artifact_dir"]; got != "" {
+			t.Fatalf("artifact_dir = %v, want empty string", got)
+		}
+		if got := req["artifact_dir_source"]; got != "temp" {
+			t.Fatalf("artifact_dir_source = %v, want temp", got)
+		}
+	})
+
+	t.Run("WK_ARTIFACT_DIR env wins over db-sibling and expands tilde", func(t *testing.T) {
+		t.Setenv("WK_ARTIFACT_DIR", "~/ephemeral-env/sub/..")
+		dbPath := filepath.Join(t.TempDir(), "state", "mcp_tokens.db")
+
+		req := runMCPServeDryRunJSON(t, "--db-path", dbPath)
+
+		wantDir := filepath.Clean(filepath.Join(home, "ephemeral-env"))
+		if got := req["artifact_dir"]; got != wantDir {
+			t.Fatalf("artifact_dir = %v, want %q", got, wantDir)
+		}
+		if got := req["artifact_dir_source"]; got != "env" {
+			t.Fatalf("artifact_dir_source = %v, want env", got)
+		}
+	})
+
+	t.Run("artifact-dir flag wins over WK_ARTIFACT_DIR env", func(t *testing.T) {
+		t.Setenv("WK_ARTIFACT_DIR", filepath.Join(t.TempDir(), "from-env"))
+		flagDir := filepath.Join(t.TempDir(), "from-flag")
+
+		req := runMCPServeDryRunJSON(t, "--artifact-dir", flagDir)
+
+		if got := req["artifact_dir"]; got != filepath.Clean(flagDir) {
+			t.Fatalf("artifact_dir = %v, want %q", got, filepath.Clean(flagDir))
+		}
+		if got := req["artifact_dir_source"]; got != "flag" {
+			t.Fatalf("artifact_dir_source = %v, want flag", got)
+		}
+	})
+
+	t.Run("artifact-max-total-bytes from env and flag override", func(t *testing.T) {
+		t.Setenv("WK_ARTIFACT_MAX_TOTAL_BYTES", "50331648")
+		reqEnv := runMCPServeDryRunJSON(t)
+		if got, ok := reqEnv["artifact_max_total_bytes"].(float64); !ok || int64(got) != 50331648 {
+			t.Fatalf("env artifact_max_total_bytes = %v, want 50331648", reqEnv["artifact_max_total_bytes"])
+		}
+
+		reqFlag := runMCPServeDryRunJSON(t, "--artifact-max-total-bytes", "67108864")
+		if got, ok := reqFlag["artifact_max_total_bytes"].(float64); !ok || int64(got) != 67108864 {
+			t.Fatalf("flag artifact_max_total_bytes = %v, want 67108864", reqFlag["artifact_max_total_bytes"])
+		}
+	})
+
+	t.Run("negative artifact-max-total-bytes rejected cleanly", func(t *testing.T) {
+		_ = captureStderr(t, func() {
+			err := Execute([]string{"--dry-run", "mcp", "serve", "--artifact-max-total-bytes=-1"})
+			if err == nil {
+				t.Fatal("expected error for negative --artifact-max-total-bytes")
+			}
+			if ExitCode(err) != 2 {
+				t.Fatalf("expected exit code 2, got %d (%v)", ExitCode(err), err)
+			}
+		})
+
+		t.Setenv("WK_ARTIFACT_MAX_TOTAL_BYTES", "-1024")
+		_, _, err := (&MCPServeCmd{}).buildConfig(&RootFlags{})
+		if err == nil {
+			t.Fatal("expected buildConfig error for negative WK_ARTIFACT_MAX_TOTAL_BYTES")
+		}
+		if ExitCode(err) != 2 {
+			t.Fatalf("expected exit code 2, got %d (%v)", ExitCode(err), err)
+		}
+	})
+
+	t.Run("require-ephemeral-artifacts reports in dry-run when explicit dir provided", func(t *testing.T) {
+		explicitDir := filepath.Join(t.TempDir(), "tmpfs-mount")
+		req := runMCPServeDryRunJSON(
+			t,
+			"--artifact-dir", explicitDir,
+			"--artifact-max-total-bytes", "33554432",
+			"--require-ephemeral-artifacts",
+		)
+
+		if got := req["artifact_dir"]; got != filepath.Clean(explicitDir) {
+			t.Fatalf("artifact_dir = %v, want %q", got, filepath.Clean(explicitDir))
+		}
+		if got := req["artifact_dir_source"]; got != "flag" {
+			t.Fatalf("artifact_dir_source = %v, want flag", got)
+		}
+		if got, ok := req["artifact_max_total_bytes"].(float64); !ok || int64(got) != 33554432 {
+			t.Fatalf("artifact_max_total_bytes = %v, want 33554432", req["artifact_max_total_bytes"])
+		}
+		if got, ok := req["require_ephemeral_artifacts"].(bool); !ok || !got {
+			t.Fatalf("require_ephemeral_artifacts = %v, want true", req["require_ephemeral_artifacts"])
+		}
+	})
+
+	t.Run("require-ephemeral-artifacts rejects missing explicit dir without falling back to db-sibling", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "state", "mcp_tokens.db")
+		_ = captureStderr(t, func() {
+			err := Execute([]string{"--dry-run", "mcp", "serve", "--db-path", dbPath, "--require-ephemeral-artifacts"})
+			if err == nil {
+				t.Fatal("expected error when --require-ephemeral-artifacts is set without --artifact-dir/WK_ARTIFACT_DIR")
+			}
+			if ExitCode(err) != 2 {
+				t.Fatalf("expected exit code 2, got %d (%v)", ExitCode(err), err)
+			}
+		})
+
+		t.Setenv("WK_MCP_REQUIRE_EPHEMERAL_ARTIFACTS", "true")
+		_, _, err := (&MCPServeCmd{DBPath: dbPath}).buildConfig(&RootFlags{})
+		if err == nil {
+			t.Fatal("expected buildConfig error when WK_MCP_REQUIRE_EPHEMERAL_ARTIFACTS=true without WK_ARTIFACT_DIR")
+		}
+		if ExitCode(err) != 2 {
+			t.Fatalf("expected exit code 2, got %d (%v)", ExitCode(err), err)
+		}
+	})
+
+	t.Run("require-ephemeral-artifacts fails closed on startup for non-tmpfs directory", func(t *testing.T) {
+		nonTmpfsDir := filepath.Join(t.TempDir(), "plain-dir")
+		if err := os.MkdirAll(nonTmpfsDir, 0o700); err != nil {
+			t.Fatalf("mkdir nonTmpfsDir: %v", err)
+		}
+		if err := os.Chmod(nonTmpfsDir, 0o700); err != nil {
+			t.Fatalf("chmod nonTmpfsDir: %v", err)
+		}
+
+		cmd := &MCPServeCmd{
+			Addr:                      "127.0.0.1:0",
+			DBPath:                    ":memory:",
+			ArtifactDir:               nonTmpfsDir,
+			RequireEphemeralArtifacts: true,
+		}
+
+		err := cmd.Run(context.Background(), &RootFlags{ReadOnly: true})
+		if err == nil {
+			t.Fatal("expected startup error for non-tmpfs directory when RequireEphemeralArtifacts=true")
+		}
+		if !strings.Contains(err.Error(), "artifact_ephemeral_required") {
+			t.Fatalf("expected artifact_ephemeral_required error, got %v", err)
+		}
+
+		entries, readErr := os.ReadDir(nonTmpfsDir)
+		if readErr != nil {
+			t.Fatalf("readdir nonTmpfsDir: %v", readErr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected failed ephemeral preflight to leave dir untouched, found %d entries", len(entries))
+		}
+	})
 }

@@ -11,10 +11,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 	"unicode"
+
+	"github.com/alecthomas/kong"
 
 	"github.com/automagik-si/workit/internal/config"
 	"github.com/automagik-si/workit/internal/mcp"
@@ -27,6 +30,11 @@ const (
 	defaultMCPSecretsDir = "/run/arca-secrets"
 	// maxMCPSecretFileBytes bounds how much of a secret file is ever read.
 	maxMCPSecretFileBytes = 64 << 10
+
+	artifactDirSourceFlag      = "flag"
+	artifactDirSourceEnv       = "env"
+	artifactDirSourceDBSibling = "db-sibling"
+	artifactDirSourceTemp      = "temp"
 )
 
 // Names of the server secrets. Each one is both a file name inside the secrets
@@ -52,20 +60,31 @@ type MCPCmd struct {
 }
 
 type MCPServeCmd struct {
-	Addr                 string `name:"addr" env:"WK_MCP_ADDR" help:"HTTP listen address" default:":8080"`
-	ResourceURL          string `name:"resource-url" env:"WK_MCP_RESOURCE_URL" help:"Canonical public MCP resource URL" default:"https://workit.automagik.si"`
-	BaseURL              string `name:"base-url" env:"WK_MCP_BASE_URL" help:"Public base URL for OAuth endpoints and metadata (defaults to --resource-url)"`
-	Issuer               string `name:"issuer" env:"WK_MCP_ISSUER" help:"Upstream Automagik ID OIDC issuer URL" default:"https://id.automagik.si/api/auth"`
-	DBPath               string `name:"db-path" env:"WK_MCP_DB_PATH" help:"SQLite token store path (default: <config_dir>/mcp_tokens.db)"`
-	AllowedOrigins       string `name:"allowed-origins" env:"WK_MCP_ALLOWED_ORIGINS" help:"Comma-separated allowed browser Origin URLs"`
-	AppName              string `name:"app-name" env:"WK_MCP_APP_NAME" help:"Application name shown on verification and legal pages" default:"Workit MCP"`
-	SupportEmail         string `name:"support-email" env:"WK_MCP_SUPPORT_EMAIL" help:"Support email shown on verification and legal pages" default:"support@automagik.dev"`
-	OperatorName         string `name:"operator-name" env:"WK_MCP_OPERATOR_NAME" help:"Operator name shown on verification and legal pages" default:"Automagik"`
-	UpstreamClientID     string `name:"upstream-client-id" env:"WK_MCP_WORKIT_CLIENT_ID" help:"Upstream Automagik ID OAuth client ID" default:"workit-mcp"`
-	UpstreamClientSecret string `name:"upstream-client-secret" help:"Upstream Automagik ID OAuth client secret (overrides the WK_MCP_WORKIT_CLIENT_SECRET secret file and environment variable)"`
-	SecretsDir           string `name:"secrets-dir" env:"WK_MCP_SECRETS_DIR" help:"Directory holding one file per secret, named by its key; a present file wins over the environment variable of the same name" default:"/run/arca-secrets"`
+	Addr                      string `name:"addr" env:"WK_MCP_ADDR" help:"HTTP listen address" default:":8080"`
+	ResourceURL               string `name:"resource-url" env:"WK_MCP_RESOURCE_URL" help:"Canonical public MCP resource URL" default:"https://workit.automagik.si"`
+	BaseURL                   string `name:"base-url" env:"WK_MCP_BASE_URL" help:"Public base URL for OAuth endpoints and metadata (defaults to --resource-url)"`
+	Issuer                    string `name:"issuer" env:"WK_MCP_ISSUER" help:"Upstream Automagik ID OIDC issuer URL" default:"https://id.automagik.si/api/auth"`
+	DBPath                    string `name:"db-path" env:"WK_MCP_DB_PATH" help:"SQLite token store path (default: <config_dir>/mcp_tokens.db)"`
+	AllowedOrigins            string `name:"allowed-origins" env:"WK_MCP_ALLOWED_ORIGINS" help:"Comma-separated allowed browser Origin URLs"`
+	AppName                   string `name:"app-name" env:"WK_MCP_APP_NAME" help:"Application name shown on verification and legal pages" default:"Workit MCP"`
+	SupportEmail              string `name:"support-email" env:"WK_MCP_SUPPORT_EMAIL" help:"Support email shown on verification and legal pages" default:"support@automagik.dev"`
+	OperatorName              string `name:"operator-name" env:"WK_MCP_OPERATOR_NAME" help:"Operator name shown on verification and legal pages" default:"Automagik"`
+	UpstreamClientID          string `name:"upstream-client-id" env:"WK_MCP_WORKIT_CLIENT_ID" help:"Upstream Automagik ID OAuth client ID" default:"workit-mcp"`
+	UpstreamClientSecret      string `name:"upstream-client-secret" help:"Upstream Automagik ID OAuth client secret (overrides the WK_MCP_WORKIT_CLIENT_SECRET secret file and environment variable)"`
+	SecretsDir                string `name:"secrets-dir" env:"WK_MCP_SECRETS_DIR" help:"Directory holding one file per secret, named by its key; a present file wins over the environment variable of the same name" default:"/run/arca-secrets"`
+	ArtifactDir               string `name:"artifact-dir" env:"WK_ARTIFACT_DIR" help:"Directory for ephemeral MCP artifacts (default: sibling artifacts dir of --db-path, or temp dir for in-memory DB)"`
+	ArtifactMaxTotalBytes     int64  `name:"artifact-max-total-bytes" env:"WK_ARTIFACT_MAX_TOTAL_BYTES" help:"Global artifact store capacity budget in bytes across all tenants (0 uses default 96 MiB)" default:"0"`
+	RequireEphemeralArtifacts bool   `name:"require-ephemeral-artifacts" env:"WK_MCP_REQUIRE_EPHEMERAL_ARTIFACTS" help:"Require --artifact-dir/WK_ARTIFACT_DIR to be a pre-existing 0700 dedicated tmpfs mount with nodev,nosuid,noexec (Linux only)"`
 
-	onListen func(net.Addr)
+	parsedByKong        bool
+	artifactDirFromFlag bool
+	onListen            func(net.Addr)
+}
+
+func (c *MCPServeCmd) AfterApply(kctx *kong.Context) error {
+	c.parsedByKong = true
+	c.artifactDirFromFlag = flagProvided(kctx, "artifact-dir")
+	return nil
 }
 
 func (c *MCPServeCmd) buildConfig(flags *RootFlags) (mcp.Config, string, error) {
@@ -109,34 +128,143 @@ func (c *MCPServeCmd) buildConfig(flags *RootFlags) (mcp.Config, string, error) 
 			return mcp.Config{}, "", fmt.Errorf("expand db-path: %w", expErr)
 		}
 		dbPath = expanded
-		if mkErr := os.MkdirAll(filepath.Dir(dbPath), 0o700); mkErr != nil {
-			return mcp.Config{}, "", fmt.Errorf("ensure db-path dir: %w", mkErr)
+		if !isInMemorySQLitePath(dbPath) {
+			if mkErr := os.MkdirAll(filepath.Dir(dbPath), 0o700); mkErr != nil {
+				return mcp.Config{}, "", fmt.Errorf("ensure db-path dir: %w", mkErr)
+			}
 		}
+	}
+
+	artifactDir, _, artifactMaxTotalBytes, requireEphemeral, err := c.resolveArtifactSettings(dbPath)
+	if err != nil {
+		return mcp.Config{}, "", err
 	}
 
 	readOnly := flags != nil && flags.ReadOnly
 
 	cfg := mcp.Config{
-		Addr:                 addr,
-		BaseURL:              baseURL,
-		ResourceURL:          resourceURL,
-		UpstreamIssuer:       issuer,
-		UpstreamClientID:     upstreamClientID,
-		UpstreamClientSecret: upstreamClientSecret,
-		GoogleClientID:       secrets[mcpEnvGoogleClientID],
-		GoogleClientSecret:   secrets[mcpEnvGoogleClientSecret],
-		M365ClientID:         secrets[mcpEnvM365ClientID],
-		M365TenantID:         secrets[mcpEnvM365TenantID],
-		MasterKey:            masterKey,
-		AllowedOrigins:       splitCommaList(allowedOriginsRaw),
-		ReadOnly:             readOnly,
-		AppName:              appName,
-		ServerVersion:        mcpServerVersion(),
-		SupportEmail:         supportEmail,
-		OperatorName:         operatorName,
+		Addr:                      addr,
+		BaseURL:                   baseURL,
+		ResourceURL:               resourceURL,
+		UpstreamIssuer:            issuer,
+		UpstreamClientID:          upstreamClientID,
+		UpstreamClientSecret:      upstreamClientSecret,
+		GoogleClientID:            secrets[mcpEnvGoogleClientID],
+		GoogleClientSecret:        secrets[mcpEnvGoogleClientSecret],
+		M365ClientID:              secrets[mcpEnvM365ClientID],
+		M365TenantID:              secrets[mcpEnvM365TenantID],
+		MasterKey:                 masterKey,
+		AllowedOrigins:            splitCommaList(allowedOriginsRaw),
+		ReadOnly:                  readOnly,
+		AppName:                   appName,
+		ServerVersion:             mcpServerVersion(),
+		SupportEmail:              supportEmail,
+		OperatorName:              operatorName,
+		ArtifactDir:               artifactDir,
+		ArtifactMaxTotalBytes:     artifactMaxTotalBytes,
+		RequireEphemeralArtifacts: requireEphemeral,
 	}
 
 	return cfg, dbPath, nil
+}
+
+func (c *MCPServeCmd) resolveArtifactSettings(dbPath string) (string, string, int64, bool, error) {
+	maxTotalBytes := c.ArtifactMaxTotalBytes
+	if !c.parsedByKong && maxTotalBytes == 0 {
+		if raw := strings.TrimSpace(os.Getenv("WK_ARTIFACT_MAX_TOTAL_BYTES")); raw != "" {
+			parsed, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				return "", "", 0, false, usagef("invalid WK_ARTIFACT_MAX_TOTAL_BYTES %q: %w", raw, err)
+			}
+			maxTotalBytes = parsed
+		}
+	}
+
+	if maxTotalBytes < 0 {
+		return "", "", 0, false, usagef("--artifact-max-total-bytes must be >= 0 (got %d)", maxTotalBytes)
+	}
+
+	if maxTotalBytes == 0 {
+		maxTotalBytes = mcp.DefaultArtifactMaxTotalBytes
+	}
+
+	requireEphemeral := c.RequireEphemeralArtifacts
+	if !c.parsedByKong && !requireEphemeral {
+		if raw := strings.TrimSpace(os.Getenv("WK_MCP_REQUIRE_EPHEMERAL_ARTIFACTS")); raw != "" {
+			parsed, err := strconv.ParseBool(raw)
+			if err != nil {
+				return "", "", 0, false, usagef("invalid WK_MCP_REQUIRE_EPHEMERAL_ARTIFACTS %q: %w", raw, err)
+			}
+			requireEphemeral = parsed
+		}
+	}
+
+	flagVal := strings.TrimSpace(c.ArtifactDir)
+	envVal := strings.TrimSpace(os.Getenv("WK_ARTIFACT_DIR"))
+
+	var (
+		rawDir string
+		source string
+	)
+
+	if c.parsedByKong {
+		switch {
+		case c.artifactDirFromFlag:
+			if flagVal != "" {
+				rawDir = flagVal
+				source = artifactDirSourceFlag
+			}
+		case flagVal != "":
+			rawDir = flagVal
+			source = artifactDirSourceEnv
+		case envVal != "":
+			rawDir = envVal
+			source = artifactDirSourceEnv
+		}
+	} else {
+		switch {
+		case flagVal != "":
+			rawDir = flagVal
+			source = artifactDirSourceFlag
+		case envVal != "":
+			rawDir = envVal
+			source = artifactDirSourceEnv
+		}
+	}
+
+	if rawDir != "" {
+		expanded, err := config.ExpandPath(rawDir)
+		if err != nil {
+			return "", "", 0, false, fmt.Errorf("expand artifact-dir: %w", err)
+		}
+
+		absDir, err := filepath.Abs(expanded)
+		if err != nil {
+			return "", "", 0, false, fmt.Errorf("resolve artifact-dir: %w", err)
+		}
+
+		return filepath.Clean(absDir), source, maxTotalBytes, requireEphemeral, nil
+	}
+
+	if requireEphemeral {
+		return "", "", 0, false, usagef("--require-ephemeral-artifacts requires an explicit --artifact-dir or WK_ARTIFACT_DIR")
+	}
+
+	if dbPath != "" && !isInMemorySQLitePath(dbPath) {
+		absDB, err := filepath.Abs(dbPath)
+		if err == nil {
+			return filepath.Clean(filepath.Join(filepath.Dir(absDB), "artifacts")), artifactDirSourceDBSibling, maxTotalBytes, false, nil
+		}
+
+		return filepath.Clean(filepath.Join(filepath.Dir(dbPath), "artifacts")), artifactDirSourceDBSibling, maxTotalBytes, false, nil
+	}
+
+	return "", artifactDirSourceTemp, maxTotalBytes, false, nil
+}
+
+func isInMemorySQLitePath(dbPath string) bool {
+	trimmed := strings.TrimSpace(dbPath)
+	return strings.EqualFold(trimmed, ":memory:") || strings.Contains(strings.ToLower(trimmed), "mode=memory")
 }
 
 func (c *MCPServeCmd) resolveSecretsDir() (string, error) {
@@ -243,19 +371,28 @@ func (c *MCPServeCmd) Run(ctx context.Context, flags *RootFlags) error {
 		return err
 	}
 
+	_, artifactDirSource, _, _, err := c.resolveArtifactSettings(dbPath)
+	if err != nil {
+		return err
+	}
+
 	if dryRunErr := dryRunExit(ctx, flags, "mcp.serve", map[string]any{
-		"addr":               cfg.Addr,
-		"base_url":           cfg.BaseURL,
-		"resource_url":       cfg.ResourceURL,
-		"issuer":             cfg.UpstreamIssuer,
-		"db_path":            dbPath,
-		"secrets_dir":        secretsDir,
-		"read_only":          cfg.ReadOnly,
-		"allowed_origins":    cfg.AllowedOrigins,
-		"app_name":           cfg.AppName,
-		"support_email":      cfg.SupportEmail,
-		"operator_name":      cfg.OperatorName,
-		"upstream_client_id": cfg.UpstreamClientID,
+		"addr":                        cfg.Addr,
+		"base_url":                    cfg.BaseURL,
+		"resource_url":                cfg.ResourceURL,
+		"issuer":                      cfg.UpstreamIssuer,
+		"db_path":                     dbPath,
+		"secrets_dir":                 secretsDir,
+		"artifact_dir":                cfg.ArtifactDir,
+		"artifact_dir_source":         artifactDirSource,
+		"artifact_max_total_bytes":    cfg.ArtifactMaxTotalBytes,
+		"require_ephemeral_artifacts": cfg.RequireEphemeralArtifacts,
+		"read_only":                   cfg.ReadOnly,
+		"allowed_origins":             cfg.AllowedOrigins,
+		"app_name":                    cfg.AppName,
+		"support_email":               cfg.SupportEmail,
+		"operator_name":               cfg.OperatorName,
+		"upstream_client_id":          cfg.UpstreamClientID,
 	}); dryRunErr != nil {
 		return dryRunErr
 	}
@@ -267,9 +404,6 @@ func (c *MCPServeCmd) Run(ctx context.Context, flags *RootFlags) error {
 	defer func() { _ = store.Close() }()
 
 	cfg.TokenStore = store
-	if cfg.ArtifactDir == "" && dbPath != "" && !strings.EqualFold(strings.TrimSpace(dbPath), ":memory:") && !strings.Contains(strings.ToLower(dbPath), "mode=memory") {
-		cfg.ArtifactDir = filepath.Join(filepath.Dir(dbPath), "artifacts")
-	}
 
 	srv, err := mcp.NewServer(cfg)
 	if err != nil {

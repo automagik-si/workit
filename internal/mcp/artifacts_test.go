@@ -3,8 +3,10 @@ package mcp
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1470,4 +1473,492 @@ func writeCustomZip(t *testing.T, dst string, fn func(zw *zip.Writer)) {
 	if err := f.Close(); err != nil {
 		t.Fatalf("close zip file: %v", err)
 	}
+}
+
+func artifactStoreAccounting(store *artifactStore) (committed, reserved int64, tenantReservedCount int) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	return store.committedBytes, store.reservedBytes, len(store.tenantReserved)
+}
+
+func assertNoLeftoverTempOrWorkEntries(t *testing.T, dir string) {
+	t.Helper()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", dir, err)
+	}
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if isOwnedArtifactTempFileName(name) || isOwnedDOCXWorkDirName(name) {
+			t.Fatalf("expected no leftover temp/work entries in %s, found %q", dir, name)
+		}
+	}
+}
+
+type failingAfterReader struct {
+	payload []byte
+	offset  int
+	failErr error
+}
+
+func (r *failingAfterReader) Read(p []byte) (int, error) {
+	if r.offset >= len(r.payload) {
+		return 0, r.failErr
+	}
+
+	n := copy(p, r.payload[r.offset:])
+	r.offset += n
+
+	return n, nil
+}
+
+func TestArtifactStore_GlobalCapacityMultiTenantEnforcement(t *testing.T) {
+	t.Parallel()
+
+	t.Run("negative MaxTotalBytes rejected", func(t *testing.T) {
+		t.Parallel()
+
+		store, err := newArtifactStore(artifactStoreConfig{
+			Dir:           t.TempDir(),
+			MaxTotalBytes: -1,
+			ReapInterval:  time.Hour,
+		})
+		if !errors.Is(err, errArtifactInvalidConfig) {
+			if store != nil {
+				_ = store.Close()
+			}
+
+			t.Fatalf("expected errArtifactInvalidConfig for negative MaxTotalBytes, got %v", err)
+		}
+	})
+
+	t.Run("RequireEphemeral rejects empty Dir", func(t *testing.T) {
+		t.Parallel()
+
+		store, err := newArtifactStore(artifactStoreConfig{
+			RequireEphemeral: true,
+			ReapInterval:     time.Hour,
+		})
+		if !errors.Is(err, errArtifactEphemeralRequired) {
+			if store != nil {
+				_ = store.Close()
+			}
+
+			t.Fatalf("expected errArtifactEphemeralRequired for empty Dir, got %v", err)
+		}
+	})
+
+	t.Run("Tenant A 40 MiB and Tenant B 40 MiB rejected under 64 MiB global cap", func(t *testing.T) {
+		t.Parallel()
+
+		const (
+			globalCap = 64 << 20
+			tenantCap = 64 << 20
+			fortyMiB  = 40 << 20
+		)
+
+		dir := t.TempDir()
+
+		store, err := newArtifactStore(artifactStoreConfig{
+			Dir:              dir,
+			MaxArtifactBytes: fortyMiB,
+			MaxTenantBytes:   tenantCap,
+			MaxTotalBytes:    globalCap,
+			ReapInterval:     time.Hour,
+		})
+		if err != nil {
+			t.Fatalf("newArtifactStore: %v", err)
+		}
+
+		defer func() { _ = store.Close() }()
+
+		tenantA := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "tenant-a"}
+		tenantB := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "tenant-b"}
+
+		payloadA := bytes.Repeat([]byte("A"), fortyMiB)
+
+		metaA, err := store.Put(tenantA, artifactPutParams{
+			Account:  "a@example.com",
+			Provider: ProviderGoogle,
+			Filename: "tenant-a.bin",
+		}, 0, bytes.NewReader(payloadA))
+		if err != nil {
+			t.Fatalf("tenantA Put 40 MiB: %v", err)
+		}
+
+		// Tenant B attempts 40 MiB -> MUST fail cleanly with errArtifactStoreFull without spilling or corrupting Tenant A.
+		payloadB := bytes.Repeat([]byte("B"), fortyMiB)
+		if _, putErr := store.Put(tenantB, artifactPutParams{
+			Account:  "b@example.com",
+			Provider: ProviderGoogle,
+			Filename: "tenant-b.bin",
+		}, 0, bytes.NewReader(payloadB)); !errors.Is(putErr, errArtifactStoreFull) {
+			t.Fatalf("expected errArtifactStoreFull for tenantB 40 MiB under 64 MiB cap, got %v", putErr)
+		}
+
+		committed, reserved, tenantResCount := artifactStoreAccounting(store)
+		if committed != fortyMiB || reserved != 0 || tenantResCount != 0 {
+			t.Fatalf("unexpected accounting after rejection: committed=%d reserved=%d tenantRes=%d", committed, reserved, tenantResCount)
+		}
+
+		assertNoLeftoverTempOrWorkEntries(t, dir)
+
+		// Tenant A's artifact MUST remain completely intact and SHA-256 verified.
+		_, _, releaseA, err := store.OpenVerified(tenantA, metaA.ID)
+		if err != nil {
+			t.Fatalf("OpenVerified tenantA after tenantB rejection: %v", err)
+		}
+
+		releaseA()
+
+		// Tenant B can still commit up to the remaining 24 MiB.
+		const twentyFourMiB = 24 << 20
+		if _, err := store.Put(tenantB, artifactPutParams{
+			Account:  "b@example.com",
+			Provider: ProviderGoogle,
+			Filename: "tenant-b-fits.bin",
+		}, 0, bytes.NewReader(bytes.Repeat([]byte("b"), twentyFourMiB))); err != nil {
+			t.Fatalf("expected tenantB 24 MiB to fit remaining capacity, got %v", err)
+		}
+
+		committed, reserved, _ = artifactStoreAccounting(store)
+		if committed != globalCap || reserved != 0 {
+			t.Fatalf("expected committed=%d reserved=0, got committed=%d reserved=%d", globalCap, committed, reserved)
+		}
+	})
+}
+
+func TestArtifactStore_ConcurrentReservationsAndCapacityRecovery(t *testing.T) {
+	t.Parallel()
+
+	var clockMu sync.Mutex
+	clock := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+
+		return clock
+	}
+
+	const (
+		chunkSize   = 250
+		maxWinners  = 4
+		globalCap   = chunkSize * maxWinners
+		goroutines  = 20
+		tenantCount = 4
+	)
+
+	dir := t.TempDir()
+
+	store, err := newArtifactStore(artifactStoreConfig{
+		Dir:              dir,
+		TTL:              5 * time.Minute,
+		ReapInterval:     time.Hour,
+		MaxArtifactBytes: 500,
+		MaxTenantBytes:   globalCap,
+		MaxTotalBytes:    globalCap,
+		Now:              nowFn,
+	})
+	if err != nil {
+		t.Fatalf("newArtifactStore: %v", err)
+	}
+
+	defer func() { _ = store.Close() }()
+
+	start := make(chan struct{})
+
+	var (
+		wg        sync.WaitGroup
+		succeeded atomic.Int32
+		fullErrs  atomic.Int32
+		otherErrs atomic.Int32
+		winnersMu sync.Mutex
+		winners   []struct {
+			tenant TenantKey
+			meta   artifactMeta
+		}
+	)
+
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+
+		tenant := TenantKey{
+			Issuer:  DefaultUpstreamIssuer,
+			Subject: fmt.Sprintf("tenant-%d", i%tenantCount),
+		}
+		account := fmt.Sprintf("user-%d@example.com", i%tenantCount)
+		payload := bytes.Repeat([]byte{byte('a' + (i % 26))}, chunkSize)
+
+		go func(idx int, tk TenantKey, acct string, data []byte) {
+			defer wg.Done()
+
+			<-start
+
+			meta, putErr := store.Put(tk, artifactPutParams{
+				Account:  acct,
+				Provider: ProviderGoogle,
+				Filename: fmt.Sprintf("race-%d.bin", idx),
+			}, 0, bytes.NewReader(data))
+			if putErr == nil {
+				succeeded.Add(1)
+				winnersMu.Lock()
+
+				winners = append(winners, struct {
+					tenant TenantKey
+					meta   artifactMeta
+				}{tenant: tk, meta: meta})
+
+				winnersMu.Unlock()
+
+				return
+			}
+
+			if errors.Is(putErr, errArtifactStoreFull) {
+				fullErrs.Add(1)
+				return
+			}
+
+			otherErrs.Add(1)
+		}(i, tenant, account, payload)
+	}
+
+	close(start)
+	wg.Wait()
+
+	if succeeded.Load() != maxWinners {
+		t.Fatalf("expected exactly %d winners, got %d (fullErrs=%d otherErrs=%d)", maxWinners, succeeded.Load(), fullErrs.Load(), otherErrs.Load())
+	}
+
+	if fullErrs.Load() != goroutines-maxWinners || otherErrs.Load() != 0 {
+		t.Fatalf("expected %d errArtifactStoreFull and 0 other errors, got full=%d other=%d", goroutines-maxWinners, fullErrs.Load(), otherErrs.Load())
+	}
+
+	committed, reserved, tenantResCount := artifactStoreAccounting(store)
+	if committed != globalCap || reserved != 0 || tenantResCount != 0 {
+		t.Fatalf("unexpected accounting after race: committed=%d reserved=%d tenantRes=%d", committed, reserved, tenantResCount)
+	}
+
+	assertNoLeftoverTempOrWorkEntries(t, dir)
+
+	// Verify deferred-unlink accounting: hold an open ref on one winner, purge its account,
+	// confirm global bytes remain occupied until release(), then recover immediately!
+	first := winners[0]
+
+	_, _, relFirst, err := store.OpenVerified(first.tenant, first.meta.ID)
+	if err != nil {
+		t.Fatalf("OpenVerified winner[0]: %v", err)
+	}
+
+	purgedCount := store.PurgeAccount(first.tenant, ProviderGoogle, first.meta.Account)
+	if purgedCount < 1 {
+		relFirst()
+		t.Fatalf("expected at least 1 purged artifact, got %d", purgedCount)
+	}
+
+	// If only 1 artifact belonged to first.tenant, store is STILL full until relFirst() unlinks the file!
+	if purgedCount == 1 {
+		if _, putErr := store.Put(
+			TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "fresh-tenant"},
+			artifactPutParams{Filename: "blocked-by-open-ref.bin"},
+			0,
+			bytes.NewReader(bytes.Repeat([]byte("z"), chunkSize)),
+		); !errors.Is(putErr, errArtifactStoreFull) {
+			relFirst()
+			t.Fatalf("expected errArtifactStoreFull while purged artifact still referenced, got %v", putErr)
+		}
+	}
+
+	relFirst()
+
+	// Now capacity has recovered for at least chunkSize bytes.
+	freshTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "fresh-tenant"}
+
+	// Also verify a mid-stream reader failure leaks zero reservations.
+	if _, failErr := store.Put(
+		freshTenant,
+		artifactPutParams{Filename: "broken.bin"},
+		0,
+		&failingAfterReader{
+			payload: bytes.Repeat([]byte("x"), 100),
+			failErr: io.ErrUnexpectedEOF,
+		},
+	); !errors.Is(failErr, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected io.ErrUnexpectedEOF, got %v", failErr)
+	}
+
+	_, reservedAfterErr, tenantResAfterErr := artifactStoreAccounting(store)
+	if reservedAfterErr != 0 || tenantResAfterErr != 0 {
+		t.Fatalf("leaked reservation after stream error: reserved=%d tenantRes=%d", reservedAfterErr, tenantResAfterErr)
+	}
+
+	if _, putErr := store.Put(
+		freshTenant,
+		artifactPutParams{Filename: "recovered.bin"},
+		0,
+		bytes.NewReader(bytes.Repeat([]byte("r"), chunkSize)),
+	); putErr != nil {
+		t.Fatalf("expected capacity to recover after purge+release, got %v", putErr)
+	}
+
+	// Advance clock past TTL -> full capacity recovers on expiry!
+	clockMu.Lock()
+	clock = clock.Add(10 * time.Minute)
+
+	clockMu.Unlock()
+
+	if _, putErr := store.Put(
+		freshTenant,
+		artifactPutParams{Filename: "after-expiry.bin"},
+		0,
+		bytes.NewReader(bytes.Repeat([]byte("e"), 500)),
+	); putErr != nil {
+		t.Fatalf("expected capacity to recover after TTL expiry, got %v", putErr)
+	}
+
+	committed, reserved, tenantResCount = artifactStoreAccounting(store)
+	if committed != 500 || reserved != 0 || tenantResCount != 0 {
+		t.Fatalf("unexpected accounting after expiry recovery: committed=%d reserved=%d tenantRes=%d", committed, reserved, tenantResCount)
+	}
+
+	assertNoLeftoverTempOrWorkEntries(t, dir)
+}
+
+func TestDOCXTrackReplace_RespectsGlobalCapacityReservation(t *testing.T) {
+	t.Parallel()
+
+	contractBytes := buildTestContractDOCXBytes(t)
+	contractSize := int64(len(contractBytes))
+	tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "docx-tenant"}
+	claims := TokenClaims{Issuer: tenant.Issuer, Subject: tenant.Subject, Scopes: []string{scopeRead}}
+
+	// 1. Tight global capacity: fits input DOCX, but NOT scratch working copy + derived output.
+	tightDir := t.TempDir()
+
+	tightStore, err := newArtifactStore(artifactStoreConfig{
+		Dir:           tightDir,
+		MaxTotalBytes: contractSize + contractSize/2,
+		ReapInterval:  time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("newArtifactStore tight: %v", err)
+	}
+
+	defer func() { _ = tightStore.Close() }()
+
+	metaTight, err := tightStore.Put(tenant, artifactPutParams{
+		Account:  "legal@example.com",
+		Provider: ProviderGoogle,
+		Filename: "msa.docx",
+		MimeType: docxMimeType,
+	}, 0, bytes.NewReader(contractBytes))
+	if err != nil {
+		t.Fatalf("tightStore Put: %v", err)
+	}
+
+	tightRegistry := &toolRegistry{
+		artifacts: tightStore,
+	}
+
+	editArgs, err := json.Marshal(map[string]any{
+		"artifact_id": metaTight.ID,
+		"author":      "Counsel",
+		"edits": []map[string]any{
+			{
+				"old":            "Net 30 days",
+				"new":            "Net 45 days",
+				"expected_count": 1,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal args: %v", err)
+	}
+
+	if _, trackErr := tightRegistry.toolDOCXTrackReplace(context.Background(), claims, editArgs); !errors.Is(trackErr, errArtifactStoreFull) {
+		t.Fatalf("expected errArtifactStoreFull under tight global capacity, got %v", trackErr)
+	}
+
+	committed, reserved, tenantResCount := artifactStoreAccounting(tightStore)
+	if committed != contractSize || reserved != 0 || tenantResCount != 0 {
+		t.Fatalf("unexpected accounting after tight track_replace rejection: committed=%d reserved=%d tenantRes=%d", committed, reserved, tenantResCount)
+	}
+
+	assertNoLeftoverTempOrWorkEntries(t, tightDir)
+
+	// Input artifact remains untouched and verified.
+	_, _, relOrig, err := tightStore.OpenVerified(tenant, metaTight.ID)
+	if err != nil {
+		t.Fatalf("OpenVerified original after rejection: %v", err)
+	}
+
+	relOrig()
+
+	// 2. Sufficient global capacity: edit succeeds cleanly, releases all scratch reservations,
+	// and a subsequent edit exceeding remaining capacity fails cleanly with errArtifactStoreFull.
+	roomyDir := t.TempDir()
+
+	roomyStore, err := newArtifactStore(artifactStoreConfig{
+		Dir:           roomyDir,
+		MaxTotalBytes: contractSize * 6,
+		ReapInterval:  time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("newArtifactStore roomy: %v", err)
+	}
+
+	defer func() { _ = roomyStore.Close() }()
+
+	metaRoomy, err := roomyStore.Put(tenant, artifactPutParams{
+		Account:  "legal@example.com",
+		Provider: ProviderGoogle,
+		Filename: "msa.docx",
+		MimeType: docxMimeType,
+	}, 0, bytes.NewReader(contractBytes))
+	if err != nil {
+		t.Fatalf("roomyStore Put: %v", err)
+	}
+
+	roomyRegistry := &toolRegistry{
+		artifacts: roomyStore,
+	}
+
+	roomyEditArgs, err := json.Marshal(map[string]any{
+		"artifact_id": metaRoomy.ID,
+		"author":      "Counsel",
+		"edits": []map[string]any{
+			{
+				"old":            "Net 30 days",
+				"new":            "Net 45 days",
+				"expected_count": 1,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal roomy args: %v", err)
+	}
+
+	resAny, err := roomyRegistry.toolDOCXTrackReplace(context.Background(), claims, roomyEditArgs)
+	if err != nil {
+		t.Fatalf("roomy toolDOCXTrackReplace: %v", err)
+	}
+
+	resMap, ok := resAny.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected result type %T", resAny)
+	}
+
+	outSize, ok := resMap["output_size_bytes"].(int64)
+	if !ok || outSize <= 0 {
+		t.Fatalf("unexpected output_size_bytes: %+v", resMap["output_size_bytes"])
+	}
+
+	committed, reserved, tenantResCount = artifactStoreAccounting(roomyStore)
+	if committed != contractSize+outSize || reserved != 0 || tenantResCount != 0 {
+		t.Fatalf("unexpected accounting after successful track_replace: committed=%d want=%d reserved=%d tenantRes=%d", committed, contractSize+outSize, reserved, tenantResCount)
+	}
+
+	assertNoLeftoverTempOrWorkEntries(t, roomyDir)
 }

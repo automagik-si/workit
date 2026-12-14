@@ -626,6 +626,12 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 		return nil, zipErr
 	}
 
+	scratchRes, err := r.artifacts.reserveBytes(claims.TenantKey(), inputMeta.SizeBytes*2)
+	if err != nil {
+		return nil, err
+	}
+	defer scratchRes.release()
+
 	tmpDir, cleanupWorkDir, err := r.artifacts.createWorkDir()
 	if err != nil {
 		return nil, err
@@ -651,7 +657,14 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 	if err != nil {
 		return nil, fmt.Errorf("open working docx: %w", err)
 	}
-	defer session.Close()
+
+	sessionClosed := false
+
+	defer func() {
+		if !sessionClosed {
+			_ = session.Close()
+		}
+	}()
 
 	workDoc, err := session.Part("word/document.xml")
 	if err != nil {
@@ -739,6 +752,22 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 		return nil, fmt.Errorf("save redlined docx: %w", saveErr)
 	}
 
+	_ = session.Close()
+	sessionClosed = true
+	_ = os.Remove(workPath)
+
+	editedInfo, err := os.Stat(editedPath)
+	if err != nil {
+		return nil, fmt.Errorf("stat redlined docx: %w", err)
+	}
+
+	editedSize := editedInfo.Size()
+	if peakRoundTrip := editedSize * 3; peakRoundTrip > scratchRes.reserved() {
+		if growErr := scratchRes.grow(peakRoundTrip - scratchRes.reserved()); growErr != nil {
+			return nil, growErr
+		}
+	}
+
 	if zipErr := validateDOCXZipSafety(editedPath); zipErr != nil {
 		return nil, zipErr
 	}
@@ -760,6 +789,9 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 	if err != nil {
 		return nil, fmt.Errorf("extract changed spans: %w", err)
 	}
+
+	// Only edited.docx remains in tmpDir during final publication into the store.
+	scratchRes.shrinkTo(editedSize)
 
 	editedFile, err := os.Open(editedPath) //nolint:gosec // editedPath is inside private temp workDir.
 	if err != nil {
@@ -1691,6 +1723,11 @@ func extractPlainDocumentBlocks(session *docx.EditSession) ([]string, error) {
 }
 
 func extractRejectedSnapshot(srcPath, copyPath, outPath string, maxBytes int64) (docxTextSnapshot, error) {
+	defer func() {
+		_ = os.Remove(copyPath)
+		_ = os.Remove(outPath)
+	}()
+
 	if err := copyFilePrivate(srcPath, copyPath); err != nil {
 		return docxTextSnapshot{}, err
 	}
@@ -1762,6 +1799,11 @@ func verifyAcceptRejectRoundTrip(
 	// 2. Verify AcceptChanges produces structurally valid DOCX matching exact expected accepted text.
 	acceptSrc := filepath.Join(tmpDir, "edited-accept-src.docx")
 	acceptOut := filepath.Join(tmpDir, "edited-accept-out.docx")
+
+	defer func() {
+		_ = os.Remove(acceptSrc)
+		_ = os.Remove(acceptOut)
+	}()
 
 	if copyErr := copyFilePrivate(editedPath, acceptSrc); copyErr != nil {
 		return fmt.Errorf("%w: copy for accept check: %w", errDOCXRoundTripFailed, copyErr)
