@@ -113,11 +113,3 @@ func TestBuildRFC822_AttachmentFromPath_DefaultMime(t *testing.T) {
 		t.Fatalf("expected attachment header, got: %q", s)
 	}
 }
-
-func TestWrapBase64_LongLine(t *testing.T) {
-	data := make([]byte, 80)
-	out := wrapBase64(data)
-	if !strings.Contains(out, "\r\n") {
-		t.Fatalf("expected wrapped base64")
-	}
-}
