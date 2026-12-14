@@ -1107,8 +1107,8 @@ func TestGEO_ReleaseWorkflowMCPRegistry(t *testing.T) {
 		t.Fatal(".github/workflows/release.yml missing mcp-registry job")
 	}
 
-	if !slices.Equal(job.Needs, []string{"goreleaser"}) {
-		t.Errorf("mcp-registry needs = %v, want [goreleaser]", job.Needs)
+	if !slices.Equal(job.Needs, []string{"test"}) {
+		t.Errorf("mcp-registry needs = %v, want [test]", job.Needs)
 	}
 
 	if job.RunsOn != "blacksmith-4vcpu-ubuntu-2404" {
