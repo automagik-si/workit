@@ -880,7 +880,7 @@ func (r *toolRegistry) executeReadCall(
 					res.Complete = false
 					ref := buildGmailDecodedArtifactRef(*decoded, p.op.ID, p.argsSummary)
 					res.ArtifactRef = &ref
-					res.Hint = "decoded Gmail message exceeded 512 KiB budget or MIME depth cap"
+					res.Hint = gmailDecodeIncompleteHint("message", decoded.Warnings)
 				}
 			}
 		case "gmail.users.threads.get":
@@ -891,7 +891,7 @@ func (r *toolRegistry) executeReadCall(
 					res.Complete = false
 					ref := buildGmailThreadArtifactRef(*decoded, p.op.ID, p.argsSummary)
 					res.ArtifactRef = &ref
-					res.Hint = "decoded Gmail thread exceeded 512 KiB budget or MIME depth cap"
+					res.Hint = gmailDecodeIncompleteHint("thread", decoded.Warnings)
 				}
 			}
 		}

@@ -35,6 +35,7 @@ const (
 	headerFrom                = "from"
 	headerSubject             = "subject"
 	partLabelRoot             = "root"
+	partJoinSeparator         = "\n"
 	maxRawAttachmentScanBytes = 1 << 20
 )
 
@@ -118,7 +119,7 @@ func (b *mimeDecodeBudget) sha256Hex() string {
 	return hex.EncodeToString(b.hasher.Sum(nil))
 }
 
-func (b *mimeDecodeBudget) consumeString(text string) string {
+func (b *mimeDecodeBudget) consumeStringWithSeparator(text, sep string) string {
 	if text == "" {
 		return ""
 	}
@@ -127,22 +128,32 @@ func (b *mimeDecodeBudget) consumeString(text string) string {
 		return ""
 	}
 
+	if sep != "" {
+		b.recordBytesRead([]byte(sep))
+	}
+
 	b.recordBytesRead([]byte(text))
 
 	rem := b.remaining()
-	if len(text) <= rem {
-		b.used += len(text)
+	if rem <= len(sep) {
+		b.truncated = true
+		return ""
+	}
+
+	textRem := rem - len(sep)
+	if len(text) <= textRem {
+		b.used += len(sep) + len(text)
 		return text
 	}
 
 	b.truncated = true
 
-	if rem == 0 {
+	trimmed := string(trimUTF8PrefixBytes([]byte(text[:textRem])))
+	if trimmed == "" {
 		return ""
 	}
 
-	trimmed := string(trimUTF8PrefixBytes([]byte(text[:rem])))
-	b.used += len(trimmed)
+	b.used += len(sep) + len(trimmed)
 
 	return trimmed
 }
@@ -174,9 +185,46 @@ func (s *mimeDecodeState) addWarning(msg string) {
 	s.warnings = append(s.warnings, msg)
 }
 
+func (s *mimeDecodeState) appendPlainString(text string) {
+	if text == "" {
+		return
+	}
+
+	sep := ""
+	if len(s.plainParts) > 0 {
+		sep = partJoinSeparator
+	}
+
+	if kept := s.budget.consumeStringWithSeparator(text, sep); kept != "" {
+		s.plainParts = append(s.plainParts, kept)
+	}
+}
+
+func (s *mimeDecodeState) appendPlainPart(body io.Reader, transferEncoding, rawCharset, partLabel string) {
+	sep := ""
+	if len(s.plainParts) > 0 {
+		sep = partJoinSeparator
+	}
+
+	if text, ok := s.readTextPart(body, transferEncoding, rawCharset, partLabel, sep); ok && text != "" {
+		s.plainParts = append(s.plainParts, text)
+	}
+}
+
+func (s *mimeDecodeState) appendHTMLPart(body io.Reader, transferEncoding, rawCharset, partLabel string) {
+	sep := ""
+	if len(s.htmlParts) > 0 {
+		sep = partJoinSeparator
+	}
+
+	if text, ok := s.readTextPart(body, transferEncoding, rawCharset, partLabel, sep); ok && text != "" {
+		s.htmlParts = append(s.htmlParts, text)
+	}
+}
+
 func (s *mimeDecodeState) finalize(out *gmailDecodedMessage) {
-	out.TextPlain = strings.Join(s.plainParts, "\n")
-	out.TextHTML = strings.Join(s.htmlParts, "\n")
+	out.TextPlain = strings.Join(s.plainParts, partJoinSeparator)
+	out.TextHTML = strings.Join(s.htmlParts, partJoinSeparator)
 	out.Attachments = s.attachments
 	out.Truncated = s.budget.truncated
 	out.Warnings = s.warnings
@@ -207,7 +255,7 @@ func decodeGmailSDKMessageWithLimit(msg *gmail.Message, maxBytes int) gmailDecod
 	state := newMIMEDecodeState(newMIMEDecodeBudget(maxBytes))
 
 	if msg.Payload != nil {
-		walkGmailSDKPart(msg.Payload, out.Headers, state, true, false, 0, partLabelRoot)
+		walkGmailSDKPart(msg.Payload, out.Headers, state, true, false, "", 0, partLabelRoot)
 		state.finalize(&out)
 
 		return out
@@ -227,6 +275,7 @@ func walkGmailSDKPart(
 	state *mimeDecodeState,
 	isRoot bool,
 	emitForwardedHeaders bool,
+	parentHeaderBlock string,
 	depth int,
 	fallbackLabel string,
 ) {
@@ -291,14 +340,6 @@ func walkGmailSDKPart(
 		return
 	}
 
-	if emitForwardedHeaders {
-		if headerBlock := formatForwardedHeaders(partHeaders); headerBlock != "" {
-			if kept := state.budget.consumeString(headerBlock); kept != "" {
-				state.plainParts = append(state.plainParts, kept)
-			}
-		}
-	}
-
 	if mimeType == mediaTypeRFC822 {
 		if depth >= maxMIMEDepth {
 			state.addWarning(fmt.Sprintf("MIME nesting depth exceeded max (%d) on part %s", maxMIMEDepth, partLabel))
@@ -307,24 +348,31 @@ func walkGmailSDKPart(
 			return
 		}
 
-		if bodyData != "" {
-			parseEncapsulatedRFC822(newBase64URLReader(bodyData), partLabel, depth+1, state)
-			return
+		forwardedBlock := formatForwardedHeaders(partHeaders)
+
+		emittedBlock := parentHeaderBlock
+		if forwardedBlock != "" && forwardedBlock != parentHeaderBlock {
+			state.appendPlainString(forwardedBlock)
+			emittedBlock = forwardedBlock
 		}
 
-		forwardedBlock := formatForwardedHeaders(partHeaders)
-		if forwardedBlock != "" {
-			if kept := state.budget.consumeString(forwardedBlock); kept != "" {
-				state.plainParts = append(state.plainParts, kept)
-			}
+		if bodyData != "" {
+			parseEncapsulatedRFC822(newBase64URLReader(bodyData), partLabel, depth+1, emittedBlock, state)
+			return
 		}
 
 		for i, child := range part.Parts {
 			childLabel := childPartLabel(partLabel, i)
-			walkGmailSDKPart(child, rootHeaders, state, false, forwardedBlock == "", depth+1, childLabel)
+			walkGmailSDKPart(child, rootHeaders, state, false, true, emittedBlock, depth+1, childLabel)
 		}
 
 		return
+	}
+
+	if emitForwardedHeaders {
+		if headerBlock := formatForwardedHeaders(partHeaders); headerBlock != "" && headerBlock != parentHeaderBlock {
+			state.appendPlainString(headerBlock)
+		}
 	}
 
 	if bodyData != "" {
@@ -332,19 +380,15 @@ func walkGmailSDKPart(
 
 		switch mimeType {
 		case defaultGoogleExportDoc, "":
-			if text, ok := state.readTextPart(newBase64URLReader(bodyData), "", charset, partLabel); ok && text != "" {
-				state.plainParts = append(state.plainParts, text)
-			}
+			state.appendPlainPart(newBase64URLReader(bodyData), "", charset, partLabel)
 		case mediaTypeTextHTML:
-			if text, ok := state.readTextPart(newBase64URLReader(bodyData), "", charset, partLabel); ok && text != "" {
-				state.htmlParts = append(state.htmlParts, text)
-			}
+			state.appendHTMLPart(newBase64URLReader(bodyData), "", charset, partLabel)
 		}
 	}
 
 	for i, child := range part.Parts {
 		childLabel := childPartLabel(partLabel, i)
-		walkGmailSDKPart(child, rootHeaders, state, false, false, depth+1, childLabel)
+		walkGmailSDKPart(child, rootHeaders, state, false, false, "", depth+1, childLabel)
 	}
 }
 
@@ -386,7 +430,7 @@ func decodeGmailMapMessageWithBudget(data map[string]any, budget *mimeDecodeBudg
 	state := newMIMEDecodeState(budget)
 
 	if hasPayload {
-		walkGmailMapPart(payload, out.Headers, state, true, false, 0, partLabelRoot)
+		walkGmailMapPart(payload, out.Headers, state, true, false, "", 0, partLabelRoot)
 		state.finalize(&out)
 
 		return &out, true
@@ -446,6 +490,7 @@ func walkGmailMapPart(
 	state *mimeDecodeState,
 	isRoot bool,
 	emitForwardedHeaders bool,
+	parentHeaderBlock string,
 	depth int,
 	fallbackLabel string,
 ) {
@@ -522,14 +567,6 @@ func walkGmailMapPart(
 		return
 	}
 
-	if emitForwardedHeaders {
-		if headerBlock := formatForwardedHeaders(partHeaders); headerBlock != "" {
-			if kept := state.budget.consumeString(headerBlock); kept != "" {
-				state.plainParts = append(state.plainParts, kept)
-			}
-		}
-	}
-
 	if mimeType == mediaTypeRFC822 {
 		if depth >= maxMIMEDepth {
 			state.addWarning(fmt.Sprintf("MIME nesting depth exceeded max (%d) on part %s", maxMIMEDepth, partLabel))
@@ -538,22 +575,23 @@ func walkGmailMapPart(
 			return
 		}
 
-		if bodyData != "" {
-			parseEncapsulatedRFC822(newBase64URLReader(bodyData), partLabel, depth+1, state)
-			return
+		forwardedBlock := formatForwardedHeaders(partHeaders)
+
+		emittedBlock := parentHeaderBlock
+		if forwardedBlock != "" && forwardedBlock != parentHeaderBlock {
+			state.appendPlainString(forwardedBlock)
+			emittedBlock = forwardedBlock
 		}
 
-		forwardedBlock := formatForwardedHeaders(partHeaders)
-		if forwardedBlock != "" {
-			if kept := state.budget.consumeString(forwardedBlock); kept != "" {
-				state.plainParts = append(state.plainParts, kept)
-			}
+		if bodyData != "" {
+			parseEncapsulatedRFC822(newBase64URLReader(bodyData), partLabel, depth+1, emittedBlock, state)
+			return
 		}
 
 		if subParts, ok := part["parts"].([]any); ok {
 			for i, child := range subParts {
 				if childMap, ok := child.(map[string]any); ok {
-					walkGmailMapPart(childMap, rootHeaders, state, false, forwardedBlock == "", depth+1, childPartLabel(partLabel, i))
+					walkGmailMapPart(childMap, rootHeaders, state, false, true, emittedBlock, depth+1, childPartLabel(partLabel, i))
 				}
 			}
 		}
@@ -561,25 +599,27 @@ func walkGmailMapPart(
 		return
 	}
 
+	if emitForwardedHeaders {
+		if headerBlock := formatForwardedHeaders(partHeaders); headerBlock != "" && headerBlock != parentHeaderBlock {
+			state.appendPlainString(headerBlock)
+		}
+	}
+
 	if bodyData != "" {
 		charset := extractPartCharset(partHeaders[headerContentType], rawMime)
 
 		switch mimeType {
 		case defaultGoogleExportDoc, "":
-			if text, ok := state.readTextPart(newBase64URLReader(bodyData), "", charset, partLabel); ok && text != "" {
-				state.plainParts = append(state.plainParts, text)
-			}
+			state.appendPlainPart(newBase64URLReader(bodyData), "", charset, partLabel)
 		case mediaTypeTextHTML:
-			if text, ok := state.readTextPart(newBase64URLReader(bodyData), "", charset, partLabel); ok && text != "" {
-				state.htmlParts = append(state.htmlParts, text)
-			}
+			state.appendHTMLPart(newBase64URLReader(bodyData), "", charset, partLabel)
 		}
 	}
 
 	if subParts, ok := part["parts"].([]any); ok {
 		for i, child := range subParts {
 			if childMap, ok := child.(map[string]any); ok {
-				walkGmailMapPart(childMap, rootHeaders, state, false, false, depth+1, childPartLabel(partLabel, i))
+				walkGmailMapPart(childMap, rootHeaders, state, false, false, "", depth+1, childPartLabel(partLabel, i))
 			}
 		}
 	}
@@ -593,9 +633,7 @@ func decodeGmailRawRFC822(rawEncoded string, out *gmailDecodedMessage, state *mi
 	parsed, err := mail.ReadMessage(newBase64URLReader(rawEncoded))
 	if err != nil {
 		// Fall back to bounded plain text decode if raw payload has no RFC 822 headers.
-		if text, ok := state.readTextPart(newBase64URLReader(rawEncoded), "", "", partLabelRoot); ok && text != "" {
-			state.plainParts = append(state.plainParts, text)
-		}
+		state.appendPlainPart(newBase64URLReader(rawEncoded), "", "", partLabelRoot)
 
 		return
 	}
@@ -620,7 +658,7 @@ func decodeGmailRawRFC822(rawEncoded string, out *gmailDecodedMessage, state *mi
 	)
 }
 
-func parseEncapsulatedRFC822(raw io.Reader, partLabel string, depth int, state *mimeDecodeState) {
+func parseEncapsulatedRFC822(raw io.Reader, partLabel string, depth int, parentHeaderBlock string, state *mimeDecodeState) {
 	if depth > maxMIMEDepth {
 		state.addWarning(fmt.Sprintf("MIME nesting depth exceeded max (%d) on part %s", maxMIMEDepth, partLabel))
 		state.budget.truncated = true
@@ -630,7 +668,9 @@ func parseEncapsulatedRFC822(raw io.Reader, partLabel string, depth int, state *
 
 	parsed, err := mail.ReadMessage(raw)
 	if err != nil {
-		state.addWarning(fmt.Sprintf("failed to parse inline message/rfc822 on part %s", partLabel))
+		state.addWarning(fmt.Sprintf("failed to parse inline message/rfc822 on part %s: %v", partLabel, err))
+		state.budget.truncated = true
+
 		return
 	}
 
@@ -644,10 +684,8 @@ func parseEncapsulatedRFC822(raw io.Reader, partLabel string, depth int, state *
 		}
 	}
 
-	if headerBlock := formatForwardedHeaders(encapHeaders); headerBlock != "" {
-		if kept := state.budget.consumeString(headerBlock); kept != "" {
-			state.plainParts = append(state.plainParts, kept)
-		}
+	if headerBlock := formatForwardedHeaders(encapHeaders); headerBlock != "" && headerBlock != parentHeaderBlock {
+		state.appendPlainString(headerBlock)
 	}
 
 	parseRFC822Entity(
@@ -679,6 +717,13 @@ func parseRFC822Entity(
 
 	mediaType, params, err := mime.ParseMediaType(contentType)
 	if err != nil {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), mediaTypeMultipartPrefix) {
+			state.addWarning(fmt.Sprintf("invalid multipart content-type on part %s: %v", partLabel, err))
+			state.budget.truncated = true
+
+			return
+		}
+
 		mediaType = defaultGoogleExportDoc
 		params = nil
 	}
@@ -686,8 +731,11 @@ func parseRFC822Entity(
 	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
 
 	if strings.HasPrefix(mediaType, mediaTypeMultipartPrefix) {
-		boundary := params["boundary"]
+		boundary := strings.TrimSpace(params["boundary"])
 		if boundary == "" {
+			state.addWarning(fmt.Sprintf("multipart part %s missing boundary parameter", partLabel))
+			state.budget.truncated = true
+
 			return
 		}
 
@@ -698,11 +746,16 @@ func parseRFC822Entity(
 			return
 		}
 
-		mr := multipart.NewReader(body, boundary)
+		mr := multipart.NewReader(body, params["boundary"])
 
 		for idx := 0; ; idx++ {
 			part, nextErr := mr.NextPart()
 			if nextErr != nil {
+				if !errors.Is(nextErr, io.EOF) {
+					state.addWarning(fmt.Sprintf("failed to parse multipart part %s: %v", childPartLabel(partLabel, idx), nextErr))
+					state.budget.truncated = true
+				}
+
 				break
 			}
 
@@ -725,7 +778,12 @@ func parseRFC822Entity(
 
 	if strings.EqualFold(dispType, mimeDispositionAttachment) || filename != "" {
 		attReader, _ := wrapTransferDecoder(body, transferEncoding, maxRawAttachmentScanBytes)
-		n, _ := io.Copy(io.Discard, io.LimitReader(attReader, maxRawAttachmentScanBytes))
+
+		n, copyErr := io.Copy(io.Discard, io.LimitReader(attReader, maxRawAttachmentScanBytes))
+		if copyErr != nil {
+			state.addWarning(fmt.Sprintf("failed to read attachment part %s: %v", partLabel, copyErr))
+			state.budget.truncated = true
+		}
 
 		state.attachments = append(state.attachments, gmailDecodedAttachment{
 			Filename: filename,
@@ -745,7 +803,7 @@ func parseRFC822Entity(
 		}
 
 		decReader, rawCap := wrapTransferDecoder(body, transferEncoding, state.budget.rawTransferCap())
-		parseEncapsulatedRFC822(decReader, partLabel, depth+1, state)
+		parseEncapsulatedRFC822(decReader, partLabel, depth+1, "", state)
 
 		if rawCap != nil && rawCap.exceeded {
 			state.budget.truncated = true
@@ -761,13 +819,9 @@ func parseRFC822Entity(
 
 	switch mediaType {
 	case defaultGoogleExportDoc, "":
-		if text, ok := state.readTextPart(body, transferEncoding, charset, partLabel); ok && text != "" {
-			state.plainParts = append(state.plainParts, text)
-		}
+		state.appendPlainPart(body, transferEncoding, charset, partLabel)
 	case mediaTypeTextHTML:
-		if text, ok := state.readTextPart(body, transferEncoding, charset, partLabel); ok && text != "" {
-			state.htmlParts = append(state.htmlParts, text)
-		}
+		state.appendHTMLPart(body, transferEncoding, charset, partLabel)
 	}
 }
 
@@ -776,6 +830,7 @@ func (s *mimeDecodeState) readTextPart(
 	transferEncoding string,
 	rawCharset string,
 	partLabel string,
+	sep string,
 ) (string, bool) {
 	if s.budget.truncated {
 		return "", false
@@ -794,53 +849,86 @@ func (s *mimeDecodeState) readTextPart(
 	}
 
 	rem := s.budget.remaining()
+	sepLen := len(sep)
+	textRem := max(0, rem-sepLen)
 
-	buf, err := io.ReadAll(io.LimitReader(utf8Reader, int64(rem)+1))
+	buf, err := io.ReadAll(io.LimitReader(utf8Reader, int64(textRem)+1))
 	if rawCap != nil && rawCap.exceeded {
+		if sepLen > 0 && len(buf) > 0 {
+			s.budget.recordBytesRead([]byte(sep))
+		}
+
 		s.budget.recordBytesRead(buf)
 		s.budget.truncated = true
 
 		return "", false
 	}
 
-	if len(buf) > rem {
+	if len(buf) > textRem {
+		if sepLen > 0 {
+			s.budget.recordBytesRead([]byte(sep))
+		}
+
 		s.budget.recordBytesRead(buf)
 		s.budget.truncated = true
 
-		if rem == 0 {
+		if textRem == 0 {
 			return "", false
 		}
 
-		trimmed := trimUTF8PrefixBytes(buf[:rem])
+		trimmed := trimUTF8PrefixBytes(buf[:textRem])
 		if !supported {
 			trimmed = []byte(strings.ToValidUTF8(string(trimmed), "\uFFFD"))
-			if len(trimmed) > rem {
-				trimmed = trimUTF8PrefixBytes(trimmed[:rem])
+			if len(trimmed) > textRem {
+				trimmed = trimUTF8PrefixBytes(trimmed[:textRem])
 			}
 		}
 
-		s.budget.used += len(trimmed)
+		if len(trimmed) == 0 {
+			return "", false
+		}
+
+		s.budget.used += sepLen + len(trimmed)
 
 		return string(trimmed), true
 	}
 
 	if err != nil {
+		if sepLen > 0 && len(buf) > 0 {
+			s.budget.recordBytesRead([]byte(sep))
+		}
+
+		s.budget.recordBytesRead(buf)
 		s.addWarning(fmt.Sprintf("failed to decode part %s: %v", partLabel, err))
+		s.budget.truncated = true
+
 		return "", false
+	}
+
+	if len(buf) == 0 {
+		return "", true
 	}
 
 	if !supported {
 		valid := strings.ToValidUTF8(string(buf), "\uFFFD")
-		if len(valid) > rem {
+		if len(valid) > textRem {
+			if sepLen > 0 {
+				s.budget.recordBytesRead([]byte(sep))
+			}
+
 			s.budget.recordBytesRead([]byte(valid))
 			s.budget.truncated = true
 
-			if rem == 0 {
+			if textRem == 0 {
 				return "", false
 			}
 
-			trimmed := trimUTF8PrefixBytes([]byte(valid[:rem]))
-			s.budget.used += len(trimmed)
+			trimmed := trimUTF8PrefixBytes([]byte(valid[:textRem]))
+			if len(trimmed) == 0 {
+				return "", false
+			}
+
+			s.budget.used += sepLen + len(trimmed)
 
 			return string(trimmed), true
 		}
@@ -848,8 +936,12 @@ func (s *mimeDecodeState) readTextPart(
 		buf = []byte(valid)
 	}
 
+	if sepLen > 0 {
+		s.budget.recordBytesRead([]byte(sep))
+	}
+
 	s.budget.recordBytesRead(buf)
-	s.budget.used += len(buf)
+	s.budget.used += sepLen + len(buf)
 
 	return string(buf), true
 }
@@ -1217,6 +1309,14 @@ func buildGmailDecodedArtifactRef(decoded gmailDecodedMessage, sourceOp, argsSum
 		SourceOp:          sourceOp,
 		SourceArgsSummary: argsSummary,
 	}
+}
+
+func gmailDecodeIncompleteHint(kind string, warnings []string) string {
+	if len(warnings) > 0 {
+		return fmt.Sprintf("decoded Gmail %s was truncated or incomplete: %s", kind, strings.Join(warnings, "; "))
+	}
+
+	return fmt.Sprintf("decoded Gmail %s exceeded 512 KiB budget", kind)
 }
 
 func buildGmailThreadArtifactRef(decoded gmailDecodedThread, sourceOp, argsSummary string) artifactRef {
