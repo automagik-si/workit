@@ -86,7 +86,7 @@ func (c *AuthM365LoginLinkCmd) resolveBrokerBaseURL() (string, error) {
 	if baseURL == "" {
 		callbackServer, err := googleauth.CallbackServerURL("")
 		if err != nil {
-			return "", err
+			return "", usage("m365 login-link requires --base-url (or use 'wk auth connect m365')")
 		}
 		baseURL = strings.TrimRight(callbackServer, "/")
 	}

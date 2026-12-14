@@ -372,6 +372,51 @@ exit 0
 	}
 }
 
+func TestUpdateSkills_RejectsIntermediateSymlinkEscape(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink behavior differs on windows")
+	}
+
+	outsideDir := t.TempDir()
+	outsideSkillDir := filepath.Join(outsideDir, "workit", "skills")
+	if err := os.MkdirAll(outsideSkillDir, 0o755); err != nil {
+		t.Fatalf("mkdir outside skill dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideSkillDir, "SKILL.md"), []byte("outside-secret\n"), 0o600); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+
+	gitBinDir := t.TempDir()
+	gitScript := filepath.Join(gitBinDir, "git")
+	if err := os.WriteFile(gitScript, []byte(`#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "clone" ]]; then
+  dst="${@: -1}"
+  mkdir -p "$dst"
+  ln -s "$WK_FAKE_GIT_OUTSIDE_DIR" "$dst/plugins"
+  exit 0
+fi
+exit 0
+`), 0o755); err != nil {
+		t.Fatalf("write fake git: %v", err)
+	}
+
+	t.Setenv("PATH", gitBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("WK_FAKE_GIT_OUTSIDE_DIR", outsideDir)
+
+	dst := filepath.Join(t.TempDir(), "skills")
+	_, err := updateSkills(context.Background(), "untrusted/repo", dst, "")
+	if err == nil {
+		t.Fatalf("expected symlink escape error, got nil")
+	}
+	if !strings.Contains(err.Error(), "escapes cloned repository") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dst, "workit")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected destination skill dir not to be created on escape, statErr=%v", statErr)
+	}
+}
+
 func TestUpdateCmdRun_SkipBinarySkillsOnly(t *testing.T) {
 	gitBinDir := t.TempDir()
 	gitScript := filepath.Join(gitBinDir, "git")

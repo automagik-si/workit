@@ -1276,10 +1276,15 @@ func validateClientRedirectURI(raw string) error {
 		return fmt.Errorf("%w: fragments are forbidden", errInvalidRedirectURI)
 	}
 
-	host := strings.ToLower(u.Hostname())
-	if host == "" {
-		return fmt.Errorf("%w: missing host", errInvalidRedirectURI)
+	if u.User != nil {
+		return fmt.Errorf("%w: userinfo is forbidden", errInvalidRedirectURI)
 	}
+
+	if err := validateRedirectHost(trimmed, u); err != nil {
+		return err
+	}
+
+	host := strings.ToLower(u.Hostname())
 
 	switch strings.ToLower(u.Scheme) {
 	case "https":
@@ -1293,6 +1298,154 @@ func validateClientRedirectURI(raw string) error {
 	default:
 		return fmt.Errorf("%w: unsupported scheme %q", errInvalidRedirectURI, u.Scheme)
 	}
+}
+
+func validateRedirectHost(trimmed string, u *url.URL) error {
+	_, afterScheme, hasSchemeSep := strings.Cut(trimmed, "://")
+	if !hasSchemeSep {
+		return fmt.Errorf("%w: missing authority", errInvalidRedirectURI)
+	}
+
+	rawAuthority := afterScheme
+	if cutIdx := strings.IndexAny(rawAuthority, "/?#"); cutIdx >= 0 {
+		rawAuthority = rawAuthority[:cutIdx]
+	}
+
+	if rawAuthority == "" || rawAuthority != u.Host {
+		return fmt.Errorf("%w: invalid host syntax", errInvalidRedirectURI)
+	}
+
+	rawHost := u.Host
+	if strings.HasPrefix(rawHost, "[") {
+		closeIdx := strings.IndexByte(rawHost, ']')
+		if closeIdx < 0 {
+			return fmt.Errorf("%w: malformed bracketed host", errInvalidRedirectURI)
+		}
+
+		ipLiteral := rawHost[1:closeIdx]
+
+		rest := rawHost[closeIdx+1:]
+		if rest != "" {
+			if !strings.HasPrefix(rest, ":") || !isValidRedirectPort(rest[1:]) {
+				return fmt.Errorf("%w: invalid port in host", errInvalidRedirectURI)
+			}
+		}
+
+		addr, err := netip.ParseAddr(ipLiteral)
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return fmt.Errorf("%w: invalid IPv6 literal host", errInvalidRedirectURI)
+		}
+
+		return nil
+	}
+
+	if strings.ContainsAny(rawHost, "[]") {
+		return fmt.Errorf("%w: unexpected brackets in host", errInvalidRedirectURI)
+	}
+
+	hostPart := rawHost
+	if colonIdx := strings.IndexByte(rawHost, ':'); colonIdx >= 0 {
+		if strings.IndexByte(rawHost[colonIdx+1:], ':') >= 0 {
+			return fmt.Errorf("%w: unbracketed IPv6 host", errInvalidRedirectURI)
+		}
+
+		hostPart = rawHost[:colonIdx]
+		if !isValidRedirectPort(rawHost[colonIdx+1:]) {
+			return fmt.Errorf("%w: invalid port in host", errInvalidRedirectURI)
+		}
+	}
+
+	if hostPart == "" {
+		return fmt.Errorf("%w: missing host", errInvalidRedirectURI)
+	}
+
+	if addr, err := netip.ParseAddr(hostPart); err == nil {
+		if !addr.Is4() {
+			return fmt.Errorf("%w: invalid IP literal host", errInvalidRedirectURI)
+		}
+
+		return nil
+	}
+
+	if !isValidRedirectHostname(hostPart) {
+		return fmt.Errorf("%w: invalid hostname %q", errInvalidRedirectURI, hostPart)
+	}
+
+	return nil
+}
+
+func isValidRedirectPort(port string) bool {
+	if port == "" {
+		return false
+	}
+
+	val := 0
+
+	for i := range len(port) {
+		c := port[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+
+		val = val*10 + int(c-'0')
+		if val > 65535 {
+			return false
+		}
+	}
+
+	return val >= 1
+}
+
+func isValidRedirectHostname(host string) bool {
+	// Per RFC 3986 §3.2.2, allow a single trailing dot (FQDN form) before
+	// validating DNS labels; bare "." and double trailing dots ".." remain invalid.
+	host = strings.TrimSuffix(host, ".")
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+
+		if !isASCIIAlphaNum(label[0]) || !isASCIIAlphaNum(label[len(label)-1]) {
+			return false
+		}
+
+		for i := range len(label) {
+			c := label[i]
+			if !isASCIIAlphaNum(c) && c != '-' {
+				return false
+			}
+		}
+	}
+
+	// Reject all-numeric final labels (malformed IPv4 or decimal IP forms).
+	if isAllASCIIDigits(labels[len(labels)-1]) {
+		return false
+	}
+
+	return true
+}
+
+func isASCIIAlphaNum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+
+	return true
 }
 
 func parseAndValidateMCPScopes(raw string, defaultEmpty bool) ([]string, error) {
