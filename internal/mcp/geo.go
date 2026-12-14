@@ -6,20 +6,22 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
 const (
-	serverCardName      = "io.github.automagik-si/workit"
-	serverCardTitle     = "Workit by Automagik"
-	serverCardVersion   = "2.261214.2"
-	serverCardLicense   = "Apache-2.0"
-	workitRepoURL       = "https://github.com/automagik-si/workit"
-	workitOCIImage      = "ghcr.io/automagik-si/workit"
-	workitDescription   = "Hosted Streamable HTTP MCP server (OAuth 2.1, zero GCP setup) and native Go CLI for Google Workspace, Microsoft 365 (read-only pilot), and offline DOCX editing."
-	privacyDescription  = "Privacy policy and Google API Services Limited Use disclosure for Workit by Automagik."
-	termsDescription    = "Terms of service for Workit by Automagik MCP server and workspace connections."
-	geoPublicCacheValue = "public, max-age=300"
+	serverCardName                 = "io.github.automagik-si/workit"
+	serverCardTitle                = "Workit by Automagik"
+	serverCardVersion              = "2.261214.2"
+	serverCardLicense              = "Apache-2.0"
+	workitRepoURL                  = "https://github.com/automagik-si/workit"
+	workitOCIImage                 = "ghcr.io/automagik-si/workit"
+	workitDescription              = "Hosted Streamable HTTP MCP server (OAuth 2.1, zero GCP setup) and native Go CLI for Google Workspace, Microsoft 365 (read-only pilot), and offline DOCX editing."
+	privacyDescription             = "Privacy policy and Google API Services Limited Use disclosure for Workit by Automagik."
+	termsDescription               = "Terms of service for Workit by Automagik MCP server and workspace connections."
+	geoPublicCacheValue            = "public, max-age=300"
+	protectedResourceWellKnownPath = "/.well-known/oauth-protected-resource"
 )
 
 type sitemapURLSet struct {
@@ -77,6 +79,39 @@ func (s *Server) mcpEndpointURL() string {
 	}
 
 	return res + "/mcp"
+}
+
+// protectedResourceMetadataURL builds the RFC 9728 section 3.1 well-known
+// metadata URL by inserting /.well-known/oauth-protected-resource before any
+// non-empty path component of resourceURL, matching Server.registerRoutes.
+func protectedResourceMetadataURL(resourceURL string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(resourceURL), "/")
+	if trimmed == "" {
+		return protectedResourceWellKnownPath
+	}
+
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return trimmed + protectedResourceWellKnownPath
+	}
+
+	cleanPath := strings.TrimRight(u.Path, "/")
+	if cleanPath != "" && !strings.HasPrefix(cleanPath, "/") {
+		cleanPath = "/" + cleanPath
+	}
+
+	wellKnown := url.URL{
+		Scheme: u.Scheme,
+		User:   u.User,
+		Host:   u.Host,
+		Path:   protectedResourceWellKnownPath + cleanPath,
+	}
+
+	return wellKnown.String()
+}
+
+func (s *Server) protectedResourceMetadataURL() string {
+	return protectedResourceMetadataURL(s.cfg.ResourceURL)
 }
 
 func (s *Server) newDocumentPage(name, title string) documentPage {
@@ -299,7 +334,6 @@ func (s *Server) handleSitemapXML(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) renderLLMsTxt() string {
 	baseURL := strings.TrimRight(s.cfg.BaseURL, "/")
-	resourceURL := strings.TrimRight(s.cfg.ResourceURL, "/")
 	endpoint := s.mcpEndpointURL()
 
 	var b strings.Builder
@@ -313,7 +347,7 @@ func (s *Server) renderLLMsTxt() string {
 	fmt.Fprintf(&b, "- **Endpoint**: `%s`\n", endpoint)
 	b.WriteString("- **Protocol**: MCP 2025-03-26+ (`streamable-http`)\n")
 	b.WriteString("- **Authentication**: OAuth 2.1 with RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration (DCR), Client ID Metadata Documents (CIMD), and mandatory `S256` PKCE federated via Automagik ID (`https://id.automagik.si`) — zero Google Cloud project setup required.\n")
-	fmt.Fprintf(&b, "- **Protected Resource Metadata**: `%s/.well-known/oauth-protected-resource`\n", resourceURL)
+	fmt.Fprintf(&b, "- **Protected Resource Metadata**: `%s`\n", s.protectedResourceMetadataURL())
 	fmt.Fprintf(&b, "- **Authorization Server Metadata**: `%s/.well-known/oauth-authorization-server`\n", baseURL)
 	fmt.Fprintf(&b, "- **MCP Server Card**: `%s/.well-known/mcp.json`\n\n", baseURL)
 
@@ -453,7 +487,6 @@ func (s *Server) handleMCPServerCard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	baseURL := strings.TrimRight(s.cfg.BaseURL, "/")
-	resourceURL := strings.TrimRight(s.cfg.ResourceURL, "/")
 
 	card := mcpServerCard{
 		Name:            serverCardName,
@@ -465,7 +498,7 @@ func (s *Server) handleMCPServerCard(w http.ResponseWriter, r *http.Request) {
 		Transport:       "streamable-http",
 		Authentication: mcpServerCardAuth{
 			Type:                        "oauth2.1",
-			ProtectedResourceMetadata:   resourceURL + "/.well-known/oauth-protected-resource",
+			ProtectedResourceMetadata:   s.protectedResourceMetadataURL(),
 			AuthorizationServerMetadata: baseURL + "/.well-known/oauth-authorization-server",
 			Scopes:                      []string{scopeRead, scopeWrite},
 			PKCE:                        []string{"S256"},

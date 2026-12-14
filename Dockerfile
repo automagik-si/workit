@@ -45,9 +45,12 @@ FROM scratch
 LABEL org.opencontainers.image.title="workit" \
       org.opencontainers.image.description="Workit MCP server (wk mcp serve)" \
       org.opencontainers.image.source="https://github.com/automagik-si/workit" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.licenses="Apache-2.0" \
+      io.modelcontextprotocol.server.name="io.github.automagik-si/workit"
 
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /src/LICENSE /LICENSE
+COPY --from=builder /src/NOTICE /NOTICE
 COPY --from=builder /out/wk /usr/local/bin/wk
 COPY --from=builder --chown=10001:10001 --chmod=0700 /out/state /var/lib/workit
 

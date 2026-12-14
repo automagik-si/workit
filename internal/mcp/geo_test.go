@@ -8,8 +8,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -347,6 +350,168 @@ func TestGEO_MCPServerCard(t *testing.T) {
 	}
 }
 
+func TestGEO_ProtectedResourceMetadataURL(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		resourceURL string
+		want        string
+	}{
+		{
+			name:        "origin only",
+			resourceURL: "https://workit.automagik.si",
+			want:        "https://workit.automagik.si/.well-known/oauth-protected-resource",
+		},
+		{
+			name:        "origin with trailing slash",
+			resourceURL: "https://workit.automagik.si/",
+			want:        "https://workit.automagik.si/.well-known/oauth-protected-resource",
+		},
+		{
+			name:        "mcp path",
+			resourceURL: "https://api.example/mcp",
+			want:        "https://api.example/.well-known/oauth-protected-resource/mcp",
+		},
+		{
+			name:        "mcp path with trailing slash",
+			resourceURL: "https://api.example/mcp/",
+			want:        "https://api.example/.well-known/oauth-protected-resource/mcp",
+		},
+		{
+			name:        "nested path with trailing slash",
+			resourceURL: "https://api.example/v1/mcp/",
+			want:        "https://api.example/.well-known/oauth-protected-resource/v1/mcp",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := protectedResourceMetadataURL(tc.resourceURL)
+			if got != tc.want {
+				t.Errorf("protectedResourceMetadataURL(%q) = %q, want %q", tc.resourceURL, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGEO_FollowPublishedProtectedResourceMetadata(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		baseURL      string
+		resourceURL  string
+		wantMetadata string
+		wantResource string
+	}{
+		{
+			name:         "origin only",
+			baseURL:      "https://workit.automagik.si",
+			resourceURL:  "https://workit.automagik.si",
+			wantMetadata: "https://workit.automagik.si/.well-known/oauth-protected-resource",
+			wantResource: "https://workit.automagik.si",
+		},
+		{
+			name:         "path bearing mcp",
+			baseURL:      "https://api.example",
+			resourceURL:  "https://api.example/mcp",
+			wantMetadata: "https://api.example/.well-known/oauth-protected-resource/mcp",
+			wantResource: "https://api.example/mcp",
+		},
+		{
+			name:         "path bearing mcp trailing slash",
+			baseURL:      "https://api.example",
+			resourceURL:  "https://api.example/mcp/",
+			wantMetadata: "https://api.example/.well-known/oauth-protected-resource/mcp",
+			wantResource: "https://api.example/mcp",
+		},
+		{
+			name:         "custom nested path",
+			baseURL:      "https://api.example",
+			resourceURL:  "https://api.example/v1/mcp",
+			wantMetadata: "https://api.example/.well-known/oauth-protected-resource/v1/mcp",
+			wantResource: "https://api.example/v1/mcp",
+		},
+	}
+
+	followAndVerify := func(t *testing.T, srv *Server, publishedURL, wantMetadata, wantResource string) {
+		t.Helper()
+
+		if publishedURL != wantMetadata {
+			t.Fatalf("published protectedResourceMetadata = %q, want %q", publishedURL, wantMetadata)
+		}
+
+		parsed, err := url.Parse(publishedURL)
+		if err != nil {
+			t.Fatalf("parse published URL %q: %v", publishedURL, err)
+		}
+
+		metaRec := tokenBrokerRequest(srv, http.MethodGet, parsed.RequestURI(), "")
+		if metaRec.Code != http.StatusOK {
+			t.Fatalf("GET %s (from %q) = %d, want 200", parsed.RequestURI(), publishedURL, metaRec.Code)
+		}
+
+		var meta struct {
+			Resource string `json:"resource"`
+		}
+		if err := json.Unmarshal(metaRec.Body.Bytes(), &meta); err != nil {
+			t.Fatalf("decode %s JSON: %v", parsed.RequestURI(), err)
+		}
+
+		if meta.Resource != wantResource {
+			t.Errorf("protected resource metadata resource = %q, want %q", meta.Resource, wantResource)
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			srv := newGEOTestServer(t, tc.baseURL, tc.resourceURL)
+
+			// Follow published URL from both MCP server card endpoints.
+			for _, cardPath := range []string{"/.well-known/mcp.json", "/.well-known/mcp/server-card.json"} {
+				rec := tokenBrokerRequest(srv, http.MethodGet, cardPath, "")
+				if rec.Code != http.StatusOK {
+					t.Fatalf("GET %s = %d, want 200", cardPath, rec.Code)
+				}
+
+				var card mcpServerCard
+				if err := json.Unmarshal(rec.Body.Bytes(), &card); err != nil {
+					t.Fatalf("decode %s: %v", cardPath, err)
+				}
+
+				followAndVerify(t, srv, card.Authentication.ProtectedResourceMetadata, tc.wantMetadata, tc.wantResource)
+			}
+
+			// Extract and follow published URL from /llms.txt and /llms-full.txt.
+			const prefix = "- **Protected Resource Metadata**: `"
+
+			for _, docPath := range []string{"/llms.txt", "/llms-full.txt"} {
+				rec := tokenBrokerRequest(srv, http.MethodGet, docPath, "")
+				if rec.Code != http.StatusOK {
+					t.Fatalf("GET %s = %d, want 200", docPath, rec.Code)
+				}
+
+				_, after, ok := strings.Cut(rec.Body.String(), prefix)
+				if !ok {
+					t.Fatalf("%s missing %q", docPath, prefix)
+				}
+
+				publishedURL, _, ok := strings.Cut(after, "`")
+				if !ok {
+					t.Fatalf("%s missing closing backtick for Protected Resource Metadata", docPath)
+				}
+
+				followAndVerify(t, srv, publishedURL, tc.wantMetadata, tc.wantResource)
+			}
+		})
+	}
+}
+
 func TestGEO_LandingHeadJSONLDAndCSP(t *testing.T) {
 	t.Parallel()
 
@@ -597,11 +762,17 @@ func TestGEO_RepoMetadataAndLicense(t *testing.T) {
 		t.Errorf("server.json remotes = %+v", manifest.Remotes)
 	}
 
-	if len(manifest.Packages) == 0 ||
-		manifest.Packages[0].RegistryType != "oci" ||
-		!strings.HasPrefix(manifest.Packages[0].Identifier, workitOCIImage) ||
-		manifest.Packages[0].Transport.Type != "streamable-http" {
-		t.Errorf("server.json packages = %+v", manifest.Packages)
+	if len(manifest.Packages) != 0 {
+		t.Errorf("server.json must be remote-only until labeled OCI release exists; got packages = %+v", manifest.Packages)
+	}
+
+	var rawManifest map[string]any
+	if unmarshalErr := json.Unmarshal(serverJSONBytes, &rawManifest); unmarshalErr != nil {
+		t.Fatalf("parse raw server.json: %v", unmarshalErr)
+	}
+
+	if _, hasPackages := rawManifest["packages"]; hasPackages {
+		t.Error("server.json should omit packages key until labeled OCI release exists")
 	}
 
 	// 2. Validate root LICENSE is verbatim Apache-2.0.
@@ -675,6 +846,87 @@ func TestGEO_RepoMetadataAndLicense(t *testing.T) {
 		var obj map[string]any
 		if parseErr := json.Unmarshal(raw, &obj); parseErr != nil {
 			t.Fatalf("parse %s: %v", rel, parseErr)
+		}
+	}
+
+	// 6. Validate .goreleaser.yaml bundles LICENSE and NOTICE in both binary archives and plugin tarball.
+	goreleaserBytes, err := os.ReadFile(filepath.Join(repoRoot, ".goreleaser.yaml"))
+	if err != nil {
+		t.Fatalf("read .goreleaser.yaml: %v", err)
+	}
+
+	var goreleaserCfg struct {
+		Before struct {
+			Hooks []string `yaml:"hooks"`
+		} `yaml:"before"`
+		Archives []struct {
+			ID    string   `yaml:"id"`
+			Files []string `yaml:"files"`
+		} `yaml:"archives"`
+	}
+
+	if unmarshalErr := yaml.Unmarshal(goreleaserBytes, &goreleaserCfg); unmarshalErr != nil {
+		t.Fatalf("parse .goreleaser.yaml: %v", unmarshalErr)
+	}
+
+	if len(goreleaserCfg.Archives) == 0 {
+		t.Fatal(".goreleaser.yaml missing archives config")
+	}
+
+	for _, archive := range goreleaserCfg.Archives {
+		for _, wantFile := range []string{"LICENSE", "NOTICE", "README.md"} {
+			if !slices.Contains(archive.Files, wantFile) {
+				t.Errorf(".goreleaser.yaml archive %q files %v missing %q", archive.ID, archive.Files, wantFile)
+			}
+		}
+	}
+
+	hooksJoined := strings.Join(goreleaserCfg.Before.Hooks, "\n")
+	for _, wantHookFragment := range []string{
+		"workit-plugin_{{ .Version }}.tar.gz",
+		"LICENSE",
+		"NOTICE",
+	} {
+		if !strings.Contains(hooksJoined, wantHookFragment) {
+			t.Errorf(".goreleaser.yaml before.hooks missing %q", wantHookFragment)
+		}
+	}
+
+	// 7. Validate Dockerfile copies LICENSE & NOTICE and declares Apache-2.0 + MCP OCI ownership label.
+	dockerfileBytes, err := os.ReadFile(filepath.Join(repoRoot, "Dockerfile"))
+	if err != nil {
+		t.Fatalf("read Dockerfile: %v", err)
+	}
+
+	dockerfileText := string(dockerfileBytes)
+	for _, wantLine := range []string{
+		`org.opencontainers.image.licenses="Apache-2.0"`,
+		`io.modelcontextprotocol.server.name="io.github.automagik-si/workit"`,
+		`COPY --from=builder /src/LICENSE /LICENSE`,
+		`COPY --from=builder /src/NOTICE /NOTICE`,
+	} {
+		if !strings.Contains(dockerfileText, wantLine) {
+			t.Errorf("Dockerfile missing %q", wantLine)
+		}
+	}
+
+	if strings.Contains(dockerfileText, `org.opencontainers.image.licenses="MIT"`) {
+		t.Error("Dockerfile still declares stale MIT license label")
+	}
+
+	// 8. Validate OCI workflow mirrors Apache-2.0 and MCP OCI ownership labels.
+	ociWorkflowBytes, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "oci.yml"))
+	if err != nil {
+		t.Fatalf("read .github/workflows/oci.yml: %v", err)
+	}
+
+	ociWorkflowText := string(ociWorkflowBytes)
+	for _, wantFragment := range []string{
+		"org.opencontainers.image.licenses=Apache-2.0",
+		"io.modelcontextprotocol.server.name=io.github.automagik-si/workit",
+	} {
+		if !strings.Contains(ociWorkflowText, wantFragment) {
+			t.Errorf(".github/workflows/oci.yml missing %q", wantFragment)
 		}
 	}
 }

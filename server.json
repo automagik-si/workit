@@ -14,15 +14,5 @@
       "type": "streamable-http",
       "url": "https://workit.automagik.si/mcp"
     }
-  ],
-  "packages": [
-    {
-      "registryType": "oci",
-      "identifier": "ghcr.io/automagik-si/workit:v2.261214.2",
-      "transport": {
-        "type": "streamable-http",
-        "url": "http://localhost:8080/mcp"
-      }
-    }
   ]
 }
