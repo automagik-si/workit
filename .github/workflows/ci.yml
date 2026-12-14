@@ -34,9 +34,9 @@ jobs:
           else
             LINT_BASE="${{ github.event.before }}"
             # A new branch pushes an all-zero "before"; a force-push leaves "before" unreachable
-            # (not in the clone). Fall back to the merge-base with main in both cases.
+            # (not in the clone). Fall back to the merge-base with dev in both cases.
             if [ -z "${LINT_BASE}" ] || ! git cat-file -e "${LINT_BASE}^{commit}" 2>/dev/null; then
-              LINT_BASE="$(git merge-base HEAD origin/main)"
+              LINT_BASE="$(git merge-base HEAD origin/dev)"
             fi
           fi
           make lint LINT_NEW_FROM="${LINT_BASE}"

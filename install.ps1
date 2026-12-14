@@ -4,7 +4,7 @@
 # Downloads and installs the wk binary and workit plugin from GitHub Releases.
 #
 # Usage:
-#   irm https://raw.githubusercontent.com/automagik-si/workit/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/automagik-si/workit/dev/install.ps1 | iex
 #   .\install.ps1 [-Force] [-Version VERSION] [-SkipPrereqs] [-Help]
 #
 # ---------------------------------------------------------------------------
@@ -48,7 +48,7 @@ Examples:
   .\install.ps1
   .\install.ps1 -Force
   .\install.ps1 -Version 2.260227.5
-  irm https://raw.githubusercontent.com/automagik-si/workit/main/install.ps1 | iex
+  irm https://raw.githubusercontent.com/automagik-si/workit/dev/install.ps1 | iex
 "@
     exit 0
 }

@@ -2,13 +2,13 @@ name: oci
 
 # Builds the Workit MCP server image from the root Dockerfile.
 #   - pull requests: build both platforms and smoke-test the image, never push.
-#   - main, v* tags, manual runs: build and push a multi-arch image to GHCR.
+#   - dev, v* tags, manual runs: build and push a multi-arch image to GHCR.
 
 on:
   pull_request:
   push:
     branches:
-      - main
+      - dev
     tags:
       - "v*"
   workflow_dispatch:

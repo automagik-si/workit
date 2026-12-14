@@ -14,27 +14,28 @@ scripts/verify-release.sh X.Y.Z
 
 Assumptions:
 - Repo: `automagik-si/workit`
-- Installer script: `scripts/install.sh`
+- Default & release branch: `dev`
+- Installer script: `install.sh` (and `scripts/install.sh`)
 
 ## Branch model and protections
 
-Use a `dev` -> `main` promotion flow:
+Workit uses `dev` as its default and release branch:
 
-- Feature work merges into `dev`.
-- `main` is release-only and receives tested merges from `dev`.
-- Protect both branches with required checks.
+- Feature and fix PRs target `dev`.
+- Pushes to `dev` trigger CI, secret scanning, version artifacts, OCI publishing (`ghcr.io/automagik-si/workit`), and automatic calver tagging (`auto-release.yml`).
+- Protect `dev` with required checks.
 
 Recommended required checks:
 
 - `ci / test`
-- `ci / darwin-cgo-build`
 - `version / version-artifact`
+- `Secret Scanning / Scan for secrets`
 
 `version / version-artifact` enforces the version artifact contract (`version`, `branch`, `commit`, `date`) and uploads `version-contract` JSON.
 
 ## 0) Prereqs
-- Clean working tree on `main`.
-- Go toolchain installed (Go version comes from `go.mod`).
+- Clean working tree on `dev`.
+- Go toolchain installed (Go 1.25+, matching `go.mod`).
 - `make` works locally.
 
 ## 1) Verify build is green
@@ -44,26 +45,26 @@ make ci
 
 Confirm GitHub Actions `ci` and `version` are green for the commit you’re tagging:
 ```sh
-gh run list -L 5 --branch main --workflow ci.yml
-gh run list -L 5 --branch main --workflow version.yml
+gh run list -L 5 --branch dev --workflow ci.yml
+gh run list -L 5 --branch dev --workflow version.yml
 ```
 
 ## 2) Update changelog
 - Update `CHANGELOG.md` for the version you’re releasing.
 
 Example heading:
-- `## 0.1.0 - 2025-12-12`
+- `## 2.261211.1 - 2026-12-11`
 
 ## 3) Commit, tag & push
 ```sh
-git checkout main
+git checkout dev
 git pull
 
 # commit changelog + any release tweaks
 git commit -am "release: vX.Y.Z"
 
 git tag -a vX.Y.Z -m "Release X.Y.Z"
-git push origin main --tags
+git push origin dev --tags
 ```
 
 ## 4) Verify GitHub release artifacts
@@ -83,7 +84,7 @@ gh workflow run release.yml -f tag=vX.Y.Z
 
 ### Automatic releases and "Latest"
 
-Every push to `main` runs `auto-release.yml`, which tags the commit with the
+Every push to `dev` runs `auto-release.yml`, which tags the commit with the
 next calver tag (`v2.YYMMDD.N`) and dispatches `release.yml` for it. A merge
 train can start several of these at once, so:
 
@@ -99,12 +100,12 @@ train can start several of these at once, so:
   publishes it with `make_latest: "false"`. A build that fails mid-upload
   leaves a draft.
 - The last job, `latest`, runs one at a time across all release runs
-  (`.github/scripts/set-latest-release.sh`). It walks `main` from the tip and
+  (`.github/scripts/set-latest-release.sh`). It walks `dev` from the tip and
   marks Latest on the newest release that is published (not a draft, not a
   prerelease, with assets). It never moves Latest backwards. A newer tag on
-  `main` whose release is missing, a draft or incomplete gets a `::warning::`
+  `dev` whose release is missing, a draft or incomplete gets a `::warning::`
   naming it, and Latest falls back to the newest published release.
-- The `latest` job fails when its own tag is the newest on `main` but its
+- The `latest` job fails when its own tag is the newest on `dev` but its
   release is not published after GoReleaser, and on any GitHub API error. It
   never reads an API error as "no release".
 
@@ -113,17 +114,17 @@ concurrency group. When a merge train queues several, the older pending
 `auto-release` run or `latest` job is replaced and shows as *cancelled*.
 Nothing is lost: the replacing `auto-release` run tags HEAD when any untagged
 commit wants a release, and every `latest` job recomputes the same target from
-`main`. A *failed* `latest` job is the signal to act on.
+`dev`. A *failed* `latest` job is the signal to act on.
 
 To check or repair Latest by hand:
 ```sh
 gh api repos/automagik-si/workit/releases/latest --jq .tag_name
-gh release edit vX.Y.Z --latest   # only for the newest published release on main
+gh release edit vX.Y.Z --latest   # only for the newest published release on dev
 ```
 
 ## 5) Sanity-check installer and update flow
 ```sh
-curl -fsSL https://raw.githubusercontent.com/automagik-si/workit/main/scripts/install.sh | bash
+curl -sSL https://raw.githubusercontent.com/automagik-si/workit/dev/install.sh | sh
 wk --version
 wk update
 

@@ -2,7 +2,7 @@
 
 This document defines the exact, locked-in integration contract between **Workit** (`automagik-si/workit`) and **Automagik ID** (`id.automagik.si`, backed by `apps/id` in `automagik-si/automagik`) for both the native CLI (`wk auth id-*`) and the cloud-native Streamable HTTP MCP server (`wk mcp serve`).
 
-> **Scope, Hosting & Coordination Boundary:** Changes to `apps/id` are coordinated with the `apps/id` maintainer via PR/staging proposals only. Legacy `auth.automagik.dev` on Vercel is being retired (do not invest in Vercel KV or Vercel production redeploys); both `id.automagik.si` and `https://workit.automagik.si` (`wk mcp serve`) target **Cloudflare-fronted hosting**. Live production deployments to `id.automagik.si` and `workit.automagik.si` remain gated on explicit operator approval.
+> **Scope, Hosting & Coordination Boundary:** Changes to `apps/id` are coordinated with the `apps/id` maintainer via PR/staging proposals only. Legacy `auth.automagik.dev` is retired; both `id.automagik.si` and `https://workit.automagik.si` (`wk mcp serve`) target **Cloudflare-fronted hosting**. Live production deployments to `id.automagik.si` and `workit.automagik.si` remain gated on explicit operator approval.
 
 ---
 
@@ -179,9 +179,9 @@ credential material. Every response sends `Cache-Control: no-store`, `Pragma: no
 
 ## 5. Cloudflare Hosting, Proxy Headers & Production Rollout Stop-Gates
 
-### 5.1 Cloudflare Fronting & Retirement of Legacy Vercel Relay
+### 5.1 Cloudflare Fronting & Retirement of Legacy Relay
 
-- **Legacy Vercel Retirement:** `auth.automagik.dev` on Vercel is deprecated and being retired; do not schedule Vercel KV reprovisioning or Vercel production redeploys. The standard CLI flow uses `wk auth id-login` and `wk auth connect`. Local BYO credentials remain available through `wk auth credentials`.
+- **Legacy Relay Retirement:** `auth.automagik.dev` is retired and replaced by `id.automagik.si` and `workit.automagik.si`. The standard CLI flow uses `wk auth id-login` and `wk auth connect`. Local BYO credentials remain available through `wk auth credentials`.
 - **Cloudflare Proxy / TLS Configuration for `https://workit.automagik.si`:**
   - Terminate TLS at Cloudflare (`Full (strict)` SSL/TLS or Cloudflare Tunnel) forwarding to `wk mcp serve --addr :8080 --resource-url https://workit.automagik.si`.
   - Ensure Cloudflare passes `X-Forwarded-Proto: https` (and preserves `Authorization` and `Mcp-Session-Id` headers). Because `wk mcp serve` derives cookie `Secure` flags, OAuth metadata URLs, and `redirect_uri` values from `--base-url` / `--resource-url` (`https://workit.automagik.si`), `Secure` cookies (`workit_oauth_csrf`, `workit_conn_csrf`, and browser-binding cookies) remain enforced even when internal origin traffic runs over local HTTP/tunnel.
@@ -199,13 +199,13 @@ Before enabling live production traffic on `id.automagik.si` and `workit.automag
    - Provision `WK_MCP_MASTER_KEY` (32-byte hex/base64), `WK_MCP_WORKIT_CLIENT_SECRET`, and server-side Google/M365 OAuth credentials as secret files (see section 6.1), and set `WK_MCP_WORKIT_CLIENT_ID=workit-mcp`.
    - Bind Cloudflare DNS & origin routing for `https://workit.automagik.si` and enable `ID_CLIENT_*_WORKIT_MCP` on `id.automagik.si`.
 3. **Human Approval Gate:**
-   - All live deployments to `id.automagik.si` and `workit.automagik.si` (and any sunset actions on `auth.automagik.dev`) require explicit operator approval before execution.
+   - All live deployments to `id.automagik.si` and `workit.automagik.si` require explicit operator approval before execution.
 
 ---
 
 ## 6. Self-Hosted OCI Runtime Contract
 
-`wk mcp serve` ships as a multi-arch OCI image (`linux/amd64`, `linux/arm64`) built from the root `Dockerfile` and published by `.github/workflows/oci.yml` to `ghcr.io/automagik-si/workit`. Pull requests only build and smoke-test the image; pushes to `main`, `v*` tags, and manual runs publish it. The contract below is what a container or microVM runtime must provide; nothing in it depends on a particular host.
+`wk mcp serve` ships as a multi-arch OCI image (`linux/amd64`, `linux/arm64`) built from the root `Dockerfile` and published by `.github/workflows/oci.yml` to `ghcr.io/automagik-si/workit`. Pull requests only build and smoke-test the image; pushes to `dev`, `v*` tags, and manual runs publish it. The contract below is what a container or microVM runtime must provide; nothing in it depends on a particular host.
 
 ### 6.1 File-First Secrets (`/run/arca-secrets/<KEY>`)
 
@@ -239,15 +239,16 @@ Mount the directory read-only, preferably from memory-backed storage, with files
 ### 6.3 Network and Entrypoint
 
 - The container listens on `:8080` (plain HTTP). Terminate TLS in front of it as described in section 5.1 and forward to port `8080`.
-- Default command: `wk mcp serve` with no flags, which listens on `:8080` and uses `https://workit.automagik.si` as the resource URL. Set `WK_MCP_ADDR`, `WK_MCP_RESOURCE_URL` or `WK_MCP_BASE_URL` (or pass the matching flags) to serve under a different address or public URL.
+- Default command: `wk mcp serve` with no flags, which listens on `:8080` and uses `https://workit.automagik.si` as the resource URL. Set `WK_MCP_ADDR`, `WK_MCP_RESOURCE_URL` or `WK_MCP_BASE_URL` (or pass the matching flags) to serve under a different address or public URL. Self-hosted deployments must set `WK_MCP_RESOURCE_URL` to their own public origin and register that origin's OAuth callback URLs (`/oauth/callback` and `/connections/{provider}/callback`) with Automagik ID and the configured provider OAuth apps.
 - Liveness/readiness: `GET /healthz` returns `200 {"status":"ok"}` without authentication.
 
-Example with a generic container runtime:
+Example with a generic container runtime (use `:dev` or a `v*` release tag, or pin an immutable `@sha256:...` digest in production):
 
 ```sh
 docker run --read-only \
+  -e WK_MCP_RESOURCE_URL=https://workit.example.com \
   -v workit-state:/var/lib/workit \
   -v /path/to/secrets:/run/arca-secrets:ro \
   -p 8080:8080 \
-  ghcr.io/automagik-si/workit:latest
+  ghcr.io/automagik-si/workit:dev
 ```

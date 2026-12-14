@@ -54,9 +54,9 @@ if [[ -z "$release_run_id" ]]; then
   exit 2
 fi
 
-ci_ok="$(gh run list -L 1 --workflow ci --branch main --json conclusion -q '.[0].conclusion')"
+ci_ok="$(gh run list -L 1 --workflow ci --branch dev --json conclusion -q '.[0].conclusion')"
 if [[ "$ci_ok" != "success" ]]; then
-  echo "CI not green for main" >&2
+  echo "CI not green for dev" >&2
   exit 2
 fi
 

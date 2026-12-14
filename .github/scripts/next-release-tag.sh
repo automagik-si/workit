@@ -7,7 +7,7 @@
 # release tag, not just HEAD. auto-release runs one push at a time and GitHub
 # keeps only the newest pending run, so the run for a `[skip release]` push can
 # replace the pending run of an earlier push that wanted a release. That
-# release must still happen: HEAD is tagged when any untagged commit on main's
+# release must still happen: HEAD is tagged when any untagged commit on dev's
 # first-parent history lacks a skip marker, and skipped only when all of them
 # ask for a skip.
 #
@@ -28,7 +28,7 @@ if [ -n "$existing" ]; then
 fi
 
 # Untagged first-parent commits since the last release tag (all of them when
-# there is none). Each first-parent commit of main is one push or one merge.
+# there is none). Each first-parent commit of dev is one push or one merge.
 if last="$(git describe --tags --abbrev=0 --first-parent --match 'v[0-9]*' HEAD 2>/dev/null)"; then
   range="${last}..HEAD"
 else

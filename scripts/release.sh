@@ -15,8 +15,8 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
 branch="$(git rev-parse --abbrev-ref HEAD)"
-if [[ "$branch" != "main" ]]; then
-  echo "expected branch main (got $branch)" >&2
+if [[ "$branch" != "dev" ]]; then
+  echo "expected branch dev (got $branch)" >&2
   exit 2
 fi
 if [[ -n "$(git status --porcelain)" ]]; then
@@ -52,7 +52,7 @@ if git rev-parse "v$version" >/dev/null 2>&1; then
   echo "tag v$version already exists"
 else
   git tag -a "v$version" -m "Release $version"
-  git push origin main --tags
+  git push origin dev --tags
 fi
 
 if gh release view "v$version" >/dev/null 2>&1; then
