@@ -115,6 +115,421 @@ func TestValidAccessTokenSerializesSeparateKeyringHandles(t *testing.T) {
 	}
 }
 
+func TestRefreshSessionJWKSPrewarmFailureNeverCallsToken(t *testing.T) {
+	setupRefreshKeyring(t)
+
+	var tokenCalls atomic.Int32
+	var jwksCalls atomic.Int32
+
+	var server *httptest.Server
+
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(DiscoveryDocument{
+				Issuer:                server.URL,
+				AuthorizationEndpoint: server.URL + "/authorize",
+				TokenEndpoint:         server.URL + "/oauth2/token",
+				JWKSURI:               server.URL + "/api/auth/jwks",
+			})
+		case "/api/auth/jwks":
+			jwksCalls.Add(1)
+			http.Error(w, "jwks unavailable", http.StatusServiceUnavailable)
+		case "/oauth2/token":
+			tokenCalls.Add(1)
+			http.Error(w, "should not be called", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	store, err := secrets.OpenDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const subject = "subject-1"
+	saveExpiredSession(t, store, server.URL, subject)
+
+	_, err = RefreshSession(context.Background(), store, SessionOptions{
+		Subject:    subject,
+		HTTPClient: server.Client(),
+	})
+	if !errors.Is(err, ErrJWKSFetchFailed) {
+		t.Fatalf("expected ErrJWKSFetchFailed, got %v", err)
+	}
+
+	if got := jwksCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 JWKS pre-warm attempt, got %d", got)
+	}
+
+	if got := tokenCalls.Load(); got != 0 {
+		t.Fatalf("expected /oauth2/token never to be called on JWKS pre-warm failure, got %d", got)
+	}
+
+	persisted, err := GetSession(store, subject)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if persisted.RefreshToken != "fixture-id-refresh-1" {
+		t.Fatalf("expected original refresh token to remain untouched, got %q", persisted.RefreshToken)
+	}
+}
+
+func TestRefreshSessionDedicatedValidationTimeoutAfterSlowToken(t *testing.T) {
+	setupRefreshKeyring(t)
+
+	origTimeout := refreshPhaseTimeout
+	refreshPhaseTimeout = 150 * time.Millisecond
+
+	t.Cleanup(func() { refreshPhaseTimeout = origTimeout })
+
+	oldKeys := newTestKeyPair(t, "kid-old")
+	newKeys := newTestKeyPair(t, "kid-new")
+
+	var jwksCalls atomic.Int32
+	var tokenCalls atomic.Int32
+
+	var server *httptest.Server
+
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(DiscoveryDocument{
+				Issuer:                server.URL,
+				AuthorizationEndpoint: server.URL + "/authorize",
+				TokenEndpoint:         server.URL + "/oauth2/token",
+				JWKSURI:               server.URL + "/api/auth/jwks",
+			})
+		case "/api/auth/jwks":
+			call := jwksCalls.Add(1)
+			if call == 1 {
+				// Pre-warm returns only the old key quickly.
+				_ = json.NewEncoder(w).Encode(jwkSet{Keys: []jwkKey{oldKeys.jwk()}})
+				return
+			}
+
+			// Second fetch (for newly rotated signing key) takes 100ms.
+			// Combined with the 100ms token call (200ms > 150ms), a shared timeout would fail.
+			select {
+			case <-time.After(100 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			_ = json.NewEncoder(w).Encode(jwkSet{Keys: []jwkKey{oldKeys.jwk(), newKeys.jwk()}})
+		case "/oauth2/token":
+			tokenCalls.Add(1)
+
+			select {
+			case <-time.After(100 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+
+			jwt := signTestJWT(t, map[string]any{"alg": "EdDSA", "typ": "at+jwt", "kid": newKeys.kid}, map[string]any{
+				"iss":   server.URL,
+				"aud":   DefaultResourceURL,
+				"sub":   "subject-1",
+				"scope": "workit:read",
+				"exp":   time.Now().Add(time.Minute).Unix(),
+			}, newKeys.priv)
+			_ = json.NewEncoder(w).Encode(oauthTokenResponse{
+				AccessToken:  jwt,
+				RefreshToken: "fixture-id-refresh-2",
+				TokenType:    "Bearer",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	store, err := secrets.OpenDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const subject = "subject-1"
+	saveExpiredSession(t, store, server.URL, subject)
+
+	got, err := RefreshSession(context.Background(), store, SessionOptions{
+		Subject:    subject,
+		HTTPClient: server.Client(),
+	})
+	if err != nil {
+		t.Fatalf("expected dedicated validation timeout to succeed after slow token response, got %v", err)
+	}
+
+	if got.RefreshToken != "fixture-id-refresh-2" || got.AccessToken == "" {
+		t.Fatalf("unexpected refreshed session: %+v", got)
+	}
+
+	if jwksCalls.Load() != 2 || tokenCalls.Load() != 1 {
+		t.Fatalf("expected 2 jwks calls and 1 token call, got jwks=%d token=%d", jwksCalls.Load(), tokenCalls.Load())
+	}
+}
+
+func TestRefreshSessionTransientJWKSFailureAfterRotationPersistsRotatedToken(t *testing.T) {
+	setupRefreshKeyring(t)
+
+	oldKeys := newTestKeyPair(t, "kid-1")
+	newKeys := newTestKeyPair(t, "kid-2")
+
+	var mu sync.Mutex
+	activeRefreshToken := "fixture-id-refresh-1"
+	jwksAttempt := 0
+	tokenAttempt := 0
+
+	var server *httptest.Server
+
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(DiscoveryDocument{
+				Issuer:                server.URL,
+				AuthorizationEndpoint: server.URL + "/authorize",
+				TokenEndpoint:         server.URL + "/oauth2/token",
+				JWKSURI:               server.URL + "/api/auth/jwks",
+			})
+		case "/api/auth/jwks":
+			mu.Lock()
+
+			jwksAttempt++
+			attempt := jwksAttempt
+
+			mu.Unlock()
+
+			switch attempt {
+			case 1:
+				// Pre-warm succeeds with old key.
+				_ = json.NewEncoder(w).Encode(jwkSet{Keys: []jwkKey{oldKeys.jwk()}})
+			case 2:
+				// Post-exchange fetch for rotated kid-2 fails transiently.
+				http.Error(w, "upstream timeout", http.StatusGatewayTimeout)
+			default:
+				// Next refresh recovers and serves both keys.
+				_ = json.NewEncoder(w).Encode(jwkSet{Keys: []jwkKey{oldKeys.jwk(), newKeys.jwk()}})
+			}
+		case "/oauth2/token":
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, "bad form", http.StatusBadRequest)
+				return
+			}
+
+			mu.Lock()
+
+			if r.Form.Get("refresh_token") != activeRefreshToken {
+				mu.Unlock()
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(oauthTokenResponse{Error: "invalid_grant"})
+
+				return
+			}
+
+			tokenAttempt++
+
+			nextRT := "fixture-id-refresh-2"
+			if tokenAttempt > 1 {
+				nextRT = "fixture-id-refresh-3"
+			}
+
+			activeRefreshToken = nextRT
+
+			mu.Unlock()
+
+			jwt := signTestJWT(t, map[string]any{"alg": "EdDSA", "typ": "at+jwt", "kid": newKeys.kid}, map[string]any{
+				"iss":   server.URL,
+				"aud":   DefaultResourceURL,
+				"sub":   "subject-1",
+				"scope": "workit:read",
+				"exp":   time.Now().Add(time.Minute).Unix(),
+			}, newKeys.priv)
+			_ = json.NewEncoder(w).Encode(oauthTokenResponse{
+				AccessToken:  jwt,
+				RefreshToken: nextRT,
+				TokenType:    "Bearer",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	store, err := secrets.OpenDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const subject = "subject-1"
+	saveExpiredSession(t, store, server.URL, subject)
+
+	before, err := GetSession(store, subject)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First call: token exchange rotates rt-1 -> rt-2, then post-exchange JWKS fails transiently.
+	_, err = RefreshSession(context.Background(), store, SessionOptions{
+		Subject:    subject,
+		HTTPClient: server.Client(),
+	})
+	if !errors.Is(err, ErrJWKSFetchFailed) {
+		t.Fatalf("expected ErrJWKSFetchFailed on transient post-exchange JWKS failure, got %v", err)
+	}
+
+	persisted, err := GetSession(store, subject)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if persisted.RefreshToken != "fixture-id-refresh-2" {
+		t.Fatalf("expected rotated refresh token to be persisted, got %q", persisted.RefreshToken)
+	}
+
+	if persisted.AccessToken != "" {
+		t.Fatalf("expected expired access token to be cleared, got %q", persisted.AccessToken)
+	}
+
+	if !persisted.ExpiresAt.IsZero() {
+		t.Fatalf("expected expires_at to be cleared, got %v", persisted.ExpiresAt)
+	}
+
+	if persisted.UpdatedAt.Before(before.UpdatedAt) {
+		t.Fatalf("expected updated_at to advance: before=%v after=%v", before.UpdatedAt, persisted.UpdatedAt)
+	}
+
+	// Second call: JWKS recovers; refresh uses persisted rt-2 and succeeds cleanly.
+	recovered, err := RefreshSession(context.Background(), store, SessionOptions{
+		Subject:    subject,
+		HTTPClient: server.Client(),
+	})
+	if err != nil {
+		t.Fatalf("expected subsequent refresh with persisted rotated RT to succeed, got %v", err)
+	}
+
+	if recovered.RefreshToken != "fixture-id-refresh-3" || recovered.AccessToken == "" {
+		t.Fatalf("unexpected recovered session: %+v", recovered)
+	}
+}
+
+func TestRefreshSessionUntrustedTokenFailureNeverPersistsRotatedToken(t *testing.T) {
+	setupRefreshKeyring(t)
+
+	for _, tc := range []struct {
+		name    string
+		makeJWT func(t *testing.T, serverURL string, published, wrong testKeyPair) string
+		wantErr error
+	}{
+		{
+			name: "invalid cryptographic signature",
+			makeJWT: func(t *testing.T, serverURL string, published, wrong testKeyPair) string {
+				t.Helper()
+				return signTestJWT(t, map[string]any{"alg": "EdDSA", "typ": "at+jwt", "kid": published.kid}, map[string]any{
+					"iss": serverURL, "aud": DefaultResourceURL, "sub": "subject-1", "exp": time.Now().Add(time.Minute).Unix(),
+				}, wrong.priv)
+			},
+			wantErr: ErrInvalidSignature,
+		},
+		{
+			name: "subject mismatch",
+			makeJWT: func(t *testing.T, serverURL string, published, _ testKeyPair) string {
+				t.Helper()
+				return signTestJWT(t, map[string]any{"alg": "EdDSA", "typ": "at+jwt", "kid": published.kid}, map[string]any{
+					"iss": serverURL, "aud": DefaultResourceURL, "sub": "attacker-subject", "exp": time.Now().Add(time.Minute).Unix(),
+				}, published.priv)
+			},
+			wantErr: ErrInvalidToken,
+		},
+		{
+			name: "wrong issuer",
+			makeJWT: func(t *testing.T, _ string, published, _ testKeyPair) string {
+				t.Helper()
+				return signTestJWT(t, map[string]any{"alg": "EdDSA", "typ": "at+jwt", "kid": published.kid}, map[string]any{
+					"iss": "https://other-issuer.example.test", "aud": DefaultResourceURL, "sub": "subject-1", "exp": time.Now().Add(time.Minute).Unix(),
+				}, published.priv)
+			},
+			wantErr: ErrInvalidIssuer,
+		},
+		{
+			name: "expired token",
+			makeJWT: func(t *testing.T, serverURL string, published, _ testKeyPair) string {
+				t.Helper()
+				return signTestJWT(t, map[string]any{"alg": "EdDSA", "typ": "at+jwt", "kid": published.kid}, map[string]any{
+					"iss": serverURL, "aud": DefaultResourceURL, "sub": "subject-1", "exp": time.Now().Add(-5 * time.Minute).Unix(),
+				}, published.priv)
+			},
+			wantErr: ErrTokenExpired,
+		},
+		{
+			name: "unknown key id",
+			makeJWT: func(t *testing.T, serverURL string, _, wrong testKeyPair) string {
+				t.Helper()
+				return signTestJWT(t, map[string]any{"alg": "EdDSA", "typ": "at+jwt", "kid": wrong.kid}, map[string]any{
+					"iss": serverURL, "aud": DefaultResourceURL, "sub": "subject-1", "exp": time.Now().Add(time.Minute).Unix(),
+				}, wrong.priv)
+			},
+			wantErr: ErrUnknownKeyID,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			published := newTestKeyPair(t, "published-kid")
+			wrong := newTestKeyPair(t, "wrong-kid")
+
+			var server *httptest.Server
+
+			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/.well-known/openid-configuration":
+					_ = json.NewEncoder(w).Encode(DiscoveryDocument{
+						Issuer:                server.URL,
+						AuthorizationEndpoint: server.URL + "/authorize",
+						TokenEndpoint:         server.URL + "/oauth2/token",
+						JWKSURI:               server.URL + "/api/auth/jwks",
+					})
+				case "/api/auth/jwks":
+					_ = json.NewEncoder(w).Encode(jwkSet{Keys: []jwkKey{published.jwk()}})
+				case "/oauth2/token":
+					_ = json.NewEncoder(w).Encode(oauthTokenResponse{
+						AccessToken:  tc.makeJWT(t, server.URL, published, wrong),
+						RefreshToken: "untrusted-rotated-refresh-token",
+						TokenType:    "Bearer",
+					})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			store, err := secrets.OpenDefault()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			const subject = "subject-1"
+			saveExpiredSession(t, store, server.URL, subject)
+
+			_, err = RefreshSession(context.Background(), store, SessionOptions{
+				Subject:    subject,
+				HTTPClient: server.Client(),
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("refresh error = %v, want %v", err, tc.wantErr)
+			}
+
+			persisted, err := GetSession(store, subject)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if persisted.RefreshToken != "fixture-id-refresh-1" || persisted.AccessToken != "fixture-expired" {
+				t.Fatalf("untrusted token response must NOT be persisted, got rt=%q at=%q", persisted.RefreshToken, persisted.AccessToken)
+			}
+		})
+	}
+}
+
 func setupRefreshKeyring(t *testing.T) {
 	t.Helper()
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
@@ -137,6 +552,7 @@ func refreshTestIssuer(t *testing.T, typ string, audience any, subject string, c
 	t.Helper()
 	keys := newTestKeyPair(t, "refresh-fixture")
 	var server *httptest.Server
+
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/.well-known/openid-configuration":

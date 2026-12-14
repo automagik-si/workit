@@ -247,6 +247,11 @@ func updateSkills(ctx context.Context, repo, dst, ref string) (string, error) {
 		return "", fmt.Errorf("skills repository %s does not contain workit skill folder", repo)
 	}
 
+	resolvedSrc, err := resolveContainedSkillsDir(repoDir, src)
+	if err != nil {
+		return "", err
+	}
+
 	if err := os.MkdirAll(dst, 0o700); err != nil {
 		return "", fmt.Errorf("ensure skills directory: %w", err)
 	}
@@ -261,7 +266,7 @@ func updateSkills(ctx context.Context, repo, dst, ref string) (string, error) {
 	if err := os.RemoveAll(target); err != nil {
 		return "", fmt.Errorf("clear existing skill dir: %w", err)
 	}
-	if err := copyDir(src, target); err != nil {
+	if err := copyDir(resolvedSrc, target); err != nil {
 		return "", err
 	}
 
@@ -269,6 +274,29 @@ func updateSkills(ctx context.Context, repo, dst, ref string) (string, error) {
 		return statusUpdated, nil
 	}
 	return statusInstalled, nil
+}
+
+func resolveContainedSkillsDir(repoDir, candidate string) (string, error) {
+	resolvedRepo, err := filepath.EvalSymlinks(repoDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve skills repository path: %w", err)
+	}
+
+	resolvedCandidate, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", fmt.Errorf("resolve skills candidate path: %w", err)
+	}
+
+	rel, err := filepath.Rel(resolvedRepo, resolvedCandidate)
+	if err != nil {
+		return "", fmt.Errorf("resolve skills candidate relative path: %w", err)
+	}
+
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("skills directory %q escapes cloned repository", candidate)
+	}
+
+	return resolvedCandidate, nil
 }
 
 func fetchRelease(ctx context.Context, repo, version string) (githubRelease, error) {

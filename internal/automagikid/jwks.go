@@ -361,6 +361,24 @@ func (v *JWKSValidator) validateClaims(rawClaims map[string]any, opts ValidateOp
 	}, nil
 }
 
+// Warm pre-fetches and caches JWKS keys when no fresh key set is cached.
+func (v *JWKSValidator) Warm(ctx context.Context) error {
+	if v.jwksURI == "" {
+		return nil
+	}
+
+	v.mu.Lock()
+
+	if v.keys != nil && v.now().Sub(v.fetchedAt) < v.cacheTTL {
+		v.mu.Unlock()
+		return nil
+	}
+
+	_, err := v.refreshKeysLocked(ctx)
+
+	return err
+}
+
 func (v *JWKSValidator) lookupKey(ctx context.Context, kid string) (ed25519.PublicKey, error) {
 	if v.staticKeys != nil {
 		if pub, ok := v.staticKeys[kid]; ok {
@@ -381,6 +399,21 @@ func (v *JWKSValidator) lookupKey(ctx context.Context, kid string) (ed25519.Publ
 		}
 	}
 
+	keys, err := v.refreshKeysLocked(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	if pub, ok := keys[kid]; ok {
+		return pub, nil
+	}
+
+	return nil, fmt.Errorf("%w: %s", ErrUnknownKeyID, kid)
+}
+
+// refreshKeysLocked coalesces concurrent JWKS fetches. Callers must hold v.mu;
+// refreshKeysLocked always releases v.mu before returning.
+func (v *JWKSValidator) refreshKeysLocked(ctx context.Context) (map[string]ed25519.PublicKey, error) {
 	if v.inflight != nil {
 		refresh := v.inflight
 		v.mu.Unlock()
@@ -395,11 +428,7 @@ func (v *JWKSValidator) lookupKey(ctx context.Context, kid string) (ed25519.Publ
 			return nil, refresh.err
 		}
 
-		if pub, ok := refresh.keys[kid]; ok {
-			return pub, nil
-		}
-
-		return nil, fmt.Errorf("%w: %s", ErrUnknownKeyID, kid)
+		return refresh.keys, nil
 	}
 
 	refresh := &jwksRefresh{done: make(chan struct{})}
@@ -426,11 +455,7 @@ func (v *JWKSValidator) lookupKey(ctx context.Context, kid string) (ed25519.Publ
 		return nil, fetchErr
 	}
 
-	if pub, ok := keys[kid]; ok {
-		return pub, nil
-	}
-
-	return nil, fmt.Errorf("%w: %s", ErrUnknownKeyID, kid)
+	return keys, nil
 }
 
 type jwkSet struct {

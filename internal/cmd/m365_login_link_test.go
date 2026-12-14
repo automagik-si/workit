@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/automagik-si/workit/internal/config"
 	"github.com/automagik-si/workit/internal/msauth"
 	"github.com/automagik-si/workit/internal/secrets"
 )
@@ -115,6 +116,31 @@ func TestAuthM365LoginLinkRejectsRemovedFlags(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestAuthM365LoginLinkMissingBaseURLShowsM365Guidance(t *testing.T) {
+	origDefault := config.DefaultCallbackServer
+	config.DefaultCallbackServer = ""
+	t.Cleanup(func() { config.DefaultCallbackServer = origDefault })
+
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("WK_CALLBACK_SERVER", "")
+	t.Setenv("GOG_CALLBACK_SERVER", "")
+
+	var err error
+	_ = captureStderr(t, func() {
+		err = Execute([]string{"auth", "m365", "login-link", "user@example.com", "--no-poll"})
+	})
+	if err == nil {
+		t.Fatal("expected error when neither --base-url nor relay URL is configured")
+	}
+	const want = "m365 login-link requires --base-url (or use 'wk auth connect m365')"
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("expected M365 guidance %q, got %q", want, err.Error())
+	}
+	if strings.Contains(err.Error(), "wk auth connect google") || strings.Contains(err.Error(), "--callback-server") {
+		t.Fatalf("expected M365-specific guidance without Google relay text, got %q", err.Error())
 	}
 }
 

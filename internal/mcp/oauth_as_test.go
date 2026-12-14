@@ -142,9 +142,14 @@ func TestOAuthAS_DCRValidationAndCIMDSSRFGuard(t *testing.T) {
 	// Valid DCR redirect URIs
 	for _, uri := range []string{
 		"https://claude.ai/api/mcp/auth_callback",
+		"https://sub-1.example.com:8443/callback",
+		"https://[2001:db8::1]:8443/callback",
 		"http://127.0.0.1:49152/callback",
+		"http://127.0.0.1/callback",
 		"http://[::1]:8080/callback",
+		"http://[::1]/callback",
 		"http://localhost:3000/callback",
+		"http://localhost/callback",
 	} {
 		payload, _ := json.Marshal(map[string]any{
 			"client_name":   "Test Client",
@@ -159,12 +164,37 @@ func TestOAuthAS_DCRValidationAndCIMDSSRFGuard(t *testing.T) {
 		}
 	}
 
-	// Invalid DCR redirect URIs
+	// Invalid DCR redirect URIs (including adversarial host payloads)
 	for _, badURI := range []string{
 		"http://evil.example/callback",
 		"http://10.0.0.5:8080/callback",
 		"https://client.example/cb#fragment",
 		"javascript:alert(1)",
+		`https://evil.example"onclick="alert(1)/cb`,
+		`https://evil.example<script>/cb`,
+		`https://evil.example>foo/cb`,
+		"https://evil.example foo/cb",
+		"https://evil.example\tfoo/cb",
+		"https://evil.example\r\nfoo/cb",
+		"https://evil.example\x00/cb",
+		"https://evil.example\x7f/cb",
+		"https://evil.example%22/cb",
+		"https://evil.example%20foo/cb",
+		"https://ex%61mple.com/cb",
+		"https://evil.example%0d%0a/cb",
+		"https://user@evil.example/cb",
+		"https://evil.example:/cb",
+		"https://evil.example:0/cb",
+		"https://evil.example:70000/cb",
+		"https://-bad.example/cb",
+		"https://bad-.example/cb",
+		"https://bad..example/cb",
+		"https://999.999.999.999/cb",
+		"https://2130706433/cb",
+		"https://[127.0.0.1]/cb",
+		"https://[::1%25eth0]/cb",
+		"https://[evil\"host]/cb",
+		"http://localhost\"x/cb",
 	} {
 		payload, _ := json.Marshal(map[string]any{
 			"redirect_uris": []string{badURI},

@@ -17,6 +17,7 @@ var (
 	ErrNoSession          = errors.New("no Automagik ID session. Run 'wk auth id-login'")
 	errMultipleSessions   = errors.New("multiple Automagik ID sessions. Set WK_ID_SUBJECT to the session subject or email")
 	errRefreshUnavailable = errors.New("cannot refresh the Automagik ID session. Run 'wk auth id-login' again")
+	refreshPhaseTimeout   = DefaultHTTPTimeout
 )
 
 type SessionOptions struct {
@@ -117,21 +118,45 @@ func RefreshSession(ctx context.Context, store secrets.Store, opts SessionOption
 		return StoredSession{}, err
 	}
 
+	// Pre-warm JWKS using caller ctx before consuming a rotating refresh token.
+	if warmErr := validator.Warm(ctx); warmErr != nil {
+		return StoredSession{}, warmErr
+	}
+
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return StoredSession{}, fmt.Errorf("refresh cancelled: %w", ctxErr)
 	}
-	// Finish validation and persistence even if the caller cancels after the
-	// issuer has consumed the old refresh token.
-	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), DefaultHTTPTimeout)
-	defer cancel()
 
-	tok, err := requestSessionRefresh(refreshCtx, client, doc.TokenEndpoint, session)
+	// Give token exchange and post-exchange validation separate dedicated timeouts
+	// derived from context.WithoutCancel(ctx) so a slow token endpoint never starves
+	// JWKS/validation and caller cancellation cannot lose a rotated refresh token.
+	tokenCtx, tokenCancel := context.WithTimeout(context.WithoutCancel(ctx), refreshPhaseTimeout)
+	defer tokenCancel()
+
+	tok, err := requestSessionRefresh(tokenCtx, client, doc.TokenEndpoint, session)
 	if err != nil {
 		return StoredSession{}, err
 	}
 
-	claims, err := validator.ValidateTokenWithOptions(refreshCtx, tok.AccessToken, ValidateOptions{RequireAccessToken: true})
+	validateCtx, validateCancel := context.WithTimeout(context.WithoutCancel(ctx), refreshPhaseTimeout)
+	defer validateCancel()
+
+	claims, err := validator.ValidateTokenWithOptions(validateCtx, tok.AccessToken, ValidateOptions{RequireAccessToken: true})
 	if err != nil {
+		if errors.Is(err, ErrJWKSFetchFailed) {
+			if rotated := strings.TrimSpace(tok.RefreshToken); rotated != "" {
+				session.RefreshToken = rotated
+				session.AccessToken = ""
+				session.ExpiresAt = time.Time{}
+				session.UpdatedAt = time.Now().UTC()
+
+				accountKey := SessionAccountKey(LoginResult{Email: session.Email, Subject: session.Subject})
+				if writeErr := writeSession(store, accountKey, session); writeErr != nil {
+					return StoredSession{}, fmt.Errorf("%w: persist rotated refresh token: %w", err, writeErr)
+				}
+			}
+		}
+
 		return StoredSession{}, err
 	}
 
