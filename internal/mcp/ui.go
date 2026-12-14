@@ -2,7 +2,9 @@ package mcp
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"html/template"
 	"net/http"
 	"net/url"
@@ -12,7 +14,25 @@ import (
 //go:embed ui/assets/* ui/templates/*.html
 var browserFiles embed.FS
 
-var browserPages = template.Must(template.ParseFS(browserFiles, "ui/templates/*.html"))
+const stylesheetDigestLen = 12
+
+var (
+	workitCSSHref = buildWorkitCSSHref()
+	browserPages  = template.Must(template.New("").Funcs(template.FuncMap{
+		"stylesheetHref": func() string { return workitCSSHref },
+	}).ParseFS(browserFiles, "ui/templates/*.html"))
+)
+
+func buildWorkitCSSHref() string {
+	data, err := browserFiles.ReadFile("ui/assets/workit.css")
+	if err != nil {
+		panic("mcp: missing embedded ui/assets/workit.css: " + err.Error())
+	}
+
+	sum := sha256.Sum256(data)
+
+	return "/assets/workit.css?v=" + hex.EncodeToString(sum[:])[:stylesheetDigestLen]
+}
 
 const browserCSP = "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; " +
 	"form-action 'self'; frame-ancestors 'none'; base-uri 'none'"

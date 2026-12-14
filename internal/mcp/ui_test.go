@@ -43,6 +43,26 @@ func TestBrowserAssets(t *testing.T) {
 		})
 	}
 
+	t.Run("versioned workit.css", func(t *testing.T) {
+		t.Parallel()
+
+		digest, ok := strings.CutPrefix(workitCSSHref, "/assets/workit.css?v=")
+		if !ok || len(digest) != stylesheetDigestLen {
+			t.Fatalf("workitCSSHref = %q, want %d-char digest suffix", workitCSSHref, stylesheetDigestLen)
+		}
+
+		rec := tokenBrokerRequest(srv, http.MethodGet, workitCSSHref, "")
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "--stage:") {
+			t.Fatalf("GET %s status = %d, bytes = %d", workitCSSHref, rec.Code, rec.Body.Len())
+		}
+
+		assertBrowserHeaders(t, rec.Header(), map[string]string{
+			"Content-Type":           "text/css; charset=utf-8",
+			"X-Content-Type-Options": "nosniff",
+			"Cache-Control":          "public, max-age=86400",
+		})
+	})
+
 	for _, path := range []string{
 		"/assets/unknown.svg",
 		"/assets/",
@@ -405,6 +425,8 @@ func TestBrowserLandingHero(t *testing.T) {
 		`<a class="button primary" href="https://id.automagik.si/account">Sign in with Automagik ID</a>`,
 		`<a class="button secondary" href="https://github.com/automagik-si/workit">GitHub</a>`,
 		`Connect in seconds`,
+		`<div class="connect-tabs" role="group" aria-label="Choose your AI client or CLI">`,
+		`<div class="connect-bar">`,
 		`id="tab-claude" checked`,
 		`id="tab-codex"`,
 		`id="tab-cursor"`,
@@ -476,6 +498,46 @@ func TestBrowserLandingHeroLoginURL(t *testing.T) {
 			want:   "https://id.selfhost.example/account",
 		},
 		{
+			name:   "custom port is preserved",
+			issuer: "https://id.example:8443/api/auth",
+			want:   "https://id.example:8443/account",
+		},
+		{
+			name:   "ipv6 literal with custom port is preserved",
+			issuer: "https://[::1]:8443/api/auth",
+			want:   "https://[::1]:8443/account",
+		},
+		{
+			name:   "ipv6 literal without port is preserved",
+			issuer: "https://[::1]/api/auth",
+			want:   "https://[::1]/account",
+		},
+		{
+			name:   "empty hostname with port falls back",
+			issuer: "https://:443/api/auth",
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "port above 65535 falls back",
+			issuer: "https://id.example:65536/api/auth",
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "port zero falls back",
+			issuer: "https://id.example:0/api/auth",
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "trailing empty port falls back",
+			issuer: "https://id.example:/api/auth",
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "ipv6 trailing empty port falls back",
+			issuer: "https://[::1]:/api/auth",
+			want:   "https://id.automagik.si/account",
+		},
+		{
 			name:   "non-https issuer falls back",
 			issuer: "http://id.selfhost.example/api/auth",
 			want:   "https://id.automagik.si/account",
@@ -541,29 +603,40 @@ func TestBrowserLandingHeroLoginURL(t *testing.T) {
 		assertNoSecretLeakage(t, "/", body)
 	})
 
-	t.Run("rendered home page falls back on non-https issuer", func(t *testing.T) {
-		t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		issuer string
+	}{
+		{name: "non-https issuer", issuer: "http://insecure.example/api/auth"},
+		{name: "empty hostname with port", issuer: "https://:443/api/auth"},
+		{name: "port above 65535", issuer: "https://id.example:65536/api/auth"},
+		{name: "port zero", issuer: "https://id.example:0/api/auth"},
+		{name: "trailing empty port", issuer: "https://id.example:/api/auth"},
+	} {
+		t.Run("rendered home page falls back on "+tc.name, func(t *testing.T) {
+			t.Parallel()
 
-		store, err := NewMemoryTokenStore(nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+			store, err := NewMemoryTokenStore(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
 
-		srv, err := NewServer(Config{
-			BaseURL:        "https://workit.selfhost.example",
-			ResourceURL:    "https://workit.selfhost.example",
-			UpstreamIssuer: "http://insecure.local/api/auth",
-			MasterKey:      testMasterKey(t),
-			TokenStore:     store,
+			srv, err := NewServer(Config{
+				BaseURL:        "https://workit.selfhost.example",
+				ResourceURL:    "https://workit.selfhost.example",
+				UpstreamIssuer: tc.issuer,
+				MasterKey:      testMasterKey(t),
+				TokenStore:     store,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			rec := tokenBrokerRequest(srv, http.MethodGet, "/", "")
+			assertBrowserPage(t, rec, http.StatusOK, false)
+			assertBrowserBody(t, rec.Body.String(), `<a class="button primary" href="https://id.automagik.si/account">Sign in with Automagik ID</a>`)
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		rec := tokenBrokerRequest(srv, http.MethodGet, "/", "")
-		assertBrowserPage(t, rec, http.StatusOK, false)
-		assertBrowserBody(t, rec.Body.String(), `<a class="button primary" href="https://id.automagik.si/account">Sign in with Automagik ID</a>`)
-	})
+	}
 }
 
 func assertBrowserBody(t *testing.T, body string, expected ...string) {
@@ -607,7 +680,7 @@ func assertBrowserPage(t *testing.T, rec *httptest.ResponseRecorder, status int,
 	}
 
 	body := rec.Body.String()
-	assertBrowserBody(t, body, `href="/assets/workit.css"`, `href="/assets/icon.png"`, `<picture>`,
+	assertBrowserBody(t, body, `href="`+workitCSSHref+`"`, `href="/assets/icon.png"`, `<picture>`,
 		"/assets/automagik-lockup-three-colours-cream-header.svg",
 		"/assets/automagik-lockup-three-colours-ink-header.svg",
 		`class="sky sky-left"`, `class="sky sky-right"`, `class="card"`)

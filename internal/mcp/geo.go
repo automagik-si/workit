@@ -5,8 +5,10 @@ import (
 	"encoding/xml"
 	"fmt"
 	"html/template"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -131,13 +133,36 @@ func accountLoginURL(issuer string) string {
 	}
 
 	u, err := url.Parse(trimmed)
-	if err != nil || u.Scheme != httpsScheme || u.Host == "" || u.User != nil {
+	if err != nil || u.Scheme != httpsScheme || u.User != nil {
+		return defaultAccountLoginURL
+	}
+
+	host := u.Hostname()
+	if host == "" {
+		return defaultAccountLoginURL
+	}
+
+	canonicalHost := host
+	if strings.Contains(host, ":") {
+		canonicalHost = "[" + host + "]"
+	}
+
+	if port := u.Port(); port != "" {
+		portNum, parseErr := strconv.ParseUint(port, 10, 16)
+		if parseErr != nil || portNum == 0 {
+			return defaultAccountLoginURL
+		}
+
+		canonicalHost = net.JoinHostPort(host, port)
+	}
+
+	if u.Host != canonicalHost {
 		return defaultAccountLoginURL
 	}
 
 	return (&url.URL{
 		Scheme: httpsScheme,
-		Host:   u.Host,
+		Host:   canonicalHost,
 		Path:   "/account",
 	}).String()
 }
