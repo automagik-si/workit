@@ -556,6 +556,253 @@ func TestSaveBounded_EnforcesCompressedAndUncompressedLimits(t *testing.T) {
 	}
 }
 
+func TestTrackReplace_MixedStructuralRunsPreserved(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), "mixed-runs.docx")
+	buildMinimalDOCX(t, tmp, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t>Lead </w:t></w:r>
+      <w:r><w:t>A</w:t><w:tab/><w:t>C</w:t></w:r>
+      <w:r><w:t> Tail</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>A</w:t><w:br/><w:t>C</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>`)
+
+	session, err := docx.Open(tmp)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer session.Close()
+
+	// Must NOT match "AC" across <w:tab/> or <w:br/> inside mixed runs.
+	if cnt, cntErr := docx.CountTrackReplaceMatches(session, "AC"); cntErr != nil || cnt != 0 {
+		t.Fatalf("CountTrackReplaceMatches(AC) = (%d, %v), want (0, nil)", cnt, cntErr)
+	}
+
+	if n, trErr := docx.TrackReplace(session, "AC", "XYZ", "Reviewer"); trErr != nil || n != 0 {
+		t.Fatalf("TrackReplace(AC) = (%d, %v), want (0, nil)", n, trErr)
+	}
+
+	// Must NOT match "A" inside a mixed run with <w:tab/> or <w:br/> (never drops or reorders <w:br/>).
+	if n, trErr := docx.TrackReplace(session, "A", "X", "Reviewer"); trErr != nil || n != 0 {
+		t.Fatalf("TrackReplace(A) = (%d, %v), want (0, nil)", n, trErr)
+	}
+
+	// Plain runs adjacent to the mixed run remain editable without touching <w:tab/> or <w:br/>.
+	if n, trErr := docx.TrackReplace(session, "Lead", "Start", "Reviewer"); trErr != nil || n != 1 {
+		t.Fatalf("TrackReplace(Lead) = (%d, %v), want (1, nil)", n, trErr)
+	}
+
+	if saveErr := session.SaveInPlace(); saveErr != nil {
+		t.Fatalf("SaveInPlace: %v", saveErr)
+	}
+
+	_ = session.Close()
+
+	reopened, err := docx.Open(tmp)
+	if err != nil {
+		t.Fatalf("re-Open: %v", err)
+	}
+	defer reopened.Close()
+
+	doc, err := reopened.Part("word/document.xml")
+	if err != nil {
+		t.Fatalf("Part: %v", err)
+	}
+
+	xmlStr, err := doc.WriteToString()
+	if err != nil {
+		t.Fatalf("WriteToString: %v", err)
+	}
+
+	if !strings.Contains(xmlStr, "<w:t>A</w:t><w:tab/><w:t>C</w:t>") {
+		t.Fatalf("expected <w:t>A</w:t><w:tab/><w:t>C</w:t> intact, got:\n%s", xmlStr)
+	}
+
+	if !strings.Contains(xmlStr, "<w:t>A</w:t><w:br/><w:t>C</w:t>") {
+		t.Fatalf("expected <w:t>A</w:t><w:br/><w:t>C</w:t> intact, got:\n%s", xmlStr)
+	}
+}
+
+func TestTrackReplace_PreservesWhitespaceOnlyLeavesOnSave(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), "whitespace-leaves.docx")
+	buildMinimalDOCX(t, tmp, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>foo foo</w:t></w:r></w:p>
+    <w:p><w:r><w:t>left</w:t></w:r><w:r><w:t xml:space="preserve"> </w:t></w:r><w:r><w:t>right</w:t></w:r></w:p>
+    <w:p><w:r><w:t>pre</w:t></w:r><w:del w:id="1" w:author="Prior" w:date="2026-12-01T00:00:00Z"><w:r><w:delText xml:space="preserve"> </w:delText></w:r></w:del><w:r><w:t>post</w:t></w:r></w:p>
+  </w:body>
+</w:document>`)
+
+	session, err := docx.Open(tmp)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer session.Close()
+
+	n, err := docx.TrackReplace(session, "foo", "bar", "Reviewer")
+	if err != nil || n != 2 {
+		t.Fatalf("TrackReplace(foo->bar) = (%d, %v), want (2, nil)", n, err)
+	}
+
+	if saveErr := session.SaveInPlace(); saveErr != nil {
+		t.Fatalf("SaveInPlace: %v", saveErr)
+	}
+
+	_ = session.Close()
+
+	// Verify raw saved XML keeps both untouched whitespace-only <w:t> and prior <w:delText>.
+	rawSess, err := docx.Open(tmp)
+	if err != nil {
+		t.Fatalf("re-Open raw: %v", err)
+	}
+
+	rawXML, err := rawSess.RawPart("word/document.xml")
+	_ = rawSess.Close()
+
+	if err != nil {
+		t.Fatalf("RawPart: %v", err)
+	}
+
+	xmlStr := string(rawXML)
+	if !strings.Contains(xmlStr, `<w:t xml:space="preserve"> </w:t>`) {
+		t.Fatalf("expected preserved space <w:t> leaf in saved XML, got:\n%s", xmlStr)
+	}
+
+	if !strings.Contains(xmlStr, `<w:delText xml:space="preserve"> </w:delText>`) {
+		t.Fatalf("expected preserved space <w:delText> leaf in saved XML, got:\n%s", xmlStr)
+	}
+
+	// Verify AcceptChanges produces exact "bar bar" and "left right" (no space collapse!).
+	accPath := filepath.Join(t.TempDir(), "accepted.docx")
+
+	accSess, err := docx.Open(tmp)
+	if err != nil {
+		t.Fatalf("Open accept: %v", err)
+	}
+
+	if accErr := docx.AcceptChanges(accSess); accErr != nil {
+		_ = accSess.Close()
+
+		t.Fatalf("AcceptChanges: %v", accErr)
+	}
+
+	if saveErr := accSess.Save(accPath); saveErr != nil {
+		_ = accSess.Close()
+
+		t.Fatalf("Save accepted: %v", saveErr)
+	}
+
+	_ = accSess.Close()
+
+	accCheck, err := docx.Open(accPath)
+	if err != nil {
+		t.Fatalf("Open accPath: %v", err)
+	}
+
+	accMD, err := docx.ReadAsMarkdown(accCheck)
+	_ = accCheck.Close()
+
+	if err != nil {
+		t.Fatalf("ReadAsMarkdown accepted: %v", err)
+	}
+
+	if !strings.Contains(accMD, "bar bar") { //nolint:dupword // verifies preserved space between adjacent replaced words.
+		t.Fatalf("expected 'bar bar' on accept, got:\n%s", accMD)
+	}
+
+	if !strings.Contains(accMD, "left right") {
+		t.Fatalf("expected 'left right' on accept, got:\n%s", accMD)
+	}
+
+	// Verify RejectChanges recovers exact "foo foo", "left right", and "pre post".
+	rejPath := filepath.Join(t.TempDir(), "rejected.docx")
+
+	rejSess, err := docx.Open(tmp)
+	if err != nil {
+		t.Fatalf("Open reject: %v", err)
+	}
+
+	if rejErr := docx.RejectChanges(rejSess); rejErr != nil {
+		_ = rejSess.Close()
+
+		t.Fatalf("RejectChanges: %v", rejErr)
+	}
+
+	if saveErr := rejSess.Save(rejPath); saveErr != nil {
+		_ = rejSess.Close()
+
+		t.Fatalf("Save rejected: %v", saveErr)
+	}
+
+	_ = rejSess.Close()
+
+	rejCheck, err := docx.Open(rejPath)
+	if err != nil {
+		t.Fatalf("Open rejPath: %v", err)
+	}
+
+	rejMD, err := docx.ReadAsMarkdown(rejCheck)
+	_ = rejCheck.Close()
+
+	if err != nil {
+		t.Fatalf("ReadAsMarkdown rejected: %v", err)
+	}
+
+	if !strings.Contains(rejMD, "foo foo") { //nolint:dupword // verifies preserved space between adjacent restored words.
+		t.Fatalf("expected 'foo foo' on reject, got:\n%s", rejMD)
+	}
+
+	if !strings.Contains(rejMD, "pre post") {
+		t.Fatalf("expected prior deleted space restored as 'pre post' on reject, got:\n%s", rejMD)
+	}
+}
+
+func TestCountTrackReplaceMatches_ZeroOffsetSliceAllocOn256KiBParagraph(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), "large-256k.docx")
+	payload := strings.Repeat("a", 256*1024)
+	buildMinimalDOCX(t, tmp, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>`+payload+`</w:t></w:r></w:p>
+  </w:body>
+</w:document>`)
+
+	session, err := docx.Open(tmp)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer session.Close()
+
+	// Warm up lazy XML parse so we measure only CountTrackReplaceMatches.
+	cnt, err := docx.CountTrackReplaceMatches(session, "a")
+	if err != nil {
+		t.Fatalf("CountTrackReplaceMatches: %v", err)
+	}
+
+	if cnt != 256*1024 {
+		t.Fatalf("count = %d, want %d", cnt, 256*1024)
+	}
+
+	allocs := testing.AllocsPerRun(5, func() {
+		n, countErr := docx.CountTrackReplaceMatches(session, "a")
+		if countErr != nil || n != 256*1024 {
+			t.Fatalf("unexpected count=%d err=%v", n, countErr)
+		}
+	})
+
+	// Previously allocated a 262,144-element []int slice across ~20 doublings (>4 MiB);
+	// with strings.Count + single-run fast path, allocs stay tiny and O(1).
+	if allocs > 20 {
+		t.Fatalf("expected O(1) allocations on 256 KiB paragraph, got %.1f allocs/run", allocs)
+	}
+}
+
 // Test helpers.
 func findBodyFromDoc(doc *etree.Document) *etree.Element {
 	root := doc.Root()

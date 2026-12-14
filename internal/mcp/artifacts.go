@@ -181,6 +181,18 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 	_ = os.Chmod(lockPath, 0o600)
 
 	markerPath := filepath.Join(dir, artifactMarkerFilename)
+
+	markerInfo, markerErr := os.Lstat(markerPath)
+	if markerErr != nil && !os.IsNotExist(markerErr) {
+		_ = dirLock.Unlock()
+
+		cleanupDir()
+
+		return nil, fmt.Errorf("stat artifact store marker: %w", markerErr)
+	}
+
+	alreadyMarked := markerErr == nil && markerInfo.Mode().IsRegular()
+
 	if err := os.WriteFile(markerPath, []byte("workit-artifact-store-v1\n"), 0o600); err != nil {
 		_ = dirLock.Unlock()
 
@@ -189,12 +201,14 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 		return nil, fmt.Errorf("write artifact store marker: %w", err)
 	}
 
-	if err := sweepOwnedArtifactEntries(dir); err != nil {
-		_ = dirLock.Unlock()
+	if alreadyMarked {
+		if err := sweepOwnedArtifactEntries(dir); err != nil {
+			_ = dirLock.Unlock()
 
-		cleanupDir()
+			cleanupDir()
 
-		return nil, fmt.Errorf("sweep abandoned artifacts: %w", err)
+			return nil, fmt.Errorf("sweep abandoned artifacts: %w", err)
+		}
 	}
 
 	ttl := cfg.TTL
@@ -248,35 +262,108 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 	return store, nil
 }
 
-func isOwnedArtifactEntry(name string) bool {
-	if strings.HasPrefix(name, artifactIDPrefix) && strings.HasSuffix(name, ".bin") {
-		return true
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
 	}
 
-	return strings.HasPrefix(name, ".art-tmp-") ||
-		strings.HasPrefix(name, "tmp-") ||
-		strings.HasPrefix(name, ".docx-work-") ||
-		strings.HasPrefix(name, "work-")
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+
+	return true
 }
 
-func sweepOwnedArtifactEntries(dir string) error {
+func isOwnedArtifactFileName(name string) bool {
+	if !strings.HasSuffix(name, ".bin") {
+		return false
+	}
+
+	return isValidArtifactID(strings.TrimSuffix(name, ".bin"))
+}
+
+func isOwnedArtifactTempFileName(name string) bool {
+	if !strings.HasPrefix(name, ".art-tmp-") {
+		return false
+	}
+
+	return isASCIIDigits(strings.TrimPrefix(name, ".art-tmp-"))
+}
+
+func isOwnedDOCXWorkDirName(name string) bool {
+	if !strings.HasPrefix(name, ".docx-work-") {
+		return false
+	}
+
+	return isASCIIDigits(strings.TrimPrefix(name, ".docx-work-"))
+}
+
+func isOwnedArtifactEntry(entry os.DirEntry) bool {
+	name := entry.Name()
+	mode := entry.Type()
+
+	if mode.IsRegular() {
+		return isOwnedArtifactFileName(name) || isOwnedArtifactTempFileName(name)
+	}
+
+	if mode.IsDir() {
+		return isOwnedDOCXWorkDirName(name)
+	}
+
+	return false
+}
+
+func isOwnedTempEntry(entry os.DirEntry) bool {
+	name := entry.Name()
+	mode := entry.Type()
+
+	if mode.IsRegular() {
+		return isOwnedArtifactTempFileName(name)
+	}
+
+	if mode.IsDir() {
+		return isOwnedDOCXWorkDirName(name)
+	}
+
+	return false
+}
+
+func sweepDirEntries(dir string, match func(os.DirEntry) bool) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("read artifact dir: %w", err)
 	}
 
 	for _, entry := range entries {
-		name := entry.Name()
-		if !isOwnedArtifactEntry(name) {
+		if !match(entry) {
 			continue
 		}
 
-		if err := os.RemoveAll(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("remove abandoned artifact entry %s: %w", name, err)
+		fullPath := filepath.Join(dir, entry.Name())
+
+		var rmErr error
+		if entry.Type().IsDir() {
+			rmErr = os.RemoveAll(fullPath)
+		} else {
+			rmErr = os.Remove(fullPath)
+		}
+
+		if rmErr != nil && !os.IsNotExist(rmErr) {
+			return fmt.Errorf("remove abandoned artifact entry %s: %w", entry.Name(), rmErr)
 		}
 	}
 
 	return nil
+}
+
+func sweepOwnedArtifactEntries(dir string) error {
+	return sweepDirEntries(dir, isOwnedArtifactEntry)
+}
+
+func sweepOwnedTempEntries(dir string) error {
+	return sweepDirEntries(dir, isOwnedTempEntry)
 }
 
 func (s *artifactStore) reaperLoop() {
@@ -347,7 +434,7 @@ func (s *artifactStore) finalizeDirAndLock() error {
 			return
 		}
 
-		if err := sweepOwnedArtifactEntries(s.dir); err != nil {
+		if err := sweepOwnedTempEntries(s.dir); err != nil {
 			retErr = fmt.Errorf("clean artifact dir on close: %w", err)
 		}
 

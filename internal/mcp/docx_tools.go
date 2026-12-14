@@ -183,7 +183,14 @@ func (r *toolRegistry) fetchDriveArtifact(
 		return nil, fmt.Errorf("%w: file_id is required when source is drive", errInvalidToolArgs)
 	}
 
-	svc, cred, err := r.providers.driveService(ctx, tenant, account)
+	cred, expectedGen, err := r.providers.snapshotGoogleCredential(
+		ctx,
+		tenant,
+		account,
+		func(acct string) uint64 {
+			return r.artifacts.CaptureGeneration(tenant, ProviderGoogle, acct)
+		},
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -192,9 +199,9 @@ func (r *toolRegistry) fetchDriveArtifact(
 		return nil, fmt.Errorf("%w: drive read scope required (drive, drive.readonly, or drive.file)", errMissingProviderScope)
 	}
 
-	expectedGen := r.artifacts.CaptureGeneration(tenant, ProviderGoogle, cred.Account)
-	if _, getErr := r.providers.store.Get(ctx, tenant, ProviderGoogle, cred.Account); getErr != nil {
-		return nil, errArtifactAccountRevoked
+	svc, err := r.providers.driveServiceFromCredential(ctx, cred)
+	if err != nil {
+		return nil, err
 	}
 
 	meta, err := svc.Files.Get(fileID).
@@ -334,7 +341,14 @@ func (r *toolRegistry) fetchGmailAttachmentArtifact(
 		return nil, fmt.Errorf("%w: message_id and attachment_id are required when source is gmail_attachment", errInvalidToolArgs)
 	}
 
-	svc, cred, err := r.providers.gmailServiceWithLimit(ctx, tenant, account, maxGmailAttachmentHTTPBytes)
+	cred, expectedGen, err := r.providers.snapshotGoogleCredential(
+		ctx,
+		tenant,
+		account,
+		func(acct string) uint64 {
+			return r.artifacts.CaptureGeneration(tenant, ProviderGoogle, acct)
+		},
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -343,9 +357,9 @@ func (r *toolRegistry) fetchGmailAttachmentArtifact(
 		return nil, fmt.Errorf("%w: gmail read scope required (gmail.readonly or gmail.modify)", errMissingProviderScope)
 	}
 
-	expectedGen := r.artifacts.CaptureGeneration(tenant, ProviderGoogle, cred.Account)
-	if _, getErr := r.providers.store.Get(ctx, tenant, ProviderGoogle, cred.Account); getErr != nil {
-		return nil, errArtifactAccountRevoked
+	svc, err := r.providers.gmailServiceFromCredentialWithLimit(ctx, cred, maxGmailAttachmentHTTPBytes)
+	if err != nil {
+		return nil, err
 	}
 
 	filename, mimeType := lookupGmailAttachmentMeta(ctx, svc, messageID, attachmentID)
@@ -553,9 +567,17 @@ func (r *toolRegistry) toolDOCXInspect(_ context.Context, claims TokenClaims, ra
 }
 
 type trackReplaceEditArg struct {
-	Old           string `json:"old"`
-	New           string `json:"new"`
-	ExpectedCount int    `json:"expected_count"`
+	Old           string  `json:"old"`
+	New           *string `json:"new"`
+	ExpectedCount int     `json:"expected_count"`
+}
+
+func (e trackReplaceEditArg) newText() string {
+	if e.New == nil {
+		return ""
+	}
+
+	return *e.New
 }
 
 type trackReplaceAppliedEdit struct {
@@ -584,7 +606,7 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 		return nil, fmt.Errorf("%w: artifact_id is required", errInvalidToolArgs)
 	}
 
-	if budgetErr := validateTrackReplaceBudget(args.Edits, args.Author); budgetErr != nil {
+	if budgetErr := validateTrackReplaceBudget(args.Edits, args.Author, 0); budgetErr != nil {
 		return nil, budgetErr
 	}
 
@@ -595,7 +617,7 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 	defer release()
 
 	author := resolveTrackReplaceAuthor(args.Author, inputMeta.Account)
-	if budgetErr := validateTrackReplaceBudget(args.Edits, author); budgetErr != nil {
+	if budgetErr := validateTrackReplaceBudget(args.Edits, author, 0); budgetErr != nil {
 		return nil, budgetErr
 	}
 
@@ -640,9 +662,20 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 		return nil, fmt.Errorf("read working word/document.xml: %w", err)
 	}
 
+	if budgetErr := validateTrackReplaceBudget(args.Edits, author, maxBodyRunRPrBytes(workDoc)); budgetErr != nil {
+		return nil, budgetErr
+	}
+
 	acceptedBaseline, err := captureAcceptedBaseline(workDoc)
 	if err != nil {
 		return nil, fmt.Errorf("capture accepted baseline: %w", err)
+	}
+
+	// Preflight full-batch match counts against the untouched baseline before
+	// constructing any <w:del>/<w:ins> XML nodes.
+	expectedAcceptedBlocks, err := computeExpectedAcceptedBlocks(acceptedBaseline, args.Edits)
+	if err != nil {
+		return nil, err
 	}
 
 	beforeIDs, err := collectTrackedChangeIDs(session)
@@ -664,7 +697,9 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 			return nil, newTrackReplaceCountMismatchError(i, edit.Old, edit.ExpectedCount, preCount)
 		}
 
-		actualCount, replaceErr := docx.TrackReplace(session, edit.Old, edit.New, author)
+		newText := edit.newText()
+
+		actualCount, replaceErr := docx.TrackReplace(session, edit.Old, newText, author)
 		if replaceErr != nil {
 			return nil, fmt.Errorf("track replace edit[%d]: %w", i, replaceErr)
 		}
@@ -675,14 +710,9 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 
 		editsApplied = append(editsApplied, trackReplaceAppliedEdit{
 			Old:   edit.Old,
-			New:   edit.New,
+			New:   newText,
 			Count: actualCount,
 		})
-	}
-
-	expectedAcceptedBlocks, err := computeExpectedAcceptedBlocks(acceptedBaseline, args.Edits)
-	if err != nil {
-		return nil, fmt.Errorf("%w: compute expected accepted text: %w", errDOCXRoundTripFailed, err)
 	}
 
 	editedPath := filepath.Join(tmpDir, "edited.docx")
@@ -943,7 +973,80 @@ func truncateInspectText(text string, maxChars, maxBytes int) (string, bool) {
 	return out, truncated
 }
 
-func validateTrackReplaceBudget(edits []trackReplaceEditArg, author string) error {
+func xmlEscapedByteLen(s string) int64 {
+	var total int64
+
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '&', '<', '>', '"', '\'', '\r', '\n', '\t':
+			total += 6
+		default:
+			total++
+		}
+	}
+
+	return total
+}
+
+func estimateElementXMLBytes(el *etree.Element) int64 {
+	if el == nil {
+		return 0
+	}
+
+	tagLen := int64(len(el.Tag))
+	if el.Space != "" {
+		tagLen += int64(len(el.Space)) + 1
+	}
+
+	total := 2*tagLen + 5
+
+	for _, attr := range el.Attr {
+		total += int64(len(attr.Key)) + xmlEscapedByteLen(attr.Value) + 4
+		if attr.Space != "" {
+			total += int64(len(attr.Space)) + 1
+		}
+	}
+
+	for _, tok := range el.Child {
+		switch c := tok.(type) {
+		case *etree.Element:
+			total += estimateElementXMLBytes(c)
+		case *etree.CharData:
+			total += xmlEscapedByteLen(c.Data)
+		}
+	}
+
+	return total
+}
+
+func maxBodyRunRPrBytes(doc *etree.Document) int64 {
+	body := findDocumentBody(doc)
+	if body == nil {
+		return 0
+	}
+
+	var maxBytes int64
+
+	walkBodyParagraphs(body, func(p *etree.Element) {
+		for _, child := range p.ChildElements() {
+			if child.Tag != "r" {
+				continue
+			}
+
+			for _, rc := range child.ChildElements() {
+				if rc.Tag == "rPr" {
+					if n := estimateElementXMLBytes(rc); n > maxBytes {
+						maxBytes = n
+					}
+				}
+			}
+		}
+	})
+
+	return maxBytes
+}
+
+func validateTrackReplaceBudget(edits []trackReplaceEditArg, author string, maxRPrBytes int64) error {
 	if len(edits) == 0 || len(edits) > maxTrackReplaceEdits {
 		return fmt.Errorf("%w: edits must contain between 1 and %d items", errInvalidToolArgs, maxTrackReplaceEdits)
 	}
@@ -957,12 +1060,19 @@ func validateTrackReplaceBudget(edits []trackReplaceEditArg, author string) erro
 		projectedExpansion int64
 	)
 
-	authorBytes := int64(len(author))
+	authorBytes := xmlEscapedByteLen(author)
+	rPrOverhead := 2 * max(maxRPrBytes, 0)
 
 	for i, edit := range edits {
 		if edit.Old == "" {
 			return fmt.Errorf("%w: edits[%d].old must be non-empty", errInvalidToolArgs, i)
 		}
+
+		if edit.New == nil {
+			return fmt.Errorf("%w: edits[%d].new is required", errInvalidToolArgs, i)
+		}
+
+		newText := *edit.New
 
 		if edit.ExpectedCount <= 0 {
 			return fmt.Errorf("%w: edits[%d].expected_count must be > 0", errInvalidToolArgs, i)
@@ -972,7 +1082,7 @@ func validateTrackReplaceBudget(edits []trackReplaceEditArg, author string) erro
 			return fmt.Errorf("%w: edits[%d].old exceeds %d byte limit", errDOCXEditBudgetExceeded, i, maxTrackReplaceTextBytes)
 		}
 
-		if len(edit.New) > maxTrackReplaceTextBytes {
+		if len(newText) > maxTrackReplaceTextBytes {
 			return fmt.Errorf("%w: edits[%d].new exceeds %d byte limit", errDOCXEditBudgetExceeded, i, maxTrackReplaceTextBytes)
 		}
 
@@ -986,7 +1096,17 @@ func validateTrackReplaceBudget(edits []trackReplaceEditArg, author string) erro
 
 		totalExpected += int64(edit.ExpectedCount)
 
-		perMatch := int64(len(edit.Old)) + int64(len(edit.New)) + 2*authorBytes + trackReplaceXMLOverheadBytes
+		perMatch := xmlEscapedByteLen(edit.Old) + xmlEscapedByteLen(newText) + 2*authorBytes + trackReplaceXMLOverheadBytes + rPrOverhead
+		remaining := maxDOCXEditExpansionBytes - projectedExpansion
+
+		if perMatch > 0 && int64(edit.ExpectedCount) > remaining/perMatch {
+			return fmt.Errorf(
+				"%w: projected XML expansion exceeds %d byte budget",
+				errDOCXEditBudgetExceeded,
+				maxDOCXEditExpansionBytes,
+			)
+		}
+
 		projectedExpansion += int64(edit.ExpectedCount) * perMatch
 
 		if projectedExpansion > maxDOCXEditExpansionBytes {
@@ -1267,23 +1387,44 @@ func isDOCXRevisionBoundaryTag(tag string) bool {
 	}
 }
 
-func directRunHasBreak(r *etree.Element) bool {
+func extractPlainTrackRunText(r *etree.Element) (string, bool) {
+	var (
+		text   string
+		tCount int
+	)
+
 	for _, child := range r.ChildElements() {
 		switch child.Tag {
-		case "br", "cr", "tab":
-			return true
+		case "rPr":
+			if tCount > 0 {
+				return "", false
+			}
+		case "t":
+			tCount++
+			if tCount > 1 {
+				return "", false
+			}
+
+			text = child.Text()
+		default:
+			return "", false
 		}
 	}
 
-	return false
+	return text, true
 }
 
-func directRunText(r *etree.Element) string {
+func directRunOrderedText(r *etree.Element) string {
 	var sb strings.Builder
 
 	for _, child := range r.ChildElements() {
-		if child.Tag == "t" {
+		switch child.Tag {
+		case "t":
 			sb.WriteString(child.Text())
+		case "tab":
+			sb.WriteByte('\t')
+		case "br", "cr":
+			sb.WriteByte('\n')
 		}
 	}
 
@@ -1300,7 +1441,7 @@ func collectAcceptedElementText(el *etree.Element) string {
 		case docxTagIns:
 			sb.WriteString(collectAcceptedElementText(child))
 		case "r":
-			sb.WriteString(directRunText(child))
+			sb.WriteString(directRunOrderedText(child))
 		}
 	}
 
@@ -1352,16 +1493,22 @@ func captureAcceptedBaseline(doc *etree.Document) ([][]docParaSegment, error) {
 				continue
 			}
 
-			text := directRunText(child)
-			if text == "" {
-				if directRunHasBreak(child) {
-					flushPlain()
+			plainText, isPlain := extractPlainTrackRunText(child)
+			if !isPlain {
+				flushPlain()
+
+				if orderedText := directRunOrderedText(child); orderedText != "" {
+					segs = append(segs, docParaSegment{editable: false, text: orderedText})
 				}
 
 				continue
 			}
 
-			cur.WriteString(text)
+			if plainText == "" {
+				continue
+			}
+
+			cur.WriteString(plainText)
 		}
 
 		flushPlain()
@@ -1385,6 +1532,21 @@ func computeExpectedAcceptedBlocks(baseline [][]docParaSegment, edits []trackRep
 	}
 
 	for editIdx, edit := range edits {
+		preCount := 0
+
+		for _, segs := range state {
+			for _, seg := range segs {
+				if seg.editable {
+					preCount += strings.Count(seg.text, edit.Old)
+				}
+			}
+		}
+
+		if preCount != edit.ExpectedCount {
+			return nil, newTrackReplaceCountMismatchError(editIdx, edit.Old, edit.ExpectedCount, preCount)
+		}
+
+		newText := edit.newText()
 		applied := 0
 
 		for pIdx, segs := range state {
@@ -1412,8 +1574,8 @@ func computeExpectedAcceptedBlocks(baseline [][]docParaSegment, edits []trackRep
 						next = append(next, docParaSegment{editable: true, text: rem[:pos]})
 					}
 
-					if edit.New != "" {
-						next = append(next, docParaSegment{editable: false, text: edit.New})
+					if newText != "" {
+						next = append(next, docParaSegment{editable: false, text: newText})
 					}
 
 					applied++
@@ -1425,13 +1587,7 @@ func computeExpectedAcceptedBlocks(baseline [][]docParaSegment, edits []trackRep
 		}
 
 		if applied != edit.ExpectedCount {
-			return nil, fmt.Errorf(
-				"%w: expected %d replacements for edit[%d], modeled %d",
-				errDOCXRoundTripFailed,
-				edit.ExpectedCount,
-				editIdx,
-				applied,
-			)
+			return nil, newTrackReplaceCountMismatchError(editIdx, edit.Old, edit.ExpectedCount, applied)
 		}
 	}
 
@@ -1467,7 +1623,7 @@ func extractPlainDocumentBlocks(session *docx.EditSession) ([]string, error) {
 
 		for _, child := range p.ChildElements() {
 			if child.Tag == "r" {
-				sb.WriteString(directRunText(child))
+				sb.WriteString(directRunOrderedText(child))
 			}
 		}
 

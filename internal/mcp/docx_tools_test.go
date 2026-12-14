@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -1334,5 +1335,523 @@ func TestDOCXInspect_BoundsAuthorsAndMetadata(t *testing.T) {
 
 	if len(summary.Items) > maxTrackedChangePreviewItems {
 		t.Fatalf("items count = %d exceeds cap %d", len(summary.Items), maxTrackedChangePreviewItems)
+	}
+}
+
+type hookableTokenStore struct {
+	ProviderTokenStore
+	onList func()
+}
+
+func (h *hookableTokenStore) List(ctx context.Context, tenant TenantKey) ([]StoredCredential, error) {
+	creds, err := h.ProviderTokenStore.List(ctx, tenant)
+	if h.onList != nil {
+		h.onList()
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("hookable list: %w", err)
+	}
+
+	return creds, nil
+}
+
+func TestDOCXArtifacts_FetchRaceDeleteAndReconnectCalendarOnlyRejected(t *testing.T) {
+	t.Parallel()
+
+	contractBytes := buildTestContractDOCXBytes(t)
+	driveEntered := make(chan struct{})
+	driveRelease := make(chan struct{})
+
+	var (
+		driveOnce  sync.Once
+		driveCalls atomic.Int32
+	)
+
+	googleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/token":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "g-test-token",
+				"token_type":   "Bearer",
+				"expires_in":   3600,
+			})
+		case (r.URL.Path == "/files/drv-race" || r.URL.Path == "/drive/v3/files/drv-race") && r.URL.Query().Get("alt") == "media":
+			driveCalls.Add(1)
+			w.Header().Set("Content-Type", docxMimeType)
+			_, _ = w.Write(contractBytes)
+		case r.URL.Path == "/files/drv-race" || r.URL.Path == "/drive/v3/files/drv-race":
+			driveCalls.Add(1)
+			driveOnce.Do(func() {
+				close(driveEntered)
+				<-driveRelease
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       "drv-race",
+				"name":     "Race.docx",
+				"mimeType": docxMimeType,
+				"size":     strconv.Itoa(len(contractBytes)),
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer googleSrv.Close()
+
+	pub, priv, _ := generateTestEdDSAKey(t, "test-k1")
+
+	memStore, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatalf("NewMemoryTokenStore: %v", err)
+	}
+
+	aliceTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}
+	_ = memStore.Put(context.Background(), StoredCredential{
+		Tenant:       aliceTenant,
+		Provider:     ProviderGoogle,
+		Account:      "alice@example.com",
+		Scopes:       []string{"https://www.googleapis.com/auth/drive.readonly"},
+		RefreshToken: "alice-drive-rt",
+	})
+
+	srv, err := NewServer(Config{
+		BaseURL:            "https://workit.automagik.si",
+		ResourceURL:        "https://workit.automagik.si",
+		UpstreamIssuer:     DefaultUpstreamIssuer,
+		GoogleClientID:     "cid",
+		GoogleClientSecret: "csec",
+		GoogleTokenURL:     googleSrv.URL + "/token",
+		GoogleAPIEndpoint:  googleSrv.URL,
+		MasterKey:          testMasterKey(t),
+		TokenStore:         memStore,
+		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+			StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	t.Cleanup(func() { _ = srv.Close() })
+
+	tokAliceRead := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read")
+	tokAliceWrite := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+	sessAlice := initializeTestSession(t, srv, tokAliceRead)
+
+	// 1. Pause after initial atomic credential+generation snapshot -> DELETE (204) ->
+	// reconnect SAME account with calendar-only scope -> resume fetch -> MUST reject with errArtifactAccountRevoked.
+	fetchDone := make(chan jsonRPCResponse, 1)
+
+	go func() {
+		fetchDone <- callMCPTool(t, srv, tokAliceRead, sessAlice, "workit_artifact_fetch", map[string]any{
+			"account": "alice@example.com",
+			"source":  "drive",
+			"file_id": "drv-race",
+		})
+	}()
+
+	<-driveEntered
+
+	delReq := httptest.NewRequest(http.MethodDelete, "/connections/google/alice@example.com", nil)
+	delReq.Header.Set("Authorization", "Bearer "+tokAliceWrite)
+	delRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(delRec, delReq)
+
+	if delRec.Code != http.StatusNoContent {
+		close(driveRelease)
+		t.Fatalf("DELETE expected 204, got %d: %s", delRec.Code, delRec.Body.String())
+	}
+
+	// Reconnect same account with calendar-only scope under credentialLock (mirroring handleCallback).
+	lock := srv.tools.providers.credentialLock(aliceTenant, ProviderGoogle, "alice@example.com")
+	lock.Lock()
+	putErr := memStore.Put(context.Background(), StoredCredential{
+		Tenant:       aliceTenant,
+		Provider:     ProviderGoogle,
+		Account:      "alice@example.com",
+		Scopes:       []string{"https://www.googleapis.com/auth/calendar.readonly"},
+		RefreshToken: "alice-calendar-rt",
+	})
+
+	lock.Unlock()
+
+	if putErr != nil {
+		close(driveRelease)
+		t.Fatalf("reconnect calendar-only Put: %v", putErr)
+	}
+
+	close(driveRelease)
+
+	fetchResp := <-fetchDone
+
+	_, isErr, errText := decodeStructuredToolResult(t, fetchResp)
+	if !isErr || !strings.Contains(errText, errArtifactAccountRevoked.Error()) {
+		t.Fatalf("expected errArtifactAccountRevoked after DELETE+reconnect calendar-only, got isErr=%v text=%q", isErr, errText)
+	}
+
+	srv.artifacts.mu.Lock()
+	storedCount := len(srv.artifacts.items)
+	srv.artifacts.mu.Unlock()
+
+	if storedCount != 0 {
+		t.Fatalf("expected 0 stored artifacts after revoked fetch, got %d", storedCount)
+	}
+
+	// 2. Blank account resolution racing DELETE+reconnect calendar-only before credentialLock re-verifies inside lock!
+	memStore2, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatalf("NewMemoryTokenStore 2: %v", err)
+	}
+
+	_ = memStore2.Put(context.Background(), StoredCredential{
+		Tenant:       aliceTenant,
+		Provider:     ProviderGoogle,
+		Account:      "alice@example.com",
+		Scopes:       []string{"https://www.googleapis.com/auth/drive.readonly"},
+		RefreshToken: "alice-drive-rt",
+	})
+
+	listEntered := make(chan struct{})
+	listRelease := make(chan struct{})
+
+	var listOnce sync.Once
+
+	hookStore := &hookableTokenStore{
+		ProviderTokenStore: memStore2,
+		onList: func() {
+			listOnce.Do(func() {
+				close(listEntered)
+				<-listRelease
+			})
+		},
+	}
+
+	srv2, err := NewServer(Config{
+		BaseURL:            "https://workit.automagik.si",
+		ResourceURL:        "https://workit.automagik.si",
+		UpstreamIssuer:     DefaultUpstreamIssuer,
+		GoogleClientID:     "cid",
+		GoogleClientSecret: "csec",
+		GoogleTokenURL:     googleSrv.URL + "/token",
+		GoogleAPIEndpoint:  googleSrv.URL,
+		MasterKey:          testMasterKey(t),
+		TokenStore:         hookStore,
+		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+			StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewServer 2: %v", err)
+	}
+
+	t.Cleanup(func() { _ = srv2.Close() })
+
+	sessAlice2 := initializeTestSession(t, srv2, tokAliceRead)
+	callsBefore := driveCalls.Load()
+	blankDone := make(chan jsonRPCResponse, 1)
+
+	go func() {
+		blankDone <- callMCPTool(t, srv2, tokAliceRead, sessAlice2, "workit_artifact_fetch", map[string]any{
+			"source":  "drive",
+			"file_id": "drv-race",
+		})
+	}()
+
+	<-listEntered
+
+	delReq2 := httptest.NewRequest(http.MethodDelete, "/connections/google/alice@example.com", nil)
+	delReq2.Header.Set("Authorization", "Bearer "+tokAliceWrite)
+	delRec2 := httptest.NewRecorder()
+	srv2.Handler().ServeHTTP(delRec2, delReq2)
+
+	if delRec2.Code != http.StatusNoContent {
+		close(listRelease)
+		t.Fatalf("DELETE 2 expected 204, got %d", delRec2.Code)
+	}
+
+	lock2 := srv2.tools.providers.credentialLock(aliceTenant, ProviderGoogle, "alice@example.com")
+	lock2.Lock()
+	_ = memStore2.Put(context.Background(), StoredCredential{
+		Tenant:       aliceTenant,
+		Provider:     ProviderGoogle,
+		Account:      "alice@example.com",
+		Scopes:       []string{"https://www.googleapis.com/auth/calendar.readonly"},
+		RefreshToken: "alice-calendar-rt-2",
+	})
+
+	lock2.Unlock()
+
+	close(listRelease)
+
+	blankResp := <-blankDone
+
+	_, blankIsErr, blankErrText := decodeStructuredToolResult(t, blankResp)
+	if !blankIsErr || !strings.Contains(blankErrText, "drive read scope required") {
+		t.Fatalf("expected drive read scope error after blank-account re-verify, got isErr=%v text=%q", blankIsErr, blankErrText)
+	}
+
+	if driveCalls.Load() != callsBefore {
+		t.Fatalf("expected 0 upstream Drive calls after re-verified calendar-only scope, got %d", driveCalls.Load()-callsBefore)
+	}
+}
+
+func TestDOCXTrackReplace_MixedRunsWhitespaceBudgetAndPointerNew(t *testing.T) {
+	t.Parallel()
+
+	pub, priv, _ := generateTestEdDSAKey(t, "test-k1")
+
+	store, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatalf("NewMemoryTokenStore: %v", err)
+	}
+
+	srv, err := NewServer(Config{
+		BaseURL:        "https://workit.automagik.si",
+		ResourceURL:    "https://workit.automagik.si",
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		MasterKey:      testMasterKey(t),
+		TokenStore:     store,
+		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+			StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	t.Cleanup(func() { _ = srv.Close() })
+
+	aliceTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}
+	tokAliceRead := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read")
+	sessAlice := initializeTestSession(t, srv, tokAliceRead)
+
+	// 1. Mixed runs with <w:tab/> and <w:br/>: reject matching across structural children,
+	// preserve <w:tab/> and <w:br/> in exact order on adjacent edits.
+	mixedDOCX := buildCustomDOCXBytes(t, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t>Prefix </w:t></w:r>
+      <w:r><w:t>A</w:t><w:tab/><w:t>C</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>A</w:t><w:br/><w:t>C</w:t></w:r>
+      <w:r><w:t> Suffix</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>`)
+
+	mixedMeta, err := srv.artifacts.Put(aliceTenant, artifactPutParams{
+		Account:  "alice@example.com",
+		Provider: ProviderGoogle,
+		Filename: "mixed.docx",
+		MimeType: docxMimeType,
+	}, 0, bytes.NewReader(mixedDOCX))
+	if err != nil {
+		t.Fatalf("Put mixedDOCX: %v", err)
+	}
+
+	for _, needle := range []string{"AC", "A"} {
+		resp := callMCPTool(t, srv, tokAliceRead, sessAlice, "workit_docx_track_replace", map[string]any{
+			"artifact_id": mixedMeta.ID,
+			"edits": []map[string]any{
+				{"old": needle, "new": "X", "expected_count": 1},
+			},
+		})
+
+		_, isErr, errText := decodeStructuredToolResult(t, resp)
+		if !isErr || !strings.Contains(errText, `"actual_count":0`) {
+			t.Fatalf("expected actual_count:0 for %q in mixed run, got isErr=%v text=%q", needle, isErr, errText)
+		}
+	}
+
+	// Adjacent plain runs still edit cleanly and pass ordered tab/br round-trip verification!
+	adjMixedResp := callMCPTool(t, srv, tokAliceRead, sessAlice, "workit_docx_track_replace", map[string]any{
+		"artifact_id": mixedMeta.ID,
+		"edits": []map[string]any{
+			{"old": "Prefix", "new": "Start", "expected_count": 1},
+			{"old": "Suffix", "new": "End", "expected_count": 1},
+		},
+	})
+
+	adjMixedData, isErr, adjMixedText := decodeStructuredToolResult(t, adjMixedResp)
+	if isErr {
+		t.Fatalf("adjacent edit around mixed runs failed: %s", adjMixedText)
+	}
+
+	outID, _ := adjMixedData["output_artifact_id"].(string)
+
+	_, outPath, relOut, err := srv.artifacts.OpenVerified(aliceTenant, outID)
+	if err != nil {
+		t.Fatalf("OpenVerified mixed output: %v", err)
+	}
+
+	outSess, err := docx.Open(outPath)
+	if err != nil {
+		relOut()
+		t.Fatalf("docx.Open mixed output: %v", err)
+	}
+
+	rawXML, err := outSess.RawPart("word/document.xml")
+	_ = outSess.Close()
+
+	relOut()
+
+	if err != nil {
+		t.Fatalf("RawPart mixed output: %v", err)
+	}
+
+	if !strings.Contains(string(rawXML), "<w:t>A</w:t><w:tab/><w:t>C</w:t>") || !strings.Contains(string(rawXML), "<w:t>A</w:t><w:br/><w:t>C</w:t>") {
+		t.Fatalf("expected mixed <w:tab/> and <w:br/> runs preserved verbatim, got:\n%s", string(rawXML))
+	}
+
+	// 2. Preserved whitespace-only leaves: "foo foo" -> "bar bar", untouched space, prior deleted space.
+	wsDOCX := buildCustomDOCXBytes(t, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>foo foo</w:t></w:r></w:p>
+    <w:p><w:r><w:t>keep</w:t></w:r><w:r><w:t xml:space="preserve"> </w:t></w:r><w:r><w:t>space</w:t></w:r></w:p>
+    <w:p><w:r><w:t>before</w:t></w:r><w:del w:id="1" w:author="Prior" w:date="2026-12-01T00:00:00Z"><w:r><w:delText xml:space="preserve"> </w:delText></w:r></w:del><w:r><w:t>after</w:t></w:r></w:p>
+  </w:body>
+</w:document>`)
+
+	wsMeta, err := srv.artifacts.Put(aliceTenant, artifactPutParams{
+		Account:  "alice@example.com",
+		Provider: ProviderGoogle,
+		Filename: "ws.docx",
+		MimeType: docxMimeType,
+	}, 0, bytes.NewReader(wsDOCX))
+	if err != nil {
+		t.Fatalf("Put wsDOCX: %v", err)
+	}
+
+	wsResp := callMCPTool(t, srv, tokAliceRead, sessAlice, "workit_docx_track_replace", map[string]any{
+		"artifact_id": wsMeta.ID,
+		"edits": []map[string]any{
+			{"old": "foo", "new": "bar", "expected_count": 2},
+		},
+	})
+
+	_, isErr, wsText := decodeStructuredToolResult(t, wsResp)
+	if isErr {
+		t.Fatalf("whitespace-preserving track_replace failed: %s", wsText)
+	}
+
+	// 3. Omitted `new` and `"new": null` MUST fail with errInvalidToolArgs; explicit `"new": ""` MUST succeed.
+	omittedResp := callMCPTool(t, srv, tokAliceRead, sessAlice, "workit_docx_track_replace", map[string]any{
+		"artifact_id": wsMeta.ID,
+		"edits": []map[string]any{
+			{"old": "foo", "expected_count": 2},
+		},
+	})
+
+	_, isErr, omittedText := decodeStructuredToolResult(t, omittedResp)
+	if !isErr || !strings.Contains(omittedText, "edits[0].new is required") {
+		t.Fatalf("expected error for omitted new, got isErr=%v text=%q", isErr, omittedText)
+	}
+
+	nullNewResp := callMCPTool(t, srv, tokAliceRead, sessAlice, "workit_docx_track_replace", map[string]any{
+		"artifact_id": wsMeta.ID,
+		"edits": []map[string]any{
+			{"old": "foo", "new": nil, "expected_count": 2},
+		},
+	})
+
+	_, isErr, nullNewText := decodeStructuredToolResult(t, nullNewResp)
+	if !isErr || !strings.Contains(nullNewText, "edits[0].new is required") {
+		t.Fatalf("expected error for null new, got isErr=%v text=%q", isErr, nullNewText)
+	}
+
+	emptyNewResp := callMCPTool(t, srv, tokAliceRead, sessAlice, "workit_docx_track_replace", map[string]any{
+		"artifact_id": wsMeta.ID,
+		"edits": []map[string]any{
+			{"old": "foo", "new": "", "expected_count": 2},
+		},
+	})
+
+	_, isErr, emptyNewText := decodeStructuredToolResult(t, emptyNewResp)
+	if isErr {
+		t.Fatalf("expected explicit empty string new to succeed for deletion, got: %s", emptyNewText)
+	}
+
+	// 4. XML escaping budget (6x for &/<>/"/') rejects 128 KiB of '\'' * 25 matches (3.2 MiB raw -> 19.2 MiB XML > 16 MiB).
+	aposNew := strings.Repeat("'", 128*1024)
+	escBudgetResp := callMCPTool(t, srv, tokAliceRead, sessAlice, "workit_docx_track_replace", map[string]any{
+		"artifact_id": wsMeta.ID,
+		"edits": []map[string]any{
+			{"old": "foo", "new": aposNew, "expected_count": 25},
+		},
+	})
+
+	_, isErr, escBudgetText := decodeStructuredToolResult(t, escBudgetResp)
+	if !isErr || !strings.Contains(escBudgetText, "docx_edit_budget_exceeded") {
+		t.Fatalf("expected docx_edit_budget_exceeded for XML-escaping expansion, got isErr=%v text=%q", isErr, escBudgetText)
+	}
+
+	// 5. Copied <w:rPr> budget rejects large <w:rPr> multiplied by expected_count before mutation.
+	hugeRPrDOCX := buildCustomDOCXBytes(t, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r>
+        <w:rPr><w:rFonts w:ascii="`+strings.Repeat("F", 200*1024)+`"/></w:rPr>
+        <w:t>`+strings.Repeat("x ", 50)+`</w:t>
+      </w:r>
+    </w:p>
+  </w:body>
+</w:document>`)
+
+	hugeRPrMeta, err := srv.artifacts.Put(aliceTenant, artifactPutParams{
+		Account:  "alice@example.com",
+		Provider: ProviderGoogle,
+		Filename: "huge-rpr.docx",
+		MimeType: docxMimeType,
+	}, 0, bytes.NewReader(hugeRPrDOCX))
+	if err != nil {
+		t.Fatalf("Put hugeRPrDOCX: %v", err)
+	}
+
+	rprBudgetResp := callMCPTool(t, srv, tokAliceRead, sessAlice, "workit_docx_track_replace", map[string]any{
+		"artifact_id": hugeRPrMeta.ID,
+		"edits": []map[string]any{
+			{"old": "x", "new": "y", "expected_count": 50},
+		},
+	})
+
+	_, isErr, rprBudgetText := decodeStructuredToolResult(t, rprBudgetResp)
+	if !isErr || !strings.Contains(rprBudgetText, "docx_edit_budget_exceeded") {
+		t.Fatalf("expected docx_edit_budget_exceeded for large <w:rPr> cloning, got isErr=%v text=%q", isErr, rprBudgetText)
+	}
+
+	// 6. 256 KiB paragraph with 262,144 matches of "a" rejects cleanly before mutation when expected_count is 1.
+	largeParaDOCX := buildCustomDOCXBytes(t, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>`+strings.Repeat("a", 256*1024)+`</w:t></w:r></w:p>
+  </w:body>
+</w:document>`)
+
+	largeParaMeta, err := srv.artifacts.Put(aliceTenant, artifactPutParams{
+		Account:  "alice@example.com",
+		Provider: ProviderGoogle,
+		Filename: "large-256k.docx",
+		MimeType: docxMimeType,
+	}, 0, bytes.NewReader(largeParaDOCX))
+	if err != nil {
+		t.Fatalf("Put largeParaDOCX: %v", err)
+	}
+
+	largeMismatchResp := callMCPTool(t, srv, tokAliceRead, sessAlice, "workit_docx_track_replace", map[string]any{
+		"artifact_id": largeParaMeta.ID,
+		"edits": []map[string]any{
+			{"old": "a", "new": "b", "expected_count": 1},
+		},
+	})
+
+	_, isErr, largeMismatchText := decodeStructuredToolResult(t, largeMismatchResp)
+	if !isErr || !strings.Contains(largeMismatchText, `"actual_count":262144`) {
+		t.Fatalf("expected actual_count:262144 preflight rejection, got isErr=%v text=%q", isErr, largeMismatchText)
 	}
 }

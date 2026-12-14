@@ -169,7 +169,7 @@ func TestArtifactStore_OversizeAndPerTenantQuotasAndExpiry(t *testing.T) {
 	}
 
 	for _, entry := range entries {
-		if isOwnedArtifactEntry(entry.Name()) {
+		if isOwnedArtifactEntry(entry) {
 			t.Fatalf("expected 0 leftover artifact/temp files after oversize rejection, found %q", entry.Name())
 		}
 	}
@@ -528,7 +528,7 @@ func TestArtifactStore_DelayedPutRacingWithPurgeAccountIsRejected(t *testing.T) 
 	}
 
 	for _, entry := range entries {
-		if isOwnedArtifactEntry(entry.Name()) {
+		if isOwnedArtifactEntry(entry) {
 			t.Fatalf("unexpected leftover artifact/temp entry %q after revoked Put", entry.Name())
 		}
 	}
@@ -572,28 +572,28 @@ func TestArtifactStore_StartupReclaimAndExclusiveDirectoryLock(t *testing.T) {
 		t.Fatalf("mkdir artDir: %v", err)
 	}
 
-	// Seed abandoned files from a simulated crashed process plus an unrelated user file.
+	// Seed pre-existing marker + abandoned files from a simulated crashed process plus an unrelated user file.
+	if err := os.WriteFile(filepath.Join(artDir, artifactMarkerFilename), []byte("workit-artifact-store-v1\n"), 0o600); err != nil {
+		t.Fatalf("seed marker: %v", err)
+	}
+
 	staleArt := filepath.Join(artDir, "art_0123456789abcdef0123456789abcdef.bin")
-	staleTmp := filepath.Join(artDir, ".art-tmp-abandoned")
-	staleTmp2 := filepath.Join(artDir, "tmp-abandoned")
-	staleWork := filepath.Join(artDir, "work-abandoned")
-	staleWork2 := filepath.Join(artDir, ".docx-work-abandoned")
+	staleTmp := filepath.Join(artDir, ".art-tmp-1234567890")
+	staleWork := filepath.Join(artDir, ".docx-work-1234567890")
 	unrelatedFile := filepath.Join(artDir, "keep-user-notes.txt")
 
-	for _, p := range []string{staleArt, staleTmp, staleTmp2, unrelatedFile} {
+	for _, p := range []string{staleArt, staleTmp, unrelatedFile} {
 		if err := os.WriteFile(p, []byte("data"), 0o600); err != nil {
 			t.Fatalf("seed %s: %v", p, err)
 		}
 	}
 
-	for _, d := range []string{staleWork, staleWork2} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			t.Fatalf("mkdir %s: %v", d, err)
-		}
+	if err := os.MkdirAll(staleWork, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", staleWork, err)
+	}
 
-		if err := os.WriteFile(filepath.Join(d, "work.docx"), []byte("stale"), 0o600); err != nil {
-			t.Fatalf("seed nested %s: %v", d, err)
-		}
+	if err := os.WriteFile(filepath.Join(staleWork, "work.docx"), []byte("stale"), 0o600); err != nil {
+		t.Fatalf("seed nested %s: %v", staleWork, err)
 	}
 
 	// (a) Starting store reclaims abandoned store files while preserving unrelated files & sibling DB.
@@ -605,7 +605,7 @@ func TestArtifactStore_StartupReclaimAndExclusiveDirectoryLock(t *testing.T) {
 		t.Fatalf("newArtifactStore store1: %v", err)
 	}
 
-	for _, gone := range []string{staleArt, staleTmp, staleTmp2, staleWork, staleWork2} {
+	for _, gone := range []string{staleArt, staleTmp, staleWork} {
 		if _, statErr := os.Stat(gone); !os.IsNotExist(statErr) {
 			t.Fatalf("expected abandoned entry %s to be reclaimed on startup, statErr=%v", gone, statErr)
 		}
@@ -683,6 +683,157 @@ func TestArtifactStore_StartupReclaimAndExclusiveDirectoryLock(t *testing.T) {
 	if err := store3.Close(); err != nil {
 		t.Fatalf("store3 Close: %v", err)
 	}
+}
+
+func TestArtifactStore_OwnershipAndCollisionSafetyOnStartupAndClose(t *testing.T) {
+	t.Parallel()
+
+	seedCollisionFixtures := func(t *testing.T, dir string) []string {
+		t.Helper()
+
+		workInProgress := filepath.Join(dir, "work-in-progress")
+		if err := os.MkdirAll(workInProgress, 0o700); err != nil {
+			t.Fatalf("mkdir work-in-progress: %v", err)
+		}
+
+		outline := filepath.Join(workInProgress, "outline.md")
+		tmpNotes := filepath.Join(dir, "tmp-notes.txt")
+		artCover := filepath.Join(dir, "art_cover.bin")
+		workNotes := filepath.Join(dir, "work-notes.txt")
+		fakeWorkFile := filepath.Join(dir, ".docx-work-99999")
+		fakeArtDir := filepath.Join(dir, "art_fedcba9876543210fedcba9876543210.bin")
+		fakeTmpDir := filepath.Join(dir, ".art-tmp-99999")
+
+		for _, f := range []string{outline, tmpNotes, artCover, workNotes, fakeWorkFile} {
+			if err := os.WriteFile(f, []byte("precious user content"), 0o600); err != nil {
+				t.Fatalf("write %s: %v", f, err)
+			}
+		}
+
+		for _, d := range []string{fakeArtDir, fakeTmpDir} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", d, err)
+			}
+
+			if err := os.WriteFile(filepath.Join(d, "keep.txt"), []byte("keep"), 0o600); err != nil {
+				t.Fatalf("write %s/keep.txt: %v", d, err)
+			}
+		}
+
+		return []string{
+			outline,
+			tmpNotes,
+			artCover,
+			workNotes,
+			fakeWorkFile,
+			filepath.Join(fakeArtDir, "keep.txt"),
+			filepath.Join(fakeTmpDir, "keep.txt"),
+		}
+	}
+
+	assertAllExist := func(t *testing.T, phase string, paths []string) {
+		t.Helper()
+
+		for _, p := range paths {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("%s: expected %s to survive untouched, got %v", phase, p, err)
+			}
+		}
+	}
+
+	// 1. Fresh UNMARKED dir: startup MUST NOT sweep ANYTHING (not even a pre-existing art_<32hex>.bin!).
+	freshDir := t.TempDir()
+	keepFresh := seedCollisionFixtures(t, freshDir)
+
+	preExistingHexArt := filepath.Join(freshDir, "art_0123456789abcdef0123456789abcdef.bin")
+	if err := os.WriteFile(preExistingHexArt, []byte("unrelated pre-existing hex file"), 0o600); err != nil {
+		t.Fatalf("write preExistingHexArt: %v", err)
+	}
+
+	keepFresh = append(keepFresh, preExistingHexArt)
+
+	freshStore, err := newArtifactStore(artifactStoreConfig{
+		Dir:          freshDir,
+		ReapInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("newArtifactStore freshDir: %v", err)
+	}
+
+	assertAllExist(t, "fresh startup", keepFresh)
+
+	// Put a real tracked artifact, then Close(): tracked artifact is removed, all user files survive!
+	tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}
+
+	trackedMeta, err := freshStore.Put(tenant, artifactPutParams{
+		Account:  "alice@example.com",
+		Provider: ProviderGoogle,
+		Filename: "tracked.docx",
+	}, 0, strings.NewReader("tracked-bytes"))
+	if err != nil {
+		t.Fatalf("freshStore Put: %v", err)
+	}
+
+	trackedPath := filepath.Join(freshDir, trackedMeta.ID+".bin")
+
+	if closeErr := freshStore.Close(); closeErr != nil {
+		t.Fatalf("freshStore Close: %v", closeErr)
+	}
+
+	if _, statErr := os.Stat(trackedPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected tracked artifact %s to be deleted on Close, statErr=%v", trackedPath, statErr)
+	}
+
+	assertAllExist(t, "fresh close", keepFresh)
+
+	// 2. Pre-MARKED dir: startup reclaims ONLY strict generated entries while preserving all collisions.
+	markedDir := t.TempDir()
+	if writeErr := os.WriteFile(filepath.Join(markedDir, artifactMarkerFilename), []byte("workit-artifact-store-v1\n"), 0o600); writeErr != nil {
+		t.Fatalf("write marker: %v", writeErr)
+	}
+
+	keepMarked := seedCollisionFixtures(t, markedDir)
+	staleArt := filepath.Join(markedDir, "art_0123456789abcdef0123456789abcdef.bin")
+	staleTmp := filepath.Join(markedDir, ".art-tmp-987654321")
+	staleWork := filepath.Join(markedDir, ".docx-work-987654321")
+
+	if writeErr := os.WriteFile(staleArt, []byte("abandoned"), 0o600); writeErr != nil {
+		t.Fatalf("write staleArt: %v", writeErr)
+	}
+
+	if writeErr := os.WriteFile(staleTmp, []byte("abandoned"), 0o600); writeErr != nil {
+		t.Fatalf("write staleTmp: %v", writeErr)
+	}
+
+	if mkdirErr := os.MkdirAll(staleWork, 0o700); mkdirErr != nil {
+		t.Fatalf("mkdir staleWork: %v", mkdirErr)
+	}
+
+	if writeErr := os.WriteFile(filepath.Join(staleWork, "work.docx"), []byte("abandoned"), 0o600); writeErr != nil {
+		t.Fatalf("write staleWork/work.docx: %v", writeErr)
+	}
+
+	markedStore, err := newArtifactStore(artifactStoreConfig{
+		Dir:          markedDir,
+		ReapInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("newArtifactStore markedDir: %v", err)
+	}
+
+	for _, gone := range []string{staleArt, staleTmp, staleWork} {
+		if _, statErr := os.Stat(gone); !os.IsNotExist(statErr) {
+			t.Fatalf("expected abandoned owned entry %s to be reclaimed on pre-marked startup, statErr=%v", gone, statErr)
+		}
+	}
+
+	assertAllExist(t, "pre-marked startup", keepMarked)
+
+	if closeErr := markedStore.Close(); closeErr != nil {
+		t.Fatalf("markedStore Close: %v", closeErr)
+	}
+
+	assertAllExist(t, "pre-marked close", keepMarked)
 }
 
 func writeCustomZip(t *testing.T, dst string, fn func(zw *zip.Writer)) {

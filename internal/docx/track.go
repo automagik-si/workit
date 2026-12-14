@@ -2,6 +2,7 @@ package docx
 
 import (
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/beevik/etree"
@@ -179,22 +180,42 @@ func isTrackRunBoundary(tag string) bool {
 	}
 }
 
-// runHasBreak returns true if a run contains a structural break element
-// (line break, carriage return, or tab) that separates adjacent text.
-func runHasBreak(r *etree.Element) bool {
+// extractPlainTrackRunText returns the text and true if r is a plain text run
+// eligible for tracked replacement: all child elements must be <w:rPr> (before
+// text) or a single contiguous <w:t> element. Any run containing structural
+// children (<w:tab/>, <w:br/>, <w:cr/>, <w:drawing>, etc.) or multiple <w:t>
+// elements returns ("", false) so callers treat it as a hard segment boundary
+// and never mutate or merge across it.
+func extractPlainTrackRunText(r *etree.Element) (string, bool) {
+	var (
+		text   string
+		tCount int
+	)
+
 	for _, child := range r.ChildElements() {
 		switch child.Tag {
-		case "br", "cr", "tab":
-			return true
+		case "rPr":
+			if tCount > 0 {
+				return "", false
+			}
+		case "t":
+			tCount++
+			if tCount > 1 {
+				return "", false
+			}
+
+			text = child.Text()
+		default:
+			return "", false
 		}
 	}
 
-	return false
+	return text, true
 }
 
 // collectParagraphRunSegments groups contiguous plain <w:r> elements in p into
-// matchable segments, treating tracked revisions (<w:ins>, <w:del>, etc.) and
-// inline containers as hard text-run boundaries.
+// matchable segments, treating tracked revisions (<w:ins>, <w:del>, etc.),
+// inline containers, and mixed/structural runs as hard text-run boundaries.
 func collectParagraphRunSegments(p *etree.Element) [][]trackRunInfo {
 	var (
 		segments [][]trackRunInfo
@@ -221,12 +242,14 @@ func collectParagraphRunSegments(p *etree.Element) [][]trackRunInfo {
 			continue
 		}
 
-		text := runText(child)
-		if text == "" {
-			if runHasBreak(child) {
-				flush()
-			}
+		text, plain := extractPlainTrackRunText(child)
+		if !plain {
+			flush()
 
+			continue
+		}
+
+		if text == "" {
 			continue
 		}
 
@@ -267,7 +290,7 @@ func countTrackReplaceParagraph(p *etree.Element, old string) int {
 	count := 0
 
 	for _, seg := range collectParagraphRunSegments(p) {
-		count += len(findAllOccurrences(concatTrackRuns(seg), old))
+		count += strings.Count(concatTrackRuns(seg), old)
 	}
 
 	return count
@@ -276,6 +299,10 @@ func countTrackReplaceParagraph(p *etree.Element, old string) int {
 func concatTrackRuns(runs []trackRunInfo) string {
 	if len(runs) == 0 {
 		return ""
+	}
+
+	if len(runs) == 1 {
+		return runs[0].text
 	}
 
 	last := runs[len(runs)-1]

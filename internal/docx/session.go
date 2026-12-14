@@ -208,8 +208,8 @@ func (s *EditSession) SaveBounded(outputPath string, maxCompressedBytes, maxUnco
 				}
 			}
 
-			xd.doc.Indent(2)
-
+			// Serialize without Indent so whitespace-only xml:space="preserve" leaves
+			// (such as preserved spaces between runs or in <w:delText>) are never stripped.
 			entryWriter := &boundedWriter{w: w, limit: entryLimit}
 
 			n, err := xd.doc.WriteTo(entryWriter)
