@@ -1,7 +1,7 @@
 {
   "id": "workit",
-  "name": "Workit — Google Workspace CLI",
-  "description": "Agent-native CLI for Google Workspace. 18+ services, local DOCX editing, JSON-first output, least-privilege auth.",
+  "name": "Workit — Google Workspace & M365 MCP + CLI",
+  "description": "Agent-native Go CLI (wk) and hosted Streamable HTTP MCP server (OAuth 2.1, zero GCP setup) for Google Workspace, Microsoft 365 (read-only pilot), and local DOCX editing.",
   "version": "0.12.0",
   "configSchema": {
     "type": "object",

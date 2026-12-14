@@ -1,0 +1,932 @@
+package mcp
+
+import (
+	"encoding/json"
+	"encoding/xml"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
+
+const (
+	testSentinelUpstreamSecret = "SENTINEL_UPSTREAM_SECRET_999"
+	testSentinelGoogleSecret   = "SENTINEL_GOOGLE_SECRET_888"
+	testSentinelM365Tenant     = "SENTINEL_M365_TENANT_777"
+	testSentinelInternalHost   = "internal-secret-host.local"
+)
+
+func newGEOTestServer(t *testing.T, baseURL, resourceURL string) *Server {
+	t.Helper()
+
+	store, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatalf("NewMemoryTokenStore: %v", err)
+	}
+
+	srv, err := NewServer(Config{
+		BaseURL:              baseURL,
+		ResourceURL:          resourceURL,
+		UpstreamIssuer:       DefaultUpstreamIssuer,
+		UpstreamClientID:     "workit-mcp",
+		UpstreamClientSecret: testSentinelUpstreamSecret,
+		GoogleClientID:       "google-client-id-sentinel",
+		GoogleClientSecret:   testSentinelGoogleSecret,
+		GoogleAPIEndpoint:    "https://" + testSentinelInternalHost,
+		M365ClientID:         "m365-client-id-sentinel",
+		M365TenantID:         testSentinelM365Tenant,
+		MasterKey:            testMasterKey(t),
+		TokenStore:           store,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	return srv
+}
+
+func assertNoSecretLeakage(t *testing.T, endpoint, body string) {
+	t.Helper()
+
+	for _, secret := range []string{
+		testSentinelUpstreamSecret,
+		testSentinelGoogleSecret,
+		testSentinelM365Tenant,
+		testSentinelInternalHost,
+		"google-client-id-sentinel",
+		"m365-client-id-sentinel",
+	} {
+		if strings.Contains(body, secret) {
+			t.Errorf("%s leaked secret/internal value %q", endpoint, secret)
+		}
+	}
+}
+
+func TestGEO_RobotsTxt(t *testing.T) {
+	t.Parallel()
+
+	srv := newGEOTestServer(t, "https://selfhost.example.com", "https://selfhost.example.com")
+
+	rec := tokenBrokerRequest(srv, http.MethodGet, "/robots.txt", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /robots.txt = %d, want 200", rec.Code)
+	}
+
+	assertBrowserHeaders(t, rec.Header(), map[string]string{
+		"Content-Type":           "text/plain; charset=utf-8",
+		"X-Content-Type-Options": "nosniff",
+		"Cache-Control":          geoPublicCacheValue,
+	})
+
+	body := rec.Body.String()
+	for _, want := range []string{
+		"User-agent: *",
+		"User-agent: Googlebot",
+		"User-agent: Google-Extended",
+		"User-agent: OAI-SearchBot",
+		"User-agent: GPTBot",
+		"User-agent: ChatGPT-User",
+		"User-agent: ClaudeBot",
+		"User-agent: Claude-SearchBot",
+		"User-agent: PerplexityBot",
+		"User-agent: Applebot",
+		"Allow: /",
+		"Disallow: /oauth/",
+		"Disallow: /connections/",
+		"Disallow: /mcp",
+		"Disallow: /token",
+		"Disallow: /register",
+		"Sitemap: https://selfhost.example.com/sitemap.xml",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/robots.txt missing %q", want)
+		}
+	}
+
+	assertNoSecretLeakage(t, "/robots.txt", body)
+
+	headRec := tokenBrokerRequest(srv, http.MethodHead, "/robots.txt", "")
+	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 {
+		t.Fatalf("HEAD /robots.txt = %d len=%d, want 200 empty body", headRec.Code, headRec.Body.Len())
+	}
+
+	postRec := tokenBrokerRequest(srv, http.MethodPost, "/robots.txt", "")
+	if postRec.Code != http.StatusMethodNotAllowed || postRec.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST /robots.txt = %d Allow=%q", postRec.Code, postRec.Header().Get("Allow"))
+	}
+}
+
+func TestGEO_SitemapXML(t *testing.T) {
+	t.Parallel()
+
+	srv := newGEOTestServer(t, "https://selfhost.example.com", "https://selfhost.example.com")
+
+	rec := tokenBrokerRequest(srv, http.MethodGet, "/sitemap.xml", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /sitemap.xml = %d, want 200", rec.Code)
+	}
+
+	assertBrowserHeaders(t, rec.Header(), map[string]string{
+		"Content-Type":           "application/xml; charset=utf-8",
+		"X-Content-Type-Options": "nosniff",
+		"Cache-Control":          geoPublicCacheValue,
+	})
+
+	var parsed sitemapURLSet
+	if err := xml.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("invalid sitemap XML: %v\n%s", err, rec.Body.String())
+	}
+
+	if parsed.XMLNS != "http://www.sitemaps.org/schemas/sitemap/0.9" {
+		t.Fatalf("sitemap xmlns = %q", parsed.XMLNS)
+	}
+
+	wantLocs := []string{
+		"https://selfhost.example.com/",
+		"https://selfhost.example.com/llms.txt",
+		"https://selfhost.example.com/llms-full.txt",
+		"https://selfhost.example.com/privacy",
+		"https://selfhost.example.com/terms",
+	}
+
+	if len(parsed.URLs) != len(wantLocs) {
+		t.Fatalf("sitemap URL count = %d, want %d", len(parsed.URLs), len(wantLocs))
+	}
+
+	for i, want := range wantLocs {
+		if parsed.URLs[i].Loc != want {
+			t.Errorf("sitemap URL[%d] = %q, want %q", i, parsed.URLs[i].Loc, want)
+		}
+	}
+
+	headRec := tokenBrokerRequest(srv, http.MethodHead, "/sitemap.xml", "")
+	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 {
+		t.Fatalf("HEAD /sitemap.xml = %d len=%d", headRec.Code, headRec.Body.Len())
+	}
+
+	postRec := tokenBrokerRequest(srv, http.MethodPost, "/sitemap.xml", "")
+	if postRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /sitemap.xml = %d, want 405", postRec.Code)
+	}
+}
+
+func TestGEO_LLMsTxtAndFull(t *testing.T) {
+	t.Parallel()
+
+	srv := newGEOTestServer(t, "https://selfhost.example.com", "https://mcp.example.com")
+
+	rec := tokenBrokerRequest(srv, http.MethodGet, "/llms.txt", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /llms.txt = %d, want 200", rec.Code)
+	}
+
+	assertBrowserHeaders(t, rec.Header(), map[string]string{
+		"Content-Type":           "text/plain; charset=utf-8",
+		"X-Content-Type-Options": "nosniff",
+		"Cache-Control":          geoPublicCacheValue,
+	})
+
+	body := rec.Body.String()
+	for _, want := range []string{
+		"# Workit by Automagik",
+		"Apache-2.0",
+		"we unfold",
+		"https://mcp.example.com/mcp",
+		"https://mcp.example.com/.well-known/oauth-protected-resource",
+		"https://selfhost.example.com/.well-known/oauth-authorization-server",
+		"https://id.automagik.si",
+		"claude mcp add --transport http workit https://mcp.example.com/mcp",
+		"Claude Web & Desktop Connectors",
+		"ChatGPT Connectors",
+		"codex mcp add workit --url https://mcp.example.com/mcp",
+		`"serverUrl":"https://mcp.example.com/mcp"`,
+		`"url":"https://mcp.example.com/mcp"`,
+		"VS Code",
+		"Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, People",
+		"Microsoft 365 (read-only pilot)",
+		"OOXML DOCX",
+		"https://raw.githubusercontent.com/automagik-si/workit/dev/install.sh",
+		"wk auth id-login",
+		"wk auth connect google",
+		"ghcr.io/automagik-si/workit",
+		"https://automagik.si/llms.txt",
+		"https://weunfold.ai/llms.txt",
+		"https://selfhost.example.com/privacy",
+		"https://selfhost.example.com/terms",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/llms.txt missing %q", want)
+		}
+	}
+
+	assertNoSecretLeakage(t, "/llms.txt", body)
+
+	fullRec := tokenBrokerRequest(srv, http.MethodGet, "/llms-full.txt", "")
+	if fullRec.Code != http.StatusOK {
+		t.Fatalf("GET /llms-full.txt = %d, want 200", fullRec.Code)
+	}
+
+	fullBody := fullRec.Body.String()
+	if len(fullBody) <= len(body) {
+		t.Fatalf("/llms-full.txt (%d bytes) should expand beyond /llms.txt (%d bytes)", len(fullBody), len(body))
+	}
+
+	for _, tool := range srv.tools.list() {
+		if !strings.Contains(fullBody, "`"+tool.Name+"`") {
+			t.Errorf("/llms-full.txt missing tool %q", tool.Name)
+		}
+	}
+
+	for _, want := range []string{
+		"--read-only",
+		"--dry-run",
+		"--command-tier",
+		"WK_MCP_RESOURCE_URL",
+		"WK_MCP_MASTER_KEY",
+		"WK_MCP_SECRETS_DIR",
+	} {
+		if !strings.Contains(fullBody, want) {
+			t.Errorf("/llms-full.txt missing %q", want)
+		}
+	}
+
+	assertNoSecretLeakage(t, "/llms-full.txt", fullBody)
+
+	for _, path := range []string{"/llms.txt", "/llms-full.txt"} {
+		headRec := tokenBrokerRequest(srv, http.MethodHead, path, "")
+		if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 {
+			t.Fatalf("HEAD %s = %d len=%d", path, headRec.Code, headRec.Body.Len())
+		}
+
+		postRec := tokenBrokerRequest(srv, http.MethodPost, path, "")
+		if postRec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("POST %s = %d, want 405", path, postRec.Code)
+		}
+	}
+}
+
+func TestGEO_MCPServerCard(t *testing.T) {
+	t.Parallel()
+
+	srv := newGEOTestServer(t, "https://selfhost.example.com", "https://mcp.example.com")
+	registered := srv.tools.list()
+
+	for _, path := range []string{"/.well-known/mcp.json", "/.well-known/mcp/server-card.json"} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+
+			rec := tokenBrokerRequest(srv, http.MethodGet, path, "")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s = %d, want 200", path, rec.Code)
+			}
+
+			assertBrowserHeaders(t, rec.Header(), map[string]string{
+				"Content-Type":                "application/json; charset=utf-8",
+				"Access-Control-Allow-Origin": "*",
+				"X-Content-Type-Options":      "nosniff",
+				"Cache-Control":               geoPublicCacheValue,
+			})
+
+			assertNoSecretLeakage(t, path, rec.Body.String())
+
+			var card mcpServerCard
+			if err := json.Unmarshal(rec.Body.Bytes(), &card); err != nil {
+				t.Fatalf("GET %s invalid JSON: %v", path, err)
+			}
+
+			if card.Name != serverCardName || card.Title != serverCardTitle {
+				t.Errorf("card identity = %q / %q", card.Name, card.Title)
+			}
+
+			if card.ProtocolVersion != mcpProtocolVersion || card.Transport != "streamable-http" {
+				t.Errorf("card protocol/transport = %q / %q", card.ProtocolVersion, card.Transport)
+			}
+
+			if card.Endpoint != "https://mcp.example.com/mcp" {
+				t.Errorf("card endpoint = %q, want https://mcp.example.com/mcp", card.Endpoint)
+			}
+
+			if card.Authentication.Type != "oauth2.1" ||
+				card.Authentication.ProtectedResourceMetadata != "https://mcp.example.com/.well-known/oauth-protected-resource" ||
+				card.Authentication.AuthorizationServerMetadata != "https://selfhost.example.com/.well-known/oauth-authorization-server" {
+				t.Errorf("unexpected auth metadata: %+v", card.Authentication)
+			}
+
+			if card.DocumentationURL != "https://selfhost.example.com/" ||
+				card.LLMsTxtURL != "https://selfhost.example.com/llms.txt" ||
+				card.RepositoryURL != workitRepoURL ||
+				card.License != "Apache-2.0" {
+				t.Errorf("unexpected links/license: %+v", card)
+			}
+
+			if len(card.Tools) != len(registered) || len(card.Tools) == 0 {
+				t.Fatalf("card tools count = %d, want %d", len(card.Tools), len(registered))
+			}
+
+			for i, tool := range card.Tools {
+				if tool.Name != registered[i].Name || tool.Description != registered[i].Description {
+					t.Errorf("tool[%d] = %+v, want %q", i, tool, registered[i].Name)
+				}
+			}
+
+			headRec := tokenBrokerRequest(srv, http.MethodHead, path, "")
+			if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 ||
+				headRec.Header().Get("Access-Control-Allow-Origin") != "*" {
+				t.Fatalf("HEAD %s = %d len=%d cors=%q", path, headRec.Code, headRec.Body.Len(),
+					headRec.Header().Get("Access-Control-Allow-Origin"))
+			}
+
+			postRec := tokenBrokerRequest(srv, http.MethodPost, path, "")
+			if postRec.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("POST %s = %d, want 405", path, postRec.Code)
+			}
+		})
+	}
+}
+
+func TestGEO_ProtectedResourceMetadataURL(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		resourceURL string
+		want        string
+	}{
+		{
+			name:        "origin only",
+			resourceURL: "https://workit.automagik.si",
+			want:        "https://workit.automagik.si/.well-known/oauth-protected-resource",
+		},
+		{
+			name:        "origin with trailing slash",
+			resourceURL: "https://workit.automagik.si/",
+			want:        "https://workit.automagik.si/.well-known/oauth-protected-resource",
+		},
+		{
+			name:        "mcp path",
+			resourceURL: "https://api.example/mcp",
+			want:        "https://api.example/.well-known/oauth-protected-resource/mcp",
+		},
+		{
+			name:        "mcp path with trailing slash",
+			resourceURL: "https://api.example/mcp/",
+			want:        "https://api.example/.well-known/oauth-protected-resource/mcp",
+		},
+		{
+			name:        "nested path with trailing slash",
+			resourceURL: "https://api.example/v1/mcp/",
+			want:        "https://api.example/.well-known/oauth-protected-resource/v1/mcp",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := protectedResourceMetadataURL(tc.resourceURL)
+			if got != tc.want {
+				t.Errorf("protectedResourceMetadataURL(%q) = %q, want %q", tc.resourceURL, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGEO_FollowPublishedProtectedResourceMetadata(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		baseURL      string
+		resourceURL  string
+		wantMetadata string
+		wantResource string
+	}{
+		{
+			name:         "origin only",
+			baseURL:      "https://workit.automagik.si",
+			resourceURL:  "https://workit.automagik.si",
+			wantMetadata: "https://workit.automagik.si/.well-known/oauth-protected-resource",
+			wantResource: "https://workit.automagik.si",
+		},
+		{
+			name:         "path bearing mcp",
+			baseURL:      "https://api.example",
+			resourceURL:  "https://api.example/mcp",
+			wantMetadata: "https://api.example/.well-known/oauth-protected-resource/mcp",
+			wantResource: "https://api.example/mcp",
+		},
+		{
+			name:         "path bearing mcp trailing slash",
+			baseURL:      "https://api.example",
+			resourceURL:  "https://api.example/mcp/",
+			wantMetadata: "https://api.example/.well-known/oauth-protected-resource/mcp",
+			wantResource: "https://api.example/mcp",
+		},
+		{
+			name:         "custom nested path",
+			baseURL:      "https://api.example",
+			resourceURL:  "https://api.example/v1/mcp",
+			wantMetadata: "https://api.example/.well-known/oauth-protected-resource/v1/mcp",
+			wantResource: "https://api.example/v1/mcp",
+		},
+	}
+
+	followAndVerify := func(t *testing.T, srv *Server, publishedURL, wantMetadata, wantResource string) {
+		t.Helper()
+
+		if publishedURL != wantMetadata {
+			t.Fatalf("published protectedResourceMetadata = %q, want %q", publishedURL, wantMetadata)
+		}
+
+		parsed, err := url.Parse(publishedURL)
+		if err != nil {
+			t.Fatalf("parse published URL %q: %v", publishedURL, err)
+		}
+
+		metaRec := tokenBrokerRequest(srv, http.MethodGet, parsed.RequestURI(), "")
+		if metaRec.Code != http.StatusOK {
+			t.Fatalf("GET %s (from %q) = %d, want 200", parsed.RequestURI(), publishedURL, metaRec.Code)
+		}
+
+		var meta struct {
+			Resource string `json:"resource"`
+		}
+		if err := json.Unmarshal(metaRec.Body.Bytes(), &meta); err != nil {
+			t.Fatalf("decode %s JSON: %v", parsed.RequestURI(), err)
+		}
+
+		if meta.Resource != wantResource {
+			t.Errorf("protected resource metadata resource = %q, want %q", meta.Resource, wantResource)
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			srv := newGEOTestServer(t, tc.baseURL, tc.resourceURL)
+
+			// Follow published URL from both MCP server card endpoints.
+			for _, cardPath := range []string{"/.well-known/mcp.json", "/.well-known/mcp/server-card.json"} {
+				rec := tokenBrokerRequest(srv, http.MethodGet, cardPath, "")
+				if rec.Code != http.StatusOK {
+					t.Fatalf("GET %s = %d, want 200", cardPath, rec.Code)
+				}
+
+				var card mcpServerCard
+				if err := json.Unmarshal(rec.Body.Bytes(), &card); err != nil {
+					t.Fatalf("decode %s: %v", cardPath, err)
+				}
+
+				followAndVerify(t, srv, card.Authentication.ProtectedResourceMetadata, tc.wantMetadata, tc.wantResource)
+			}
+
+			// Extract and follow published URL from /llms.txt and /llms-full.txt.
+			const prefix = "- **Protected Resource Metadata**: `"
+
+			for _, docPath := range []string{"/llms.txt", "/llms-full.txt"} {
+				rec := tokenBrokerRequest(srv, http.MethodGet, docPath, "")
+				if rec.Code != http.StatusOK {
+					t.Fatalf("GET %s = %d, want 200", docPath, rec.Code)
+				}
+
+				_, after, ok := strings.Cut(rec.Body.String(), prefix)
+				if !ok {
+					t.Fatalf("%s missing %q", docPath, prefix)
+				}
+
+				publishedURL, _, ok := strings.Cut(after, "`")
+				if !ok {
+					t.Fatalf("%s missing closing backtick for Protected Resource Metadata", docPath)
+				}
+
+				followAndVerify(t, srv, publishedURL, tc.wantMetadata, tc.wantResource)
+			}
+		})
+	}
+}
+
+func TestGEO_LandingHeadJSONLDAndCSP(t *testing.T) {
+	t.Parallel()
+
+	srv := newGEOTestServer(t, "https://workit.automagik.si", "https://workit.automagik.si")
+
+	rec := tokenBrokerRequest(srv, http.MethodGet, "/", "")
+	assertBrowserPage(t, rec, http.StatusOK, false)
+
+	body := rec.Body.String()
+	assertBrowserBody(t, body,
+		`<meta name="description" content="`,
+		`<link rel="canonical" href="https://workit.automagik.si/">`,
+		`<meta property="og:type" content="website">`,
+		`<meta property="og:site_name" content="Workit by Automagik">`,
+		`<meta property="og:title" content="Workit MCP">`,
+		`<meta property="og:description" content="`,
+		`<meta property="og:url" content="https://workit.automagik.si/">`,
+		`<meta property="og:image" content="https://workit.automagik.si/assets/icon.png">`,
+		`<meta name="twitter:card" content="summary">`,
+		`<meta name="twitter:title" content="Workit MCP">`,
+		`<meta name="twitter:description" content="`,
+		`claude mcp add --transport http workit https://workit.automagik.si/mcp`,
+		`codex mcp add workit --url https://workit.automagik.si/mcp`,
+		`https://github.com/automagik-si/workit`,
+		`href="/llms.txt"`,
+		`href="/.well-known/mcp.json"`,
+		`href="/privacy"`,
+		`href="/terms"`,
+	)
+
+	if strings.Contains(body, `noindex`) {
+		t.Fatal("landing page must not include noindex")
+	}
+
+	assertNoSecretLeakage(t, "/", body)
+
+	const marker = `<script type="application/ld+json">`
+
+	_, after, ok := strings.Cut(body, marker)
+	if !ok {
+		t.Fatal("landing page missing application/ld+json block")
+	}
+
+	rawJSON, _, ok := strings.Cut(after, `</script>`)
+	if !ok {
+		t.Fatal("landing page missing closing </script> for JSON-LD")
+	}
+
+	var doc struct {
+		Context string           `json:"@context"`
+		Graph   []map[string]any `json:"@graph"`
+	}
+
+	if err := json.Unmarshal([]byte(rawJSON), &doc); err != nil {
+		t.Fatalf("invalid JSON-LD on /: %v\n%s", err, rawJSON)
+	}
+
+	if doc.Context != "https://schema.org" {
+		t.Fatalf("JSON-LD @context = %q, want https://schema.org", doc.Context)
+	}
+
+	types := make(map[string]map[string]any, len(doc.Graph))
+	for _, node := range doc.Graph {
+		if typ, isStr := node["@type"].(string); isStr {
+			types[typ] = node
+		}
+	}
+
+	org, hasOrg := types["Organization"]
+	if !hasOrg || org["name"] != "Automagik" || org["legalName"] != "Namastex Labs" {
+		t.Fatalf("JSON-LD missing expected Organization node: %+v", org)
+	}
+
+	soft, hasSoft := types["SoftwareApplication"]
+	if !hasSoft || soft["name"] != "Workit" || soft["applicationCategory"] != "DeveloperApplication" ||
+		soft["codeRepository"] != workitRepoURL {
+		t.Fatalf("JSON-LD missing expected SoftwareApplication node: %+v", soft)
+	}
+
+	faq, hasFAQ := types["FAQPage"]
+	if !hasFAQ {
+		t.Fatal("JSON-LD missing FAQPage node")
+	}
+
+	entities, ok := faq["mainEntity"].([]any)
+	if !ok || len(entities) != 4 {
+		t.Fatalf("JSON-LD FAQPage mainEntity count = %d, want 4", len(entities))
+	}
+
+	for _, path := range []string{"/privacy", "/terms"} {
+		pageRec := tokenBrokerRequest(srv, http.MethodGet, path, "")
+		assertBrowserPage(t, pageRec, http.StatusOK, false)
+
+		pageBody := pageRec.Body.String()
+		assertBrowserBody(t, pageBody,
+			`<meta name="description" content="`,
+			`<link rel="canonical" href="https://workit.automagik.si`+path+`">`,
+			`<meta property="og:title" content="`,
+		)
+
+		if strings.Contains(pageBody, "<script") {
+			t.Errorf("%s should not embed script tags", path)
+		}
+
+		if strings.Contains(pageBody, "noindex") {
+			t.Errorf("%s should not include noindex", path)
+		}
+	}
+}
+
+func TestGEO_AuthPagesNoIndex(t *testing.T) {
+	t.Parallel()
+
+	srv := newGEOTestServer(t, DefaultResourceURL, DefaultResourceURL)
+
+	// 1. /oauth/authorize consent screen must have noindex, nofollow.
+	const redirectURI = "http://127.0.0.1:49153/cb"
+
+	payload, err := json.Marshal(map[string]any{
+		"client_name":                "Test Client",
+		"redirect_uris":              []string{redirectURI},
+		"token_endpoint_auth_method": "none",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	regReq := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(string(payload)))
+	regReq.Header.Set("Content-Type", "application/json")
+
+	regRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(regRec, regReq)
+
+	var client struct {
+		ID string `json:"client_id"`
+	}
+
+	if decodeErr := json.Unmarshal(regRec.Body.Bytes(), &client); decodeErr != nil || regRec.Code != http.StatusCreated {
+		t.Fatalf("register = %d err=%v", regRec.Code, decodeErr)
+	}
+
+	_, challenge, err := newPKCEPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	authQuery := url.Values{
+		"client_id":             {client.ID},
+		"redirect_uri":          {redirectURI},
+		"response_type":         {"code"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"state":                 {"state-noindex"},
+		"scope":                 {scopeRead},
+	}
+
+	authRec := tokenBrokerRequest(srv, http.MethodGet, "/oauth/authorize?"+authQuery.Encode(), "")
+	assertBrowserPage(t, authRec, http.StatusOK, true)
+	assertBrowserBody(t, authRec.Body.String(), `<meta name="robots" content="noindex, nofollow">`)
+
+	// 2. /connections/google/begin consent screen must have noindex, nofollow.
+	ro := true
+
+	start, err := srv.connections.startConnection(
+		TenantKey{Issuer: "https://issuer.example", Subject: "sub-noindex"},
+		ProviderGoogle,
+		startConnectionRequest{Services: []string{"gmail"}, Readonly: &ro},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	beginURL, err := url.Parse(start.AuthURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	beginRec := tokenBrokerRequest(srv, http.MethodGet, beginURL.RequestURI(), "")
+	assertBrowserPage(t, beginRec, http.StatusOK, true)
+	assertBrowserBody(t, beginRec.Body.String(), `<meta name="robots" content="noindex, nofollow">`)
+
+	// 3. /connections/google/callback result/error page must have noindex, nofollow.
+	cbRec := tokenBrokerRequest(srv, http.MethodGet, "/connections/google/callback?error=access_denied", "")
+	assertBrowserPage(t, cbRec, http.StatusBadRequest, true)
+	assertBrowserBody(t, cbRec.Body.String(), `<meta name="robots" content="noindex, nofollow">`)
+}
+
+func TestGEO_RepoMetadataAndLicense(t *testing.T) {
+	t.Parallel()
+
+	repoRoot := filepath.Join("..", "..")
+
+	// 1. Validate server.json manifest.
+	serverJSONBytes, err := os.ReadFile(filepath.Join(repoRoot, "server.json"))
+	if err != nil {
+		t.Fatalf("read server.json: %v", err)
+	}
+
+	var manifest struct {
+		Schema      string `json:"$schema"`
+		Name        string `json:"name"`
+		Title       string `json:"title"`
+		Description string `json:"description"`
+		WebsiteURL  string `json:"websiteUrl"`
+		Version     string `json:"version"`
+		Repository  struct {
+			URL    string `json:"url"`
+			Source string `json:"source"`
+		} `json:"repository"`
+		Remotes []struct {
+			Type string `json:"type"`
+			URL  string `json:"url"`
+		} `json:"remotes"`
+		Packages []struct {
+			RegistryType string `json:"registryType"`
+			Identifier   string `json:"identifier"`
+			Transport    struct {
+				Type string `json:"type"`
+			} `json:"transport"`
+		} `json:"packages"`
+	}
+
+	if unmarshalErr := json.Unmarshal(serverJSONBytes, &manifest); unmarshalErr != nil {
+		t.Fatalf("parse server.json: %v", unmarshalErr)
+	}
+
+	if manifest.Schema != "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json" {
+		t.Errorf("server.json $schema = %q", manifest.Schema)
+	}
+
+	if manifest.Name != serverCardName || manifest.Title != serverCardTitle {
+		t.Errorf("server.json name/title = %q / %q", manifest.Name, manifest.Title)
+	}
+
+	if len(manifest.Description) == 0 || len(manifest.Description) > 100 {
+		t.Errorf("server.json description length = %d, want 1..100", len(manifest.Description))
+	}
+
+	if manifest.WebsiteURL != DefaultResourceURL ||
+		manifest.Repository.URL != workitRepoURL ||
+		manifest.Repository.Source != "github" {
+		t.Errorf("server.json website/repo = %+v", manifest)
+	}
+
+	if len(manifest.Remotes) == 0 ||
+		manifest.Remotes[0].Type != "streamable-http" ||
+		manifest.Remotes[0].URL != "https://workit.automagik.si/mcp" {
+		t.Errorf("server.json remotes = %+v", manifest.Remotes)
+	}
+
+	if len(manifest.Packages) != 0 {
+		t.Errorf("server.json must be remote-only until labeled OCI release exists; got packages = %+v", manifest.Packages)
+	}
+
+	var rawManifest map[string]any
+	if unmarshalErr := json.Unmarshal(serverJSONBytes, &rawManifest); unmarshalErr != nil {
+		t.Fatalf("parse raw server.json: %v", unmarshalErr)
+	}
+
+	if _, hasPackages := rawManifest["packages"]; hasPackages {
+		t.Error("server.json should omit packages key until labeled OCI release exists")
+	}
+
+	// 2. Validate root LICENSE is verbatim Apache-2.0.
+	licenseBytes, err := os.ReadFile(filepath.Join(repoRoot, "LICENSE"))
+	if err != nil {
+		t.Fatalf("read LICENSE: %v", err)
+	}
+
+	licenseText := string(licenseBytes)
+	trimmedLicense := strings.TrimSpace(licenseText)
+
+	if !strings.HasPrefix(trimmedLicense, "Apache License") ||
+		!strings.Contains(licenseText, "Version 2.0, January 2004") ||
+		!strings.Contains(licenseText, "Copyright 2026 Namastex Labs") {
+		t.Fatal("LICENSE is not Apache License 2.0 with Namastex Labs copyright")
+	}
+
+	// 3. Validate root NOTICE preserves upstream MIT attribution.
+	noticeBytes, err := os.ReadFile(filepath.Join(repoRoot, "NOTICE"))
+	if err != nil {
+		t.Fatalf("read NOTICE: %v", err)
+	}
+
+	noticeText := string(noticeBytes)
+	for _, want := range []string{
+		"Workit",
+		"Copyright 2026 Namastex Labs",
+		"https://automagik.si",
+		"Copyright (c) 2025-2026 Peter Steinberger",
+		"Permission is hereby granted, free of charge",
+		"THE SOFTWARE IS PROVIDED \"AS IS\"",
+	} {
+		if !strings.Contains(noticeText, want) {
+			t.Errorf("NOTICE missing %q", want)
+		}
+	}
+
+	// 4. Verify stale docs/CNAME is deleted.
+	if _, statErr := os.Stat(filepath.Join(repoRoot, "docs", "CNAME")); !os.IsNotExist(statErr) {
+		t.Errorf("stale docs/CNAME should be removed (err=%v)", statErr)
+	}
+
+	// 5. Validate plugin manifests parse as valid JSON and declare Apache-2.0.
+	pluginBytes, err := os.ReadFile(filepath.Join(repoRoot, "plugins", "workit", "plugin.json"))
+	if err != nil {
+		t.Fatalf("read plugin.json: %v", err)
+	}
+
+	var pluginMeta struct {
+		License  string   `json:"license"`
+		Keywords []string `json:"keywords"`
+	}
+
+	if unmarshalErr := json.Unmarshal(pluginBytes, &pluginMeta); unmarshalErr != nil {
+		t.Fatalf("parse plugin.json: %v", unmarshalErr)
+	}
+
+	if pluginMeta.License != "Apache-2.0" {
+		t.Errorf("plugin.json license = %q, want Apache-2.0", pluginMeta.License)
+	}
+
+	for _, rel := range []string{
+		filepath.Join("plugins", "workit", "openclaw.plugin.json"),
+		filepath.Join("plugins", "workit", "package.json"),
+	} {
+		raw, readErr := os.ReadFile(filepath.Join(repoRoot, rel))
+		if readErr != nil {
+			t.Fatalf("read %s: %v", rel, readErr)
+		}
+
+		var obj map[string]any
+		if parseErr := json.Unmarshal(raw, &obj); parseErr != nil {
+			t.Fatalf("parse %s: %v", rel, parseErr)
+		}
+	}
+
+	// 6. Validate .goreleaser.yaml bundles LICENSE and NOTICE in both binary archives and plugin tarball.
+	goreleaserBytes, err := os.ReadFile(filepath.Join(repoRoot, ".goreleaser.yaml"))
+	if err != nil {
+		t.Fatalf("read .goreleaser.yaml: %v", err)
+	}
+
+	var goreleaserCfg struct {
+		Before struct {
+			Hooks []string `yaml:"hooks"`
+		} `yaml:"before"`
+		Archives []struct {
+			ID    string   `yaml:"id"`
+			Files []string `yaml:"files"`
+		} `yaml:"archives"`
+	}
+
+	if unmarshalErr := yaml.Unmarshal(goreleaserBytes, &goreleaserCfg); unmarshalErr != nil {
+		t.Fatalf("parse .goreleaser.yaml: %v", unmarshalErr)
+	}
+
+	if len(goreleaserCfg.Archives) == 0 {
+		t.Fatal(".goreleaser.yaml missing archives config")
+	}
+
+	for _, archive := range goreleaserCfg.Archives {
+		for _, wantFile := range []string{"LICENSE", "NOTICE", "README.md"} {
+			if !slices.Contains(archive.Files, wantFile) {
+				t.Errorf(".goreleaser.yaml archive %q files %v missing %q", archive.ID, archive.Files, wantFile)
+			}
+		}
+	}
+
+	hooksJoined := strings.Join(goreleaserCfg.Before.Hooks, "\n")
+	for _, wantHookFragment := range []string{
+		"workit-plugin_{{ .Version }}.tar.gz",
+		"LICENSE",
+		"NOTICE",
+	} {
+		if !strings.Contains(hooksJoined, wantHookFragment) {
+			t.Errorf(".goreleaser.yaml before.hooks missing %q", wantHookFragment)
+		}
+	}
+
+	// 7. Validate Dockerfile copies LICENSE & NOTICE and declares Apache-2.0 + MCP OCI ownership label.
+	dockerfileBytes, err := os.ReadFile(filepath.Join(repoRoot, "Dockerfile"))
+	if err != nil {
+		t.Fatalf("read Dockerfile: %v", err)
+	}
+
+	dockerfileText := string(dockerfileBytes)
+	for _, wantLine := range []string{
+		`org.opencontainers.image.licenses="Apache-2.0"`,
+		`io.modelcontextprotocol.server.name="io.github.automagik-si/workit"`,
+		`COPY --from=builder /src/LICENSE /LICENSE`,
+		`COPY --from=builder /src/NOTICE /NOTICE`,
+	} {
+		if !strings.Contains(dockerfileText, wantLine) {
+			t.Errorf("Dockerfile missing %q", wantLine)
+		}
+	}
+
+	if strings.Contains(dockerfileText, `org.opencontainers.image.licenses="MIT"`) {
+		t.Error("Dockerfile still declares stale MIT license label")
+	}
+
+	// 8. Validate OCI workflow mirrors Apache-2.0 and MCP OCI ownership labels.
+	ociWorkflowBytes, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "oci.yml"))
+	if err != nil {
+		t.Fatalf("read .github/workflows/oci.yml: %v", err)
+	}
+
+	ociWorkflowText := string(ociWorkflowBytes)
+	for _, wantFragment := range []string{
+		"org.opencontainers.image.licenses=Apache-2.0",
+		"io.modelcontextprotocol.server.name=io.github.automagik-si/workit",
+	} {
+		if !strings.Contains(ociWorkflowText, wantFragment) {
+			t.Errorf(".github/workflows/oci.yml missing %q", wantFragment)
+		}
+	}
+}

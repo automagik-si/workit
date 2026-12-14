@@ -60,6 +60,16 @@ jobs:
             echo "image user is '${user}', want 10001:10001" >&2
             exit 1
           fi
+          license="$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.licenses"}}' "${IMAGE}:verify")"
+          if [ "${license}" != "Apache-2.0" ]; then
+            echo "image license label is '${license}', want Apache-2.0" >&2
+            exit 1
+          fi
+          mcp_name="$(docker inspect -f '{{index .Config.Labels "io.modelcontextprotocol.server.name"}}' "${IMAGE}:verify")"
+          if [ "${mcp_name}" != "io.github.automagik-si/workit" ]; then
+            echo "image MCP name label is '${mcp_name}', want io.github.automagik-si/workit" >&2
+            exit 1
+          fi
           cid="$(docker create "${IMAGE}:verify")"
           docker export "${cid}" | tar --numeric-owner -tvf - > rootfs.txt
           docker rm "${cid}" > /dev/null
@@ -67,6 +77,8 @@ jobs:
           grep -Eq '^drwx------ 10001/10001 .* var/lib/workit/$' rootfs.txt
           grep -Eq ' usr/local/bin/wk$' rootfs.txt
           grep -Eq ' etc/ssl/certs/ca-certificates\.crt$' rootfs.txt
+          grep -Eq ' LICENSE$' rootfs.txt
+          grep -Eq ' NOTICE$' rootfs.txt
 
       - name: Serve on a read-only root filesystem with file secrets
         run: |
@@ -128,6 +140,9 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE }}
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+            io.modelcontextprotocol.server.name=io.github.automagik-si/workit
           tags: |
             type=ref,event=branch
             type=ref,event=tag

@@ -14,23 +14,25 @@
 
 <p align="center">
   <a href="#hosted-mcp-server">Hosted MCP</a> &middot;
+  <a href="#why-workit-vs-diy-google-cloud-mcp-wrappers">Comparison</a> &middot;
   <a href="#cli-install">CLI Install</a> &middot;
   <a href="#quick-start">Quick Start</a> &middot;
   <a href="#self-hosted-oci-container">Self-Host</a> &middot;
   <a href="#services">Services</a> &middot;
   <a href="#agent-features">Agent Features</a> &middot;
   <a href="#docx-editing">DOCX Editing</a> &middot;
+  <a href="#faq">FAQ</a> &middot;
   <a href="#documentation">Docs</a>
 </p>
 
 ---
 
-Workit is built and maintained by **[Automagik](https://automagik.si)** (Namastex Labs). It ships in two complementary ways from a single Go binary (`v2.261211+`):
+Workit is built and maintained by **[Automagik](https://automagik.si)** (Namastex Labs), part of the **[we unfold](https://weunfold.ai)** Open Intelligence ecosystem, and licensed under the **Apache License 2.0** ([LICENSE](LICENSE), [NOTICE](NOTICE)). It ships in two complementary ways from a single Go binary (`v2.261211+`):
 
-1. **Hosted Streamable HTTP MCP server** at `https://workit.automagik.si/mcp` (MCP 2025-03-26+, OAuth 2.1 + RFC 9728, signed in with [Automagik ID](https://id.automagik.si)). Connect Antigravity, Claude Code, Codex, or Cursor in one step — no local binary or GCP project required.
-2. **Native Go CLI (`wk`)** for terminal workflows, scripts, CI, and coding agents — 18+ Google Workspace services, optional read-only Microsoft 365 pilot, local DOCX editing, and JSON-first safety controls in one binary.
+1. **Hosted Streamable HTTP MCP server** at `https://workit.automagik.si/mcp` (MCP 2025-03-26+, OAuth 2.1 + RFC 9728, signed in with [Automagik ID](https://id.automagik.si)). Connect Claude Code, Claude Web/Desktop, ChatGPT Connectors, Codex, Antigravity, Cursor, or VS Code in one step — no local binary or GCP project required.
+2. **Native Go CLI (`wk`)** for terminal workflows, scripts, CI, and coding agents — 18+ Google Workspace services, optional read-only Microsoft 365 pilot, local DOCX editing with tracked changes, and JSON-first safety controls in one binary.
 
-Both share the same Automagik ID identity (`https://id.automagik.si`) and encrypted cloud connections at `https://workit.automagik.si`, so connecting Google or Microsoft 365 once works across both the CLI and MCP.
+Both share the same Automagik ID identity (`https://id.automagik.si`) and encrypted cloud connections at `https://workit.automagik.si`, so connecting Google or Microsoft 365 once works across both the CLI and MCP. Machine-readable discovery endpoints are published at [workit.automagik.si/llms.txt](https://workit.automagik.si/llms.txt) and [workit.automagik.si/.well-known/mcp.json](https://workit.automagik.si/.well-known/mcp.json).
 
 ---
 
@@ -49,6 +51,20 @@ Both share the same Automagik ID identity (`https://id.automagik.si`) and encryp
 
 ---
 
+## Why Workit vs DIY Google Cloud MCP Wrappers
+
+| Dimension | Workit by Automagik | DIY Google Cloud MCP Wrappers |
+|---|---|---|
+| **Google Cloud Console setup** | **Zero GCP setup** — OAuth 2.1 via Automagik ID (optional BYO GCP in CLI) | Requires creating a GCP project, OAuth consent screen, test users, and JSON client secrets |
+| **Transport & Protocol** | Hosted **Streamable HTTP** (`MCP 2025-03-26+`) + native Go CLI (`wk`) | Typically local `stdio` Python/Node process per client |
+| **OAuth & Multi-Tenant Security** | RFC 9728, RFC 8414, DCR, CIMD, mandatory `S256` PKCE, per-tenant AES-256-GCM encryption | Plaintext local `token.json` files or manual token refresh scripts |
+| **Client Compatibility** | Claude Code, Claude Web/Desktop, ChatGPT Connectors, Codex, Antigravity, Cursor, VS Code | Local desktop/CLI clients only; breaks in web connectors without custom hosting |
+| **Service Breadth** | 18+ Google Workspace services, Microsoft 365 read-only pilot, offline OOXML DOCX track changes | Narrow single-service wrappers (often Gmail or Drive only) |
+| **Agent Safety Controls** | Built-in `--read-only`, `--dry-run`, `--command-tier`, `--enable-commands`, `--select` | Ad-hoc or no runtime write guardrails |
+| **Deployment & License** | Hosted or self-hosted multi-arch `scratch` OCI image (`ghcr.io/automagik-si/workit`), **Apache-2.0** | Manual dependency management (Python/Node runtimes) |
+
+---
+
 ## Hosted MCP Server
 
 Connect any MCP 2025-03-26+ client to **`https://workit.automagik.si/mcp`**. The server implements OAuth 2.1 with RFC 9728 Protected Resource Metadata and federates sign-in to [Automagik ID](https://id.automagik.si) — no Google Cloud project or static API keys required.
@@ -58,6 +74,24 @@ Connect any MCP 2025-03-26+ client to **`https://workit.automagik.si/mcp`**. The
 ```bash
 claude mcp add --transport http workit https://workit.automagik.si/mcp
 ```
+
+### Claude Web & Desktop Connectors
+
+1. Open **Settings -> Connectors -> Add custom connector**.
+2. Name it **Workit** and set the remote MCP server URL to:
+   ```text
+   https://workit.automagik.si/mcp
+   ```
+3. Complete the OAuth 2.1 sign-in with Automagik ID and link Google Workspace or Microsoft 365.
+
+### ChatGPT Connectors
+
+1. Open **Settings -> Apps & Connectors -> Create** (Developer Mode / Custom MCP Connector).
+2. Set the MCP server URL to:
+   ```text
+   https://workit.automagik.si/mcp
+   ```
+3. Choose **OAuth** authentication and sign in with Automagik ID.
 
 ### Codex
 
@@ -87,6 +121,21 @@ Add to `~/.cursor/mcp.json` (or `.cursor/mcp.json`):
 {
   "mcpServers": {
     "workit": {
+      "url": "https://workit.automagik.si/mcp"
+    }
+  }
+}
+```
+
+### VS Code
+
+Add to `.vscode/mcp.json`:
+
+```json
+{
+  "servers": {
+    "workit": {
+      "type": "http",
       "url": "https://workit.automagik.si/mcp"
     }
   }
@@ -410,10 +459,28 @@ Full details: [docs/auth.md](docs/auth.md) and [docs/google-oauth-verification.m
 
 ---
 
+## FAQ
+
+### How do I connect Google Workspace to Claude, ChatGPT, or Cursor with zero GCP setup?
+Add `https://workit.automagik.si/mcp` as a Streamable HTTP MCP server in Claude Code, Claude Web/Desktop Connectors, ChatGPT Connectors, Codex, Antigravity, Cursor, or VS Code. Sign in with [Automagik ID](https://id.automagik.si) over OAuth 2.1 and approve Google Workspace scopes — no Google Cloud Console project or client JSON file is required.
+
+### Which services and local DOCX features does Workit support?
+Workit supports Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, People, and 18+ CLI services (Chat, Classroom, Forms, Apps Script, Contacts, Keep, Groups, Drive Sync, Templates, Time), a read-only Microsoft 365 pilot (Outlook mail and Calendar), and offline OOXML DOCX editing with tracked changes (`wk docx track`), comments, tables, and Markdown rewrites.
+
+### How does Workit secure OAuth 2.1 tokens and isolate multi-tenant sessions?
+Workit implements OAuth 2.1 with RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration (DCR), Client ID Metadata Documents (CIMD), and mandatory `S256` PKCE. Provider refresh tokens are encrypted at rest with AES-256-GCM bound to each authenticated `(issuer, subject)` tenant and are never shared across tenants.
+
+### Can I self-host Workit and what license does it use?
+Yes. Workit is licensed under the **Apache License 2.0** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)) and publishes a multi-arch `scratch` OCI image at `ghcr.io/automagik-si/workit` (`linux/amd64` and `linux/arm64`) running unprivileged with a read-only root filesystem.
+
+---
+
 ## Documentation
 
 | Topic | Link |
 |-------|------|
+| Machine-Readable LLM Reference | [workit.automagik.si/llms.txt](https://workit.automagik.si/llms.txt) &middot; [llms-full.txt](https://workit.automagik.si/llms-full.txt) |
+| MCP Server Card | [workit.automagik.si/.well-known/mcp.json](https://workit.automagik.si/.well-known/mcp.json) |
 | Installation Guide | [INSTALL.md](INSTALL.md) |
 | Authentication & Secrets | [docs/auth.md](docs/auth.md) |
 | Automagik ID & MCP Contract | [docs/apps-id-contract.md](docs/apps-id-contract.md) |
@@ -432,7 +499,9 @@ Full details: [docs/auth.md](docs/auth.md) and [docs/google-oauth-verification.m
 
 <p align="center">
   A product of <a href="https://automagik.si">Automagik</a> (Namastex Labs) &middot;
-  <a href="https://github.com/automagik-si/workit/blob/dev/LICENSE">MIT License</a> &middot;
+  <a href="https://weunfold.ai">we unfold</a> &middot;
+  <a href="https://github.com/automagik-si/workit/blob/dev/LICENSE">Apache-2.0 License</a> &middot;
+  <a href="https://github.com/automagik-si/workit/blob/dev/NOTICE">NOTICE</a> &middot;
   <a href="https://automagik.si/privacy/">Privacy</a> &middot;
   <a href="https://automagik.si/terms/">Terms</a>
 </p>
