@@ -131,6 +131,7 @@ func (c *MCPServeCmd) buildConfig(flags *RootFlags) (mcp.Config, string, error) 
 		AllowedOrigins:       splitCommaList(allowedOriginsRaw),
 		ReadOnly:             readOnly,
 		AppName:              appName,
+		ServerVersion:        mcpServerVersion(),
 		SupportEmail:         supportEmail,
 		OperatorName:         operatorName,
 	}
@@ -320,6 +321,15 @@ func (c *MCPServeCmd) Run(ctx context.Context, flags *RootFlags) error {
 		}
 		return nil
 	}
+}
+
+func mcpServerVersion() string {
+	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
+	if v == "" || v == buildVersionDev || strings.HasSuffix(v, "-dev") {
+		return ""
+	}
+
+	return v
 }
 
 func mcpFirstNonEmpty(values ...string) string {

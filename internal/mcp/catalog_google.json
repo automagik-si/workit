@@ -2,7 +2,7 @@
   "schema_version": "workit.google_read_catalog.v1",
   "sdk_module": "google.golang.org/api",
   "sdk_version": "v0.260.0",
-  "catalog_hash": "15db47f6d6eb9caa6ffc94381b8f4e87131969cef55beae4b8c7868c9eb95159",
+  "catalog_hash": "6aab87ecb6c47c1b557fb8058be58568b40cb8077393b994cad9035b4fec8ceb",
   "operations": [
     {
       "id": "calendar.acl.get",
@@ -664,6 +664,7 @@
         "https://www.googleapis.com/auth/drive.readonly"
       ],
       "supports_fields": true,
+      "requires_fields": true,
       "aliases": [
         "about",
         "drive",
@@ -714,6 +715,7 @@
         "https://www.googleapis.com/auth/drive.readonly"
       ],
       "supports_fields": true,
+      "requires_fields": true,
       "aliases": [
         "comment",
         "comments",
@@ -782,6 +784,7 @@
       "page_size_param": "pageSize",
       "next_page_token_field": "nextPageToken",
       "supports_fields": true,
+      "requires_fields": true,
       "aliases": [
         "comment",
         "comments",
@@ -1304,6 +1307,7 @@
         "https://www.googleapis.com/auth/drive.readonly"
       ],
       "supports_fields": true,
+      "requires_fields": true,
       "aliases": [
         "comment reply",
         "drive",
@@ -1316,6 +1320,7 @@
           "fileId": "FILE_ID",
           "replyId": "REPLY_ID"
         },
+        "fields": "id,content,author",
         "op": "drive.replies.get"
       }
     },
@@ -1373,6 +1378,7 @@
       "page_size_param": "pageSize",
       "next_page_token_field": "nextPageToken",
       "supports_fields": true,
+      "requires_fields": true,
       "aliases": [
         "comment replies",
         "drive",
@@ -2291,6 +2297,7 @@
           "name": "readMask",
           "location": "query",
           "type": "string",
+          "required": true,
           "description": "Required. A field mask to restrict which fields on each person are returned. Multiple fields can be specified by separating them with commas. What values are valid depend on what ReadSourceType is used. If READ_SOURCE_TYPE_CONTACT is used, valid values are: * emailAddresses *..."
         },
         {
@@ -2361,12 +2368,15 @@
           "name": "query",
           "location": "query",
           "type": "string",
+          "required": true,
+          "allow_empty": true,
           "description": "Required. The plain-text query for the request. The query is used to match prefix phrases of the fields on a person. For example, a person with name \"foo name\" matches queries such as \"f\", \"fo\", \"foo\", \"foo n\", \"nam\", etc., but not \"oo n\"."
         },
         {
           "name": "readMask",
           "location": "query",
           "type": "string",
+          "required": true,
           "description": "Required. A field mask to restrict which fields on each person are returned. Multiple fields can be specified by separating them with commas. Valid values are: * emailAddresses * metadata * names * phoneNumbers"
         }
       ],
@@ -2470,6 +2480,12 @@
           "description": "Optional. A sync token, received from a previous response `next_sync_token` Provide this to retrieve only the resources changed since the last request. When syncing, all other parameters provided to `people.connections.list` must match the first call that provided the sync tok..."
         }
       ],
+      "required_any_of": [
+        [
+          "personFields",
+          "requestMask.includeField"
+        ]
+      ],
       "scopes": [
         "https://www.googleapis.com/auth/contacts",
         "https://www.googleapis.com/auth/contacts.readonly"
@@ -2539,6 +2555,12 @@
           "description": "Optional. A mask of what source types to return. Defaults to READ_SOURCE_TYPE_PROFILE and READ_SOURCE_TYPE_CONTACT if not set."
         }
       ],
+      "required_any_of": [
+        [
+          "personFields",
+          "requestMask.includeField"
+        ]
+      ],
       "scopes": [
         "https://www.googleapis.com/auth/contacts",
         "https://www.googleapis.com/auth/contacts.other.readonly",
@@ -2600,6 +2622,7 @@
           "name": "readMask",
           "location": "query",
           "type": "string",
+          "required": true,
           "description": "Required. A field mask to restrict which fields on each person are returned. Multiple fields can be specified by separating them with commas. Valid values are: * addresses * ageRanges * biographies * birthdays * calendarUrls * clientData * coverPhotos * emailAddresses * events..."
         },
         {
@@ -2612,6 +2635,7 @@
           "name": "sources",
           "location": "query",
           "type": "string",
+          "required": true,
           "repeated": true,
           "enum": [
             "DIRECTORY_SOURCE_TYPE_UNSPECIFIED",
@@ -2673,6 +2697,7 @@
           "location": "query",
           "type": "string",
           "required": true,
+          "allow_empty": true,
           "description": "Required. The plain-text query for the request. The query is used to match prefix phrases of the fields on a person. For example, a person with name \"foo name\" matches queries such as \"f\", \"fo\", \"foo\", \"foo n\", \"nam\", etc., but not \"oo n\"."
         },
         {
@@ -2755,18 +2780,21 @@
           "name": "query",
           "location": "query",
           "type": "string",
+          "required": true,
           "description": "Required. Prefix query that matches fields in the person. Does NOT use the read_mask for determining what fields to match."
         },
         {
           "name": "readMask",
           "location": "query",
           "type": "string",
+          "required": true,
           "description": "Required. A field mask to restrict which fields on each person are returned. Multiple fields can be specified by separating them with commas. Valid values are: * addresses * ageRanges * biographies * birthdays * calendarUrls * clientData * coverPhotos * emailAddresses * events..."
         },
         {
           "name": "sources",
           "location": "query",
           "type": "string",
+          "required": true,
           "repeated": true,
           "enum": [
             "DIRECTORY_SOURCE_TYPE_UNSPECIFIED",
@@ -2897,6 +2925,7 @@
           "name": "ranges",
           "location": "query",
           "type": "string",
+          "required": true,
           "repeated": true,
           "description": "The [A1 notation or R1C1 notation](https://developers.google.com/workspace/sheets/api/guides/concepts#cell) of the range to retrieve values from."
         },

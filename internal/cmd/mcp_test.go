@@ -246,3 +246,26 @@ func TestMCPServe_DryRunAndReadOnlyFlagAllowed(t *testing.T) {
 		t.Fatalf("expected read_only=true in dry-run request, got %+v", payload.Request)
 	}
 }
+
+func TestMCPServerVersion(t *testing.T) {
+	origVersion := version
+	t.Cleanup(func() { version = origVersion })
+
+	cases := []struct {
+		buildVer string
+		want     string
+	}{
+		{"", ""},
+		{"dev", ""},
+		{"0.12.0-dev", ""},
+		{"v2.261214.4", "2.261214.4"},
+		{"2.261214.5", "2.261214.5"},
+	}
+
+	for _, tc := range cases {
+		version = tc.buildVer
+		if got := mcpServerVersion(); got != tc.want {
+			t.Errorf("mcpServerVersion() with version=%q = %q, want %q", tc.buildVer, got, tc.want)
+		}
+	}
+}
