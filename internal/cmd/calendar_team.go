@@ -11,6 +11,7 @@ import (
 
 	"google.golang.org/api/calendar/v3"
 
+	"github.com/automagik-si/workit/internal/googleapi"
 	"github.com/automagik-si/workit/internal/outfmt"
 	"github.com/automagik-si/workit/internal/ui"
 )
@@ -97,7 +98,7 @@ func (c *CalendarTeamCmd) runFreeBusy(ctx context.Context, svc *calendar.Service
 		TimeMin: tr.From.Format(time.RFC3339),
 		TimeMax: tr.To.Format(time.RFC3339),
 		Items:   items,
-	}).Context(ctx).Do()
+	}).Context(googleapi.WithIdempotentRetry(ctx)).Do()
 	if err != nil {
 		return fmt.Errorf("freebusy query: %w", err)
 	}

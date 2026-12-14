@@ -114,10 +114,28 @@ func TestBuildRFC822_AttachmentFromPath_DefaultMime(t *testing.T) {
 	}
 }
 
-func TestWrapBase64_LongLine(t *testing.T) {
-	data := make([]byte, 80)
-	out := wrapBase64(data)
-	if !strings.Contains(out, "\r\n") {
-		t.Fatalf("expected wrapped base64")
+func TestBuildRFC822_AttachmentFromPath_InfersMimeFromExtension(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "notes.txt")
+	if err := os.WriteFile(path, []byte("hello"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	raw, err := buildRFC822(mailOptions{
+		From:    "a@b.com",
+		To:      []string{"c@d.com"},
+		Subject: "Hi",
+		Body:    "Hello",
+		Attachments: []mailAttachment{
+			{Path: path},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("buildRFC822: %v", err)
+	}
+
+	s := string(raw)
+	if !strings.Contains(s, "Content-Type: text/plain") {
+		t.Fatalf("expected inferred text/plain MIME type for CLI file attachment, got: %q", s)
 	}
 }

@@ -74,6 +74,7 @@ type Config struct {
 	AllowedOrigins       []string
 	ReadOnly             bool
 	AppName              string
+	ServerVersion        string
 	SupportEmail         string
 	OperatorName         string
 	SessionTTL           time.Duration
@@ -283,6 +284,11 @@ func normalizeServerConfig(cfg Config) Config {
 
 	if strings.TrimSpace(cfg.AppName) == "" {
 		cfg.AppName = DefaultAppName
+	}
+
+	cfg.ServerVersion = strings.TrimPrefix(strings.TrimSpace(cfg.ServerVersion), "v")
+	if cfg.ServerVersion == "" {
+		cfg.ServerVersion = serverCardVersion
 	}
 
 	if strings.TrimSpace(cfg.SupportEmail) == "" {
@@ -741,7 +747,7 @@ func (s *Server) handleMCPPost(w http.ResponseWriter, r *http.Request, claims To
 				},
 				"serverInfo": map[string]any{
 					"name":    s.cfg.AppName,
-					"version": "1.0.0",
+					"version": s.serverVersion(),
 				},
 			},
 		})

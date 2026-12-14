@@ -4,7 +4,7 @@
     "name": "Automagik"
   },
   "metadata": {
-    "description": "Plugins by Automagik — Google Workspace tools",
+    "description": "Plugins by Automagik — Google Workspace, Microsoft 365 (read-only pilot), MCP server, and local DOCX tools",
     "homepage": "https://github.com/automagik-si/workit"
   },
   "plugins": [
@@ -12,7 +12,7 @@
       "name": "workit",
       "version": "0.12.0",
       "source": "./plugins/workit",
-      "description": "Agent-native CLI for Google Workspace. 18+ services, local DOCX editing, JSON-first output, least-privilege auth."
+      "description": "Agent-native Go CLI (wk) and hosted Streamable HTTP MCP server for Google Workspace (18+ services), Microsoft 365 (read-only pilot), and local DOCX editing. Zero GCP setup, OAuth 2.1, JSON-first output."
     }
   ]
 }

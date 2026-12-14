@@ -11,6 +11,7 @@ import (
 
 	"google.golang.org/api/calendar/v3"
 
+	"github.com/automagik-si/workit/internal/googleapi"
 	"github.com/automagik-si/workit/internal/outfmt"
 	"github.com/automagik-si/workit/internal/ui"
 )
@@ -72,7 +73,7 @@ func (c *CalendarConflictsCmd) Run(ctx context.Context, flags *RootFlags) error 
 		TimeMin: from,
 		TimeMax: to,
 		Items:   items,
-	}).Do()
+	}).Context(googleapi.WithIdempotentRetry(ctx)).Do()
 	if err != nil {
 		return err
 	}

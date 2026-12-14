@@ -1,11 +1,14 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/mail"
 	"os"
 	"path/filepath"
 	"strings"
@@ -385,5 +388,220 @@ func TestTools_EndToEndGoogleAndM365AndScopeAndReadOnlyEnforcement(t *testing.T)
 
 	if !strings.Contains(string(bobRaw), `"isError":true`) {
 		t.Fatalf("expected Bob tool call against Alice's account to fail, got %s", bobRaw)
+	}
+}
+
+func TestToolGmailSend_SharedMIMEUnicodeThreadingAndInjectionGuards(t *testing.T) {
+	pub, priv, _ := generateTestEdDSAKey(t, "test-k1")
+
+	store, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatalf("NewMemoryTokenStore: %v", err)
+	}
+
+	var sentPayloads []struct {
+		Raw      string `json:"raw"`
+		ThreadID string `json:"threadId"`
+	}
+
+	googleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/token":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "g-at",
+				"token_type":   "Bearer",
+				"expires_in":   3600,
+			})
+		case (r.URL.Path == "/users/me/messages/send" || r.URL.Path == "/gmail/v1/users/me/messages/send") && r.Method == http.MethodPost:
+			var body struct {
+				Raw      string `json:"raw"`
+				ThreadID string `json:"threadId"`
+			}
+			if decErr := json.NewDecoder(r.Body).Decode(&body); decErr != nil {
+				t.Errorf("decode send body: %v", decErr)
+				http.Error(w, "bad body", http.StatusBadRequest)
+
+				return
+			}
+			sentPayloads = append(sentPayloads, body)
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       "sent-mime-1",
+				"threadId": "thr-42",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer googleSrv.Close()
+
+	aliceTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}
+	_ = store.Put(context.Background(), StoredCredential{
+		Tenant:       aliceTenant,
+		Provider:     ProviderGoogle,
+		Account:      "alice@example.com",
+		Scopes:       []string{"https://www.googleapis.com/auth/gmail.modify"},
+		RefreshToken: "alice-g-rt",
+	})
+
+	srv, err := NewServer(Config{
+		BaseURL:            "https://workit.automagik.si",
+		ResourceURL:        "https://workit.automagik.si",
+		UpstreamIssuer:     DefaultUpstreamIssuer,
+		GoogleClientID:     "mcp-google-cid",
+		GoogleClientSecret: "mcp-google-csec",
+		GoogleTokenURL:     googleSrv.URL + "/token",
+		GoogleAPIEndpoint:  googleSrv.URL,
+		MasterKey:          testMasterKey(t),
+		TokenStore:         store,
+		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+			StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	tokWrite := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+	sess := initializeTestSession(t, srv, tokWrite)
+
+	// 1. Unicode subject & display names + Cc + threading headers.
+	resp := callMCPTool(t, srv, tokWrite, sess, "gmail_send", map[string]any{
+		"to":          "José Silva <jose@example.com>, plain@example.com",
+		"cc":          "Alice Müller <muller@example.com>",
+		"subject":     "Grüße — Q4 résumé",
+		"body":        "Line 1\nLine 2",
+		"thread_id":   "thr-42",
+		"in_reply_to": "<parent-1@example.com>",
+		"references":  "<root-0@example.com> <parent-1@example.com>",
+	})
+	if resp.Error != nil {
+		t.Fatalf("gmail_send returned JSON-RPC error: %+v", resp.Error)
+	}
+
+	resRaw, _ := json.Marshal(resp.Result)
+	if strings.Contains(string(resRaw), `"isError":true`) {
+		t.Fatalf("gmail_send failed: %s", resRaw)
+	}
+
+	for _, wantKey := range []string{`"account":"alice@example.com"`, `"message_id":"sent-mime-1"`, `"thread_id":"thr-42"`} {
+		if !strings.Contains(string(resRaw), wantKey) {
+			t.Fatalf("gmail_send response %s missing %s", resRaw, wantKey)
+		}
+	}
+
+	if len(sentPayloads) != 1 {
+		t.Fatalf("expected 1 Gmail send request, got %d", len(sentPayloads))
+	}
+
+	if sentPayloads[0].ThreadID != "thr-42" {
+		t.Fatalf("expected threadId thr-42, got %q", sentPayloads[0].ThreadID)
+	}
+
+	decodedRaw, err := base64.RawURLEncoding.DecodeString(sentPayloads[0].Raw)
+	if err != nil {
+		t.Fatalf("decode raw RFC822: %v", err)
+	}
+
+	msgStr := string(decodedRaw)
+	for _, want := range []string{
+		"From: alice@example.com\r\n",
+		"plain@example.com",
+		"In-Reply-To: <parent-1@example.com>\r\n",
+		"References: <root-0@example.com> <parent-1@example.com>\r\n",
+		"\r\nMessage-ID: <",
+		"MIME-Version: 1.0\r\n",
+		"\r\n\r\nLine 1\r\nLine 2\r\n",
+	} {
+		if !strings.Contains(msgStr, want) {
+			t.Fatalf("raw RFC822 missing %q:\n%s", want, msgStr)
+		}
+	}
+
+	lowerMsg := strings.ToLower(msgStr)
+	for _, hdr := range []string{"subject: =?utf-8?", "to: =?utf-8?", "cc: =?utf-8?"} {
+		if !strings.Contains(lowerMsg, hdr) {
+			t.Fatalf("expected RFC 2047 encoded %q in raw RFC822:\n%s", hdr, msgStr)
+		}
+	}
+
+	// 2. Quoted local-part recipients in To and Cc must survive RFC 5322 round-trip parsing.
+	quotedResp := callMCPTool(t, srv, tokWrite, sess, "gmail_send", map[string]any{
+		"to":      `"Case Study"@example.com`,
+		"cc":      `"Case Study"@example.com, Alice Müller <"Team Lead"@example.com>`,
+		"subject": "Quoted local-part",
+		"body":    "Body",
+	})
+	if quotedResp.Error != nil {
+		t.Fatalf("quoted local-part gmail_send returned JSON-RPC error: %+v", quotedResp.Error)
+	}
+
+	quotedResRaw, _ := json.Marshal(quotedResp.Result)
+	if strings.Contains(string(quotedResRaw), `"isError":true`) {
+		t.Fatalf("quoted local-part gmail_send failed: %s", quotedResRaw)
+	}
+
+	if len(sentPayloads) != 2 {
+		t.Fatalf("expected 2 Gmail send requests, got %d", len(sentPayloads))
+	}
+
+	quotedRaw, err := base64.RawURLEncoding.DecodeString(sentPayloads[1].Raw)
+	if err != nil {
+		t.Fatalf("decode quoted raw RFC822: %v", err)
+	}
+
+	quotedMsg, err := mail.ReadMessage(bytes.NewReader(quotedRaw))
+	if err != nil {
+		t.Fatalf("mail.ReadMessage quoted RFC822: %v\n%s", err, quotedRaw)
+	}
+
+	quotedTo, err := quotedMsg.Header.AddressList("To")
+	if err != nil || len(quotedTo) != 1 || quotedTo[0].Address != "Case Study@example.com" {
+		t.Fatalf("unexpected quoted To round-trip: %+v (err=%v, header=%q)", quotedTo, err, quotedMsg.Header.Get("To"))
+	}
+
+	quotedCc, err := quotedMsg.Header.AddressList("Cc")
+	if err != nil || len(quotedCc) != 2 || quotedCc[0].Address != "Case Study@example.com" || quotedCc[1].Address != "Team Lead@example.com" || quotedCc[1].Name != "Alice Müller" {
+		t.Fatalf("unexpected quoted Cc round-trip: %+v (err=%v, header=%q)", quotedCc, err, quotedMsg.Header.Get("Cc"))
+	}
+
+	// 3. CRLF/NUL header injection (including leading/trailing whitespace before trim) and invalid Cc must be rejected before calling Gmail API.
+	invalidCases := []struct {
+		name string
+		args map[string]any
+	}{
+		{"to CRLF", map[string]any{"to": "bob@example.com\r\nBcc: evil@example.com", "subject": "Hi", "body": "Body"}},
+		{"to trailing CRLF", map[string]any{"to": "bob@example.com\r\n", "subject": "Hi", "body": "Body"}},
+		{"to NUL", map[string]any{"to": "bob\x00@example.com", "subject": "Hi", "body": "Body"}},
+		{"cc LF", map[string]any{"to": "bob@example.com", "cc": "c@example.com\nBcc: evil@example.com", "subject": "Hi", "body": "Body"}},
+		{"cc whitespace-only CRLF", map[string]any{"to": "bob@example.com", "cc": "\r\n", "subject": "Hi", "body": "Body"}},
+		{"cc NUL", map[string]any{"to": "bob@example.com", "cc": "c\x00@example.com", "subject": "Hi", "body": "Body"}},
+		{"subject CRLF", map[string]any{"to": "bob@example.com", "subject": "Hi\r\nBcc: evil@example.com", "body": "Body"}},
+		{"subject trailing LF", map[string]any{"to": "bob@example.com", "subject": "Hi\n", "body": "Body"}},
+		{"subject NUL", map[string]any{"to": "bob@example.com", "subject": "Hi\x00", "body": "Body"}},
+		{"in_reply_to CRLF", map[string]any{"to": "bob@example.com", "subject": "Hi", "body": "Body", "in_reply_to": "<id>\r\nX-Evil: 1"}},
+		{"in_reply_to trailing CR", map[string]any{"to": "bob@example.com", "subject": "Hi", "body": "Body", "in_reply_to": "\r"}},
+		{"in_reply_to NUL", map[string]any{"to": "bob@example.com", "subject": "Hi", "body": "Body", "in_reply_to": "<id\x00>"}},
+		{"references LF", map[string]any{"to": "bob@example.com", "subject": "Hi", "body": "Body", "references": "<id>\nX-Evil: 1"}},
+		{"references trailing LF", map[string]any{"to": "bob@example.com", "subject": "Hi", "body": "Body", "references": "\n"}},
+		{"references NUL", map[string]any{"to": "bob@example.com", "subject": "Hi", "body": "Body", "references": "<id\x00>"}},
+		{"invalid cc", map[string]any{"to": "bob@example.com", "cc": "not-an-address", "subject": "Hi", "body": "Body"}},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := callMCPTool(t, srv, tokWrite, sess, "gmail_send", tc.args)
+
+			raw, _ := json.Marshal(r.Result)
+			if !strings.Contains(string(raw), `"isError":true`) {
+				t.Fatalf("expected isError for %s, got %s", tc.name, raw)
+			}
+		})
+	}
+
+	if len(sentPayloads) != 2 {
+		t.Fatalf("expected rejected requests not to invoke Gmail send API, got %d total sends", len(sentPayloads))
 	}
 }

@@ -60,6 +60,9 @@ var (
 	errExcludedOperation    = errors.New("cataloggen: operation matches explicit exclusion policy")
 	errUnsupportedParamIn   = errors.New("cataloggen: unsupported parameter location")
 	errMissingRequiredParam = errors.New("cataloggen: required param overlay references unknown discovery parameter")
+	errInvalidRequiredAnyOf = errors.New("cataloggen: invalid required_any_of overlay")
+	errInvalidExample       = errors.New("cataloggen: operation example violates compiled parameter contract")
+	errInvalidRequiresField = errors.New("cataloggen: requires_fields set on operation that does not support fields")
 )
 
 type serviceSpec struct {
@@ -152,7 +155,7 @@ var approvedOps = map[string]opPolicy{
 	},
 	"drive.replies.get": {
 		Aliases: []string{svcDrive, "reply", "comment reply", kwGet},
-		Example: map[string]any{"op": "drive.replies.get", keyArgs: map[string]any{keyFileID: exFileID, "commentId": "COMMENT_ID", "replyId": "REPLY_ID"}},
+		Example: map[string]any{"op": "drive.replies.get", keyArgs: map[string]any{keyFileID: exFileID, "commentId": "COMMENT_ID", "replyId": "REPLY_ID"}, keyFields: "id,content,author"},
 	},
 	"drive.replies.list": {
 		Aliases: []string{svcDrive, "replies", "comment replies", kwList},
@@ -335,15 +338,64 @@ var approvedOps = map[string]opPolicy{
 }
 
 // opRequiredParams marks query parameters that Google's Discovery JSON
-// describes as required while omitting `"required": true`.
+// describes as required at runtime while omitting `"required": true`.
 var opRequiredParams = map[string]map[string]struct{}{
 	"gmail.users.history.list": {
 		"startHistoryId": {},
+	},
+	"people.otherContacts.list": {
+		keyReadMask: {},
+	},
+	"people.otherContacts.search": {
+		keyQuery:    {},
+		keyReadMask: {},
+	},
+	"people.people.listDirectoryPeople": {
+		keyReadMask: {},
+		"sources":   {},
 	},
 	"people.people.searchContacts": {
 		keyQuery:    {},
 		keyReadMask: {},
 	},
+	"people.people.searchDirectoryPeople": {
+		keyQuery:    {},
+		keyReadMask: {},
+		"sources":   {},
+	},
+	"sheets.spreadsheets.values.batchGet": {
+		"ranges": {},
+	},
+}
+
+// opRequiredAnyOf declares parameter groups where at least one parameter must
+// be supplied and non-empty at runtime. Within each group, the preferred
+// non-deprecated parameter is listed first.
+var opRequiredAnyOf = map[string][][]string{
+	"people.people.connections.list": {
+		{"personFields", "requestMask.includeField"},
+	},
+	"people.people.get": {
+		{"personFields", "requestMask.includeField"},
+	},
+}
+
+// opRequiresFields marks operations where Google's API rejects HTTP 400 when
+// the top-level `fields` partial-response parameter is omitted at runtime.
+var opRequiresFields = map[string]bool{
+	"drive.about.get":     true,
+	"drive.comments.get":  true,
+	"drive.comments.list": true,
+	"drive.replies.get":   true,
+	"drive.replies.list":  true,
+}
+
+// opAllowEmptyParams marks required string query parameters where an explicit
+// empty string is valid per Google API documentation (for example People API
+// cache warmup requests with query="").
+var opAllowEmptyParams = map[string]map[string]struct{}{
+	"people.otherContacts.search":  {keyQuery: {}},
+	"people.people.searchContacts": {keyQuery: {}},
 }
 
 // Discovery document JSON structs (Google Discovery format uses camelCase keys).
@@ -412,11 +464,13 @@ type compiledOperation struct {
 	Path               string          `json:"path"`
 	HTTPMethod         string          `json:"http_method"`
 	Params             []compiledParam `json:"params"`
+	RequiredAnyOf      [][]string      `json:"required_any_of,omitempty"`
 	Scopes             []string        `json:"scopes"`
 	PageTokenParam     string          `json:"page_token_param,omitempty"`
 	PageSizeParam      string          `json:"page_size_param,omitempty"`
 	NextPageTokenField string          `json:"next_page_token_field,omitempty"`
 	SupportsFields     bool            `json:"supports_fields"`
+	RequiresFields     bool            `json:"requires_fields,omitempty"`
 	Aliases            []string        `json:"aliases,omitempty"`
 	Example            map[string]any  `json:"example,omitempty"`
 }
@@ -426,6 +480,7 @@ type compiledParam struct {
 	Location       string   `json:"location"`
 	Type           string   `json:"type"`
 	Required       bool     `json:"required,omitempty"`
+	AllowEmpty     bool     `json:"allow_empty,omitempty"`
 	Repeated       bool     `json:"repeated,omitempty"`
 	Enum           []string `json:"enum,omitempty"`
 	Default        string   `json:"default,omitempty"`
@@ -645,11 +700,21 @@ func compileOperation(
 	}
 
 	_, supportsFields := doc.Parameters[keyFields]
+	requiresFields := opRequiresFields[m.ID]
+
+	if requiresFields && !supportsFields {
+		return compiledOperation{}, fmt.Errorf("%w: %s", errInvalidRequiresField, m.ID)
+	}
+
+	requiredAnyOf, err := compileRequiredAnyOf(m.ID, params)
+	if err != nil {
+		return compiledOperation{}, err
+	}
 
 	aliases := append([]string(nil), policy.Aliases...)
 	sort.Strings(aliases)
 
-	return compiledOperation{
+	compiled := compiledOperation{
 		ID:                 m.ID,
 		Service:            spec.Service,
 		Version:            spec.Version,
@@ -659,14 +724,22 @@ func compileOperation(
 		Path:               m.Path,
 		HTTPMethod:         "GET",
 		Params:             params,
+		RequiredAnyOf:      requiredAnyOf,
 		Scopes:             scopes,
 		PageTokenParam:     pageTokenParam,
 		PageSizeParam:      pageSizeParam,
 		NextPageTokenField: nextPageTokenField,
 		SupportsFields:     supportsFields,
+		RequiresFields:     requiresFields,
 		Aliases:            aliases,
 		Example:            policy.Example,
-	}, nil
+	}
+
+	if err := validateCompiledExample(compiled); err != nil {
+		return compiledOperation{}, err
+	}
+
+	return compiled, nil
 }
 
 func filterApprovedScopes(raw []string) []string {
@@ -700,6 +773,13 @@ func compileParams(service, opID string, raw map[string]discoveryParam) ([]compi
 		}
 	}
 
+	allowEmptyOverlay := opAllowEmptyParams[opID]
+	for emptyName := range allowEmptyOverlay {
+		if _, exists := raw[emptyName]; !exists {
+			return nil, fmt.Errorf("%w: %s.%s", errMissingRequiredParam, opID, emptyName)
+		}
+	}
+
 	names := make([]string, 0, len(raw))
 	for name := range raw {
 		names = append(names, name)
@@ -727,11 +807,14 @@ func compileParams(service, opID string, raw map[string]discoveryParam) ([]compi
 			required = true
 		}
 
+		_, allowEmpty := allowEmptyOverlay[name]
+
 		cp := compiledParam{
 			Name:        name,
 			Location:    loc,
 			Type:        paramType,
 			Required:    required,
+			AllowEmpty:  allowEmpty,
 			Repeated:    p.Repeated,
 			Enum:        append([]string(nil), p.Enum...),
 			Default:     strings.TrimSpace(p.Default),
@@ -748,6 +831,141 @@ func compileParams(service, opID string, raw map[string]discoveryParam) ([]compi
 	}
 
 	return out, nil
+}
+
+func compileRequiredAnyOf(opID string, params []compiledParam) ([][]string, error) {
+	rawGroups := opRequiredAnyOf[opID]
+	if len(rawGroups) == 0 {
+		return nil, nil
+	}
+
+	byName := make(map[string]compiledParam, len(params))
+	for _, p := range params {
+		byName[p.Name] = p
+	}
+
+	out := make([][]string, 0, len(rawGroups))
+
+	for _, rawGroup := range rawGroups {
+		if len(rawGroup) == 0 {
+			return nil, fmt.Errorf("%w: empty group on %s", errInvalidRequiredAnyOf, opID)
+		}
+
+		seen := make(map[string]struct{}, len(rawGroup))
+		group := make([]string, 0, len(rawGroup))
+
+		for _, rawName := range rawGroup {
+			name := strings.TrimSpace(rawName)
+
+			param, exists := byName[name]
+			if !exists {
+				return nil, fmt.Errorf("%w: unknown parameter %s.%s", errInvalidRequiredAnyOf, opID, name)
+			}
+
+			if param.ServerInjected != "" || param.Required {
+				return nil, fmt.Errorf("%w: parameter %s.%s is already required or server-injected", errInvalidRequiredAnyOf, opID, name)
+			}
+
+			if _, dup := seen[name]; dup {
+				continue
+			}
+
+			seen[name] = struct{}{}
+			group = append(group, name)
+		}
+
+		out = append(out, group)
+	}
+
+	// Sort groups deterministically while preserving preferred-first parameter
+	// ordering inside each group.
+	sort.Slice(out, func(i, j int) bool {
+		return strings.Join(out[i], "\x00") < strings.Join(out[j], "\x00")
+	})
+
+	return out, nil
+}
+
+func validateCompiledExample(op compiledOperation) error {
+	if len(op.Example) == 0 {
+		return fmt.Errorf("%w: %s missing example", errInvalidExample, op.ID)
+	}
+
+	if gotOp, _ := op.Example["op"].(string); gotOp != op.ID {
+		return fmt.Errorf("%w: %s example op=%q", errInvalidExample, op.ID, gotOp)
+	}
+
+	if op.RequiresFields {
+		if fields, _ := op.Example[keyFields].(string); strings.TrimSpace(fields) == "" {
+			return fmt.Errorf("%w: %s requires top-level fields in example", errInvalidExample, op.ID)
+		}
+	}
+
+	argsMap, _ := op.Example[keyArgs].(map[string]any)
+	byName := make(map[string]compiledParam, len(op.Params))
+
+	for _, p := range op.Params {
+		byName[p.Name] = p
+	}
+
+	for name := range argsMap {
+		if _, exists := byName[name]; !exists {
+			return fmt.Errorf("%w: %s example references unknown param %q", errInvalidExample, op.ID, name)
+		}
+	}
+
+	for _, p := range op.Params {
+		if !p.Required || p.ServerInjected != "" {
+			continue
+		}
+
+		val, ok := argsMap[p.Name]
+		if !ok || (!p.AllowEmpty && !exampleValueNonEmpty(val)) {
+			return fmt.Errorf("%w: %s example missing required param %q", errInvalidExample, op.ID, p.Name)
+		}
+	}
+
+	for _, group := range op.RequiredAnyOf {
+		satisfied := false
+
+		for _, name := range group {
+			if val, ok := argsMap[name]; ok && exampleValueNonEmpty(val) {
+				satisfied = true
+				break
+			}
+		}
+
+		if !satisfied {
+			return fmt.Errorf("%w: %s example must satisfy required_any_of group %v", errInvalidExample, op.ID, group)
+		}
+	}
+
+	return nil
+}
+
+func exampleValueNonEmpty(val any) bool {
+	switch v := val.(type) {
+	case string:
+		return strings.TrimSpace(v) != ""
+	case []string:
+		for _, item := range v {
+			if strings.TrimSpace(item) != "" {
+				return true
+			}
+		}
+
+		return false
+	case []any:
+		for _, item := range v {
+			if exampleValueNonEmpty(item) {
+				return true
+			}
+		}
+
+		return false
+	default:
+		return val != nil
+	}
 }
 
 func compactDescription(raw string) string {

@@ -69,6 +69,13 @@ func (c TokenClaims) TenantKey() TenantKey {
 	}
 }
 
+// IsBrokerIssued reports whether the bearer token was minted by the Workit OAuth
+// broker for an MCP client rather than directly by the upstream identity provider.
+// Broker-issued tokens are execution-only and cannot export raw provider tokens.
+func (c TokenClaims) IsBrokerIssued() bool {
+	return strings.TrimSpace(c.UpstreamIssuer) != ""
+}
+
 // HasScope reports whether the token includes the requested scope.
 func (c TokenClaims) HasScope(scope string) bool {
 	target := strings.TrimSpace(scope)

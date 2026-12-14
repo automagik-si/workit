@@ -133,3 +133,61 @@ jobs:
           RELEASE_BRANCH: dev
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: .github/scripts/set-latest-release.sh
+
+  mcp-registry:
+    needs: [goreleaser]
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: release-mcp-registry-${{ inputs.tag || github.ref_name }}
+      cancel-in-progress: false
+    timeout-minutes: 10
+    env:
+      MCP_PUBLISHER_VERSION: "1.8.31"
+      MCP_PUBLISHER_SHA256: "ad97f2a32da996c6844e8c3d2b93973a6b1970cb5353cf902c94f7283877c88f"
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Install mcp-publisher (pinned)
+        run: |
+          set -euo pipefail
+          ARCHIVE="${RUNNER_TEMP}/mcp-publisher_linux_amd64.tar.gz"
+          BIN_DIR="${RUNNER_TEMP}/mcp-publisher-bin"
+          curl -sSfL --retry 3 --retry-delay 2 \
+            "https://github.com/modelcontextprotocol/registry/releases/download/v${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz" \
+            -o "${ARCHIVE}"
+          echo "${MCP_PUBLISHER_SHA256}  ${ARCHIVE}" | sha256sum -c -
+          mkdir -p "${BIN_DIR}"
+          tar -xzf "${ARCHIVE}" -C "${BIN_DIR}" mcp-publisher
+          chmod 0755 "${BIN_DIR}/mcp-publisher"
+          rm -f "${ARCHIVE}"
+          echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+          "${BIN_DIR}/mcp-publisher" --version
+
+      - name: Stamp and validate server.json
+        run: |
+          set -euo pipefail
+          VER="${RELEASE_TAG#v}"
+          SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+          if ! [[ "${VER}" =~ ${SEMVER_RE} ]]; then
+            echo "::error::Invalid release version derived from RELEASE_TAG=${RELEASE_TAG}" >&2
+            exit 1
+          fi
+          MANIFEST="${RUNNER_TEMP}/server.json"
+          jq --arg ver "${VER}" '.version = $ver' server.json > "${MANIFEST}"
+          mcp-publisher validate "${MANIFEST}"
+
+      - name: Authenticate via GitHub OIDC
+        run: mcp-publisher login github-oidc
+
+      - name: Publish to Official MCP Registry
+        run: |
+          set -euo pipefail
+          MANIFEST="${RUNNER_TEMP}/server.json"
+          mcp-publisher publish --skip-existing "${MANIFEST}"

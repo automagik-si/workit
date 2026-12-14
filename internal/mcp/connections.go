@@ -768,6 +768,17 @@ func (m *connectionManager) handleConnectionToken(
 		return
 	}
 
+	if claims.IsBrokerIssued() {
+		writeOAuthError(
+			w,
+			http.StatusForbidden,
+			"insufficient_scope",
+			"provider token export is restricted to direct Automagik ID CLI tokens and unavailable to brokered MCP clients",
+		)
+
+		return
+	}
+
 	if !claims.HasScope(scopeRead) && !claims.HasScope(scopeWrite) {
 		writeOAuthError(w, http.StatusForbidden, "insufficient_scope", "workit:read or workit:write scope required")
 		return

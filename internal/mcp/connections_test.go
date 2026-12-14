@@ -613,14 +613,19 @@ func TestConnectionsTokenBrokerAuthorizationAndIsolation(t *testing.T) {
 
 	seed(tenant, "Workspace+Primary@example.test", readScope, "fixture-google-read")
 
-	brokerBearer, err := srv.oauthAS.signAccessToken("test-client", tenant.Subject, tenant.Issuer, []string{scopeRead})
+	brokerBearer, err := srv.oauthAS.signAccessToken("test-client", tenant.Subject, tenant.Issuer, []string{scopeRead, scopeWrite})
 	if err != nil {
 		t.Fatal(err)
 	}
 
+	brokerRec := request(http.MethodPost, implicit, brokerBearer, http.StatusForbidden)
+	if !strings.Contains(brokerRec.Body.String(), `"insufficient_scope"`) {
+		t.Fatalf("expected insufficient_scope for broker token export rejection, got: %s", brokerRec.Body)
+	}
+
 	for _, rec := range []*httptest.ResponseRecorder{
 		request(http.MethodPost, explicit, read, http.StatusOK),
-		request(http.MethodPost, implicit, brokerBearer, http.StatusOK),
+		request(http.MethodPost, implicit, read, http.StatusOK),
 	} {
 		var response connectionTokenResponse
 		if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
@@ -882,4 +887,153 @@ func tokenBrokerRequest(srv *Server, method, path, bearer string) *httptest.Resp
 	srv.Handler().ServeHTTP(rec, req)
 
 	return rec
+}
+
+func TestConnectionsToken_BrokerTokenExecutionOnlyIsolation(t *testing.T) {
+	t.Parallel()
+
+	const (
+		googleAccount = "alice@example.test"
+		m365Account   = "alice@contoso.test"
+		googleScope   = "https://www.googleapis.com/auth/gmail.readonly"
+	)
+
+	var upstreamCalls atomic.Int64
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+
+		if strings.Contains(r.URL.Path, "oauth2/v2.0/token") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "direct-m365-access",
+				"refresh_token": "direct-m365-refresh-next",
+				"expires_in":    120,
+				"token_type":    "Bearer",
+				"scope":         "User.Read Mail.Read Calendars.Read",
+			})
+
+			return
+		}
+
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "direct-google-access",
+			"expires_in":   120,
+			"token_type":   "Bearer",
+			"scope":        googleScope,
+		})
+	}))
+	defer upstream.Close()
+
+	store, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, priv := newTokenBrokerTestServer(t, store, upstream.URL)
+	tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}
+	ctx := context.Background()
+
+	if putErr := store.Put(ctx, StoredCredential{
+		Tenant:       tenant,
+		Provider:     ProviderGoogle,
+		Account:      googleAccount,
+		Scopes:       []string{googleScope},
+		RefreshToken: "google-rt",
+	}); putErr != nil {
+		t.Fatal(putErr)
+	}
+
+	if putErr := store.Put(ctx, StoredCredential{
+		Tenant:       tenant,
+		Provider:     ProviderM365,
+		Account:      m365Account,
+		Scopes:       []string{"offline_access", "User.Read", "Mail.Read", "Calendars.Read"},
+		RefreshToken: "m365-rt",
+	}); putErr != nil {
+		t.Fatal(putErr)
+	}
+
+	brokerToken, err := srv.oauthAS.signAccessToken("mcp-host-client", tenant.Subject, tenant.Issuer, []string{scopeRead, scopeWrite})
+	if err != nil {
+		t.Fatalf("sign broker access token: %v", err)
+	}
+
+	directToken := mintTestDirectToken(t, priv, tenant.Subject, DefaultResourceURL, "workit:read workit:write")
+
+	// 1. Broker-issued MCP token MUST be rejected with 403 insufficient_scope on all raw token export paths.
+	for _, path := range []string{
+		"/connections/google/token",
+		"/connections/google/" + url.PathEscape(googleAccount) + "/token",
+		"/connections/m365/token",
+		"/connections/m365/" + url.PathEscape(m365Account) + "/token",
+	} {
+		rec := tokenBrokerRequest(srv, http.MethodPost, path, brokerToken)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("POST %s with broker token = %d, want 403 (%s)", path, rec.Code, rec.Body)
+		}
+
+		var errResp struct {
+			Error            string `json:"error"`
+			ErrorDescription string `json:"error_description"`
+		}
+		if decErr := json.Unmarshal(rec.Body.Bytes(), &errResp); decErr != nil {
+			t.Fatalf("decode error response for %s: %v", path, decErr)
+		}
+
+		if errResp.Error != "insufficient_scope" || !strings.Contains(errResp.ErrorDescription, "direct Automagik ID CLI tokens") {
+			t.Fatalf("unexpected error payload for %s: %+v", path, errResp)
+		}
+	}
+
+	if got := upstreamCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 upstream token refreshes for rejected broker tokens, got %d", got)
+	}
+
+	// 2. The exact same broker-issued MCP token still succeeds on GET /connections and POST /mcp.
+	listRec := tokenBrokerRequest(srv, http.MethodGet, "/connections", brokerToken)
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), googleAccount) || !strings.Contains(listRec.Body.String(), m365Account) {
+		t.Fatalf("expected GET /connections to succeed for broker token, got %d: %s", listRec.Code, listRec.Body)
+	}
+
+	sessID := initializeTestSession(t, srv, brokerToken)
+
+	toolResp := callMCPTool(t, srv, brokerToken, sessID, "workit_connection_status", map[string]any{})
+	if toolResp.Error != nil {
+		t.Fatalf("expected POST /mcp workit_connection_status to succeed for broker token, got error: %+v", toolResp.Error)
+	}
+
+	toolRaw, _ := json.Marshal(toolResp.Result)
+	if !strings.Contains(string(toolRaw), googleAccount) || !strings.Contains(string(toolRaw), m365Account) {
+		t.Fatalf("unexpected workit_connection_status output for broker token: %s", toolRaw)
+	}
+
+	// 3. Direct id.automagik.si CLI token succeeds on both Google and M365 raw token export.
+	for _, tc := range []struct {
+		path      string
+		wantToken string
+	}{
+		{"/connections/google/token", "direct-google-access"},
+		{"/connections/m365/token", "direct-m365-access"},
+	} {
+		rec := tokenBrokerRequest(srv, http.MethodPost, tc.path, directToken)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST %s with direct token = %d, want 200 (%s)", tc.path, rec.Code, rec.Body)
+		}
+
+		var tokResp connectionTokenResponse
+		if decErr := json.Unmarshal(rec.Body.Bytes(), &tokResp); decErr != nil {
+			t.Fatalf("decode direct token response: %v", decErr)
+		}
+
+		if tokResp.AccessToken != tc.wantToken {
+			t.Fatalf("POST %s access_token = %q, want %q", tc.path, tokResp.AccessToken, tc.wantToken)
+		}
+	}
 }

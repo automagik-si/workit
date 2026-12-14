@@ -22,26 +22,27 @@ import (
 )
 
 const (
-	maxWorkitReadCalls      = 8
-	maxConcurrentReads      = 4
-	maxReadResponseBytes    = 512 * 1024 // 512 KiB
-	maxRepeatedParamValues  = 100
-	cursorDomainLabel       = "workit-mcp-cursor-v1"
-	cursorVersion           = 1
-	cursorTTL               = 30 * time.Minute
-	artifactRefSchema       = "workit.artifact_ref.v1"
-	maxRedirectHops         = 3
-	maxErrorHintLen         = 240
-	maxArgsSummaryLen       = 160
-	workitReadToolDescLimit = 30
-	errCodeInvalidArguments = "invalid_arguments"
-	errCodeInvalidCursor    = "invalid_cursor"
-	paramLocPath            = "path"
-	paramLocQuery           = "query"
-	paramTypeString         = "string"
-	paramTypeInteger        = "integer"
-	paramTypeNumber         = "number"
-	paramTypeBoolean        = "boolean"
+	maxWorkitReadCalls          = 8
+	maxConcurrentReads          = 4
+	maxReadResponseBytes        = 512 * 1024 // 512 KiB
+	maxRepeatedParamValues      = 100
+	cursorDomainLabel           = "workit-mcp-cursor-v1"
+	cursorVersion               = 1
+	cursorTTL                   = 30 * time.Minute
+	artifactRefSchema           = "workit.artifact_ref.v1"
+	maxRedirectHops             = 3
+	maxErrorHintLen             = 240
+	maxArgsSummaryLen           = 160
+	workitReadToolDescLimit     = 30
+	errCodeInvalidArguments     = "invalid_arguments"
+	errCodeMissingRequiredParam = "missing_required_param"
+	errCodeInvalidCursor        = "invalid_cursor"
+	paramLocPath                = "path"
+	paramLocQuery               = "query"
+	paramTypeString             = "string"
+	paramTypeInteger            = "integer"
+	paramTypeNumber             = "number"
+	paramTypeBoolean            = "boolean"
 )
 
 var (
@@ -338,11 +339,19 @@ func (r *toolRegistry) toolWorkitDescribe(ctx context.Context, claims TokenClaim
 			"description":     op.Description,
 			"http_method":     op.HTTPMethod,
 			"params":          op.Params,
+			"required_params": op.requiredParamNames(),
 			"scopes":          op.Scopes,
 			"paging":          paging,
 			"supports_fields": op.SupportsFields,
 			"example":         op.Example,
 			"authorized":      authorized,
+		}
+		if len(op.RequiredAnyOf) > 0 {
+			resp["required_any_of"] = op.RequiredAnyOf
+		}
+
+		if op.RequiresFields {
+			resp["requires_fields"] = true
 		}
 
 		if grant.connected {
@@ -372,6 +381,13 @@ func (r *toolRegistry) toolWorkitDescribe(ctx context.Context, claims TokenClaim
 			"supports_fields": op.SupportsFields,
 			"paginated":       op.isPaginated(),
 			"authorized":      authorized,
+		}
+		if len(op.RequiredAnyOf) > 0 {
+			item["required_any_of"] = op.RequiredAnyOf
+		}
+
+		if op.RequiresFields {
+			item["requires_fields"] = true
 		}
 		if !authorized {
 			item["missing_scopes"] = missing
@@ -547,6 +563,14 @@ func (r *toolRegistry) prepareReadCall(
 
 	normFields := strings.TrimSpace(call.Fields)
 	effectiveFields := normFields
+
+	if normFields == "" && op.RequiresFields {
+		return preparedReadCall{}, &readCallError{
+			Code:      errCodeMissingRequiredParam,
+			Retryable: false,
+			Hint:      "missing required top-level \"fields\" projection (for example fields: \"*\" or specific fields)",
+		}
+	}
 
 	if normFields != "" {
 		if !op.SupportsFields {
@@ -931,6 +955,7 @@ func validateAndCollectArgs(
 	}
 
 	var missing []string
+	providedFormatted := make(map[string][]string, len(rawArgs))
 
 	for _, param := range op.Params {
 		val, provided := rawArgs[param.Name]
@@ -969,6 +994,13 @@ func validateAndCollectArgs(
 			}
 		}
 
+		if param.Required && !param.AllowEmpty && !isNonEmptyParamValue(formatted) {
+			missing = append(missing, param.Name)
+			continue
+		}
+
+		providedFormatted[param.Name] = formatted
+
 		switch param.Location {
 		case paramLocPath:
 			if len(formatted) != 1 {
@@ -991,17 +1023,79 @@ func validateAndCollectArgs(
 		}
 	}
 
-	if len(missing) > 0 {
-		sort.Strings(missing)
+	var missingGroups [][]string
 
-		return nil, nil, nil, &readCallError{
-			Code:      errCodeInvalidArguments,
-			Retryable: false,
-			Hint:      "missing required parameter(s): " + strings.Join(missing, ", "),
+	for _, group := range op.RequiredAnyOf {
+		satisfied := false
+
+		for _, name := range group {
+			if vals, ok := providedFormatted[name]; ok && isNonEmptyParamValue(vals) {
+				satisfied = true
+				break
+			}
+		}
+
+		if !satisfied {
+			missingGroups = append(missingGroups, group)
 		}
 	}
 
+	if len(missing) > 0 || len(missingGroups) > 0 {
+		return nil, nil, nil, missingRequiredParamError(missing, missingGroups)
+	}
+
 	return pathVals, queryVals, canonical, nil
+}
+
+func isNonEmptyParamValue(formatted []string) bool {
+	if len(formatted) == 0 {
+		return false
+	}
+
+	for _, v := range formatted {
+		if strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+
+	return false
+}
+
+func missingRequiredParamError(missing []string, missingGroups [][]string) *readCallError {
+	parts := make([]string, 0, 2)
+
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		parts = append(parts, "missing required parameter(s): "+strings.Join(missing, ", "))
+	}
+
+	if len(missingGroups) > 0 {
+		groupHints := make([]string, 0, len(missingGroups))
+
+		for _, group := range missingGroups {
+			switch len(group) {
+			case 0:
+				continue
+			case 1:
+				groupHints = append(groupHints, group[0])
+			default:
+				groupHints = append(groupHints, fmt.Sprintf(
+					"at least one of [%s] (preferred: %s; alternatives: %s)",
+					strings.Join(group, ", "),
+					group[0],
+					strings.Join(group[1:], ", "),
+				))
+			}
+		}
+
+		parts = append(parts, "missing required parameter group(s): "+strings.Join(groupHints, "; "))
+	}
+
+	return &readCallError{
+		Code:      errCodeMissingRequiredParam,
+		Retryable: false,
+		Hint:      strings.Join(parts, "; "),
+	}
 }
 
 func coerceParamValues(param catalogParam, raw any) ([]string, any, string) {
