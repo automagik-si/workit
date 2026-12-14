@@ -135,14 +135,15 @@ jobs:
         run: .github/scripts/set-latest-release.sh
 
   mcp-registry:
-    needs: [latest]
+    needs: [goreleaser]
     runs-on: blacksmith-4vcpu-ubuntu-2404
     permissions:
       contents: read
       id-token: write
     concurrency:
-      group: release-mcp-registry
+      group: release-mcp-registry-${{ inputs.tag || github.ref_name }}
       cancel-in-progress: false
+    timeout-minutes: 10
     env:
       MCP_PUBLISHER_VERSION: "1.8.31"
       MCP_PUBLISHER_SHA256: "ad97f2a32da996c6844e8c3d2b93973a6b1970cb5353cf902c94f7283877c88f"
@@ -173,7 +174,8 @@ jobs:
         run: |
           set -euo pipefail
           VER="${RELEASE_TAG#v}"
-          if ! [[ "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z]+)*$ ]]; then
+          SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+          if ! [[ "${VER}" =~ ${SEMVER_RE} ]]; then
             echo "::error::Invalid release version derived from RELEASE_TAG=${RELEASE_TAG}" >&2
             exit 1
           fi
@@ -187,16 +189,5 @@ jobs:
       - name: Publish to Official MCP Registry
         run: |
           set -euo pipefail
-          VER="${RELEASE_TAG#v}"
           MANIFEST="${RUNNER_TEMP}/server.json"
-          STATUS="$(curl -sS --retry 3 --retry-delay 2 -o /dev/null -w '%{http_code}' \
-            "https://registry.modelcontextprotocol.io/v0/servers/io.github.automagik-si%2Fworkit/versions/${VER}")"
-          if [ "${STATUS}" = "200" ]; then
-            echo "Version ${VER} is already published in the Official MCP Registry; skipping."
-            exit 0
-          fi
-          if [ "${STATUS}" != "404" ]; then
-            echo "::error::Unexpected HTTP ${STATUS} checking Official MCP Registry for version ${VER}" >&2
-            exit 1
-          fi
           mcp-publisher publish --skip-existing "${MANIFEST}"
