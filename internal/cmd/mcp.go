@@ -266,11 +266,15 @@ func (c *MCPServeCmd) Run(ctx context.Context, flags *RootFlags) error {
 	defer func() { _ = store.Close() }()
 
 	cfg.TokenStore = store
+	if cfg.ArtifactDir == "" && dbPath != "" && !strings.EqualFold(strings.TrimSpace(dbPath), ":memory:") && !strings.Contains(strings.ToLower(dbPath), "mode=memory") {
+		cfg.ArtifactDir = filepath.Join(filepath.Dir(dbPath), "artifacts")
+	}
 
 	srv, err := mcp.NewServer(cfg)
 	if err != nil {
 		return fmt.Errorf("init mcp server: %w", err)
 	}
+	defer func() { _ = srv.Close() }()
 
 	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()

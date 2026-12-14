@@ -61,6 +61,7 @@ type toolRegistry struct {
 	providers   *providerFactory
 	catalog     *googleReadCatalog
 	cursors     *cursorCodec
+	artifacts   *artifactStore
 	nowFn       func() time.Time
 	defs        []mcpToolDefinition
 	handlers    map[string]func(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error)

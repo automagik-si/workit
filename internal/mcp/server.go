@@ -78,6 +78,7 @@ type Config struct {
 	OperatorName         string
 	SessionTTL           time.Duration
 	HeartbeatInterval    time.Duration
+	ArtifactDir          string
 	Now                  func() time.Time
 }
 
@@ -106,6 +107,7 @@ type Server struct {
 	validator     BearerValidator
 	oauthAS       *oauthAS
 	connections   *connectionManager
+	artifacts     *artifactStore
 	tools         *toolRegistry
 	mux           *http.ServeMux
 	nowFn         func() time.Time
@@ -202,10 +204,21 @@ func NewServer(cfg Config) (*Server, error) {
 
 	conns.providers = providers
 
-	tools, err := newToolRegistry(cfg.ReadOnly, cfg.MasterKey, cfg.Now, conns, providers)
+	artifacts, err := newArtifactStore(artifactStoreConfig{
+		Dir: cfg.ArtifactDir,
+		Now: cfg.Now,
+	})
 	if err != nil {
 		return nil, err
 	}
+
+	tools, err := newToolRegistry(cfg.ReadOnly, cfg.MasterKey, cfg.Now, conns, providers)
+	if err != nil {
+		_ = artifacts.Close()
+		return nil, err
+	}
+
+	tools.registerArtifactTools(artifacts)
 
 	allowedOrigin := make(map[string]struct{}, len(cfg.AllowedOrigins))
 	for _, orig := range cfg.AllowedOrigins {
@@ -221,6 +234,7 @@ func NewServer(cfg Config) (*Server, error) {
 		validator:     validator,
 		oauthAS:       as,
 		connections:   conns,
+		artifacts:     artifacts,
 		tools:         tools,
 		mux:           http.NewServeMux(),
 		nowFn:         cfg.Now,
@@ -374,18 +388,33 @@ func (s *Server) ListenAndServe() error {
 	return nil
 }
 
-// Shutdown gracefully stops the HTTP server.
+// Shutdown gracefully stops the HTTP server and releases ephemeral resources.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.httpServerMu.Lock()
 	srv := s.httpServer
 	s.httpServerMu.Unlock()
 
-	if srv == nil {
-		return nil
+	var shutdownErr error
+
+	if srv != nil {
+		if err := srv.Shutdown(ctx); err != nil {
+			shutdownErr = fmt.Errorf("shutdown mcp server: %w", err)
+		}
 	}
 
-	if err := srv.Shutdown(ctx); err != nil {
-		return fmt.Errorf("shutdown mcp server: %w", err)
+	closeErr := s.Close()
+
+	if shutdownErr != nil {
+		return shutdownErr
+	}
+
+	return closeErr
+}
+
+// Close releases background workers and ephemeral artifact storage.
+func (s *Server) Close() error {
+	if s.artifacts != nil {
+		return s.artifacts.Close()
 	}
 
 	return nil
@@ -502,7 +531,13 @@ func (s *Server) handleConnectionsSubpath(w http.ResponseWriter, r *http.Request
 			account = parts[1]
 		}
 
-		s.connections.handleDeleteConnection(w, r, claims, Provider(strings.ToLower(parts[0])), account)
+		provider := Provider(strings.ToLower(parts[0]))
+		rec := &statusCaptureWriter{ResponseWriter: w}
+		s.connections.handleDeleteConnection(rec, r, claims, provider, account)
+
+		if rec.status == http.StatusNoContent && s.artifacts != nil {
+			s.artifacts.PurgeAccount(claims.TenantKey(), provider, account)
+		}
 
 		return
 	}

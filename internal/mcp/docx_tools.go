@@ -1,0 +1,1202 @@
+package mcp
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/beevik/etree"
+	"google.golang.org/api/drive/v3"
+	"google.golang.org/api/gmail/v1"
+	gapi "google.golang.org/api/googleapi"
+
+	"github.com/automagik-si/workit/internal/docx"
+)
+
+const (
+	docxMimeType                   = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	googleDocMimeType              = "application/vnd.google-apps.document"
+	artifactSourceDrive            = "drive"
+	artifactSourceGmailAttachment  = "gmail_attachment"
+	maxGmailAttachmentHTTPBytes    = 24 << 20 // 24 MiB JSON envelope for up to 16 MiB base64url attachment
+	maxDOCXInspectBytes            = 256 * 1024
+	maxTrackReplaceEdits           = 100
+	maxTrackedChangePreviewItems   = 50
+	maxTrackedChangePreviewRunes   = 200
+	defaultTrackReplaceAuthor      = "Workit"
+	docxTrackReplaceLimitationNote = "TrackReplace covers document body paragraphs and tables; headers/footers/footnotes are not modified."
+	derivativeExportNote           = "Exported from Google Docs as a derivative DOCX copy. Applying OOXML track changes produces a DOCX file and does NOT become native Google Docs Suggestions on re-import."
+)
+
+var (
+	errMissingProviderScope      = errors.New("mcp: connected account lacks required Google scope")
+	errArtifactStoreUnavailable  = errors.New("mcp: artifact store is not configured")
+	errTrackReplaceCountMismatch = errors.New("mcp: expected_count mismatch")
+	errDOCXValidationFailed      = errors.New("mcp: docx validation failed")
+	errDOCXRoundTripFailed       = errors.New("mcp: docx accept/reject round-trip verification failed")
+
+	driveReadScopes = []string{
+		"https://www.googleapis.com/auth/drive",
+		"https://www.googleapis.com/auth/drive.readonly",
+		"https://www.googleapis.com/auth/drive.file",
+	}
+	driveWriteScopes = []string{
+		"https://www.googleapis.com/auth/drive",
+		"https://www.googleapis.com/auth/drive.file",
+	}
+	gmailReadScopes = []string{
+		"https://www.googleapis.com/auth/gmail.readonly",
+		"https://www.googleapis.com/auth/gmail.modify",
+		"https://mail.google.com/",
+	}
+)
+
+func (r *toolRegistry) registerArtifactTools(artifacts *artifactStore) {
+	r.artifacts = artifacts
+
+	r.defs = append(r.defs,
+		mcpToolDefinition{
+			Name:        "workit_artifact_fetch",
+			Description: "Fetch a Google Drive file (or Workspace Doc exported as DOCX) or a Gmail attachment into the ephemeral tenant-bound artifact store by reference without returning raw bytes.",
+			InputSchema: objectSchema(map[string]any{
+				"account":          map[string]any{"type": paramTypeString},
+				"source":           map[string]any{"type": paramTypeString, "enum": []string{artifactSourceDrive, artifactSourceGmailAttachment}},
+				"file_id":          map[string]any{"type": paramTypeString},
+				"message_id":       map[string]any{"type": paramTypeString},
+				"attachment_id":    map[string]any{"type": paramTypeString},
+				"export_mime_type": map[string]any{"type": paramTypeString},
+				"export_docx":      map[string]any{"type": paramTypeBoolean},
+			}, "source"),
+			Requires: scopeRead,
+		},
+		mcpToolDefinition{
+			Name:        "workit_docx_inspect",
+			Description: "Inspect a stored DOCX artifact for structured text, paragraph/table counts, comments count, existing tracked changes, and structural validation diagnostics.",
+			InputSchema: objectSchema(map[string]any{
+				"artifact_id": map[string]any{"type": paramTypeString},
+				"max_chars":   map[string]any{"type": paramTypeInteger, "minimum": 1, "maximum": maxDOCXInspectBytes},
+			}, "artifact_id"),
+			Requires: scopeRead,
+		},
+		mcpToolDefinition{
+			Name:        "workit_docx_track_replace",
+			Description: "Apply validated OOXML tracked-change replacements to a private copy of a stored DOCX artifact, creating a new derived artifact while keeping the original immutable.",
+			InputSchema: objectSchema(map[string]any{
+				"artifact_id": map[string]any{"type": paramTypeString},
+				"author":      map[string]any{"type": paramTypeString},
+				"filename":    map[string]any{"type": paramTypeString},
+				"edits": map[string]any{
+					"type":     "array",
+					"minItems": 1,
+					"maxItems": maxTrackReplaceEdits,
+					"items": objectSchema(map[string]any{
+						"old":            map[string]any{"type": paramTypeString},
+						"new":            map[string]any{"type": paramTypeString},
+						"expected_count": map[string]any{"type": paramTypeInteger, "minimum": 1},
+					}, "old", "new", "expected_count"),
+				},
+			}, "artifact_id", "edits"),
+			Requires: scopeRead,
+		},
+		mcpToolDefinition{
+			Name:        "workit_artifact_upload",
+			Description: "Upload a stored artifact to Google Drive as a NEW file without overwriting any existing file (requires workit:write and non-read-only server).",
+			InputSchema: objectSchema(map[string]any{
+				"account":          map[string]any{"type": paramTypeString},
+				"artifact_id":      map[string]any{"type": paramTypeString},
+				"name":             map[string]any{"type": paramTypeString},
+				"parent_folder_id": map[string]any{"type": paramTypeString},
+			}, "artifact_id"),
+			Requires: scopeWrite,
+			IsWrite:  true,
+		},
+	)
+
+	r.handlers["workit_artifact_fetch"] = r.toolArtifactFetch
+	r.handlers["workit_docx_inspect"] = r.toolDOCXInspect
+	r.handlers["workit_docx_track_replace"] = r.toolDOCXTrackReplace
+	r.handlers["workit_artifact_upload"] = r.toolArtifactUpload
+}
+
+func (r *toolRegistry) toolArtifactFetch(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
+	if r.artifacts == nil {
+		return nil, errArtifactStoreUnavailable
+	}
+
+	args, err := decodeToolArgs[struct {
+		Account        string `json:"account"`
+		Source         string `json:"source"`
+		FileID         string `json:"file_id"`
+		MessageID      string `json:"message_id"`
+		AttachmentID   string `json:"attachment_id"`
+		ExportMimeType string `json:"export_mime_type"`
+		ExportDOCX     bool   `json:"export_docx"`
+	}](rawArgs)
+	if err != nil {
+		return nil, err
+	}
+
+	switch strings.ToLower(strings.TrimSpace(args.Source)) {
+	case artifactSourceDrive:
+		return r.fetchDriveArtifact(ctx, claims.TenantKey(), args.Account, args.FileID, args.ExportMimeType, args.ExportDOCX)
+	case artifactSourceGmailAttachment:
+		return r.fetchGmailAttachmentArtifact(ctx, claims.TenantKey(), args.Account, args.MessageID, args.AttachmentID)
+	default:
+		return nil, fmt.Errorf("%w: source must be %q or %q", errInvalidToolArgs, artifactSourceDrive, artifactSourceGmailAttachment)
+	}
+}
+
+func (r *toolRegistry) fetchDriveArtifact(
+	ctx context.Context,
+	tenant TenantKey,
+	account string,
+	rawFileID string,
+	rawExportMime string,
+	exportDOCX bool,
+) (any, error) {
+	fileID := strings.TrimSpace(rawFileID)
+	if fileID == "" {
+		return nil, fmt.Errorf("%w: file_id is required when source is drive", errInvalidToolArgs)
+	}
+
+	svc, cred, err := r.providers.driveService(ctx, tenant, account)
+	if err != nil {
+		return nil, err
+	}
+
+	if !hasAnyGoogleScope(cred.Scopes, driveReadScopes) {
+		return nil, fmt.Errorf("%w: drive read scope required (drive, drive.readonly, or drive.file)", errMissingProviderScope)
+	}
+
+	meta, err := svc.Files.Get(fileID).
+		Fields("id, name, mimeType, size, version, headRevisionId, modifiedTime").
+		SupportsAllDrives(true).
+		Context(ctx).
+		Do()
+	if err != nil {
+		return nil, fmt.Errorf("drive artifact metadata: %w", err)
+	}
+
+	sourceRevision := strings.TrimSpace(meta.HeadRevisionId)
+	if sourceRevision == "" && meta.Version > 0 {
+		sourceRevision = strconv.FormatInt(meta.Version, 10)
+	}
+
+	if sourceRevision == "" {
+		sourceRevision = strings.TrimSpace(meta.ModifiedTime)
+	}
+
+	isWorkspaceDoc := strings.HasPrefix(meta.MimeType, "application/vnd.google-apps.")
+	mimeType := meta.MimeType
+	filename := meta.Name
+	isDerivativeExport := false
+
+	var stored artifactMeta
+
+	if isWorkspaceDoc {
+		exportMime := strings.TrimSpace(rawExportMime)
+		if exportMime == "" {
+			if meta.MimeType == googleDocMimeType || exportDOCX {
+				exportMime = docxMimeType
+			} else {
+				return nil, fmt.Errorf(
+					"%w: export_mime_type is required to export workspace file type %q",
+					errInvalidToolArgs,
+					meta.MimeType,
+				)
+			}
+		}
+
+		resp, exportErr := svc.Files.Export(fileID, exportMime).Context(ctx).Download()
+		if exportErr != nil {
+			return nil, fmt.Errorf("drive export artifact: %w", exportErr)
+		}
+
+		defer resp.Body.Close()
+
+		mimeType = exportMime
+		isDerivativeExport = true
+
+		if exportMime == docxMimeType && !strings.HasSuffix(strings.ToLower(filename), ".docx") {
+			if strings.TrimSpace(filename) == "" {
+				filename = "document.docx"
+			} else {
+				filename += ".docx"
+			}
+		}
+
+		stored, err = r.artifacts.Put(tenant, artifactPutParams{
+			Account:            cred.Account,
+			Provider:           ProviderGoogle,
+			SourceOp:           "workit_artifact_fetch:drive",
+			SourceID:           meta.Id,
+			SourceRevision:     sourceRevision,
+			Filename:           filename,
+			MimeType:           mimeType,
+			IsDerivativeExport: isDerivativeExport,
+		}, resp.Body)
+	} else {
+		if meta.Size > r.artifacts.maxArtifactBytes {
+			return nil, fmt.Errorf(
+				"%w: drive file size %d exceeds %d byte limit",
+				errArtifactTooLarge,
+				meta.Size,
+				r.artifacts.maxArtifactBytes,
+			)
+		}
+
+		resp, dlErr := svc.Files.Get(fileID).SupportsAllDrives(true).Context(ctx).Download()
+		if dlErr != nil {
+			return nil, fmt.Errorf("drive download artifact: %w", dlErr)
+		}
+
+		defer resp.Body.Close()
+
+		stored, err = r.artifacts.Put(tenant, artifactPutParams{
+			Account:            cred.Account,
+			Provider:           ProviderGoogle,
+			SourceOp:           "workit_artifact_fetch:drive",
+			SourceID:           meta.Id,
+			SourceRevision:     sourceRevision,
+			Filename:           filename,
+			MimeType:           mimeType,
+			IsDerivativeExport: isDerivativeExport,
+		}, resp.Body)
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	out := map[string]any{
+		"artifact_id":     stored.ID,
+		"account":         stored.Account,
+		"sha256":          stored.SHA256,
+		"size_bytes":      stored.SizeBytes,
+		"mime_type":       stored.MimeType,
+		"filename":        stored.Filename,
+		"source":          artifactSourceDrive,
+		"source_id":       stored.SourceID,
+		"source_revision": stored.SourceRevision,
+		"expires_at":      stored.ExpiresAt.Format(time.RFC3339),
+	}
+
+	if stored.IsDerivativeExport {
+		out["is_derivative_export"] = true
+		out["note"] = derivativeExportNote
+	}
+
+	return out, nil
+}
+
+func (r *toolRegistry) fetchGmailAttachmentArtifact(
+	ctx context.Context,
+	tenant TenantKey,
+	account string,
+	rawMessageID string,
+	rawAttachmentID string,
+) (any, error) {
+	messageID := strings.TrimSpace(rawMessageID)
+	attachmentID := strings.TrimSpace(rawAttachmentID)
+
+	if messageID == "" || attachmentID == "" {
+		return nil, fmt.Errorf("%w: message_id and attachment_id are required when source is gmail_attachment", errInvalidToolArgs)
+	}
+
+	svc, cred, err := r.providers.gmailServiceWithLimit(ctx, tenant, account, maxGmailAttachmentHTTPBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	if !hasAnyGoogleScope(cred.Scopes, gmailReadScopes) {
+		return nil, fmt.Errorf("%w: gmail read scope required (gmail.readonly or gmail.modify)", errMissingProviderScope)
+	}
+
+	filename, mimeType := lookupGmailAttachmentMeta(ctx, svc, messageID, attachmentID)
+
+	att, err := svc.Users.Messages.Attachments.Get("me", messageID, attachmentID).Context(ctx).Do()
+	if err != nil {
+		var capErr *responseCapExceededError
+		if errors.As(err, &capErr) {
+			return nil, fmt.Errorf("%w: gmail attachment response exceeded size limit", errArtifactTooLarge)
+		}
+
+		return nil, fmt.Errorf("gmail attachment get: %w", err)
+	}
+
+	if att.Size > r.artifacts.maxArtifactBytes {
+		return nil, fmt.Errorf(
+			"%w: gmail attachment size %d exceeds %d byte limit",
+			errArtifactTooLarge,
+			att.Size,
+			r.artifacts.maxArtifactBytes,
+		)
+	}
+
+	cleanedB64 := cleanBase64URL(att.Data)
+	decoder := base64.NewDecoder(base64.RawURLEncoding, strings.NewReader(cleanedB64))
+
+	if mimeType == "" && strings.HasSuffix(strings.ToLower(filename), ".docx") {
+		mimeType = docxMimeType
+	}
+
+	stored, err := r.artifacts.Put(tenant, artifactPutParams{
+		Account:        cred.Account,
+		Provider:       ProviderGoogle,
+		SourceOp:       "workit_artifact_fetch:gmail_attachment",
+		SourceID:       messageID + "/" + attachmentID,
+		SourceRevision: messageID,
+		Filename:       filename,
+		MimeType:       mimeType,
+	}, decoder)
+	if err != nil {
+		return nil, err
+	}
+
+	return map[string]any{
+		"artifact_id":     stored.ID,
+		"account":         stored.Account,
+		"sha256":          stored.SHA256,
+		"size_bytes":      stored.SizeBytes,
+		"mime_type":       stored.MimeType,
+		"filename":        stored.Filename,
+		"source":          artifactSourceGmailAttachment,
+		"source_id":       stored.SourceID,
+		"source_revision": stored.SourceRevision,
+		"expires_at":      stored.ExpiresAt.Format(time.RFC3339),
+	}, nil
+}
+
+func lookupGmailAttachmentMeta(ctx context.Context, svc *gmail.Service, messageID, attachmentID string) (string, string) {
+	msg, err := svc.Users.Messages.Get("me", messageID).
+		Format("full").
+		Fields("id,payload(filename,mimeType,body/attachmentId,parts)").
+		Context(ctx).
+		Do()
+	if err != nil || msg == nil || msg.Payload == nil {
+		return "", ""
+	}
+
+	return findGmailAttachmentPart(msg.Payload, attachmentID)
+}
+
+func findGmailAttachmentPart(part *gmail.MessagePart, attachmentID string) (string, string) {
+	if part == nil {
+		return "", ""
+	}
+
+	if part.Body != nil && part.Body.AttachmentId == attachmentID {
+		return strings.TrimSpace(part.Filename), strings.TrimSpace(part.MimeType)
+	}
+
+	for _, child := range part.Parts {
+		if fn, mt := findGmailAttachmentPart(child, attachmentID); fn != "" || mt != "" {
+			return fn, mt
+		}
+	}
+
+	return "", ""
+}
+
+func cleanBase64URL(raw string) string {
+	var sb strings.Builder
+	sb.Grow(len(raw))
+
+	for i := 0; i < len(raw); i++ {
+		switch raw[i] {
+		case ' ', '\t', '\r', '\n', '=':
+			continue
+		case '+':
+			sb.WriteByte('-')
+		case '/':
+			sb.WriteByte('_')
+		default:
+			sb.WriteByte(raw[i])
+		}
+	}
+
+	return sb.String()
+}
+
+type trackedChangeEntry struct {
+	ID     string `json:"id,omitempty"`
+	Type   string `json:"type"`
+	Author string `json:"author,omitempty"`
+	Date   string `json:"date,omitempty"`
+	Text   string `json:"text"`
+}
+
+type trackedChangeSummary struct {
+	Insertions int                  `json:"insertions"`
+	Deletions  int                  `json:"deletions"`
+	Total      int                  `json:"total"`
+	Authors    []string             `json:"authors,omitempty"`
+	Items      []trackedChangeEntry `json:"items,omitempty"`
+}
+
+func (r *toolRegistry) toolDOCXInspect(_ context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
+	if r.artifacts == nil {
+		return nil, errArtifactStoreUnavailable
+	}
+
+	args, err := decodeToolArgs[struct {
+		ArtifactID string `json:"artifact_id"`
+		MaxChars   int    `json:"max_chars"`
+	}](rawArgs)
+	if err != nil {
+		return nil, err
+	}
+
+	artifactID := strings.TrimSpace(args.ArtifactID)
+	if artifactID == "" {
+		return nil, fmt.Errorf("%w: artifact_id is required", errInvalidToolArgs)
+	}
+
+	if args.MaxChars < 0 {
+		return nil, fmt.Errorf("%w: max_chars must be positive", errInvalidToolArgs)
+	}
+
+	meta, filePath, release, err := r.artifacts.OpenVerified(claims.TenantKey(), artifactID)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	if zipErr := validateDOCXZipSafety(filePath); zipErr != nil {
+		return nil, zipErr
+	}
+
+	valRes, err := docx.Validate(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("validate docx: %w", err)
+	}
+
+	session, err := docx.Open(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("open docx: %w", err)
+	}
+	defer session.Close()
+
+	structure, err := docx.ReadStructure(session)
+	if err != nil {
+		return nil, fmt.Errorf("read docx structure: %w", err)
+	}
+
+	mdText, err := docx.ReadAsMarkdown(session)
+	if err != nil {
+		return nil, fmt.Errorf("read docx markdown: %w", err)
+	}
+
+	comments, err := docx.ListComments(session)
+	if err != nil {
+		return nil, fmt.Errorf("list docx comments: %w", err)
+	}
+
+	tracked, err := summarizeTrackedChanges(session)
+	if err != nil {
+		return nil, fmt.Errorf("inspect tracked changes: %w", err)
+	}
+
+	boundedText, truncated := truncateInspectText(mdText, args.MaxChars, maxDOCXInspectBytes)
+
+	warnings := make([]string, 0, len(valRes.Warnings)+len(valRes.Errors))
+	warnings = append(warnings, valRes.Warnings...)
+	warnings = append(warnings, valRes.Errors...)
+
+	return map[string]any{
+		"artifact_id":              meta.ID,
+		"filename":                 meta.Filename,
+		"sha256":                   meta.SHA256,
+		"text":                     boundedText,
+		"truncated":                truncated,
+		"paragraphs_count":         len(structure.Paragraphs),
+		"tables_count":             len(structure.Tables),
+		"comments_count":           len(comments),
+		"existing_tracked_changes": tracked,
+		"valid":                    valRes.Valid,
+		"warnings":                 warnings,
+	}, nil
+}
+
+type trackReplaceEditArg struct {
+	Old           string `json:"old"`
+	New           string `json:"new"`
+	ExpectedCount int    `json:"expected_count"`
+}
+
+type trackReplaceAppliedEdit struct {
+	Old   string `json:"old"`
+	New   string `json:"new"`
+	Count int    `json:"count"`
+}
+
+func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
+	if r.artifacts == nil {
+		return nil, errArtifactStoreUnavailable
+	}
+
+	args, err := decodeToolArgs[struct {
+		ArtifactID string                `json:"artifact_id"`
+		Author     string                `json:"author"`
+		Filename   string                `json:"filename"`
+		Edits      []trackReplaceEditArg `json:"edits"`
+	}](rawArgs)
+	if err != nil {
+		return nil, err
+	}
+
+	artifactID := strings.TrimSpace(args.ArtifactID)
+	if artifactID == "" {
+		return nil, fmt.Errorf("%w: artifact_id is required", errInvalidToolArgs)
+	}
+
+	if len(args.Edits) == 0 || len(args.Edits) > maxTrackReplaceEdits {
+		return nil, fmt.Errorf("%w: edits must contain between 1 and %d items", errInvalidToolArgs, maxTrackReplaceEdits)
+	}
+
+	for i, edit := range args.Edits {
+		if edit.Old == "" {
+			return nil, fmt.Errorf("%w: edits[%d].old must be non-empty", errInvalidToolArgs, i)
+		}
+
+		if edit.ExpectedCount <= 0 {
+			return nil, fmt.Errorf("%w: edits[%d].expected_count must be > 0", errInvalidToolArgs, i)
+		}
+	}
+
+	inputMeta, origPath, release, err := r.artifacts.OpenVerified(claims.TenantKey(), artifactID)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	if zipErr := validateDOCXZipSafety(origPath); zipErr != nil {
+		return nil, zipErr
+	}
+
+	author := resolveTrackReplaceAuthor(args.Author, inputMeta.Account)
+
+	tmpDir, err := os.MkdirTemp(r.artifacts.workDir(), ".docx-work-*")
+	if err != nil {
+		return nil, fmt.Errorf("create docx work dir: %w", err)
+	}
+
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	if chmodErr := os.Chmod(tmpDir, 0o700); chmodErr != nil { //nolint:gosec // private directory requires 0700 traverse bit.
+		return nil, fmt.Errorf("chmod docx work dir: %w", chmodErr)
+	}
+
+	origRejectedText, err := extractRejectedText(origPath, filepath.Join(tmpDir, "orig-reject-src.docx"), filepath.Join(tmpDir, "orig-reject-out.docx"))
+	if err != nil {
+		return nil, fmt.Errorf("capture baseline text: %w", err)
+	}
+
+	workPath := filepath.Join(tmpDir, "work.docx")
+	if copyErr := copyFilePrivate(origPath, workPath); copyErr != nil {
+		return nil, fmt.Errorf("copy artifact for editing: %w", copyErr)
+	}
+
+	session, err := docx.Open(workPath)
+	if err != nil {
+		return nil, fmt.Errorf("open working docx: %w", err)
+	}
+	defer session.Close()
+
+	beforeIDs, err := collectTrackedChangeIDs(session)
+	if err != nil {
+		return nil, fmt.Errorf("collect existing tracked changes: %w", err)
+	}
+
+	editsApplied := make([]trackReplaceAppliedEdit, 0, len(args.Edits))
+
+	for i, edit := range args.Edits {
+		actualCount, replaceErr := docx.TrackReplace(session, edit.Old, edit.New, author)
+		if replaceErr != nil {
+			return nil, fmt.Errorf("track replace edit[%d]: %w", i, replaceErr)
+		}
+
+		if actualCount != edit.ExpectedCount {
+			detail, _ := json.Marshal(map[string]any{
+				"error":          "expected_count_mismatch",
+				"edit_index":     i,
+				"old":            edit.Old,
+				"expected_count": edit.ExpectedCount,
+				"actual_count":   actualCount,
+			})
+
+			return nil, fmt.Errorf("%w: %s", errTrackReplaceCountMismatch, string(detail))
+		}
+
+		editsApplied = append(editsApplied, trackReplaceAppliedEdit{
+			Old:   edit.Old,
+			New:   edit.New,
+			Count: actualCount,
+		})
+	}
+
+	editedPath := filepath.Join(tmpDir, "edited.docx")
+	if saveErr := session.Save(editedPath); saveErr != nil {
+		return nil, fmt.Errorf("save redlined docx: %w", saveErr)
+	}
+
+	if zipErr := validateDOCXZipSafety(editedPath); zipErr != nil {
+		return nil, zipErr
+	}
+
+	diffVal, err := docx.ValidateDiff(origPath, editedPath)
+	if err != nil {
+		return nil, fmt.Errorf("validate docx diff: %w", err)
+	}
+
+	if !diffVal.Valid {
+		return nil, fmt.Errorf("%w: %s", errDOCXValidationFailed, strings.Join(diffVal.Errors, "; "))
+	}
+
+	if rtErr := verifyAcceptRejectRoundTrip(editedPath, tmpDir, origRejectedText, args.Edits); rtErr != nil {
+		return nil, rtErr
+	}
+
+	changedSpans, err := extractNewTrackedSpans(editedPath, beforeIDs)
+	if err != nil {
+		return nil, fmt.Errorf("extract changed spans: %w", err)
+	}
+
+	editedFile, err := os.Open(editedPath) //nolint:gosec // editedPath is inside private temp workDir.
+	if err != nil {
+		return nil, fmt.Errorf("open redlined docx: %w", err)
+	}
+	defer editedFile.Close()
+
+	outFilename := deriveRedlinedFilename(inputMeta.Filename, args.Filename)
+
+	outMeta, err := r.artifacts.Put(claims.TenantKey(), artifactPutParams{
+		Account:        inputMeta.Account,
+		Provider:       inputMeta.Provider,
+		SourceOp:       "workit_docx_track_replace",
+		SourceID:       inputMeta.SourceID,
+		SourceRevision: inputMeta.SourceRevision,
+		Filename:       outFilename,
+		MimeType:       docxMimeType,
+		DerivedFromID:  inputMeta.ID,
+	}, editedFile)
+	if err != nil {
+		return nil, err
+	}
+
+	warnings := diffVal.Warnings
+	if warnings == nil {
+		warnings = []string{}
+	}
+
+	return map[string]any{
+		"input_artifact_id":   inputMeta.ID,
+		"output_artifact_id":  outMeta.ID,
+		"derived_from":        outMeta.DerivedFromID,
+		"output_sha256":       outMeta.SHA256,
+		"output_size_bytes":   outMeta.SizeBytes,
+		"filename":            outMeta.Filename,
+		"author":              author,
+		"edits_applied":       editsApplied,
+		"changed_spans":       changedSpans,
+		"validation_warnings": warnings,
+		"limitation_note":     docxTrackReplaceLimitationNote,
+		"expires_at":          outMeta.ExpiresAt.Format(time.RFC3339),
+	}, nil
+}
+
+func (r *toolRegistry) toolArtifactUpload(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
+	if r.artifacts == nil {
+		return nil, errArtifactStoreUnavailable
+	}
+
+	args, err := decodeToolArgs[struct {
+		Account        string `json:"account"`
+		ArtifactID     string `json:"artifact_id"`
+		Name           string `json:"name"`
+		ParentFolderID string `json:"parent_folder_id"`
+	}](rawArgs)
+	if err != nil {
+		return nil, err
+	}
+
+	artifactID := strings.TrimSpace(args.ArtifactID)
+	if artifactID == "" {
+		return nil, fmt.Errorf("%w: artifact_id is required", errInvalidToolArgs)
+	}
+
+	parentFolderID := strings.TrimSpace(args.ParentFolderID)
+	if parentFolderID != "" && !isSafeDriveID(parentFolderID) {
+		return nil, fmt.Errorf("%w: invalid parent_folder_id", errInvalidToolArgs)
+	}
+
+	meta, filePath, release, err := r.artifacts.OpenVerified(claims.TenantKey(), artifactID)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	targetAccount := strings.TrimSpace(args.Account)
+	if targetAccount == "" && meta.Provider == ProviderGoogle && meta.Account != "" {
+		targetAccount = meta.Account
+	}
+
+	svc, cred, err := r.providers.driveService(ctx, claims.TenantKey(), targetAccount)
+	if err != nil {
+		return nil, err
+	}
+
+	if !hasAnyGoogleScope(cred.Scopes, driveWriteScopes) {
+		return nil, fmt.Errorf("%w: drive write scope required (drive or drive.file)", errMissingProviderScope)
+	}
+
+	uploadName := sanitizeArtifactFilename(args.Name, "")
+	if uploadName == "" {
+		uploadName = sanitizeArtifactFilename(meta.Filename, "artifact.bin")
+	}
+
+	mimeType := strings.TrimSpace(meta.MimeType)
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+
+	driveMeta := &drive.File{
+		Name:     uploadName,
+		MimeType: mimeType,
+	}
+	if parentFolderID != "" {
+		driveMeta.Parents = []string{parentFolderID}
+	}
+
+	f, err := os.Open(filePath) //nolint:gosec // filePath is verified artifact path inside private store dir.
+	if err != nil {
+		return nil, fmt.Errorf("open artifact for upload: %w", err)
+	}
+	defer f.Close()
+
+	// Always create a NEW Drive file so existing Drive files are never overwritten.
+	created, err := svc.Files.Create(driveMeta).
+		Media(f, gapi.ContentType(mimeType)).
+		Fields("id, name, mimeType, webViewLink").
+		SupportsAllDrives(true).
+		Context(ctx).
+		Do()
+	if err != nil {
+		return nil, fmt.Errorf("drive upload artifact: %w", err)
+	}
+
+	return map[string]any{
+		"account":            cred.Account,
+		"file_id":            created.Id,
+		"name":               created.Name,
+		"mime_type":          created.MimeType,
+		"web_view_link":      created.WebViewLink,
+		"source_artifact_id": meta.ID,
+		"sha256":             meta.SHA256,
+	}, nil
+}
+
+func isSafeDriveID(id string) bool {
+	if id == "" || len(id) > 256 {
+		return false
+	}
+
+	for _, r := range id {
+		if unicode.IsControl(r) || unicode.IsSpace(r) || r == '/' || r == '\\' {
+			return false
+		}
+	}
+
+	return true
+}
+
+func resolveTrackReplaceAuthor(explicitAuthor, account string) string {
+	clean := func(s string) string {
+		var sb strings.Builder
+
+		for _, r := range strings.TrimSpace(s) {
+			if !unicode.IsControl(r) {
+				sb.WriteRune(r)
+			}
+		}
+
+		return strings.TrimSpace(sb.String())
+	}
+
+	if a := clean(explicitAuthor); a != "" {
+		return a
+	}
+
+	if a := clean(account); a != "" {
+		return a
+	}
+
+	return defaultTrackReplaceAuthor
+}
+
+func deriveRedlinedFilename(inputFilename, explicitFilename string) string {
+	if custom := sanitizeArtifactFilename(explicitFilename, ""); custom != "" {
+		if !strings.HasSuffix(strings.ToLower(custom), ".docx") {
+			custom += ".docx"
+		}
+
+		return custom
+	}
+
+	base := sanitizeArtifactFilename(inputFilename, "document.docx")
+	ext := filepath.Ext(base)
+
+	if strings.EqualFold(ext, ".docx") {
+		stem := strings.TrimSuffix(base, ext)
+		if stem == "" {
+			stem = "document"
+		}
+
+		return stem + "-redlined.docx"
+	}
+
+	return base + "-redlined.docx"
+}
+
+func truncateInspectText(text string, maxChars, maxBytes int) (string, bool) {
+	truncated := false
+	out := text
+
+	if maxChars > 0 {
+		runeCount := 0
+		for idx := range out {
+			if runeCount == maxChars {
+				out = out[:idx]
+				truncated = true
+
+				break
+			}
+
+			runeCount++
+		}
+	}
+
+	if len(out) > maxBytes {
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(out[cut]) {
+			cut--
+		}
+
+		out = out[:cut]
+		truncated = true
+	}
+
+	return out, truncated
+}
+
+func summarizeTrackedChanges(session *docx.EditSession) (trackedChangeSummary, error) {
+	doc, err := session.Part("word/document.xml")
+	if err != nil {
+		return trackedChangeSummary{}, fmt.Errorf("read word/document.xml: %w", err)
+	}
+
+	entries := extractTrackedChangeEntries(doc.Root())
+	authorSet := make(map[string]struct{})
+	summary := trackedChangeSummary{}
+
+	for _, entry := range entries {
+		switch entry.Type {
+		case "ins":
+			summary.Insertions++
+		case "del":
+			summary.Deletions++
+		}
+
+		summary.Total++
+
+		if entry.Author != "" {
+			authorSet[entry.Author] = struct{}{}
+		}
+
+		if len(summary.Items) < maxTrackedChangePreviewItems {
+			summary.Items = append(summary.Items, entry)
+		}
+	}
+
+	if len(authorSet) > 0 {
+		summary.Authors = make([]string, 0, len(authorSet))
+		for a := range authorSet {
+			summary.Authors = append(summary.Authors, a)
+		}
+
+		sort.Strings(summary.Authors)
+	}
+
+	return summary, nil
+}
+
+func collectTrackedChangeIDs(session *docx.EditSession) (map[string]struct{}, error) {
+	doc, err := session.Part("word/document.xml")
+	if err != nil {
+		return nil, fmt.Errorf("read word/document.xml: %w", err)
+	}
+
+	entries := extractTrackedChangeEntries(doc.Root())
+	ids := make(map[string]struct{}, len(entries))
+
+	for _, e := range entries {
+		if e.ID != "" {
+			ids[e.Type+":"+e.ID] = struct{}{}
+		}
+	}
+
+	return ids, nil
+}
+
+func extractNewTrackedSpans(editedPath string, beforeIDs map[string]struct{}) ([]trackedChangeEntry, error) {
+	session, err := docx.Open(editedPath)
+	if err != nil {
+		return nil, fmt.Errorf("open edited docx for spans: %w", err)
+	}
+	defer session.Close()
+
+	doc, err := session.Part("word/document.xml")
+	if err != nil {
+		return nil, fmt.Errorf("read edited word/document.xml: %w", err)
+	}
+
+	all := extractTrackedChangeEntries(doc.Root())
+	added := make([]trackedChangeEntry, 0, len(all))
+
+	for _, e := range all {
+		if e.ID != "" {
+			if _, existed := beforeIDs[e.Type+":"+e.ID]; existed {
+				continue
+			}
+		}
+
+		if len(added) < maxTrackedChangePreviewItems {
+			added = append(added, e)
+		}
+	}
+
+	return added, nil
+}
+
+func extractTrackedChangeEntries(root *etree.Element) []trackedChangeEntry {
+	if root == nil {
+		return nil
+	}
+
+	var entries []trackedChangeEntry
+
+	var walk func(el *etree.Element)
+	walk = func(el *etree.Element) {
+		for _, child := range el.ChildElements() {
+			if child.Tag == "ins" || child.Tag == "del" {
+				textTag := "t"
+				if child.Tag == "del" {
+					textTag = "delText"
+				}
+
+				preview, _ := truncateInspectText(collectElementText(child, textTag), maxTrackedChangePreviewRunes, maxTrackedChangePreviewRunes*4)
+				entries = append(entries, trackedChangeEntry{
+					ID:     xmlAttr(child, "w:id", "id"),
+					Type:   child.Tag,
+					Author: xmlAttr(child, "w:author", "author"),
+					Date:   xmlAttr(child, "w:date", "date"),
+					Text:   preview,
+				})
+			}
+
+			walk(child)
+		}
+	}
+
+	walk(root)
+
+	return entries
+}
+
+func collectElementText(el *etree.Element, targetTag string) string {
+	var sb strings.Builder
+
+	var walk func(node *etree.Element)
+	walk = func(node *etree.Element) {
+		for _, child := range node.ChildElements() {
+			if child.Tag == targetTag {
+				sb.WriteString(child.Text())
+			}
+
+			walk(child)
+		}
+	}
+
+	walk(el)
+
+	return sb.String()
+}
+
+func xmlAttr(el *etree.Element, names ...string) string {
+	for _, name := range names {
+		if a := el.SelectAttr(name); a != nil {
+			return a.Value
+		}
+	}
+
+	return ""
+}
+
+func copyFilePrivate(srcPath, dstPath string) error {
+	src, err := os.Open(srcPath) //nolint:gosec // controlled artifact path.
+	if err != nil {
+		return fmt.Errorf("open source file: %w", err)
+	}
+	defer src.Close()
+
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) //nolint:gosec // controlled temp path.
+	if err != nil {
+		return fmt.Errorf("create destination file: %w", err)
+	}
+
+	_, copyErr := io.Copy(dst, src)
+	closeErr := dst.Close()
+
+	if copyErr != nil {
+		return fmt.Errorf("copy file bytes: %w", copyErr)
+	}
+
+	if closeErr != nil {
+		return fmt.Errorf("close destination file: %w", closeErr)
+	}
+
+	return nil
+}
+
+func extractRejectedText(srcPath, copyPath, outPath string) (string, error) {
+	if err := copyFilePrivate(srcPath, copyPath); err != nil {
+		return "", err
+	}
+
+	session, err := docx.Open(copyPath)
+	if err != nil {
+		return "", fmt.Errorf("open docx for reject check: %w", err)
+	}
+	defer session.Close()
+
+	if rejErr := docx.RejectChanges(session); rejErr != nil {
+		return "", fmt.Errorf("reject changes: %w", rejErr)
+	}
+
+	if saveErr := session.Save(outPath); saveErr != nil {
+		return "", fmt.Errorf("save rejected docx: %w", saveErr)
+	}
+
+	valRes, err := docx.Validate(outPath)
+	if err != nil {
+		return "", fmt.Errorf("validate rejected docx: %w", err)
+	}
+
+	if !valRes.Valid {
+		return "", fmt.Errorf("%w: rejected docx invalid: %s", errDOCXRoundTripFailed, strings.Join(valRes.Errors, "; "))
+	}
+
+	verifySession, err := docx.Open(outPath)
+	if err != nil {
+		return "", fmt.Errorf("reopen rejected docx: %w", err)
+	}
+	defer verifySession.Close()
+
+	md, err := docx.ReadAsMarkdown(verifySession)
+	if err != nil {
+		return "", fmt.Errorf("read rejected docx text: %w", err)
+	}
+
+	return md, nil
+}
+
+func verifyAcceptRejectRoundTrip(editedPath, tmpDir, origRejectedText string, edits []trackReplaceEditArg) error {
+	// 1. Verify RejectChanges recovers exact original baseline text.
+	editedRejectedText, err := extractRejectedText(
+		editedPath,
+		filepath.Join(tmpDir, "edited-reject-src.docx"),
+		filepath.Join(tmpDir, "edited-reject-out.docx"),
+	)
+	if err != nil {
+		return fmt.Errorf("%w: reject check: %w", errDOCXRoundTripFailed, err)
+	}
+
+	if editedRejectedText != origRejectedText {
+		return fmt.Errorf("%w: rejecting tracked changes did not recover original text", errDOCXRoundTripFailed)
+	}
+
+	// 2. Verify AcceptChanges produces structurally valid DOCX containing the new text.
+	acceptSrc := filepath.Join(tmpDir, "edited-accept-src.docx")
+	acceptOut := filepath.Join(tmpDir, "edited-accept-out.docx")
+
+	if copyErr := copyFilePrivate(editedPath, acceptSrc); copyErr != nil {
+		return fmt.Errorf("%w: copy for accept check: %w", errDOCXRoundTripFailed, copyErr)
+	}
+
+	acceptSession, err := docx.Open(acceptSrc)
+	if err != nil {
+		return fmt.Errorf("%w: open for accept check: %w", errDOCXRoundTripFailed, err)
+	}
+	defer acceptSession.Close()
+
+	if accErr := docx.AcceptChanges(acceptSession); accErr != nil {
+		return fmt.Errorf("%w: accept changes: %w", errDOCXRoundTripFailed, accErr)
+	}
+
+	if saveErr := acceptSession.Save(acceptOut); saveErr != nil {
+		return fmt.Errorf("%w: save accepted docx: %w", errDOCXRoundTripFailed, saveErr)
+	}
+
+	valRes, err := docx.Validate(acceptOut)
+	if err != nil {
+		return fmt.Errorf("%w: validate accepted docx: %w", errDOCXRoundTripFailed, err)
+	}
+
+	if !valRes.Valid {
+		return fmt.Errorf("%w: accepted docx invalid: %s", errDOCXRoundTripFailed, strings.Join(valRes.Errors, "; "))
+	}
+
+	verifySession, err := docx.Open(acceptOut)
+	if err != nil {
+		return fmt.Errorf("%w: reopen accepted docx: %w", errDOCXRoundTripFailed, err)
+	}
+	defer verifySession.Close()
+
+	acceptedText, err := docx.ReadAsMarkdown(verifySession)
+	if err != nil {
+		return fmt.Errorf("%w: read accepted docx text: %w", errDOCXRoundTripFailed, err)
+	}
+
+	for i, edit := range edits {
+		if edit.New == "" {
+			continue
+		}
+
+		// Skip assertion if a later edit targets text overlapping this replacement.
+		overwritten := false
+
+		for j := i + 1; j < len(edits); j++ {
+			if strings.Contains(edit.New, edits[j].Old) || strings.Contains(edits[j].Old, edit.New) {
+				overwritten = true
+				break
+			}
+		}
+
+		if !overwritten && !strings.Contains(acceptedText, edit.New) {
+			return fmt.Errorf("%w: accepted docx missing replacement text for edit[%d]", errDOCXRoundTripFailed, i)
+		}
+	}
+
+	return nil
+}
