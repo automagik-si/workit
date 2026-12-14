@@ -1266,9 +1266,11 @@ type loopbackRedirectURI struct {
 }
 
 // matchesRegisteredRedirectURI matches a candidate redirect_uri against registered URIs.
-// Per RFC 8252 §7.3, loopback http:// redirect URIs allow any canonical port while
-// requiring exact matches on canonical loopback host, path, escaped path, and query.
-// Non-loopback https:// redirect URIs require strict exact string equality.
+// Exact string equality is checked first for every registered URI (preserving
+// compatibility with previously accepted URIs, including non-canonical ports and https://).
+// Per RFC 8252 §7.3, canonical loopback http:// redirect URIs additionally allow any
+// canonical port while requiring exact matches on canonical loopback host, path, escaped
+// path, and query.
 func matchesRegisteredRedirectURI(registered []string, candidate string) bool {
 	if candidate == "" || candidate != strings.TrimSpace(candidate) {
 		return false
@@ -1285,21 +1287,16 @@ func matchesRegisteredRedirectURI(registered []string, candidate string) bool {
 			continue
 		}
 
-		regURL, err := url.Parse(reg)
-		if err != nil {
-			continue
-		}
-
-		if strings.EqualFold(regURL.Scheme, "http") {
-			regLoopback, ok := parseLoopbackRedirectURI(reg)
-			if ok && candIsLoopback && regLoopback == candLoopback {
-				return true
-			}
-
-			continue
-		}
-
 		if reg == candidate {
+			return true
+		}
+
+		if !candIsLoopback {
+			continue
+		}
+
+		regLoopback, ok := parseLoopbackRedirectURI(reg)
+		if ok && regLoopback == candLoopback {
 			return true
 		}
 	}

@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -967,6 +968,30 @@ func TestMatchesRegisteredRedirectURI(t *testing.T) {
 			want:       false,
 		},
 		{
+			name:       "exact match preserved for registered leading-zero port",
+			registered: []string{"http://localhost:08080/callback"},
+			candidate:  "http://localhost:08080/callback",
+			want:       true,
+		},
+		{
+			name:       "reject dynamic canonical port change from registered leading-zero port",
+			registered: []string{"http://localhost:08080/callback"},
+			candidate:  "http://localhost:9090/callback",
+			want:       false,
+		},
+		{
+			name:       "reject dynamic leading-zero port change from registered leading-zero port",
+			registered: []string{"http://localhost:08080/callback"},
+			candidate:  "http://localhost:09090/callback",
+			want:       false,
+		},
+		{
+			name:       "reject canonical equivalent of registered leading-zero port",
+			registered: []string{"http://localhost:08080/callback"},
+			candidate:  "http://localhost:8080/callback",
+			want:       false,
+		},
+		{
 			name:       "reject trailing colon empty port",
 			registered: []string{"http://localhost:1111/callback"},
 			candidate:  "http://localhost:/callback",
@@ -1335,6 +1360,83 @@ func TestOAuthAS_DynamicLoopbackPortAndExactTokenBinding(t *testing.T) {
 	}
 }
 
+func TestOAuthAS_ExactMatchCompatibilityForLeadingZeroPort(t *testing.T) {
+	t.Parallel()
+
+	upstreamSrv, _ := newTestUpstreamIDP(t, "tenant-exact-compat")
+
+	store, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatalf("NewMemoryTokenStore: %v", err)
+	}
+
+	srv, err := NewServer(Config{
+		BaseURL:              "https://workit.automagik.si",
+		ResourceURL:          "https://workit.automagik.si",
+		UpstreamIssuer:       DefaultUpstreamIssuer,
+		UpstreamAuthURL:      upstreamSrv.URL + "/oauth2/authorize",
+		UpstreamTokenURL:     upstreamSrv.URL + "/oauth2/token",
+		UpstreamJWKSURL:      upstreamSrv.URL + "/jwks",
+		UpstreamClientID:     "workit-mcp",
+		UpstreamClientSecret: "workit-mcp-secret",
+		MasterKey:            testMasterKey(t),
+		TokenStore:           store,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// POST /oauth/register with leading-zero port returns 201.
+	clientID, _ := registerTestDCRClient(t, srv, []string{"http://localhost:08080/callback"}, "none")
+
+	// GET /oauth/authorize with identical redirect_uri returns 200 (consent page).
+	_, challenge, _ := newPKCEPair()
+	exactQuery := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {clientID},
+		"redirect_uri":          {"http://localhost:08080/callback"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"state":                 {"s-exact-08080"},
+	}
+
+	exactReq := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+exactQuery.Encode(), nil)
+	exactRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(exactRec, exactReq)
+
+	if exactRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 consent page for exact registered redirect_uri, got %d (%s)", exactRec.Code, exactRec.Body.String())
+	}
+
+	_ = extractHTMLInputValue(t, exactRec.Body.String(), "consent_token")
+	_ = extractHTMLInputValue(t, exactRec.Body.String(), "csrf_token")
+
+	// GET /oauth/authorize with any different port MUST still return 400 invalid_redirect_uri.
+	for _, differentPortURI := range []string{
+		"http://localhost:9090/callback",
+		"http://localhost:09090/callback",
+		"http://localhost:8080/callback",
+	} {
+		_, diffChallenge, _ := newPKCEPair()
+		diffQuery := url.Values{
+			"response_type":         {"code"},
+			"client_id":             {clientID},
+			"redirect_uri":          {differentPortURI},
+			"code_challenge":        {diffChallenge},
+			"code_challenge_method": {"S256"},
+			"state":                 {"s-diff-port"},
+		}
+
+		diffReq := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+diffQuery.Encode(), nil)
+		diffRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(diffRec, diffReq)
+
+		if diffRec.Code != http.StatusBadRequest || !strings.Contains(diffRec.Body.String(), "invalid_redirect_uri") {
+			t.Fatalf("expected 400 invalid_redirect_uri for %q, got %d (%s)", differentPortURI, diffRec.Code, diffRec.Body.String())
+		}
+	}
+}
+
 func TestOAuthAS_SQLiteScaleToZeroRestartPersistence(t *testing.T) {
 	t.Parallel()
 
@@ -1670,7 +1772,7 @@ func TestSQLiteOAuthStateStore_EncryptionAADEvictionPruningAndConcurrency(t *tes
 		ClientID:       "c1",
 		RedirectURI:    "http://localhost:1111/cb",
 		CodeChallenge:  "ch",
-		Subject:        "alice",
+		Subject:        "user-subject-1",
 		UpstreamIssuer: DefaultUpstreamIssuer,
 		ExpiresAt:      t0.Add(1 * time.Minute),
 	}, t0); saveErr != nil {
@@ -1681,7 +1783,7 @@ func TestSQLiteOAuthStateStore_EncryptionAADEvictionPruningAndConcurrency(t *tes
 		ClientID:       "c1",
 		RedirectURI:    "http://localhost:1111/cb",
 		CodeChallenge:  "ch",
-		Subject:        "alice",
+		Subject:        "user-subject-1",
 		UpstreamIssuer: DefaultUpstreamIssuer,
 		ExpiresAt:      t0.Add(10 * time.Minute),
 	}, t0.Add(2*time.Minute)); saveErr != nil {
@@ -1716,11 +1818,64 @@ func TestSQLiteOAuthStateStore_EncryptionAADEvictionPruningAndConcurrency(t *tes
 		t.Fatalf("expected expired nonce to be lazily pruned, got count=%d", nonceCount)
 	}
 
-	// 4. Verify refresh token ciphertext encryption + AAD family_id binding.
+	// 4. Verify refresh token ciphertext encryption + AAD family_id binding + schema opacity.
+	wantRefreshKeys := []string{
+		"client_id",
+		"expires_at",
+		"family_id",
+		"scopes",
+		"subject",
+		"upstream_issuer",
+	}
+
+	assertRefreshTokenCiphertext := func(rawToken, familyID, expectedSubject string) []byte {
+		t.Helper()
+
+		tokenHash := sha256Hex(rawToken)
+
+		var ct []byte
+		if scanErr := store.DB().QueryRowContext(
+			ctx,
+			`SELECT ciphertext FROM mcp_oauth_refresh_tokens WHERE token_hash = ? AND family_id = ?`,
+			tokenHash,
+			familyID,
+		).Scan(&ct); scanErr != nil {
+			t.Fatalf("scan refresh ciphertext for %s: %v", rawToken, scanErr)
+		}
+
+		if strings.Contains(string(ct), expectedSubject) || strings.Contains(string(ct), rawToken) {
+			t.Fatalf("mcp_oauth_refresh_tokens ciphertext leaked plaintext for %s", rawToken)
+		}
+
+		plain, decErr := decryptWithAAD(store.oauthRefreshKey, oauthRefreshTokenAAD(tokenHash, familyID), ct)
+		if decErr != nil {
+			t.Fatalf("decrypt refresh ciphertext for %s: %v", rawToken, decErr)
+		}
+
+		var decoded map[string]any
+		if unmarshalErr := json.Unmarshal(plain, &decoded); unmarshalErr != nil {
+			t.Fatalf("unmarshal decrypted refresh payload for %s: %v", rawToken, unmarshalErr)
+		}
+
+		gotKeys := make([]string, 0, len(decoded))
+		for k := range decoded {
+			gotKeys = append(gotKeys, k)
+		}
+
+		slices.Sort(gotKeys)
+
+		if !slices.Equal(gotKeys, wantRefreshKeys) {
+			t.Fatalf("unexpected decrypted refresh token keys for %s: got %v, want %v", rawToken, gotKeys, wantRefreshKeys)
+		}
+
+		return ct
+	}
+
 	if createErr := store.createOAuthRefreshToken(ctx, "fam-a", "rt-secret-a", refreshTokenRecord{
+		Token:          "rt-secret-a",
 		FamilyID:       "fam-a",
 		ClientID:       "c1",
-		Subject:        "secret-subject-alice",
+		Subject:        "secret-subject-1",
 		UpstreamIssuer: DefaultUpstreamIssuer,
 		Scopes:         []string{scopeRead},
 		ExpiresAt:      t0.Add(30 * 24 * time.Hour),
@@ -1728,18 +1883,7 @@ func TestSQLiteOAuthStateStore_EncryptionAADEvictionPruningAndConcurrency(t *tes
 		t.Fatalf("createOAuthRefreshToken: %v", createErr)
 	}
 
-	var rtCT []byte
-	if scanErr := store.DB().QueryRowContext(
-		ctx,
-		`SELECT ciphertext FROM mcp_oauth_refresh_tokens WHERE family_id = ?`,
-		"fam-a",
-	).Scan(&rtCT); scanErr != nil {
-		t.Fatalf("scan refresh ciphertext: %v", scanErr)
-	}
-
-	if strings.Contains(string(rtCT), "secret-subject-alice") || strings.Contains(string(rtCT), "rt-secret-a") {
-		t.Fatalf("mcp_oauth_refresh_tokens ciphertext leaked plaintext")
-	}
+	rtCT := assertRefreshTokenCiphertext("rt-secret-a", "fam-a", "secret-subject-1")
 
 	// Transplant refresh token row to a different family_id -> AAD MUST reject!
 	_, _ = store.DB().ExecContext(
@@ -1773,7 +1917,7 @@ func TestSQLiteOAuthStateStore_EncryptionAADEvictionPruningAndConcurrency(t *tes
 		ClientID:       "c1",
 		RedirectURI:    "http://localhost:1111/cb",
 		CodeChallenge:  "ch",
-		Subject:        "alice",
+		Subject:        "user-subject-1",
 		UpstreamIssuer: DefaultUpstreamIssuer,
 		ExpiresAt:      t0.Add(10 * time.Minute),
 	}, t0); saveErr != nil {
@@ -1782,6 +1926,7 @@ func TestSQLiteOAuthStateStore_EncryptionAADEvictionPruningAndConcurrency(t *tes
 
 	var (
 		codeWins int
+		codeErrs []error
 		codeMu   sync.Mutex
 		wg       sync.WaitGroup
 	)
@@ -1792,17 +1937,25 @@ func TestSQLiteOAuthStateStore_EncryptionAADEvictionPruningAndConcurrency(t *tes
 		go func() {
 			defer wg.Done()
 
-			if _, consumed, consumeErr := store.consumeOAuthAuthCode(ctx, "race-code", t0.Add(time.Second)); consumeErr == nil && consumed {
-				codeMu.Lock()
+			_, consumed, consumeErr := store.consumeOAuthAuthCode(ctx, "race-code", t0.Add(time.Second))
 
+			codeMu.Lock()
+
+			if consumeErr != nil {
+				codeErrs = append(codeErrs, consumeErr)
+			} else if consumed {
 				codeWins++
-
-				codeMu.Unlock()
 			}
+
+			codeMu.Unlock()
 		}()
 	}
 
 	wg.Wait()
+
+	if len(codeErrs) != 0 {
+		t.Fatalf("unexpected errors during concurrent auth code consumption: %v", codeErrs)
+	}
 
 	if codeWins != 1 {
 		t.Fatalf("expected exactly 1 winner for concurrent auth code consumption, got %d", codeWins)
@@ -1810,9 +1963,10 @@ func TestSQLiteOAuthStateStore_EncryptionAADEvictionPruningAndConcurrency(t *tes
 
 	// Concurrent refresh rotation on rt-secret-a: exactly 1 succeeds, loser detects reuse and revokes family!
 	var (
-		rotWins    int
-		rotRevoked int
-		rotMu      sync.Mutex
+		rotWins      int
+		rotRevoked   int
+		rotatedToken string
+		rotMu        sync.Mutex
 	)
 
 	for i := range 2 {
@@ -1843,10 +1997,11 @@ func TestSQLiteOAuthStateStore_EncryptionAADEvictionPruningAndConcurrency(t *tes
 
 			switch st {
 			case refreshRotateOK:
-				if gotRec.Subject != "secret-subject-alice" {
+				if gotRec.Subject != "secret-subject-1" {
 					t.Errorf("unexpected rotated subject %q", gotRec.Subject)
 				}
 
+				rotatedToken = nextTok
 				rotWins++
 			case refreshRotateReusedOrRevoked:
 				rotRevoked++
@@ -1861,6 +2016,12 @@ func TestSQLiteOAuthStateStore_EncryptionAADEvictionPruningAndConcurrency(t *tes
 	if rotWins != 1 || rotRevoked != 1 {
 		t.Fatalf("expected 1 rotation win and 1 reuse revocation, got wins=%d revoked=%d", rotWins, rotRevoked)
 	}
+
+	if rotatedToken == "" {
+		t.Fatalf("expected non-empty winning rotated refresh token")
+	}
+
+	_ = assertRefreshTokenCiphertext(rotatedToken, "fam-a", "secret-subject-1")
 
 	var famRevoked int
 	if revErr := store.DB().QueryRowContext(
