@@ -1684,6 +1684,15 @@ export function createVaultClient(shell, config) {
 
   async function approveLeaseProposal(opts) {
     const gen = currentGen();
+    const assertReviewCurrent =
+      opts && typeof opts.assertReviewCurrent === "function" ? opts.assertReviewCurrent : null;
+    const assertApprovalCurrent = () => {
+      assertOpCurrent(gen);
+      if (assertReviewCurrent) {
+        assertReviewCurrent();
+      }
+    };
+    assertApprovalCurrent();
     if (!unlockedSeed || !unlockedVaultId || !unlockedRecipientPk) {
       throw new Error("vault must be unlocked before approving a delegated lease");
     }
@@ -1741,7 +1750,7 @@ export function createVaultClient(shell, config) {
       proposalDigest: proposal.proposal_digest,
       expectedGen: gen,
     });
-    assertOpCurrent(gen);
+    assertApprovalCurrent();
 
     const offerRes = await shell.fetchVaultAPI(
       "/leases/v1/proposals/offer",
@@ -1755,7 +1764,7 @@ export function createVaultClient(shell, config) {
       },
       gen,
     );
-    assertOpCurrent(gen);
+    assertApprovalCurrent();
     const offer = offerRes.data;
 
     const postOfferNowSec = sampleNowSec(opts);
@@ -1844,12 +1853,13 @@ export function createVaultClient(shell, config) {
       transcriptBytes,
     );
 
+    assertApprovalCurrent();
     const opened = await openGrantDEK(unlockedSeed, verified.blobBytes, unlockedRecipientPk);
     let guestFrame;
     try {
-      assertOpCurrent(gen);
+      assertApprovalCurrent();
       guestFrame = await sealGuestUse(guestPub, opened.dek, transcriptBytes);
-      assertOpCurrent(gen);
+      assertApprovalCurrent();
     } finally {
       wipeBytes(opened.dek);
     }
@@ -1860,7 +1870,7 @@ export function createVaultClient(shell, config) {
       proposalDigest: proposal.proposal_digest,
       expectedGen: gen,
     });
-    assertOpCurrent(gen);
+    assertApprovalCurrent();
 
     const postApproveNowSec = sampleNowSec(opts);
     if (
@@ -1871,6 +1881,7 @@ export function createVaultClient(shell, config) {
       throw new Error("lease guest offer or grant expired before approval submission");
     }
 
+    assertApprovalCurrent();
     const approveRes = await shell.fetchVaultAPI(
       "/leases/v1/approve",
       "POST",

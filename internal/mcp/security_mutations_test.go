@@ -13938,6 +13938,7 @@ type faultInjectingLeaseStore struct {
 	mu              sync.Mutex
 	blockRecordCh   chan struct{}
 	enteredRecordCh chan struct{}
+	ignoreBlockCtx  bool
 	onBindAndEvent  func(ev LeaseEventInput)
 	onRecordEvent   func(ev LeaseEventInput)
 }
@@ -13946,6 +13947,15 @@ func (f *faultInjectingLeaseStore) setBlockGate(blockCh, enteredCh chan struct{}
 	f.mu.Lock()
 	f.blockRecordCh = blockCh
 	f.enteredRecordCh = enteredCh
+	f.ignoreBlockCtx = false
+	f.mu.Unlock()
+}
+
+func (f *faultInjectingLeaseStore) setUncooperativeBlockGate(blockCh, enteredCh chan struct{}) {
+	f.mu.Lock()
+	f.blockRecordCh = blockCh
+	f.enteredRecordCh = enteredCh
+	f.ignoreBlockCtx = true
 	f.mu.Unlock()
 }
 
@@ -13997,6 +14007,7 @@ func (f *faultInjectingLeaseStore) RecordLeaseEvent(ctx context.Context, ev Leas
 	f.mu.Lock()
 	blockCh := f.blockRecordCh
 	enteredCh := f.enteredRecordCh
+	ignoreCtx := f.ignoreBlockCtx
 	hook := f.onRecordEvent
 	f.mu.Unlock()
 
@@ -14008,10 +14019,14 @@ func (f *faultInjectingLeaseStore) RecordLeaseEvent(ctx context.Context, ev Leas
 			}
 		}
 
-		select {
-		case <-blockCh:
-		case <-ctx.Done():
-			return fmt.Errorf("fault store record lease event canceled: %w", ctx.Err())
+		if ignoreCtx {
+			<-blockCh
+		} else {
+			select {
+			case <-blockCh:
+			case <-ctx.Done():
+				return fmt.Errorf("fault store record lease event canceled: %w", ctx.Err())
+			}
 		}
 	}
 
@@ -15710,6 +15725,464 @@ func TestSecurityMutation_28_DelegatedLeasesIsolationAndRevocation(t *testing.T)
 
 				if !strings.Contains(gotFBBody, `"schedules":["lease-m365@example.test"]`) {
 					t.Fatalf("freebusy Graph POST body = %q, want single matching schedule", gotFBBody)
+				}
+			})
+
+			t.Run("16_r2_finding1_post_bind_commit_to_notify_barrier", func(t *testing.T) {
+				t.Parallel()
+
+				h := newLeaseTestHarness(ctx, t, backend, true)
+				h.enrollVaultAndGoogleGrant(ctx)
+
+				jwt, _, _ := h.issueBrokerFamily(ctx, "cli-r2-f1-barrier", []string{scopeRead}, 24*time.Hour)
+				pReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":600,"max_calls":5}`))
+				pReq.Header.Set("Authorization", "Bearer "+jwt)
+
+				pRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec, pReq)
+
+				if pRec.Code != http.StatusCreated {
+					t.Fatalf("proposal = %d (%s)", pRec.Code, pRec.Body.String())
+				}
+
+				var prop leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec.Body.Bytes(), &prop)
+
+				// Wrap onGrantReplaced so interactive rotation pauses at callback entry (after DB commit,
+				// while still holding lockSealedGrant) until released!
+				notifyEntered := make(chan struct{})
+				releaseNotify := make(chan struct{})
+
+				h.srv.vaultGrants.mu.Lock()
+				origOnReplaced := h.srv.vaultGrants.onGrantReplaced
+				h.srv.vaultGrants.onGrantReplaced = func(tenant TenantKey, grantID []byte, newGen int64, ownerOpSeq uint64) {
+					if ownerOpSeq == 0 {
+						close(notifyEntered)
+						<-releaseNotify
+					}
+
+					if origOnReplaced != nil {
+						origOnReplaced(tenant, grantID, newGen, ownerOpSeq)
+					}
+				}
+				h.srv.vaultGrants.mu.Unlock()
+
+				type interactiveResult struct {
+					resp vaultExecuteHTTPResponse
+					code int
+					body string
+				}
+
+				interactiveDone := make(chan interactiveResult, 1)
+
+				faultStore := &faultInjectingLeaseStore{inner: h.leaseStore}
+				faultStore.setHooks(func(_ LeaseEventInput) {
+					// Enable rotation for the interactive read so it commits gen 2 while lease approval is
+					// right between BindLeaseFamilyAndRecordEvent and finalizeLeasePublication!
+					h.googleMu.Lock()
+					h.googleRotateRefresh = true
+					h.googleMu.Unlock()
+
+					go func() {
+						resp, code, body := h.executeInteractiveVaultRead(ctx, h.grantID, 1, 1)
+						interactiveDone <- interactiveResult{resp: resp, code: code, body: body}
+					}()
+
+					select {
+					case <-notifyEntered:
+					case <-time.After(5 * time.Second):
+						t.Errorf("timed out waiting for interactive rotation to enter onGrantReplaced")
+						return
+					}
+
+					// Confirm gen 2 is already durably committed in grantStore before finalizeLeasePublication proceeds.
+					rawGrantID, decErr := decodeCanonicalBase64URL(h.grantID, grantIDLen)
+					if decErr != nil {
+						t.Errorf("decode grantID: %v", decErr)
+						return
+					}
+
+					head, headErr := h.srv.leases.grantStore.GetGrant(ctx, h.tenant, rawGrantID)
+					if headErr != nil || head.Generation != 2 {
+						t.Errorf("grant head at notify barrier = (%+v, %v), want generation 2", head, headErr)
+					}
+				}, nil)
+
+				h.srv.leases.mu.Lock()
+				h.srv.leases.leaseStore = faultStore
+				h.srv.leases.mu.Unlock()
+
+				type approveResult struct {
+					sum  leaseSummary
+					code int
+					body string
+				}
+
+				approveDone := make(chan approveResult, 1)
+
+				go func() {
+					sum, code, body := h.approveProposalEndToEnd(ctx, prop.PairingRef, 1, 1)
+					approveDone <- approveResult{sum: sum, code: code, body: body}
+				}()
+
+				// Wait until interactive rotation has committed gen 2 and entered onGrantReplaced.
+				select {
+				case <-notifyEntered:
+				case <-time.After(5 * time.Second):
+					close(releaseNotify)
+					t.Fatalf("interactive rotation never reached onGrantReplaced barrier")
+				}
+
+				// finalizeLeasePublication MUST block on lockSealedGrant rather than racing ahead to return 201!
+				select {
+				case res := <-approveDone:
+					close(releaseNotify)
+					t.Fatalf("stale approval completed prematurely while commit-to-notify lock was held: code=%d gen=%d body=%s", res.code, res.sum.Generation, res.body)
+				case <-time.After(40 * time.Millisecond):
+				}
+
+				close(releaseNotify)
+
+				appRes := <-approveDone
+				if appRes.code != http.StatusConflict {
+					t.Fatalf("stale post-bind approval = %d (gen=%d, body=%s), want 409 conflict", appRes.code, appRes.sum.Generation, appRes.body)
+				}
+
+				intRes := <-interactiveDone
+				if intRes.code != http.StatusOK || intRes.resp.Generation != 2 || !intRes.resp.Rotated {
+					t.Fatalf("interactive rotation = (%d, gen=%d, rot=%v, %s), want 200 gen=2 rotated", intRes.code, intRes.resp.Generation, intRes.resp.Rotated, intRes.body)
+				}
+
+				if active := h.srv.leases.ListOwnerLeases(h.tenant); len(active) != 0 {
+					t.Fatalf("owner leases after rejected stale publication = %+v, want 0", active)
+				}
+
+				evs := waitForLeaseEventKind(ctx, t, h.leaseStore, LeaseEventRevoked)
+				hasIssued := false
+				hasRevokedRotated := false
+
+				for _, ev := range evs {
+					if ev.Event == LeaseEventIssued {
+						hasIssued = true
+					}
+
+					if ev.Event == LeaseEventRevoked && ev.Reason == "grant_rotated" {
+						hasRevokedRotated = true
+					}
+				}
+
+				if !hasIssued || !hasRevokedRotated {
+					t.Fatalf("expected issued + reconciling grant_rotated revoked audit events, got %+v", evs)
+				}
+			})
+
+			t.Run("17_r2_finding3_workit_read_local_validation_before_reservation", func(t *testing.T) {
+				t.Parallel()
+
+				// 17a. Invalid-only batch on a 1-call gmail.users.messages.list lease (no max_limit) MUST NOT
+				// reserve calls, emit dispatch/exhausted, or exhaust the lease!
+				h := newLeaseTestHarness(ctx, t, backend, true)
+				h.enrollVaultAndGoogleGrant(ctx)
+
+				jwt1, _, _ := h.issueBrokerFamily(ctx, "cli-r2-f3-invalid", []string{scopeRead}, 24*time.Hour)
+				pReq1 := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail.users.messages.list","gmail.users.messages.get"],"duration_s":600,"max_calls":1}`))
+				pReq1.Header.Set("Authorization", "Bearer "+jwt1)
+
+				pRec1 := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec1, pReq1)
+
+				if pRec1.Code != http.StatusCreated {
+					t.Fatalf("proposal 17a = %d (%s)", pRec1.Code, pRec1.Body.String())
+				}
+
+				var prop1 leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec1.Body.Bytes(), &prop1)
+
+				if _, c, b := h.approveProposalEndToEnd(ctx, prop1.PairingRef, 1, 1); c != http.StatusCreated {
+					t.Fatalf("approve 17a = %d (%s)", c, b)
+				}
+
+				sess1 := h.mcpInit(ctx, jwt1)
+				readsBefore := h.googleReadCount.Load()
+
+				_, badOnlyResp := h.mcpCall(ctx, jwt1, sess1, toolNameWorkitRead, map[string]any{
+					"calls": []map[string]any{
+						{"id": "bad1", "op": "gmail.users.messages.list", "args": map[string]any{"maxResults": "not-an-int"}},
+					},
+				})
+				if badOnlyResp.Error != nil {
+					t.Fatalf("invalid-only workit_read returned RPC error %+v, want local item error result", badOnlyResp.Error)
+				}
+
+				rawBad, _ := json.Marshal(badOnlyResp.Result)
+				if !strings.Contains(string(rawBad), errCodeInvalidArguments) {
+					t.Fatalf("invalid-only workit_read result = %s, want %s", string(rawBad), errCodeInvalidArguments)
+				}
+
+				if h.googleReadCount.Load() != readsBefore {
+					t.Fatalf("invalid-only workit_read hit upstream provider (%d reads)", h.googleReadCount.Load()-readsBefore)
+				}
+
+				active1 := h.srv.leases.ListOwnerLeases(h.tenant)
+				if len(active1) != 1 || active1[0].UsedCalls != 0 || active1[0].MaxCalls != 1 {
+					t.Fatalf("after invalid-only batch, active leases = %+v, want 1 active lease with 0/1 used", active1)
+				}
+
+				evs1, err := h.leaseStore.ListLeaseEvents(ctx, 0)
+				if err != nil {
+					t.Fatalf("ListLeaseEvents 17a: %v", err)
+				}
+
+				for _, ev := range evs1 {
+					if ev.Event == LeaseEventDispatch || ev.Event == LeaseEventExhausted {
+						t.Fatalf("invalid-only batch emitted unexpected %q event: %+v", ev.Event, evs1)
+					}
+				}
+
+				// Missing call IDs and duplicate call IDs MUST also consume 0 calls and emit 0 dispatch events!
+				for _, badEnvelope := range []map[string]any{
+					{"calls": []map[string]any{{"id": "", "op": "gmail.users.messages.list"}}},
+					{"calls": []map[string]any{
+						{"id": "dup", "op": "gmail.users.messages.list"},
+						{"id": "dup", "op": "gmail.users.messages.list"},
+					}},
+				} {
+					_, envResp := h.mcpCall(ctx, jwt1, sess1, toolNameWorkitRead, badEnvelope)
+					if envResp.Error != nil {
+						t.Fatalf("missing/dup id returned RPC error %+v, want MCP tool IsError result", envResp.Error)
+					}
+
+					rawEnv, _ := json.Marshal(envResp.Result)
+					if !strings.Contains(string(rawEnv), `"isError":true`) {
+						t.Fatalf("missing/dup id result = %s, want isError:true", string(rawEnv))
+					}
+				}
+
+				if h.googleReadCount.Load() != readsBefore {
+					t.Fatalf("missing/dup id hit upstream provider!")
+				}
+
+				activeAfterEnv := h.srv.leases.ListOwnerLeases(h.tenant)
+				if len(activeAfterEnv) != 1 || activeAfterEnv[0].UsedCalls != 0 {
+					t.Fatalf("after missing/dup id, active leases = %+v, want 0/1 used", activeAfterEnv)
+				}
+
+				// 17b. Mixed batch on the SAME 1-call lease: invalid type + missing required param + 1 valid item!
+				// Must reserve ONLY 1 call, execute ONLY the valid item, and return all 3 results cleanly!
+				_, mixedResp := h.mcpCall(ctx, jwt1, sess1, toolNameWorkitRead, map[string]any{
+					"calls": []map[string]any{
+						{"id": "bad-type", "op": "gmail.users.messages.list", "args": map[string]any{"maxResults": "nope"}},
+						{"id": "missing-req", "op": "gmail.users.messages.get", "args": map[string]any{}},
+						{"id": "good-list", "op": "gmail.users.messages.list", "args": map[string]any{"maxResults": 5}},
+					},
+				})
+				if mixedResp.Error != nil {
+					t.Fatalf("mixed batch on 1-call lease failed: %+v", mixedResp.Error)
+				}
+
+				if gotReads := h.googleReadCount.Load() - readsBefore; gotReads != 1 {
+					t.Fatalf("mixed batch upstream provider reads = %d, want exactly 1", gotReads)
+				}
+
+				var toolRes mcpToolResult
+				rawMixed, _ := json.Marshal(mixedResp.Result)
+				_ = json.Unmarshal(rawMixed, &toolRes)
+
+				var envOut readEnvelopeResponse
+				if len(toolRes.Content) == 0 || json.Unmarshal([]byte(toolRes.Content[0].Text), &envOut) != nil {
+					t.Fatalf("decode mixed batch response failed: %s", string(rawMixed))
+				}
+
+				if len(envOut.Results) != 3 {
+					t.Fatalf("mixed batch result count = %d, want 3", len(envOut.Results))
+				}
+
+				if envOut.Results[0].Error == nil || envOut.Results[0].Error.Code != errCodeInvalidArguments {
+					t.Fatalf("mixed[0] = %+v, want invalid_arguments", envOut.Results[0])
+				}
+
+				if envOut.Results[1].Error == nil || envOut.Results[1].Error.Code != errCodeMissingRequiredParam {
+					t.Fatalf("mixed[1] = %+v, want missing_required_param", envOut.Results[1])
+				}
+
+				if envOut.Results[2].Error != nil || !envOut.Results[2].Complete {
+					t.Fatalf("mixed[2] = %+v, want completed live result", envOut.Results[2])
+				}
+
+				evsFinal := waitForLeaseEventKind(ctx, t, h.leaseStore, LeaseEventExhausted)
+				dispatchCount := 0
+
+				for _, ev := range evsFinal {
+					if ev.Event == LeaseEventDispatch {
+						dispatchCount++
+
+						if ev.Calls != 1 || ev.Ops != "gmail.users.messages.list" {
+							t.Fatalf("mixed batch dispatch audit = %+v, want calls=1 ops=gmail.users.messages.list", ev)
+						}
+					}
+				}
+
+				if dispatchCount != 1 {
+					t.Fatalf("expected exactly 1 dispatch audit event, got %d (%+v)", dispatchCount, evsFinal)
+				}
+			})
+
+			t.Run("18_r2_finding4_bounded_close_audit_drain_timeout", func(t *testing.T) {
+				t.Parallel()
+
+				// 18a. Uncooperative blocked audit writer ignoring ctx.Done(): Close() MUST return at auditDrainTimeout
+				// (< 150ms for 25ms timeout) BEFORE the blocked writer is released!
+				h := newLeaseTestHarness(ctx, t, backend, true)
+				h.enrollVaultAndGoogleGrant(ctx)
+
+				jwt, _, _ := h.issueBrokerFamily(ctx, "cli-r2-f4-close", []string{scopeRead}, 24*time.Hour)
+				pReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":600,"max_calls":5}`))
+				pReq.Header.Set("Authorization", "Bearer "+jwt)
+
+				pRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec, pReq)
+
+				var prop leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec.Body.Bytes(), &prop)
+
+				sum, c, b := h.approveProposalEndToEnd(ctx, prop.PairingRef, 1, 1)
+				if c != http.StatusCreated {
+					t.Fatalf("approve 18a = %d (%s)", c, b)
+				}
+
+				blockCh := make(chan struct{})
+				enteredCh := make(chan struct{}, 1)
+				unblocked := false
+
+				defer func() {
+					if !unblocked {
+						close(blockCh)
+					}
+				}()
+
+				faultStore := &faultInjectingLeaseStore{inner: h.leaseStore}
+				faultStore.setUncooperativeBlockGate(blockCh, enteredCh)
+
+				h.srv.leases.mu.Lock()
+				h.srv.leases.leaseStore = faultStore
+				h.srv.leases.auditDrainTimeout = 25 * time.Millisecond
+				auditDone := h.srv.leases.auditDone
+				h.srv.leases.mu.Unlock()
+
+				directJWT := h.issueDirectToken(h.sub, []string{scopeRead, scopeWrite})
+				delReq := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/leases/v1/"+sum.LeaseID, nil)
+				delReq.Header.Set("Authorization", "Bearer "+directJWT)
+
+				delRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(delRec, delReq)
+
+				if delRec.Code != http.StatusNoContent {
+					t.Fatalf("DELETE 18a = %d, want 204", delRec.Code)
+				}
+
+				select {
+				case <-enteredCh:
+				case <-time.After(time.Second):
+					t.Fatalf("audit worker did not enter uncooperative blocked writer")
+				}
+
+				closeStart := time.Now()
+				_ = h.srv.Close()
+				closeElapsed := time.Since(closeStart)
+
+				if closeElapsed > 150*time.Millisecond {
+					t.Fatalf("Close() with uncooperative blocked audit writer took %v, want < 150ms (auditDrainTimeout=25ms)", closeElapsed)
+				}
+
+				// Confirm writer is STILL blocked after Close() already returned!
+				select {
+				case <-auditDone:
+					t.Fatalf("auditDone was already closed while uncooperative gate was still held")
+				default:
+				}
+
+				// Release uncooperative gate and ensure background goroutine finishes cleanly without panic or race.
+				close(blockCh)
+				unblocked = true
+
+				select {
+				case <-auditDone:
+				case <-time.After(time.Second):
+					t.Fatalf("audit worker did not exit after uncooperative gate released")
+				}
+
+				// 18b. Built-in MemoryTokenStore mutex held across Close(): Close() returns promptly AND
+				// canceled best-effort write MUST NOT append a stale event after mutex unlock!
+				if backend == "memory" {
+					hMem := newLeaseTestHarness(ctx, t, "memory", true)
+					hMem.enrollVaultAndGoogleGrant(ctx)
+
+					jwtM, _, _ := hMem.issueBrokerFamily(ctx, "cli-r2-f4-memmu", []string{scopeRead}, 24*time.Hour)
+					pReqM := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+						strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":600,"max_calls":5}`))
+					pReqM.Header.Set("Authorization", "Bearer "+jwtM)
+
+					pRecM := httptest.NewRecorder()
+					hMem.srv.Handler().ServeHTTP(pRecM, pReqM)
+
+					var propM leaseProposalCreateHTTPResponse
+					_ = json.Unmarshal(pRecM.Body.Bytes(), &propM)
+
+					sumM, cM, bM := hMem.approveProposalEndToEnd(ctx, propM.PairingRef, 1, 1)
+					if cM != http.StatusCreated {
+						t.Fatalf("approve 18b = %d (%s)", cM, bM)
+					}
+
+					memStore, ok := hMem.leaseStore.(*MemoryTokenStore)
+					if !ok {
+						t.Fatalf("expected *MemoryTokenStore")
+					}
+
+					beforeEvents, _ := memStore.ListLeaseEvents(ctx, 0)
+
+					hMem.srv.leases.mu.Lock()
+					hMem.srv.leases.auditDrainTimeout = 25 * time.Millisecond
+					memAuditDone := hMem.srv.leases.auditDone
+					hMem.srv.leases.mu.Unlock()
+
+					// Hold MemoryTokenStore mutex so the background audit write blocks on m.mu.Lock().
+					memStore.mu.Lock()
+					memUnlocked := false
+
+					defer func() {
+						if !memUnlocked {
+							memStore.mu.Unlock()
+						}
+					}()
+
+					if !hMem.srv.leases.RevokeByID(hMem.tenant, sumM.LeaseID, "owner_revoke") {
+						t.Fatalf("RevokeByID failed")
+					}
+
+					memCloseStart := time.Now()
+					_ = hMem.srv.Close()
+					memCloseElapsed := time.Since(memCloseStart)
+
+					if memCloseElapsed > 150*time.Millisecond {
+						t.Fatalf("Close() with MemoryTokenStore.mu held took %v, want < 150ms", memCloseElapsed)
+					}
+
+					memStore.mu.Unlock()
+					memUnlocked = true
+
+					select {
+					case <-memAuditDone:
+					case <-time.After(time.Second):
+						t.Fatalf("memory audit worker did not exit after store mutex unlocked")
+					}
+
+					afterEvents, _ := memStore.ListLeaseEvents(ctx, 0)
+					if len(afterEvents) != len(beforeEvents) {
+						t.Fatalf("canceled best-effort audit wrote stale event after MemoryTokenStore.mu unlock: before=%d after=%d", len(beforeEvents), len(afterEvents))
+					}
 				}
 			})
 		})

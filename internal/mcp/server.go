@@ -430,6 +430,7 @@ func NewServer(cfg Config) (*Server, error) {
 			VaultGrants:  vaultGrants,
 			Catalog:      tools.catalog,
 			WriteCatalog: tools.writeCatalog,
+			Tools:        tools,
 			Now:          cfg.Now,
 		})
 

@@ -7892,6 +7892,14 @@
     }
     async function approveLeaseProposal(opts) {
       const gen = currentGen();
+      const assertReviewCurrent = opts && typeof opts.assertReviewCurrent === "function" ? opts.assertReviewCurrent : null;
+      const assertApprovalCurrent = () => {
+        assertOpCurrent(gen);
+        if (assertReviewCurrent) {
+          assertReviewCurrent();
+        }
+      };
+      assertApprovalCurrent();
       if (!unlockedSeed || !unlockedVaultId || !unlockedRecipientPk) {
         throw new Error("vault must be unlocked before approving a delegated lease");
       }
@@ -7941,7 +7949,7 @@
         proposalDigest: proposal.proposal_digest,
         expectedGen: gen
       });
-      assertOpCurrent(gen);
+      assertApprovalCurrent();
       const offerRes = await shell.fetchVaultAPI(
         "/leases/v1/proposals/offer",
         "POST",
@@ -7954,7 +7962,7 @@
         },
         gen
       );
-      assertOpCurrent(gen);
+      assertApprovalCurrent();
       const offer = offerRes.data;
       const postOfferNowSec = sampleNowSec(opts);
       verifySelectedGrantPreOpen({
@@ -8020,12 +8028,13 @@
         decodeBase64URL(offer.offer_signature),
         transcriptBytes
       );
+      assertApprovalCurrent();
       const opened = await openGrantDEK(unlockedSeed, verified.blobBytes, unlockedRecipientPk);
       let guestFrame;
       try {
-        assertOpCurrent(gen);
+        assertApprovalCurrent();
         guestFrame = await sealGuestUse(guestPub, opened.dek, transcriptBytes);
-        assertOpCurrent(gen);
+        assertApprovalCurrent();
       } finally {
         wipeBytes(opened.dek);
       }
@@ -8035,11 +8044,12 @@
         proposalDigest: proposal.proposal_digest,
         expectedGen: gen
       });
-      assertOpCurrent(gen);
+      assertApprovalCurrent();
       const postApproveNowSec = sampleNowSec(opts);
       if (postApproveNowSec >= offer.offer_expiry || postApproveNowSec >= offer.proposal.deadline || BigInt(postApproveNowSec) >= verified.parsed.binding.expiresAt) {
         throw new Error("lease guest offer or grant expired before approval submission");
       }
+      assertApprovalCurrent();
       const approveRes = await shell.fetchVaultAPI(
         "/leases/v1/approve",
         "POST",
@@ -8942,9 +8952,12 @@
             setCheckboxChecked(doc, "lease-approve-confirm", false);
             throw new Error("look up a valid lease pairing reference before approving");
           }
+          const matchesActiveLeaseReview = () => leaseLookupSeq === capturedLookupSeq && Boolean(displayedLeaseProposal) && displayedLeaseProposal.pairing_ref === capturedProposal.pairing_ref && displayedLeaseProposal.proposal_digest === capturedProposal.proposal_digest && Boolean(displayedLeaseGrant) && sameGrantTarget(capturedGrant, displayedLeaseGrant) && sameVaultVersion(capturedVaultVersion, displayedVaultVersion) && readInputValue(doc, "lease-pairing-ref-input").trim() === capturedPairingRef;
           const assertReviewTargetCurrent = () => {
-            if (leaseLookupSeq !== capturedLookupSeq || !displayedLeaseProposal || displayedLeaseProposal.pairing_ref !== capturedProposal.pairing_ref || displayedLeaseProposal.proposal_digest !== capturedProposal.proposal_digest || readInputValue(doc, "lease-pairing-ref-input").trim() !== capturedPairingRef || !isCheckboxChecked(doc, "lease-approve-confirm")) {
-              setCheckboxChecked(doc, "lease-approve-confirm", false);
+            if (!matchesActiveLeaseReview() || !isCheckboxChecked(doc, "lease-approve-confirm")) {
+              if (leaseLookupSeq === capturedLookupSeq) {
+                setCheckboxChecked(doc, "lease-approve-confirm", false);
+              }
               throw new Error("reviewed lease proposal or confirmation changed before approval; review and confirm again");
             }
           };
@@ -8952,12 +8965,16 @@
           assertReviewTargetCurrent();
           const freshVault = manifest && manifest.has_vault && manifest.vault ? manifest.vault : null;
           if (!freshVault || freshVault.vault_id !== capturedVaultVersion.vaultId || freshVault.epoch !== capturedVaultVersion.epoch || freshVault.revision !== capturedVaultVersion.revision) {
-            setCheckboxChecked(doc, "lease-approve-confirm", false);
+            if (leaseLookupSeq === capturedLookupSeq) {
+              setCheckboxChecked(doc, "lease-approve-confirm", false);
+            }
             throw new Error("vault state changed before lease approval; review and approve again");
           }
           let grant = findGrantById(manifest, capturedGrant.grant_id);
           if (!grant || !sameGrantTarget(capturedGrant, grant)) {
-            setCheckboxChecked(doc, "lease-approve-confirm", false);
+            if (leaseLookupSeq === capturedLookupSeq) {
+              setCheckboxChecked(doc, "lease-approve-confirm", false);
+            }
             throw new Error("reviewed vault grant changed before lease approval; review and confirm again");
           }
           if (!grant.blob || !client.getUnlockedState().unlocked) {
@@ -8967,21 +8984,26 @@
             grant = findGrantById(manifest, capturedGrant.grant_id);
           }
           if (!grant || !grant.blob || !sameGrantTarget(capturedGrant, grant)) {
-            setCheckboxChecked(doc, "lease-approve-confirm", false);
+            if (leaseLookupSeq === capturedLookupSeq) {
+              setCheckboxChecked(doc, "lease-approve-confirm", false);
+            }
             throw new Error("matching vault grant changed or is unavailable; unlock and review again");
           }
           assertReviewTargetCurrent();
           await client.approveLeaseProposal({
             manifest,
             proposal: capturedProposal,
-            grant
+            grant,
+            assertReviewCurrent: assertReviewTargetCurrent
           });
-          leaseLookupSeq += 1;
-          displayedLeaseProposal = null;
-          displayedLeaseGrant = null;
-          setCheckboxChecked(doc, "lease-approve-confirm", false);
-          setInputValue(doc, "lease-pairing-ref-input", "");
-          shell.setText("lease-proposal-summary", "");
+          if (matchesActiveLeaseReview()) {
+            leaseLookupSeq += 1;
+            displayedLeaseProposal = null;
+            displayedLeaseGrant = null;
+            setCheckboxChecked(doc, "lease-approve-confirm", false);
+            setInputValue(doc, "lease-pairing-ref-input", "");
+            shell.setText("lease-proposal-summary", "");
+          }
           const updated = await client.loadManifest();
           renderManifestState(updated);
           await refreshActiveLeases();

@@ -847,6 +847,7 @@ func (r *toolRegistry) registerLeaseTools(leases *leaseManager, baseURL string) 
 
 	r.leases = leases
 	r.leaseBaseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	leases.setToolRegistry(r)
 
 	r.defs = append(r.defs, mcpToolDefinition{
 		Name:        toolNameWorkitLeaseRequest,

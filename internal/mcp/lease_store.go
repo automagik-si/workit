@@ -1120,6 +1120,10 @@ func (m *MemoryTokenStore) RecordLeaseEvent(ctx context.Context, ev LeaseEventIn
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("record memory lease event: %w", err)
+	}
+
 	m.appendLeaseEventLocked(prep)
 
 	return nil

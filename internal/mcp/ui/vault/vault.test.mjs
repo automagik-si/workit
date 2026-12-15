@@ -2943,3 +2943,474 @@ test("Phase 2B-7 R1 Findings 10 & 12: real vault.js IIFE sequences lookups, clea
   assert.equal(revokeSelect.options.length, 0, "pagehide must empty lease-revoke-select options");
   assert.equal(revokeSelect.value, "", "pagehide must clear lease-revoke-select value");
 });
+
+test("Phase 2B-7 R2 Finding 2: clearing input or unchecking confirm during approval aborts with zero POST /leases/v1/approve and preserves newer review UI", async () => {
+  const code = readFileSync(bundlePath, "utf8");
+  const { window, document, elements } = makeTemplateDOM();
+  const nodeCrypto = await import("node:crypto");
+  const vecs = JSON.parse(readFileSync(vectorsPath, "utf8"));
+  const vCase = vecs.cases[1];
+  const signerIdBytes = fromHex(vCase.signer_id_hex);
+  const signerSeed = fromHex(vCase.signer_seed_hex);
+  const pkcs8Prefix = Buffer.from("302e020100300506032b657004220420", "hex");
+  const signerPriv = nodeCrypto.createPrivateKey({
+    key: Buffer.concat([pkcs8Prefix, Buffer.from(signerSeed)]),
+    format: "der",
+    type: "pkcs8",
+  });
+
+  const credBytes = new Uint8Array(16).fill(0x71);
+  const credId = vault.encodeBase64URL(credBytes);
+  const prfInput = new Uint8Array(32).fill(0x72);
+  const prfOut = new Uint8Array(32).fill(0x73);
+  const vmk = new Uint8Array(32).fill(0x74);
+  const salt = new Uint8Array(32).fill(0x75);
+  const seedSalt = new Uint8Array(32).fill(0x76);
+  const vaultIdBytes = new Uint8Array(16).fill(0x77);
+  const grantIdBytes = new Uint8Array(16).fill(0x78);
+  const kp = await vault.generateXWingKeyPair();
+  const guestKP = await vault.generateXWingKeyPair();
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const vBytes = vault.buildVaultContextV({
+    environment: "production",
+    resourceURL: "https://workit.automagik.si",
+    issuer: "https://id.automagik.si",
+    subject: "user-lease-r2",
+    rpId: "automagik.si",
+    vaultId: vaultIdBytes,
+    epoch: 1n,
+    vaultPublicKey: kp.publicKey,
+  });
+  const pkSlot = {
+    kind: "passkey",
+    slotId: credBytes,
+    prfInput,
+    salt,
+    wrappedVMK: null,
+  };
+  pkSlot.wrappedVMK = await vault.wrapVMK(vBytes, pkSlot, prfOut, vmk);
+  const wrappedSeed = await vault.wrapSeed(vBytes, seedSalt, vmk, kp.seed);
+
+  const signedGrant = await makePinnedSignedVaultGrant({
+    environment: "production",
+    resourceURL: "https://workit.automagik.si",
+    issuer: "https://id.automagik.si",
+    subject: "user-lease-r2",
+    vaultIdBytes,
+    epoch: 1,
+    grantIdBytes,
+    generation: 1,
+    provider: "google",
+    account: "lease-r2@example.test",
+    recipientPk: kp.publicKey,
+    issuedAt: nowSec - 60,
+    expiresAt: nowSec + 86400,
+    state: "current",
+    revision: 2,
+  });
+
+  const pairingRefA = vault.encodeBase64URL(new Uint8Array(32).fill(0x81));
+  const pairingRefB = vault.encodeBase64URL(new Uint8Array(32).fill(0x82));
+  const proposalDigestBytes = vault.sha256Digest(vault.utf8Bytes("immutable-lease-r2-proposal-a"));
+  const proposalDigestA = vault.encodeBase64URL(proposalDigestBytes);
+  const proposalDigestB = vault.encodeBase64URL(vault.sha256Digest(vault.utf8Bytes("immutable-lease-r2-proposal-b")));
+  const offerId = vault.encodeBase64URL(new Uint8Array(32).fill(0x83));
+  const bootId = new Uint8Array(16).fill(0x84);
+  const challenge = new Uint8Array(32).fill(0x85);
+  const sidA = vault.encodeBase64URL(new Uint8Array(16).fill(0x86));
+  const sidB = vault.encodeBase64URL(new Uint8Array(16).fill(0x87));
+  const leaseId = vault.encodeBase64URL(new Uint8Array(16).fill(0x88));
+  const deadline = nowSec + 1800;
+  const offerExpiry = nowSec + 55;
+
+  const qBytes = vault.marshalOperationProposal({
+    action: "lease_approve",
+    clientId: "broker-client-r2-a",
+    sid: sidA,
+    allowedOps: ["gmail_search"],
+    resourceConstraints: { account: "lease-r2@example.test", provider: "google" },
+    maxCalls: 5n,
+    deadline: BigInt(deadline),
+    requestHash: proposalDigestBytes,
+  });
+  const tBytes = vault.marshalGuestOfferTranscript({
+    bindingBytes: signedGrant.outerB,
+    blobDigest: signedGrant.blobDigest,
+    proposalBytes: qBytes,
+    bootId,
+    challenge,
+    guestPublicKey: guestKP.publicKey,
+    offerExpiry: BigInt(offerExpiry),
+  });
+  const offerMsg = vault.encodeFields(vault.utf8Bytes("workit/offer/v1"), tBytes);
+  const offerSig = new Uint8Array(nodeCrypto.sign(null, Buffer.from(offerMsg), signerPriv));
+
+  let permitSeq = 0;
+  let verifyCount = 0;
+  let pauseOnVerifySeq = 0;
+  let releaseVerify = null;
+  let pauseOnOffer = false;
+  let releaseOffer = null;
+  let pauseOnApprove = false;
+  let releaseApprove = null;
+  let approvePostCount = 0;
+
+  window.fetch = async (url, init) => {
+    const method = (init && init.method) || "GET";
+    if (url === "/vault/v1/session") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          authenticated: true,
+          subject: "user-lease-r2",
+          csrf_token: "csrf-lease-r2",
+          scopes: ["workit:read", "workit:write"],
+        }),
+      };
+    }
+    if (url === "/vault/v1/manifest") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          environment: "production",
+          resource_url: "https://workit.automagik.si",
+          issuer: "https://id.automagik.si",
+          subject: "user-lease-r2",
+          rp_id: "automagik.si",
+          has_vault: true,
+          delegated_leases_enabled: true,
+          vault: {
+            vault_id: vault.encodeBase64URL(vaultIdBytes),
+            epoch: 1,
+            revision: 1,
+            slots: [{ kind: "passkey", slot_id: credId, epoch: 1, prf_input: vault.encodeBase64URL(prfInput) }],
+          },
+          credentials: [{ credential_id: credId, active: true }],
+          grants: [signedGrant.grantRow],
+        }),
+      };
+    }
+    if (url === "/vault/v1/challenge") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          challenge_id: vault.encodeBase64URL(new Uint8Array(32).fill(1)),
+          challenge: vault.encodeBase64URL(new Uint8Array(32).fill(2)),
+          rp_id: "automagik.si",
+        }),
+      };
+    }
+    if (url === "/vault/v1/verify") {
+      verifyCount += 1;
+      const curVerify = verifyCount;
+      if (pauseOnVerifySeq === curVerify) {
+        await new Promise((resolve) => {
+          releaseVerify = resolve;
+        });
+      }
+      permitSeq += 1;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          permit_id: vault.encodeBase64URL(new Uint8Array(32).fill(20 + permitSeq)),
+        }),
+      };
+    }
+    if (url === "/vault/v1/unlock") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          vault_id: vault.encodeBase64URL(vaultIdBytes),
+          epoch: 1,
+          revision: 1,
+          recipient_pk: vault.encodeBase64URL(kp.publicKey),
+          seed_salt: vault.encodeBase64URL(seedSalt),
+          wrapped_seed: vault.encodeBase64URL(wrappedSeed),
+          slots: [
+            {
+              kind: "passkey",
+              slot_id: credId,
+              epoch: 1,
+              prf_input: vault.encodeBase64URL(prfInput),
+              salt: vault.encodeBase64URL(salt),
+              wrapped_vmk: vault.encodeBase64URL(pkSlot.wrappedVMK),
+            },
+          ],
+          grants: [signedGrant.grantRow],
+        }),
+      };
+    }
+    if (url === "/leases/v1/proposals/lookup" && method === "POST") {
+      const body = JSON.parse(init.body);
+      if (body.pairing_ref === pairingRefB) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            pairing_ref: pairingRefB,
+            proposal_digest: proposalDigestB,
+            client_id: "broker-client-r2-b-newer",
+            sid: sidB,
+            provider: "google",
+            account: "lease-r2@example.test",
+            allowed_ops: ["gmail_search"],
+            resource_constraints: { account: "lease-r2@example.test", provider: "google" },
+            requested_duration_s: 1800,
+            max_calls: 5,
+            data_categories: ["Gmail messages"],
+            disclosure_summary: "Newer reviewed lease proposal B",
+            expires_at: new Date((nowSec + 300) * 1000).toISOString(),
+            max_expires_at: new Date((nowSec + 1800) * 1000).toISOString(),
+            grant: signedGrant.grantRow,
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          pairing_ref: pairingRefA,
+          proposal_digest: proposalDigestA,
+          client_id: "broker-client-r2-a",
+          sid: sidA,
+          provider: "google",
+          account: "lease-r2@example.test",
+          allowed_ops: ["gmail_search"],
+          resource_constraints: { account: "lease-r2@example.test", provider: "google" },
+          requested_duration_s: 1800,
+          max_calls: 5,
+          data_categories: ["Gmail messages"],
+          disclosure_summary: "Reviewed lease proposal A",
+          expires_at: new Date((nowSec + 300) * 1000).toISOString(),
+          max_expires_at: new Date((nowSec + 1800) * 1000).toISOString(),
+          grant: signedGrant.grantRow,
+        }),
+      };
+    }
+    if (url === "/leases/v1/proposals/offer" && method === "POST") {
+      if (pauseOnOffer) {
+        await new Promise((resolve) => {
+          releaseOffer = resolve;
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          offer_id: offerId,
+          grant_id: signedGrant.grantRow.grant_id,
+          generation: 1,
+          boot_id: vault.encodeBase64URL(bootId),
+          challenge: vault.encodeBase64URL(challenge),
+          guest_public_key: vault.encodeBase64URL(guestKP.publicKey),
+          offer_expiry: offerExpiry,
+          signer_id: vault.encodeBase64URL(signerIdBytes),
+          offer_signature: vault.encodeBase64URL(offerSig),
+          proposal: {
+            action: "lease_approve",
+            client_id: "broker-client-r2-a",
+            sid: sidA,
+            allowed_ops: ["gmail_search"],
+            resource_constraints: { account: "lease-r2@example.test", provider: "google" },
+            max_calls: 5,
+            deadline,
+            request_hash: proposalDigestA,
+          },
+        }),
+      };
+    }
+    if (url === "/leases/v1/approve" && method === "POST") {
+      approvePostCount += 1;
+      if (pauseOnApprove) {
+        await new Promise((resolve) => {
+          releaseApprove = resolve;
+        });
+      }
+      return {
+        ok: true,
+        status: 201,
+        json: async () => ({
+          lease_id: leaseId,
+          client_id: "broker-client-r2-a",
+          provider: "google",
+          account: "lease-r2@example.test",
+          allowed_ops: ["gmail_search"],
+          resource_constraints: { account: "lease-r2@example.test", provider: "google" },
+          max_calls: 5,
+          used_calls: 0,
+          generation: 1,
+          rotated: false,
+          expires_at: new Date(deadline * 1000).toISOString(),
+        }),
+      };
+    }
+    if (url === "/leases/v1" && method === "GET") {
+      return { ok: true, status: 200, json: async () => ({ leases: [] }) };
+    }
+    throw new Error("unexpected fetch " + method + " " + url);
+  };
+  window.navigator = {
+    credentials: {
+      get: async () => ({
+        rawId: credBytes.buffer,
+        response: {
+          clientDataJSON: vault.utf8Bytes("{}").buffer,
+          authenticatorData: new Uint8Array(37).buffer,
+          signature: new Uint8Array(64).buffer,
+        },
+        getClientExtensionResults: () => ({ prf: { results: { first: prfOut.buffer } } }),
+      }),
+    },
+  };
+  window.setTimeout = () => 1;
+  window.clearTimeout = () => {};
+
+  const sandbox = {
+    window,
+    document,
+    crypto: globalThis.crypto,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+    DataView,
+    BigInt,
+    btoa,
+    atob,
+    Buffer,
+    URL,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+  };
+  vm.runInNewContext(code, sandbox);
+
+  const refInput = elements.get("lease-pairing-ref-input");
+  const summaryEl = elements.get("lease-proposal-summary");
+  const confirmBox = elements.get("lease-approve-confirm");
+  const errorEl = elements.get("vault-error");
+
+  await waitForCondition(
+    () => elements.get("vault-grants-list").textContent.includes("lease-r2@example.test"),
+    "initial bootstrap loaded manifest",
+    elements,
+  );
+
+  // Unlock once so approve clicks exercise the two lease_approve ceremonies (offer + final approve).
+  elements.get("vault-unlock-btn").click();
+  await waitForCondition(
+    () => elements.get("vault-status").textContent.includes("unlocked"),
+    "vault unlocked via passkey",
+    elements,
+  );
+
+  // Case 2a: Clear pairing ref input DURING the final verification response (right before POST /leases/v1/approve).
+  refInput.value = pairingRefA;
+  elements.get("lease-lookup-btn").click();
+  await waitForCondition(
+    () => summaryEl.textContent.includes("broker-client-r2-a"),
+    "proposal A displayed",
+    elements,
+  );
+  confirmBox.checked = true;
+
+  // Next two /vault/v1/verify calls are offerCeremony (verifyCount+1) and final approveCeremony (verifyCount+2).
+  pauseOnVerifySeq = verifyCount + 2;
+  releaseVerify = null;
+  elements.get("lease-approve-btn").click();
+  await waitForCondition(
+    () => typeof releaseVerify === "function",
+    "paused at final verification response before POST /leases/v1/approve",
+    elements,
+  );
+
+  // User clears the pairing ref input and dispatches its input event during final verification!
+  refInput.value = "";
+  refInput.dispatch("input");
+  assert.equal(summaryEl.textContent, "", "clearing input must clear summary");
+  assert.equal(confirmBox.checked, false, "clearing input must uncheck confirmation");
+
+  releaseVerify();
+  await waitForCondition(
+    () => errorEl.textContent.includes("changed before approval"),
+    "approval aborted cleanly after input cleared during final verification",
+    elements,
+  );
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(approvePostCount, 0, "clearing input during final verification must send ZERO POST /leases/v1/approve calls");
+
+  // Case 2b: Uncheck confirmation DURING /leases/v1/proposals/offer (before opening W!).
+  errorEl.textContent = "";
+  pauseOnVerifySeq = 0;
+  pauseOnOffer = true;
+  releaseOffer = null;
+  refInput.value = pairingRefA;
+  elements.get("lease-lookup-btn").click();
+  await waitForCondition(
+    () => summaryEl.textContent.includes("broker-client-r2-a"),
+    "proposal A re-displayed for case 2b",
+    elements,
+  );
+  confirmBox.checked = true;
+  const verifyBeforeCase2b = verifyCount;
+  elements.get("lease-approve-btn").click();
+  await waitForCondition(
+    () => typeof releaseOffer === "function",
+    "paused at offer response before opening W",
+    elements,
+  );
+  confirmBox.checked = false;
+  releaseOffer();
+  await waitForCondition(
+    () => errorEl.textContent.includes("changed before approval"),
+    "approval aborted cleanly after unchecking confirm before opening W",
+    elements,
+  );
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(approvePostCount, 0, "unchecking confirm before opening W must send ZERO POST /leases/v1/approve calls");
+  assert.equal(verifyCount, verifyBeforeCase2b + 1, "must abort before second verify ceremony when unchecked before opening W");
+
+  // Case 2c: On completion of an already-submitted POST /leases/v1/approve, DO NOT clobber a newer review UI!
+  errorEl.textContent = "";
+  pauseOnOffer = false;
+  pauseOnApprove = true;
+  releaseApprove = null;
+  refInput.value = pairingRefA;
+  elements.get("lease-lookup-btn").click();
+  await waitForCondition(
+    () => summaryEl.textContent.includes("broker-client-r2-a"),
+    "proposal A re-displayed for case 2c",
+    elements,
+  );
+  confirmBox.checked = true;
+  elements.get("lease-approve-btn").click();
+  await waitForCondition(
+    () => typeof releaseApprove === "function",
+    "POST /leases/v1/approve in flight",
+    elements,
+  );
+  assert.equal(approvePostCount, 1, "one legitimate POST /leases/v1/approve sent");
+
+  // While approval A is in flight on the wire, user starts reviewing proposal B!
+  refInput.value = pairingRefB;
+  refInput.dispatch("input");
+  elements.get("lease-lookup-btn").click();
+  await waitForCondition(
+    () => summaryEl.textContent.includes("broker-client-r2-b-newer"),
+    "newer proposal B displayed while approval A completes",
+    elements,
+  );
+  confirmBox.checked = true;
+
+  releaseApprove();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(refInput.value, pairingRefB, "completed old approval must NOT clear newer pairing ref input");
+  assert.equal(summaryEl.textContent.includes("broker-client-r2-b-newer"), true, "completed old approval must NOT clear newer proposal summary");
+  assert.equal(confirmBox.checked, true, "completed old approval must NOT clear newer confirmation checkbox");
+});

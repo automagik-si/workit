@@ -2282,6 +2282,9 @@ func (e *vaultGrantEngine) exchangeAndPersistVaultGrant(
 			return "", time.Time{}, grantseal.GrantBinding{}, 0, false, rotErr
 		}
 
+		// Notify lease manager WHILE still holding lockSealedGrant(offer.grantID) so no concurrent
+		// lease publication can observe a gap between CommitVaultGrantReplacement and latestGrantGen.
+		// Preserves canonical lock ordering: credentialLock -> lockSealedGrant -> leaseManager.mu.
 		e.mu.Lock()
 		onReplaced := e.onGrantReplaced
 		e.mu.Unlock()

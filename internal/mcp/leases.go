@@ -338,18 +338,20 @@ func makeLeaseGrantGenKey(tenant TenantKey, grantID []byte) leaseGrantGenKey {
 }
 
 type leaseManagerConfig struct {
-	Environment  string
-	ResourceURL  string
-	BaseURL      string
-	LeaseStore   LeaseStore
-	VaultStore   VaultStore
-	GrantStore   GrantStore
-	OAuthAS      *oauthAS
-	Custody      *guestCustodyEngine
-	VaultGrants  *vaultGrantEngine
-	Catalog      *googleReadCatalog
-	WriteCatalog *googleWriteCatalog
-	Now          func() time.Time
+	Environment       string
+	ResourceURL       string
+	BaseURL           string
+	LeaseStore        LeaseStore
+	VaultStore        VaultStore
+	GrantStore        GrantStore
+	OAuthAS           *oauthAS
+	Custody           *guestCustodyEngine
+	VaultGrants       *vaultGrantEngine
+	Catalog           *googleReadCatalog
+	WriteCatalog      *googleWriteCatalog
+	Tools             *toolRegistry
+	Now               func() time.Time
+	AuditDrainTimeout time.Duration
 }
 
 type leaseManager struct {
@@ -364,25 +366,26 @@ type leaseManager struct {
 	vaultGrants  *vaultGrantEngine
 	catalog      *googleReadCatalog
 	writeCatalog *googleWriteCatalog
+	tools        *toolRegistry
 	nowFn        func() time.Time
 
-	mu                   sync.Mutex
-	closed               bool
-	nextSeq              uint64
-	proposalsByRef       map[string]*leaseProposal
-	proposalByFamily     map[string]string // familyID -> refHashHex
-	activatingByFamily   map[string]*inFlightLeaseActivation
-	offersByID           map[string]*ephemeralLeaseOffer
-	leasesByFamily       map[string]*activeLease
-	leasesByID           map[string]*activeLease
-	inFlightAct          map[uint64]*inFlightLeaseActivation
-	latestGrantGen       map[leaseGrantGenKey]int64
-	auditCh              chan LeaseEventInput
-	auditStop            chan struct{}
-	auditDone            chan struct{}
-	auditCancel          context.CancelFunc
-	auditShutdownTimeout time.Duration
-	testHookAfterExch    func(ctx context.Context)
+	mu                 sync.Mutex
+	closed             bool
+	nextSeq            uint64
+	proposalsByRef     map[string]*leaseProposal
+	proposalByFamily   map[string]string // familyID -> refHashHex
+	activatingByFamily map[string]*inFlightLeaseActivation
+	offersByID         map[string]*ephemeralLeaseOffer
+	leasesByFamily     map[string]*activeLease
+	leasesByID         map[string]*activeLease
+	inFlightAct        map[uint64]*inFlightLeaseActivation
+	latestGrantGen     map[leaseGrantGenKey]int64
+	auditCh            chan LeaseEventInput
+	auditStop          chan struct{}
+	auditDone          chan struct{}
+	auditCancel        context.CancelFunc
+	auditDrainTimeout  time.Duration
+	testHookAfterExch  func(ctx context.Context)
 }
 
 func newLeaseManager(cfg leaseManagerConfig) *leaseManager {
@@ -396,28 +399,34 @@ func newLeaseManager(cfg leaseManagerConfig) *leaseManager {
 		nowFn = time.Now
 	}
 
+	drainTimeout := cfg.AuditDrainTimeout
+	if drainTimeout <= 0 {
+		drainTimeout = leaseAuditShutdownTimeout
+	}
+
 	mgr := &leaseManager{
-		environment:          env,
-		resourceURL:          strings.TrimRight(strings.TrimSpace(cfg.ResourceURL), "/"),
-		baseURL:              strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
-		leaseStore:           cfg.LeaseStore,
-		vaultStore:           cfg.VaultStore,
-		grantStore:           cfg.GrantStore,
-		oauthAS:              cfg.OAuthAS,
-		custody:              cfg.Custody,
-		vaultGrants:          cfg.VaultGrants,
-		catalog:              cfg.Catalog,
-		writeCatalog:         cfg.WriteCatalog,
-		nowFn:                nowFn,
-		proposalsByRef:       make(map[string]*leaseProposal),
-		proposalByFamily:     make(map[string]string),
-		activatingByFamily:   make(map[string]*inFlightLeaseActivation),
-		offersByID:           make(map[string]*ephemeralLeaseOffer),
-		leasesByFamily:       make(map[string]*activeLease),
-		leasesByID:           make(map[string]*activeLease),
-		inFlightAct:          make(map[uint64]*inFlightLeaseActivation),
-		latestGrantGen:       make(map[leaseGrantGenKey]int64),
-		auditShutdownTimeout: leaseAuditShutdownTimeout,
+		environment:        env,
+		resourceURL:        strings.TrimRight(strings.TrimSpace(cfg.ResourceURL), "/"),
+		baseURL:            strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
+		leaseStore:         cfg.LeaseStore,
+		vaultStore:         cfg.VaultStore,
+		grantStore:         cfg.GrantStore,
+		oauthAS:            cfg.OAuthAS,
+		custody:            cfg.Custody,
+		vaultGrants:        cfg.VaultGrants,
+		catalog:            cfg.Catalog,
+		writeCatalog:       cfg.WriteCatalog,
+		tools:              cfg.Tools,
+		nowFn:              nowFn,
+		proposalsByRef:     make(map[string]*leaseProposal),
+		proposalByFamily:   make(map[string]string),
+		activatingByFamily: make(map[string]*inFlightLeaseActivation),
+		offersByID:         make(map[string]*ephemeralLeaseOffer),
+		leasesByFamily:     make(map[string]*activeLease),
+		leasesByID:         make(map[string]*activeLease),
+		inFlightAct:        make(map[uint64]*inFlightLeaseActivation),
+		latestGrantGen:     make(map[leaseGrantGenKey]int64),
+		auditDrainTimeout:  drainTimeout,
 	}
 
 	if cfg.LeaseStore != nil {
@@ -425,6 +434,16 @@ func newLeaseManager(cfg leaseManagerConfig) *leaseManager {
 	}
 
 	return mgr
+}
+
+func (m *leaseManager) setToolRegistry(tools *toolRegistry) {
+	if m == nil {
+		return
+	}
+
+	m.mu.Lock()
+	m.tools = tools
+	m.mu.Unlock()
 }
 
 // startLeaseAuditWorker launches the server-lifetime bounded async best-effort audit worker.
@@ -514,7 +533,7 @@ func (m *leaseManager) Close() {
 	auditStop := m.auditStop
 	auditDone := m.auditDone
 	auditCancel := m.auditCancel
-	shutdownTimeout := m.auditShutdownTimeout
+	drainTimeout := m.auditDrainTimeout
 	m.mu.Unlock()
 
 	for _, ch := range waitChans {
@@ -524,20 +543,23 @@ func (m *leaseManager) Close() {
 	if !alreadyClosed && auditStop != nil {
 		close(auditStop)
 
-		if shutdownTimeout <= 0 {
-			shutdownTimeout = leaseAuditShutdownTimeout
+		if drainTimeout <= 0 {
+			drainTimeout = leaseAuditShutdownTimeout
 		}
 
-		timer := time.NewTimer(shutdownTimeout)
+		// Bound the best-effort terminal audit worker join strictly by drainTimeout:
+		// cancel the worker context and return immediately at the deadline instead of
+		// blocking unconditionally on an uncooperative or lock-contended store write.
+		timer := time.NewTimer(drainTimeout)
+		defer timer.Stop()
+
 		select {
 		case <-auditDone:
-			timer.Stop()
 		case <-timer.C:
-			if auditCancel != nil {
-				auditCancel()
-			}
+		}
 
-			<-auditDone
+		if auditCancel != nil {
+			auditCancel()
 		}
 	}
 }
@@ -629,6 +651,10 @@ func (m *leaseManager) runAuditWorker(workerCtx context.Context) {
 			m.writeBestEffortEvent(workerCtx, ev)
 		case <-m.auditStop:
 			for {
+				if workerCtx.Err() != nil {
+					return
+				}
+
 				select {
 				case ev := <-m.auditCh:
 					m.writeBestEffortEvent(workerCtx, ev)
@@ -2134,13 +2160,51 @@ func (m *leaseManager) finalizeLeasePublication(
 ) (leaseSummary, error) {
 	leaseID := placeholder.leaseID
 
+	// Canonical lock ordering: lockSealedGrant -> leaseManager.mu (consistent with
+	// exchangeAndPersistVaultGrant: credentialLock -> lockSealedGrant -> leaseManager.mu).
+	// Holding lockSealedGrant across the authoritative GrantHead re-read and RAM promotion
+	// eliminates the commit-to-notification gap with concurrent grant replacements.
+	var unlockGrant func()
+	if m.vaultGrants != nil && m.vaultGrants.connections != nil {
+		unlockGrant = m.vaultGrants.connections.lockSealedGrant(offer.grantID)
+	}
+
+	vaultChangedDuringBind := false
+	headChangedDuringBind := false
+
+	var headExpiresAt int64
+
+	if actCtx.Err() == nil {
+		if m.vaultStore != nil {
+			curVault, vErr := m.vaultStore.GetVaultByOwner(actCtx, offer.tenant)
+			if vErr != nil || !bytes.Equal(curVault.VaultID, offer.vaultID) || curVault.Epoch != offer.epoch {
+				vaultChangedDuringBind = true
+			}
+		}
+
+		if !vaultChangedDuringBind && m.grantStore != nil {
+			curHead, hErr := m.grantStore.GetGrant(actCtx, offer.tenant, offer.grantID)
+			if hErr != nil ||
+				curHead.Mode != CustodyVault ||
+				curHead.State != GrantStateCurrent ||
+				!bytes.Equal(curHead.VaultID, offer.vaultID) ||
+				curHead.Epoch != offer.epoch ||
+				curHead.Generation != finalGen {
+				headChangedDuringBind = true
+			} else {
+				headExpiresAt = curHead.ExpiresAt
+			}
+		}
+	}
+
 	m.mu.Lock()
 	pubNow := m.now()
-	expiredDuringBind := !pubNow.Before(expiresAt) ||
+	expiredDuringBind := (headExpiresAt > 0 && headExpiresAt <= pubNow.Unix()) ||
+		!pubNow.Before(expiresAt) ||
 		pubNow.Unix() >= expiresAt.Unix() ||
 		!pubNow.Before(offer.proposalExpiresAt) ||
 		time.Since(placeholder.createdMono) >= placeholder.maxLifetime
-	rotatedDuringBind := m.latestGrantGen[grantKey] > finalGen
+	rotatedDuringBind := vaultChangedDuringBind || headChangedDuringBind || m.latestGrantGen[grantKey] > finalGen
 	revokedDuringBind := m.closed || act.aborted || placeholder.revoked || actCtx.Err() != nil || m.vaultGrants.isRetiringOrClosed(offer.tenant, offer.grantID)
 
 	if expiredDuringBind || rotatedDuringBind || revokedDuringBind {
@@ -2156,6 +2220,10 @@ func (m *leaseManager) finalizeLeasePublication(
 		placeholder.wipe()
 		m.mu.Unlock()
 
+		if unlockGrant != nil {
+			unlockGrant()
+		}
+
 		return leaseSummary{}, m.recordFailedActivationAudit(pubNow, offer, leaseID, expiresAt, expiredDuringBind, rotatedDuringBind)
 	}
 
@@ -2163,6 +2231,10 @@ func (m *leaseManager) finalizeLeasePublication(
 	placeholder.publishing = false
 	summary := placeholder.summary(rotated)
 	m.mu.Unlock()
+
+	if unlockGrant != nil {
+		unlockGrant()
+	}
 
 	return summary, nil
 }
@@ -2796,8 +2868,8 @@ func (m *leaseManager) PrepareDispatch(
 		return nil, nil, nil, errLeaseUnlockRequired
 	}
 
-	// Validate op & resource constraints against the active lease policy BEFORE reserving calls.
-	callOps, callCount, policyErr := m.validateLeaseToolCallLocked(lease, toolName, rawArgs)
+	// Validate op, resource constraints, and (for workit_read) prepare catalog requests BEFORE reserving calls.
+	callOps, callCount, preparedRead, policyErr := m.validateLeaseToolCallLocked(lease, toolName, rawArgs, now)
 	if policyErr != nil {
 		deniedEv := lease.auditEvent(now, LeaseEventDenied, "policy_denied")
 		m.mu.Unlock()
@@ -2805,6 +2877,28 @@ func (m *leaseManager) PrepareDispatch(
 		m.recordBestEffortAudit(deniedEv)
 
 		return nil, nil, nil, policyErr
+	}
+
+	if callCount == 0 && preparedRead != nil {
+		// All items failed local envelope or catalog argument validation: return local errors with
+		// zero call reservation, zero dispatch/exhausted audit, and no access token exposed.
+		exec := &resolvedGrantExecution{
+			tenant:              lease.tenant,
+			grantID:             cloneBytes(lease.grantID),
+			generation:          lease.generation,
+			provider:            lease.provider,
+			account:             lease.account,
+			scopes:              cloneStringSlice(lease.scopes),
+			confirmedScopes:     cloneStringSlice(lease.confirmedScopes),
+			allowedOps:          cloneStringSlice(lease.allowedOps),
+			resourceConstraints: cloneStringMap(lease.resourceConstraints),
+			expiresAt:           lease.expiresAt,
+			isDelegatedLease:    true,
+			maxHTTPRequests:     0,
+		}
+		m.mu.Unlock()
+
+		return withPreparedWorkitRead(ctx, preparedRead), exec, func() {}, nil
 	}
 
 	if lease.usedCalls+callCount > lease.maxCalls {
@@ -2911,6 +3005,10 @@ func (m *leaseManager) PrepareDispatch(
 	if !m.verifyPostAuditDispatch(callCtx, familyID, lease, validatedLeaseID, validatedRev) {
 		releaseFn()
 		return nil, nil, nil, errLeaseUnlockRequired
+	}
+
+	if preparedRead != nil {
+		callCtx = withPreparedWorkitRead(callCtx, preparedRead)
 	}
 
 	return callCtx, exec, releaseFn, nil
@@ -3376,84 +3474,133 @@ func (m *leaseManager) validateLeaseToolCallLocked(
 	lease *activeLease,
 	toolName string,
 	rawArgs json.RawMessage,
-) ([]string, int64, error) {
+	now time.Time,
+) ([]string, int64, *preparedWorkitReadPlan, error) {
 	if isForbiddenLeaseTool(toolName) && toolName != toolNameWorkitRead {
-		return nil, 0, fmt.Errorf("%w: tool %q is forbidden", errLeaseOperationDenied, toolName)
+		return nil, 0, nil, fmt.Errorf("%w: tool %q is forbidden", errLeaseOperationDenied, toolName)
 	}
 
 	if toolName == toolDriveRead {
-		return nil, 0, fmt.Errorf("%w: tool %q requires multiple upstream calls and is not permitted on delegated leases", errLeaseOperationDenied, toolName)
+		return nil, 0, nil, fmt.Errorf("%w: tool %q requires multiple upstream calls and is not permitted on delegated leases", errLeaseOperationDenied, toolName)
 	}
 
 	if rawArgsHasGenericURL(rawArgs) {
-		return nil, 0, fmt.Errorf("%w: generic URLs are prohibited on delegated leases", errLeaseOperationDenied)
+		return nil, 0, nil, fmt.Errorf("%w: generic URLs are prohibited on delegated leases", errLeaseOperationDenied)
 	}
 
 	if toolName == toolNameWorkitRead {
-		return m.validateLeaseWorkitReadLocked(lease, rawArgs)
+		return m.validateLeaseWorkitReadLocked(lease, rawArgs, now)
 	}
 
 	if !slices.Contains(lease.allowedOps, toolName) {
-		return nil, 0, fmt.Errorf("%w: tool %q not authorized by lease", errLeaseOperationDenied, toolName)
+		return nil, 0, nil, fmt.Errorf("%w: tool %q not authorized by lease", errLeaseOperationDenied, toolName)
 	}
 
 	if err := validateLeaseDedicatedToolArgs(lease, toolName, rawArgs); err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 
-	return []string{toolName}, 1, nil
+	return []string{toolName}, 1, nil, nil
 }
 
 func (m *leaseManager) validateLeaseWorkitReadLocked(
 	lease *activeLease,
 	rawArgs json.RawMessage,
-) ([]string, int64, error) {
+	now time.Time,
+) ([]string, int64, *preparedWorkitReadPlan, error) {
 	if lease.provider != ProviderGoogle {
-		return nil, 0, fmt.Errorf("%w: workit_read requires a google lease", errLeaseOperationDenied)
+		return nil, 0, nil, fmt.Errorf("%w: workit_read requires a google lease", errLeaseOperationDenied)
 	}
 
 	if len(bytes.TrimSpace(rawArgs)) == 0 {
-		return nil, 0, fmt.Errorf("%w: invalid workit_read payload", errLeaseOperationDenied)
+		return nil, 0, nil, fmt.Errorf("%w: invalid workit_read payload", errLeaseOperationDenied)
 	}
 
 	env, err := decodeStrictLeaseArgs[readEnvelopeRequest](rawArgs)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 
 	if len(env.Calls) == 0 || len(env.Calls) > maxWorkitReadCalls {
-		return nil, 0, fmt.Errorf("%w: batch size must be between 1 and %d", errLeaseOperationDenied, maxWorkitReadCalls)
+		return nil, 0, nil, fmt.Errorf("%w: batch size must be between 1 and %d", errLeaseOperationDenied, maxWorkitReadCalls)
 	}
 
 	if acct := normalizeAccount(env.Account); acct != "" && acct != lease.account {
-		return nil, 0, fmt.Errorf("%w: account mismatch", errLeaseOperationDenied)
+		return nil, 0, nil, fmt.Errorf("%w: account mismatch", errLeaseOperationDenied)
 	}
 
-	ops := make([]string, 0, len(env.Calls))
+	if m.catalog == nil || m.tools == nil || m.tools.cursors == nil {
+		return nil, 0, nil, fmt.Errorf("%w: read catalog unavailable", errLeaseOperationDenied)
+	}
 
-	for _, call := range env.Calls {
-		op := strings.TrimSpace(call.Op)
-		if op == "" || !slices.Contains(lease.allowedOps, op) {
-			return nil, 0, fmt.Errorf("%w: operation %q not authorized by lease", errLeaseOperationDenied, op)
+	for i := range env.Calls {
+		env.Calls[i].ID = strings.TrimSpace(env.Calls[i].ID)
+		env.Calls[i].Op = strings.TrimSpace(env.Calls[i].Op)
+
+		op := env.Calls[i].Op
+		if op == "" {
+			continue
 		}
 
-		if m.catalog == nil {
-			return nil, 0, fmt.Errorf("%w: read catalog unavailable", errLeaseOperationDenied)
+		if !slices.Contains(lease.allowedOps, op) {
+			return nil, 0, nil, fmt.Errorf("%w: operation %q not authorized by lease", errLeaseOperationDenied, op)
 		}
 
 		spec, ok := m.catalog.lookup(op)
 		if !ok {
-			return nil, 0, fmt.Errorf("%w: unknown catalog operation %q", errLeaseOperationDenied, op)
+			return nil, 0, nil, fmt.Errorf("%w: unknown catalog operation %q", errLeaseOperationDenied, op)
 		}
 
-		if err := validateLeaseCatalogCallArgs(lease.resourceConstraints, spec, call.Args); err != nil {
-			return nil, 0, err
+		if err := validateLeaseCatalogCallArgs(lease.resourceConstraints, spec, env.Calls[i].Args); err != nil {
+			return nil, 0, nil, err
 		}
-
-		ops = append(ops, op)
 	}
 
-	return ops, int64(len(env.Calls)), nil
+	seenIDs := make(map[string]struct{}, len(env.Calls))
+	for i := range env.Calls {
+		if env.Calls[i].ID == "" {
+			return nil, 0, &preparedWorkitReadPlan{
+				envelopeErr: fmt.Errorf("%w: call at index %d requires non-empty id", errInvalidReadEnvelope, i),
+			}, nil
+		}
+
+		if _, dup := seenIDs[env.Calls[i].ID]; dup {
+			return nil, 0, &preparedWorkitReadPlan{
+				envelopeErr: fmt.Errorf("%w: duplicate call id %q", errInvalidReadEnvelope, env.Calls[i].ID),
+			}, nil
+		}
+
+		seenIDs[env.Calls[i].ID] = struct{}{}
+
+		if env.Calls[i].Op == "" {
+			return nil, 0, &preparedWorkitReadPlan{
+				envelopeErr: fmt.Errorf("%w: call %q requires non-empty op", errInvalidReadEnvelope, env.Calls[i].ID),
+			}, nil
+		}
+	}
+
+	cred := StoredCredential{
+		Tenant:          lease.tenant,
+		Provider:        ProviderGoogle,
+		Account:         lease.account,
+		Scopes:          cloneStringSlice(lease.scopes),
+		ConfirmedScopes: cloneStringSlice(lease.confirmedScopes),
+	}
+	results, dispatchList := m.tools.prepareReadBatch(env.Calls, lease.tenant, cred, now)
+
+	ops := make([]string, 0, len(dispatchList))
+	for _, prep := range dispatchList {
+		ops = append(ops, prep.req.Op)
+	}
+
+	plan := &preparedWorkitReadPlan{
+		account:      lease.account,
+		catalogHash:  m.catalog.CatalogHash,
+		results:      results,
+		dispatchList: dispatchList,
+	}
+
+	return ops, int64(len(dispatchList)), plan, nil
 }
 
 func validateLeaseAccountArg(lease *activeLease, rawAccount string) error {

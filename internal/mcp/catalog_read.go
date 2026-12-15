@@ -879,9 +879,149 @@ type preparedReadCall struct {
 	allowedProto      string
 }
 
+type preparedWorkitReadContextKey struct{}
+
+type preparedWorkitReadPlan struct {
+	account      string
+	catalogHash  string
+	results      []readCallResult
+	dispatchList []preparedReadCall
+	envelopeErr  error
+}
+
+func withPreparedWorkitRead(ctx context.Context, plan *preparedWorkitReadPlan) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	return context.WithValue(ctx, preparedWorkitReadContextKey{}, plan)
+}
+
+func preparedWorkitReadFromContext(ctx context.Context) (*preparedWorkitReadPlan, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+
+	plan, ok := ctx.Value(preparedWorkitReadContextKey{}).(*preparedWorkitReadPlan)
+
+	return plan, ok && plan != nil
+}
+
+func (r *toolRegistry) prepareReadBatch(
+	calls []readCallRequest,
+	tenant TenantKey,
+	cred StoredCredential,
+	now time.Time,
+) ([]readCallResult, []preparedReadCall) {
+	results := make([]readCallResult, len(calls))
+	dispatchList := make([]preparedReadCall, 0, len(calls))
+
+	for i, call := range calls {
+		prep, itemErr := r.prepareReadCall(i, call, tenant, cred, now)
+		if itemErr != nil {
+			res := readCallResult{
+				ID:       call.ID,
+				Op:       call.Op,
+				Complete: false,
+				Error:    itemErr,
+			}
+			if op, ok := r.catalog.lookup(call.Op); ok {
+				res.Source = &readCallSource{Provider: string(ProviderGoogle), Service: op.Service, Version: op.Version}
+			}
+
+			results[i] = res
+
+			continue
+		}
+
+		dispatchList = append(dispatchList, prep)
+	}
+
+	return results, dispatchList
+}
+
+func (r *toolRegistry) executePreparedReadBatch(
+	ctx context.Context,
+	httpClient *http.Client,
+	tenant TenantKey,
+	account string,
+	results []readCallResult,
+	dispatchList []preparedReadCall,
+) {
+	sem := make(chan struct{}, maxConcurrentReads)
+	var wg sync.WaitGroup
+
+	for _, prep := range dispatchList {
+		wg.Add(1)
+
+		go func(p preparedReadCall) {
+			defer wg.Done()
+
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[p.index] = cancelledReadResult(p)
+				return
+			}
+
+			results[p.index] = r.executeReadCall(ctx, httpClient, tenant, account, p)
+		}(prep)
+	}
+
+	wg.Wait()
+}
+
 func (r *toolRegistry) toolWorkitRead(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
 	if r.catalog == nil || r.cursors == nil {
 		return nil, fmt.Errorf("%w: read catalog unavailable", errInvalidReadEnvelope)
+	}
+
+	tenant := claims.TenantKey().normalized()
+
+	if plan, hasPlan := preparedWorkitReadFromContext(ctx); hasPlan {
+		if plan.envelopeErr != nil {
+			return nil, plan.envelopeErr
+		}
+
+		if len(plan.dispatchList) == 0 {
+			return readEnvelopeResponse{
+				Account:     plan.account,
+				CatalogHash: plan.catalogHash,
+				Results:     plan.results,
+			}, nil
+		}
+
+		exec, hasSealedGrant := resolvedGrantFromContext(ctx)
+		if !hasSealedGrant {
+			return nil, fmt.Errorf("%w: missing prepared grant execution context", errCustodyOperationDenied)
+		}
+
+		for _, prep := range plan.dispatchList {
+			if !exec.allowsOperation(prep.req.Op) {
+				return nil, fmt.Errorf("%w: %q", errCustodyOperationDenied, prep.req.Op)
+			}
+		}
+
+		useRes, useErr := r.providers.useGrant(ctx, GrantUseRequest{
+			Tenant:        claims.TenantKey(),
+			Provider:      ProviderGoogle,
+			Account:       plan.account,
+			OperationID:   plan.dispatchList[0].req.Op,
+			ReadOnly:      true,
+			CheckRedirect: r.checkReadRedirect,
+		})
+		if useErr != nil {
+			return nil, useErr
+		}
+
+		r.executePreparedReadBatch(ctx, useRes.HTTPClient, tenant, useRes.Account, plan.results, plan.dispatchList)
+
+		return readEnvelopeResponse{
+			Account:     useRes.Account,
+			CatalogHash: plan.catalogHash,
+			Results:     plan.results,
+		}, nil
 	}
 
 	var env readEnvelopeRequest
@@ -945,7 +1085,7 @@ func (r *toolRegistry) toolWorkitRead(ctx context.Context, claims TokenClaims, r
 
 		sealedHTTPClient = useRes.HTTPClient
 		cred = StoredCredential{
-			Tenant:          claims.TenantKey().normalized(),
+			Tenant:          tenant,
 			Provider:        ProviderGoogle,
 			Account:         useRes.Account,
 			Scopes:          cloneStringSlice(useRes.Scopes),
@@ -961,30 +1101,7 @@ func (r *toolRegistry) toolWorkitRead(ctx context.Context, claims TokenClaims, r
 	}
 
 	now := r.nowFn().UTC()
-	tenant := claims.TenantKey().normalized()
-	results := make([]readCallResult, len(env.Calls))
-	dispatchList := make([]preparedReadCall, 0, len(env.Calls))
-
-	for i, call := range env.Calls {
-		prep, itemErr := r.prepareReadCall(i, call, tenant, cred, now)
-		if itemErr != nil {
-			res := readCallResult{
-				ID:       call.ID,
-				Op:       call.Op,
-				Complete: false,
-				Error:    itemErr,
-			}
-			if op, ok := r.catalog.lookup(call.Op); ok {
-				res.Source = &readCallSource{Provider: string(ProviderGoogle), Service: op.Service, Version: op.Version}
-			}
-
-			results[i] = res
-
-			continue
-		}
-
-		dispatchList = append(dispatchList, prep)
-	}
+	results, dispatchList := r.prepareReadBatch(env.Calls, tenant, cred, now)
 
 	if len(dispatchList) > 0 {
 		httpClient := sealedHTTPClient
@@ -997,28 +1114,7 @@ func (r *toolRegistry) toolWorkitRead(ctx context.Context, claims TokenClaims, r
 			}
 		}
 
-		sem := make(chan struct{}, maxConcurrentReads)
-		var wg sync.WaitGroup
-
-		for _, prep := range dispatchList {
-			wg.Add(1)
-
-			go func(p preparedReadCall) {
-				defer wg.Done()
-
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-				case <-ctx.Done():
-					results[p.index] = cancelledReadResult(p)
-					return
-				}
-
-				results[p.index] = r.executeReadCall(ctx, httpClient, tenant, cred.Account, p)
-			}(prep)
-		}
-
-		wg.Wait()
+		r.executePreparedReadBatch(ctx, httpClient, tenant, cred.Account, results, dispatchList)
 	}
 
 	return readEnvelopeResponse{
