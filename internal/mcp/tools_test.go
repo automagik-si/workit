@@ -11,8 +11,11 @@ import (
 	"net/mail"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func callMCPTool(
@@ -136,7 +139,11 @@ func TestTools_EndToEndGoogleAndM365AndScopeAndReadOnlyEnforcement(t *testing.T)
 				"threadId": "t1",
 				"snippet":  "Quarterly update",
 				"payload": map[string]any{
-					"headers": []map[string]any{{"name": "Subject", "value": "Q4 Update"}},
+					"headers": []map[string]any{
+						{"name": "From", "value": "boss@example.com"},
+						{"name": "Subject", "value": "Q4 Update"},
+						{"name": "Date", "value": "Mon, 14 Dec 2026 09:00:00 +0000"},
+					},
 				},
 			})
 		case (r.URL.Path == "/users/me/messages/send" || r.URL.Path == "/gmail/v1/users/me/messages/send") && r.Method == http.MethodPost:
@@ -1006,4 +1013,445 @@ func TestTools_ProviderConfigurationGating(t *testing.T) {
 			t.Fatalf("unexpected providers availability: %+v", statusEnvelope.StructuredContent.Providers)
 		}
 	})
+}
+
+func TestTools_AllParametersDescribedAndAnnotated(t *testing.T) {
+	t.Parallel()
+
+	pub, priv, _ := generateTestEdDSAKey(t, "test-k1")
+
+	store, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatalf("NewMemoryTokenStore: %v", err)
+	}
+
+	srv, err := NewServer(Config{
+		BaseURL:            DefaultResourceURL,
+		ResourceURL:        DefaultResourceURL,
+		UpstreamIssuer:     DefaultUpstreamIssuer,
+		GoogleClientID:     "google-cid",
+		GoogleClientSecret: "google-csec",
+		M365ClientID:       "m365-cid",
+		MasterKey:          testMasterKey(t),
+		TokenStore:         store,
+		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+			StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	t.Cleanup(func() { _ = srv.Close() })
+
+	tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+	sess := initializeTestSession(t, srv, tok)
+
+	defs := listMCPTools(t, srv, tok, sess)
+	if len(defs) != 21 {
+		t.Fatalf("expected 21 registered tools with Google + M365 enabled, got %d", len(defs))
+	}
+
+	type wantHint struct {
+		readOnly    bool
+		destructive bool
+		idempotent  bool
+		openWorld   bool
+	}
+
+	expectedAnnotations := map[string]wantHint{
+		"workit_connection_status":  {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"workit_connect_provider":   {readOnly: false, destructive: false, idempotent: false, openWorld: true},
+		"workit_describe":           {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"workit_read":               {readOnly: true, destructive: false, idempotent: true, openWorld: true},
+		"drive_list":                {readOnly: true, destructive: false, idempotent: true, openWorld: true},
+		"drive_search":              {readOnly: true, destructive: false, idempotent: true, openWorld: true},
+		"drive_get":                 {readOnly: true, destructive: false, idempotent: true, openWorld: true},
+		"drive_read":                {readOnly: true, destructive: false, idempotent: true, openWorld: true},
+		"gmail_search":              {readOnly: true, destructive: false, idempotent: true, openWorld: true},
+		"gmail_get":                 {readOnly: true, destructive: false, idempotent: true, openWorld: true},
+		"calendar_list_events":      {readOnly: true, destructive: false, idempotent: true, openWorld: true},
+		"m365_outlook_search":       {readOnly: true, destructive: false, idempotent: true, openWorld: true},
+		"m365_outlook_get":          {readOnly: true, destructive: false, idempotent: true, openWorld: true},
+		"m365_calendar_events":      {readOnly: true, destructive: false, idempotent: true, openWorld: true},
+		"m365_calendar_freebusy":    {readOnly: true, destructive: false, idempotent: true, openWorld: true},
+		"gmail_send":                {readOnly: false, destructive: true, idempotent: false, openWorld: true},
+		"calendar_create_event":     {readOnly: false, destructive: true, idempotent: false, openWorld: true},
+		"workit_artifact_fetch":     {readOnly: false, destructive: false, idempotent: false, openWorld: true},
+		"workit_docx_inspect":       {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"workit_docx_track_replace": {readOnly: false, destructive: false, idempotent: false, openWorld: false},
+		"workit_artifact_upload":    {readOnly: false, destructive: false, idempotent: false, openWorld: true},
+	}
+
+	var checkSchemaProps func(toolName, path string, schema map[string]any)
+	checkSchemaProps = func(toolName, path string, schema map[string]any) {
+		if schema == nil {
+			return
+		}
+
+		if rawProps, ok := schema["properties"]; ok {
+			props, ok := rawProps.(map[string]any)
+			if !ok {
+				t.Errorf("%s%s: properties is %T, want object", toolName, path, rawProps)
+				return
+			}
+
+			for propName, rawProp := range props {
+				propPath := path + "." + propName
+
+				propSchema, ok := rawProp.(map[string]any)
+				if !ok {
+					t.Errorf("%s%s: property schema is %T, want object", toolName, propPath, rawProp)
+					continue
+				}
+
+				desc, _ := propSchema["description"].(string)
+				if strings.TrimSpace(desc) == "" {
+					t.Errorf("%s%s: missing non-empty description", toolName, propPath)
+				}
+
+				checkSchemaProps(toolName, propPath, propSchema)
+			}
+		}
+
+		if rawItems, ok := schema["items"]; ok {
+			if itemSchema, ok := rawItems.(map[string]any); ok {
+				checkSchemaProps(toolName, path+"[]", itemSchema)
+			}
+		}
+	}
+
+	seen := make(map[string]bool, len(defs))
+	for _, def := range defs {
+		seen[def.Name] = true
+
+		if strings.TrimSpace(def.Description) == "" {
+			t.Errorf("%s: missing tool description", def.Name)
+		}
+
+		if def.Annotations == nil {
+			t.Errorf("%s: missing MCP annotations", def.Name)
+		} else {
+			if def.Annotations.ReadOnlyHint == nil || def.Annotations.DestructiveHint == nil ||
+				def.Annotations.IdempotentHint == nil || def.Annotations.OpenWorldHint == nil {
+				t.Errorf("%s: annotations must explicitly set all four boolean hints, got %+v", def.Name, def.Annotations)
+			} else if want, ok := expectedAnnotations[def.Name]; !ok {
+				t.Errorf("%s: unexpected tool not listed in expectedAnnotations", def.Name)
+			} else if *def.Annotations.ReadOnlyHint != want.readOnly ||
+				*def.Annotations.DestructiveHint != want.destructive ||
+				*def.Annotations.IdempotentHint != want.idempotent ||
+				*def.Annotations.OpenWorldHint != want.openWorld {
+				t.Errorf(
+					"%s: annotations = {readOnly:%v destructive:%v idempotent:%v openWorld:%v}, want %+v",
+					def.Name,
+					*def.Annotations.ReadOnlyHint,
+					*def.Annotations.DestructiveHint,
+					*def.Annotations.IdempotentHint,
+					*def.Annotations.OpenWorldHint,
+					want,
+				)
+			}
+		}
+
+		checkSchemaProps(def.Name, "", def.InputSchema)
+
+		if def.Name == "workit_read" {
+			if strings.Contains(def.Description, "nextPageToken,messages") {
+				t.Errorf("workit_read description should not ask callers to include nextPageToken in fields example: %s", def.Description)
+			}
+
+			if !strings.Contains(def.Description, "next_cursor") {
+				t.Errorf("workit_read description should document automatic next_cursor pagination: %s", def.Description)
+			}
+		}
+	}
+
+	for wantName := range expectedAnnotations {
+		if !seen[wantName] {
+			t.Errorf("expected tool %q missing from tools/list", wantName)
+		}
+	}
+}
+
+func TestToolGmailSearch_MetadataEnrichmentConcurrencyAndGracefulDegradation(t *testing.T) {
+	t.Parallel()
+
+	var (
+		tokenRequests atomic.Int32
+		metaRequests  atomic.Int32
+		inFlight      atomic.Int32
+		maxInFlight   atomic.Int32
+		lastMaxRes    atomic.Value
+	)
+
+	msgOrder := []string{"m-01", "m-02", "m-03", "m-04", "m-05", "m-06", "m-07", "m-08"}
+
+	googleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.URL.Path == "/token":
+			tokenRequests.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "g-at",
+				"token_type":   "Bearer",
+				"expires_in":   3600,
+			})
+		case r.URL.Path == "/users/me/messages" || r.URL.Path == "/gmail/v1/users/me/messages":
+			lastMaxRes.Store(r.URL.Query().Get("maxResults"))
+
+			msgs := make([]map[string]any, 0, len(msgOrder))
+			for _, id := range msgOrder {
+				msgs = append(msgs, map[string]any{
+					"id":       id,
+					"threadId": "thr-" + id,
+				})
+			}
+
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"messages":           msgs,
+				"nextPageToken":      "npt-search-2",
+				"resultSizeEstimate": 42,
+			})
+		case strings.HasPrefix(r.URL.Path, "/users/me/messages/") || strings.HasPrefix(r.URL.Path, "/gmail/v1/users/me/messages/"):
+			metaRequests.Add(1)
+
+			cur := inFlight.Add(1)
+
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+
+			defer inFlight.Add(-1)
+
+			if gotFmt := r.URL.Query().Get("format"); gotFmt != "metadata" {
+				t.Errorf("expected format=metadata, got %q", gotFmt)
+			}
+
+			if gotFields := r.URL.Query().Get("fields"); gotFields != "id,threadId,snippet,payload/headers" {
+				t.Errorf("expected concise metadata fields, got %q", gotFields)
+			}
+
+			hdrs := r.URL.Query()["metadataHeaders"]
+			for _, wantHdr := range []string{"From", "Subject", "Date"} {
+				if !slices.Contains(hdrs, wantHdr) {
+					t.Errorf("metadataHeaders %v missing %q", hdrs, wantHdr)
+				}
+			}
+
+			time.Sleep(25 * time.Millisecond)
+
+			id := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			if id == "m-04" {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"code": 404, "message": "Requested entity was not found."},
+				})
+
+				return
+			}
+
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       id,
+				"threadId": "thr-" + id,
+				"snippet":  "Snippet for " + id,
+				"payload": map[string]any{
+					"headers": []map[string]any{
+						{"name": "From", "value": "sender-" + id + "@example.com"},
+						{"name": "Subject", "value": "Subject " + id},
+						{"name": "Date", "value": "Mon, 14 Dec 2026 10:00:00 +0000"},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer googleSrv.Close()
+
+	pub, priv, _ := generateTestEdDSAKey(t, "test-k1")
+
+	store, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatalf("NewMemoryTokenStore: %v", err)
+	}
+
+	_ = store.Put(context.Background(), StoredCredential{
+		Tenant:       TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"},
+		Provider:     ProviderGoogle,
+		Account:      "alice@example.com",
+		Scopes:       []string{"https://www.googleapis.com/auth/gmail.readonly"},
+		RefreshToken: "alice-g-rt",
+	})
+
+	srv, err := NewServer(Config{
+		BaseURL:            DefaultResourceURL,
+		ResourceURL:        DefaultResourceURL,
+		UpstreamIssuer:     DefaultUpstreamIssuer,
+		GoogleClientID:     "mcp-google-cid",
+		GoogleClientSecret: "mcp-google-csec",
+		GoogleTokenURL:     googleSrv.URL + "/token",
+		GoogleAPIEndpoint:  googleSrv.URL,
+		MasterKey:          testMasterKey(t),
+		TokenStore:         store,
+		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+			StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	t.Cleanup(func() { _ = srv.Close() })
+
+	tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read")
+	sess := initializeTestSession(t, srv, tok)
+
+	// 1. Default include_metadata=true: enriches all messages concurrently, preserves order,
+	//    reuses 1 OAuth token exchange, clamps max_results to 25, and degrades gracefully on 404.
+	resp := callMCPTool(t, srv, tok, sess, "gmail_search", map[string]any{
+		"query":       "is:unread",
+		"max_results": 50,
+	})
+
+	sc := decodeStructuredResult(t, resp)
+	if sc["account"] != "alice@example.com" || sc["next_page_token"] != "npt-search-2" || sc["result_size_estimate"] != float64(42) {
+		t.Fatalf("unexpected gmail_search envelope: %+v", sc)
+	}
+
+	if gotMax, _ := lastMaxRes.Load().(string); gotMax != "25" {
+		t.Fatalf("expected max_results=50 clamped to 25, got %q", gotMax)
+	}
+
+	if gotTok := tokenRequests.Load(); gotTok != 1 {
+		t.Fatalf("expected 1 shared /token exchange across list + metadata fan-out, got %d", gotTok)
+	}
+
+	if peak := maxInFlight.Load(); peak < 2 || peak > gmailSearchMetadataWorkers {
+		t.Fatalf("expected bounded metadata concurrency in [2, %d], observed peak=%d", gmailSearchMetadataWorkers, peak)
+	}
+
+	rawMsgs, ok := sc["messages"].([]any)
+	if !ok || len(rawMsgs) != len(msgOrder) {
+		t.Fatalf("expected %d messages, got %+v", len(msgOrder), sc["messages"])
+	}
+
+	for i, wantID := range msgOrder {
+		msg, ok := rawMsgs[i].(map[string]any)
+		if !ok {
+			t.Fatalf("messages[%d] not an object: %+v", i, rawMsgs[i])
+		}
+
+		if msg["id"] != wantID || msg["thread_id"] != "thr-"+wantID {
+			t.Fatalf("messages[%d] order/id mismatch: got %+v, want id=%s", i, msg, wantID)
+		}
+
+		if wantID == "m-04" {
+			errMsg, _ := msg["metadata_error"].(string)
+			if strings.TrimSpace(errMsg) == "" {
+				t.Fatalf("expected m-04 to report metadata_error on 404, got %+v", msg)
+			}
+
+			for _, omitted := range []string{"from", "subject", "date", "snippet"} {
+				if _, exists := msg[omitted]; exists {
+					t.Fatalf("expected failed m-04 to omit %q, got %+v", omitted, msg)
+				}
+			}
+
+			continue
+		}
+
+		if msg["from"] != "sender-"+wantID+"@example.com" ||
+			msg["subject"] != "Subject "+wantID ||
+			msg["date"] != "Mon, 14 Dec 2026 10:00:00 +0000" ||
+			msg["snippet"] != "Snippet for "+wantID {
+			t.Fatalf("messages[%d] metadata mismatch: %+v", i, msg)
+		}
+
+		if _, hasErr := msg["metadata_error"]; hasErr {
+			t.Fatalf("messages[%d] unexpected metadata_error: %+v", i, msg)
+		}
+	}
+
+	// 2. include_metadata=false skips all per-message metadata GETs.
+	beforeMeta := metaRequests.Load()
+	noMetaResp := callMCPTool(t, srv, tok, sess, "gmail_search", map[string]any{
+		"query":            "is:unread",
+		"include_metadata": false,
+	})
+	noMetaSC := decodeStructuredResult(t, noMetaResp)
+
+	if metaRequests.Load() != beforeMeta {
+		t.Fatalf("expected zero metadata GETs with include_metadata=false, got %d new calls", metaRequests.Load()-beforeMeta)
+	}
+
+	noMetaMsgs := noMetaSC["messages"].([]any)
+	if len(noMetaMsgs) != len(msgOrder) {
+		t.Fatalf("expected %d messages with include_metadata=false, got %d", len(msgOrder), len(noMetaMsgs))
+	}
+
+	first := noMetaMsgs[0].(map[string]any)
+	if first["id"] != "m-01" || first["thread_id"] != "thr-m-01" {
+		t.Fatalf("unexpected minimal message: %+v", first)
+	}
+
+	for _, absent := range []string{"from", "subject", "date", "snippet"} {
+		if _, exists := first[absent]; exists {
+			t.Fatalf("expected %q omitted when include_metadata=false, got %+v", absent, first)
+		}
+	}
+
+	// 3. Context cancellation aborts metadata fetch and surfaces an error instead of partial cancelled results.
+	cancelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "g-at", "token_type": "Bearer", "expires_in": 3600})
+		case "/users/me/messages", "/gmail/v1/users/me/messages":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"messages": []map[string]any{{"id": "slow-1", "threadId": "thr-1"}},
+			})
+		default:
+			<-r.Context().Done()
+		}
+	}))
+	defer cancelSrv.Close()
+
+	cancelServer, err := NewServer(Config{
+		BaseURL:            DefaultResourceURL,
+		ResourceURL:        DefaultResourceURL,
+		UpstreamIssuer:     DefaultUpstreamIssuer,
+		GoogleClientID:     "mcp-google-cid",
+		GoogleClientSecret: "mcp-google-csec",
+		GoogleTokenURL:     cancelSrv.URL + "/token",
+		GoogleAPIEndpoint:  cancelSrv.URL,
+		MasterKey:          testMasterKey(t),
+		TokenStore:         store,
+		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+			StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewServer cancel: %v", err)
+	}
+
+	t.Cleanup(func() { _ = cancelServer.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+
+	claims := TokenClaims{
+		Issuer:  DefaultUpstreamIssuer,
+		Subject: "alice",
+		Scopes:  []string{scopeRead},
+	}
+
+	toolRes, rpcCode, callErr := cancelServer.tools.call(ctx, claims, mcpProfileFull, "gmail_search", json.RawMessage(`{"query":"slow"}`))
+	if callErr != nil || rpcCode != 0 || !toolRes.IsError {
+		t.Fatalf("expected cancelled gmail_search to return MCP tool error, got res=%+v rpcCode=%d err=%v", toolRes, rpcCode, callErr)
+	}
 }

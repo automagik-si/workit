@@ -84,58 +84,124 @@ func (r *toolRegistry) registerArtifactTools(artifacts *artifactStore) {
 			Name:        "workit_artifact_fetch",
 			Description: "Fetch a Google Drive file (or Workspace Doc exported as DOCX) or a Gmail attachment into the ephemeral tenant-bound artifact store by reference without returning raw bytes.",
 			InputSchema: objectSchema(map[string]any{
-				"account":          map[string]any{"type": paramTypeString},
-				"source":           map[string]any{"type": paramTypeString, "enum": []string{artifactSourceDrive, artifactSourceGmailAttachment}},
-				"file_id":          map[string]any{"type": paramTypeString},
-				"message_id":       map[string]any{"type": paramTypeString},
-				"attachment_id":    map[string]any{"type": paramTypeString},
-				"export_mime_type": map[string]any{"type": paramTypeString},
-				"export_docx":      map[string]any{"type": paramTypeBoolean},
+				"account": map[string]any{
+					"type":        paramTypeString,
+					"description": descGoogleAccount,
+				},
+				"source": map[string]any{
+					"type":        paramTypeString,
+					"enum":        []string{artifactSourceDrive, artifactSourceGmailAttachment},
+					"description": "Origin of the file to stage: \"drive\" for a Google Drive file or Workspace Doc, or \"gmail_attachment\" for a Gmail attachment.",
+				},
+				"file_id": map[string]any{
+					"type":        paramTypeString,
+					"description": "Google Drive file ID (required when source is \"drive\", for example \"1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms\").",
+				},
+				"message_id": map[string]any{
+					"type":        paramTypeString,
+					"description": "Gmail message ID (required when source is \"gmail_attachment\", for example \"18f4a2b3c4d5e6f7\").",
+				},
+				"attachment_id": map[string]any{
+					"type":        paramTypeString,
+					"description": "Gmail attachment ID from the message payload (required when source is \"gmail_attachment\").",
+				},
+				"export_mime_type": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional export MIME type when fetching a Google Workspace file from Drive (for example \"application/vnd.openxmlformats-officedocument.wordprocessingml.document\" or \"application/pdf\"). Google Docs default to DOCX when omitted.",
+				},
+				"export_docx": map[string]any{
+					"type":        paramTypeBoolean,
+					"description": "Optional boolean; when true and export_mime_type is omitted, exports a Google Workspace file as DOCX. Defaults to false (Google Docs still export as DOCX automatically).",
+				},
 			}, "source"),
-			Requires: scopeRead,
-			Provider: ProviderGoogle,
+			Annotations: toolAnnotations(false, false, false, true),
+			Requires:    scopeRead,
+			Provider:    ProviderGoogle,
 		},
 		mcpToolDefinition{
 			Name:        "workit_docx_inspect",
 			Description: "Inspect a stored DOCX artifact for structured text, paragraph/table counts, comments count, existing tracked changes, and structural validation diagnostics.",
 			InputSchema: objectSchema(map[string]any{
-				"artifact_id": map[string]any{"type": paramTypeString},
-				"max_chars":   map[string]any{"type": paramTypeInteger, "minimum": 1, "maximum": maxDOCXInspectBytes},
+				"artifact_id": map[string]any{
+					"type":        paramTypeString,
+					"description": "Artifact ID of a staged DOCX file returned by workit_artifact_fetch or workit_docx_track_replace.",
+				},
+				"max_chars": map[string]any{
+					"type":        paramTypeInteger,
+					"minimum":     1,
+					"maximum":     maxDOCXInspectBytes,
+					"description": "Optional maximum number of Markdown characters to return in text (1 to 262144; defaults to the 256 KiB byte cap).",
+				},
 			}, "artifact_id"),
-			Requires: scopeRead,
+			Annotations: toolAnnotations(true, false, true, false),
+			Requires:    scopeRead,
 		},
 		mcpToolDefinition{
 			Name:        "workit_docx_track_replace",
 			Description: "Apply validated OOXML tracked-change replacements to a private copy of a stored DOCX artifact, creating a new derived artifact while keeping the original immutable.",
 			InputSchema: objectSchema(map[string]any{
-				"artifact_id": map[string]any{"type": paramTypeString},
-				"author":      map[string]any{"type": paramTypeString},
-				"filename":    map[string]any{"type": paramTypeString},
+				"artifact_id": map[string]any{
+					"type":        paramTypeString,
+					"description": "Artifact ID of the source DOCX artifact to copy and redline (the original artifact remains immutable).",
+				},
+				"author": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional OOXML tracked-change author name (for example \"Alice Smith\"). Defaults to the source artifact's connected account email or \"Workit\".",
+				},
+				"filename": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional output filename for the new derived DOCX artifact (for example \"contract-redlined.docx\"). Defaults to a derived name based on the source filename.",
+				},
 				"edits": map[string]any{
-					"type":     "array",
-					"minItems": 1,
-					"maxItems": maxTrackReplaceEdits,
+					"type":        "array",
+					"minItems":    1,
+					"maxItems":    maxTrackReplaceEdits,
+					"description": "Ordered list of 1 to 100 tracked-change replacement edits to apply sequentially to body paragraphs and tables.",
 					"items": objectSchema(map[string]any{
-						"old":            map[string]any{"type": paramTypeString},
-						"new":            map[string]any{"type": paramTypeString},
-						"expected_count": map[string]any{"type": paramTypeInteger, "minimum": 1},
+						"old": map[string]any{
+							"type":        paramTypeString,
+							"description": "Exact existing text to replace in the document body (case-sensitive).",
+						},
+						"new": map[string]any{
+							"type":        paramTypeString,
+							"description": "Replacement text to insert as an OOXML tracked insertion (may be empty string \"\" for a pure deletion).",
+						},
+						"expected_count": map[string]any{
+							"type":        paramTypeInteger,
+							"minimum":     1,
+							"description": "Exact number of occurrences of \"old\" expected to match; the call fails safely without modifying anything if the actual count differs.",
+						},
 					}, "old", "new", "expected_count"),
 				},
 			}, "artifact_id", "edits"),
-			Requires: scopeRead,
+			Annotations: toolAnnotations(false, false, false, false),
+			Requires:    scopeRead,
 		},
 		mcpToolDefinition{
 			Name:        "workit_artifact_upload",
 			Description: "Upload a stored artifact to Google Drive as a NEW file without overwriting any existing file (requires workit:write and non-read-only server).",
 			InputSchema: objectSchema(map[string]any{
-				"account":          map[string]any{"type": paramTypeString},
-				"artifact_id":      map[string]any{"type": paramTypeString},
-				"name":             map[string]any{"type": paramTypeString},
-				"parent_folder_id": map[string]any{"type": paramTypeString},
+				"account": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional connected Google account email (for example \"alice@example.com\"). Defaults to the artifact's source Google account or the sole connected Google account.",
+				},
+				"artifact_id": map[string]any{
+					"type":        paramTypeString,
+					"description": "Artifact ID of the staged file to upload to Google Drive as a brand-new file.",
+				},
+				"name": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional Drive filename for the newly created file (for example \"contract-redlined.docx\"). Defaults to the stored artifact's filename.",
+				},
+				"parent_folder_id": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional Google Drive folder ID to place the new file into. Defaults to the root of My Drive when omitted.",
+				},
 			}, "artifact_id"),
-			Requires: scopeWrite,
-			IsWrite:  true,
-			Provider: ProviderGoogle,
+			Annotations: toolAnnotations(false, false, false, true),
+			Requires:    scopeWrite,
+			IsWrite:     true,
+			Provider:    ProviderGoogle,
 		},
 	)
 
