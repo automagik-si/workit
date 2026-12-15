@@ -13924,3 +13924,2267 @@ func TestSecurityMutation_27b_VaultLifecycleDrainAndReversibleFreeze(t *testing.
 		}
 	})
 }
+
+var (
+	errInjectedLeaseAuditBind  = errors.New("injected audit bind failure")
+	errInjectedLeaseAuditWrite = errors.New("injected audit write failure")
+)
+
+type faultInjectingLeaseStore struct {
+	inner            LeaseStore
+	failBindAndEvent atomic.Bool
+	failRecordEvent  atomic.Bool
+
+	mu              sync.Mutex
+	blockRecordCh   chan struct{}
+	enteredRecordCh chan struct{}
+	ignoreBlockCtx  bool
+	onBindAndEvent  func(ev LeaseEventInput)
+	onRecordEvent   func(ev LeaseEventInput)
+}
+
+func (f *faultInjectingLeaseStore) setBlockGate(blockCh, enteredCh chan struct{}) {
+	f.mu.Lock()
+	f.blockRecordCh = blockCh
+	f.enteredRecordCh = enteredCh
+	f.ignoreBlockCtx = false
+	f.mu.Unlock()
+}
+
+func (f *faultInjectingLeaseStore) setUncooperativeBlockGate(blockCh, enteredCh chan struct{}) {
+	f.mu.Lock()
+	f.blockRecordCh = blockCh
+	f.enteredRecordCh = enteredCh
+	f.ignoreBlockCtx = true
+	f.mu.Unlock()
+}
+
+func (f *faultInjectingLeaseStore) setHooks(onBind, onRecord func(ev LeaseEventInput)) {
+	f.mu.Lock()
+	f.onBindAndEvent = onBind
+	f.onRecordEvent = onRecord
+	f.mu.Unlock()
+}
+
+func (f *faultInjectingLeaseStore) BindLeaseFamily(ctx context.Context, familyID string, boundAt time.Time) error {
+	if err := f.inner.BindLeaseFamily(ctx, familyID, boundAt); err != nil {
+		return fmt.Errorf("fault store bind lease family: %w", err)
+	}
+
+	return nil
+}
+
+func (f *faultInjectingLeaseStore) IsLeaseFamilyBound(ctx context.Context, familyID string) (bool, error) {
+	bound, err := f.inner.IsLeaseFamilyBound(ctx, familyID)
+	if err != nil {
+		return false, fmt.Errorf("fault store is lease family bound: %w", err)
+	}
+
+	return bound, nil
+}
+
+func (f *faultInjectingLeaseStore) BindLeaseFamilyAndRecordEvent(ctx context.Context, familyID string, boundAt time.Time, ev LeaseEventInput) error {
+	if f.failBindAndEvent.Load() {
+		return errInjectedLeaseAuditBind
+	}
+
+	if err := f.inner.BindLeaseFamilyAndRecordEvent(ctx, familyID, boundAt, ev); err != nil {
+		return fmt.Errorf("fault store bind and record lease event: %w", err)
+	}
+
+	f.mu.Lock()
+	hook := f.onBindAndEvent
+	f.mu.Unlock()
+
+	if hook != nil {
+		hook(ev)
+	}
+
+	return nil
+}
+
+func (f *faultInjectingLeaseStore) RecordLeaseEvent(ctx context.Context, ev LeaseEventInput) error {
+	f.mu.Lock()
+	blockCh := f.blockRecordCh
+	enteredCh := f.enteredRecordCh
+	ignoreCtx := f.ignoreBlockCtx
+	hook := f.onRecordEvent
+	f.mu.Unlock()
+
+	if blockCh != nil {
+		if enteredCh != nil {
+			select {
+			case enteredCh <- struct{}{}:
+			default:
+			}
+		}
+
+		if ignoreCtx {
+			<-blockCh
+		} else {
+			select {
+			case <-blockCh:
+			case <-ctx.Done():
+				return fmt.Errorf("fault store record lease event canceled: %w", ctx.Err())
+			}
+		}
+	}
+
+	if f.failRecordEvent.Load() {
+		return errInjectedLeaseAuditWrite
+	}
+
+	if err := f.inner.RecordLeaseEvent(ctx, ev); err != nil {
+		return fmt.Errorf("fault store record lease event: %w", err)
+	}
+
+	if hook != nil {
+		hook(ev)
+	}
+
+	return nil
+}
+
+func waitForLeaseEventKind(ctx context.Context, t *testing.T, store LeaseStore, want LeaseEventKind) []LeaseEventRecord {
+	t.Helper()
+
+	deadline := time.Now().Add(2 * time.Second)
+
+	for {
+		evs, err := store.ListLeaseEvents(ctx, 0)
+		if err == nil {
+			for _, ev := range evs {
+				if ev.Event == want {
+					return evs
+				}
+			}
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for lease audit event %q (last=%+v)", want, evs)
+		}
+
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (f *faultInjectingLeaseStore) ListLeaseEvents(ctx context.Context, limit int) ([]LeaseEventRecord, error) {
+	evs, err := f.inner.ListLeaseEvents(ctx, limit)
+	if err != nil {
+		return nil, fmt.Errorf("fault store list lease events: %w", err)
+	}
+
+	return evs, nil
+}
+
+func (f *faultInjectingLeaseStore) MarkActiveLeasesInterruptedOnBoot(ctx context.Context, now time.Time) (int64, error) {
+	n, err := f.inner.MarkActiveLeasesInterruptedOnBoot(ctx, now)
+	if err != nil {
+		return 0, fmt.Errorf("fault store mark interrupted: %w", err)
+	}
+
+	return n, nil
+}
+
+func (f *faultInjectingLeaseStore) PurgeExpiredLeaseEvents(ctx context.Context, cutoffUnix int64) (int64, error) {
+	n, err := f.inner.PurgeExpiredLeaseEvents(ctx, cutoffUnix)
+	if err != nil {
+		return 0, fmt.Errorf("fault store purge expired: %w", err)
+	}
+
+	return n, nil
+}
+
+// TestSecurityMutation_28_DelegatedLeasesIsolationAndRevocation is Blue-Team Case 28
+// covering RFC v3 Phase 2B-7 Tier 2 RAM-only delegated leases across BOTH SQLite and
+// Memory backends: feature gate, full pairing/unlock/approve flow, seamless Tier 2
+// broker reads across broker refresh rotation, strict policy & lease-family isolation
+// with zero shared fallback, concurrent call-cap races under -race, exact <=1h and
+// provider access-token cutoffs, immediate revocation across every invalidation trigger
+// (including mid-exchange barrier revocation), required-vs-best-effort audit semantics,
+// cold restart boot interruption with zero RAM restoration, and offline SQLite+WAL capture audit.
+func TestSecurityMutation_28_DelegatedLeasesIsolationAndRevocation(t *testing.T) {
+	t.Parallel()
+
+	for _, backend := range []string{"sqlite", "memory"} {
+		t.Run(backend, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+
+			t.Run("1_feature_gate_off", func(t *testing.T) {
+				t.Parallel()
+
+				h := newLeaseTestHarness(ctx, t, backend, false)
+				brokerJWT, _, _ := h.issueBrokerFamily(ctx, "cli-gate-off", []string{scopeRead}, time.Hour)
+
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals", strings.NewReader(`{}`))
+				req.Header.Set("Authorization", "Bearer "+brokerJWT)
+
+				rec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(rec, req)
+
+				if rec.Code != http.StatusNotFound {
+					t.Fatalf("POST /leases/v1/proposals while disabled = %d, want 404", rec.Code)
+				}
+
+				sessID := h.mcpInit(ctx, brokerJWT)
+				listReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
+				listReq.Header.Set("Authorization", "Bearer "+brokerJWT)
+				listReq.Header.Set(headerMCPSessionID, sessID)
+
+				listRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(listRec, listReq)
+
+				if strings.Contains(listRec.Body.String(), toolNameWorkitLeaseRequest) {
+					t.Fatalf("workit_lease_request must be hidden when EnableDelegatedLeases=false")
+				}
+			})
+
+			t.Run("2_lifecycle_rotation_and_session_isolation", func(t *testing.T) {
+				t.Parallel()
+
+				h := newLeaseTestHarness(ctx, t, backend, true)
+				h.enrollVaultAndGoogleGrant(ctx)
+				h.googleMu.Lock()
+				h.googleRotateRefresh = true
+				h.googleMu.Unlock()
+
+				brokerJWT1, brokerRT1, famID := h.issueBrokerFamily(ctx, "cli-tier2", []string{scopeRead}, 24*time.Hour)
+				sessID := h.mcpInit(ctx, brokerJWT1)
+
+				// Request proposal via metadata-only MCP tool workit_lease_request.
+				code, propCallResp := h.mcpCall(ctx, brokerJWT1, sessID, toolNameWorkitLeaseRequest, map[string]any{
+					"provider":    "google",
+					"account":     "lease-alice@example.test",
+					"allowed_ops": []string{toolGmailSearch, "gmail.users.messages.list"},
+					"resource_constraints": map[string]string{
+						"label":     "INBOX",
+						"max_limit": "5",
+					},
+					"duration_s": 1800,
+					"max_calls":  3,
+				})
+				if code != http.StatusOK || propCallResp.Error != nil {
+					t.Fatalf("workit_lease_request failed: code=%d err=%+v", code, propCallResp.Error)
+				}
+
+				resBytes, _ := json.Marshal(propCallResp.Result)
+				var toolRes mcpToolResult
+				_ = json.Unmarshal(resBytes, &toolRes)
+
+				var propOut leaseProposalCreateHTTPResponse
+				if err := json.Unmarshal([]byte(toolRes.Content[0].Text), &propOut); err != nil {
+					t.Fatalf("decode workit_lease_request output: %v", err)
+				}
+
+				if propOut.PairingRef == "" || propOut.ClientID != "cli-tier2" || !strings.HasSuffix(propOut.UnlockURL, "/unlock") {
+					t.Fatalf("unexpected workit_lease_request output: %+v", propOut)
+				}
+
+				// Human approves at /unlock (triggers Tier 1B rotation too!).
+				summary, appCode, appBody := h.approveProposalEndToEnd(ctx, propOut.PairingRef, 1, 1)
+				if appCode != http.StatusCreated || !summary.Rotated || summary.Generation != 2 {
+					t.Fatalf("approveProposalEndToEnd = %d (%s), summary=%+v", appCode, appBody, summary)
+				}
+
+				// Seamless Tier 2 broker read with NO custom header succeeds (call 1 of 3).
+				httpCode, readResp1 := h.mcpCall(ctx, brokerJWT1, sessID, toolGmailSearch, map[string]any{
+					"query":       "label:INBOX subject:hello",
+					"max_results": 3,
+				})
+				if httpCode != http.StatusOK || readResp1.Error != nil {
+					t.Fatalf("Tier 2 seamless gmail_search failed: code=%d err=%+v", httpCode, readResp1.Error)
+				}
+
+				// Rotate broker refresh token on the SAME sid; new broker JWT seamlessly finds active lease (call 2 of 3).
+				brokerJWT2, brokerRT2, rotCode := h.rotateBrokerToken(ctx, "cli-tier2", brokerRT1)
+				if rotCode != http.StatusOK || brokerJWT2 == "" || brokerRT2 == "" {
+					t.Fatalf("rotateBrokerToken = %d", rotCode)
+				}
+
+				httpCode2, readResp2 := h.mcpCall(ctx, brokerJWT2, sessID, toolNameWorkitRead, map[string]any{
+					"calls": []map[string]any{
+						{
+							"id": "c1",
+							"op": "gmail.users.messages.list",
+							"args": map[string]any{
+								"labelIds":   []string{"INBOX"},
+								"maxResults": 4,
+							},
+						},
+					},
+				})
+				if httpCode2 != http.StatusOK || readResp2.Error != nil {
+					t.Fatalf("Tier 2 workit_read after broker rotation failed: code=%d err=%+v", httpCode2, readResp2.Error)
+				}
+
+				// Transport session ID alone confers NOTHING to another broker family on the same tenant!
+				otherBrokerJWT, _, _ := h.issueBrokerFamily(ctx, "cli-other", []string{scopeRead}, time.Hour)
+
+				otherCode, otherResp := h.mcpCall(ctx, otherBrokerJWT, sessID, toolGmailSearch, map[string]any{
+					"account":     "lease-alice@example.test",
+					"query":       "label:INBOX",
+					"max_results": 2,
+				})
+				if otherCode == http.StatusOK && otherResp.Error == nil {
+					var tr mcpToolResult
+					raw, _ := json.Marshal(otherResp.Result)
+					_ = json.Unmarshal(raw, &tr)
+
+					if !tr.IsError {
+						t.Fatalf("unrelated broker family reused active lease via Mcp-Session-Id alone!")
+					}
+				}
+
+				// Call 3 of 3 exhausts lease; call 4 on LIVE family returns unlock_required (NOT 401)!
+				_, readResp3 := h.mcpCall(ctx, brokerJWT2, sessID, toolGmailSearch, map[string]any{
+					"query":       "label:INBOX third",
+					"max_results": 2,
+				})
+				if readResp3.Error != nil {
+					t.Fatalf("call 3 of 3 failed: %+v", readResp3.Error)
+				}
+
+				httpCode4, readResp4 := h.mcpCall(ctx, brokerJWT2, sessID, toolGmailSearch, map[string]any{
+					"query":       "label:INBOX fourth",
+					"max_results": 2,
+				})
+				if httpCode4 != http.StatusOK || readResp4.Error == nil || !strings.Contains(readResp4.Error.Message, "unlock_required") {
+					t.Fatalf("call 4 after exhaustion = (%d, %+v), want unlock_required", httpCode4, readResp4.Error)
+				}
+
+				// Kill broker family via DELETE /oauth/sessions -> dead family MUST return standard 401!
+				directJWT := h.issueDirectToken(h.sub, []string{scopeRead, scopeWrite})
+				delSessReq := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/oauth/sessions", nil)
+				delSessReq.Header.Set("Authorization", "Bearer "+directJWT)
+
+				delSessRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(delSessRec, delSessReq)
+
+				if delSessRec.Code != http.StatusNoContent {
+					t.Fatalf("DELETE /oauth/sessions = %d, want 204", delSessRec.Code)
+				}
+
+				deadCode, _ := h.mcpCall(ctx, brokerJWT2, sessID, toolGmailSearch, map[string]any{
+					"query":       "label:INBOX dead",
+					"max_results": 2,
+				})
+				if deadCode != http.StatusUnauthorized {
+					t.Fatalf("dead broker family returned %d, want 401", deadCode)
+				}
+
+				_ = famID
+			})
+
+			t.Run("3_policy_and_approved_family_isolation_no_shared_fallback", func(t *testing.T) {
+				t.Parallel()
+
+				h := newLeaseTestHarness(ctx, t, backend, true)
+				h.enrollVaultAndGoogleGrant(ctx)
+
+				// Also link a standing SHARED Google account on the SAME tenant to prove:
+				// (a) lease-bound family NEVER falls back to standing shared credentials,
+				// (b) unrelated non-bound broker family continues reading standing shared unaffected!
+				if err := h.store.Put(ctx, StoredCredential{
+					Tenant:       h.tenant,
+					Provider:     ProviderGoogle,
+					Account:      "shared-alice@example.test",
+					Scopes:       []string{"https://www.googleapis.com/auth/gmail.readonly"},
+					RefreshToken: "shared-rt-positive",
+					UpdatedAt:    h.currentTime(),
+				}); err != nil {
+					t.Fatalf("store shared cred: %v", err)
+				}
+
+				boundJWT, _, _ := h.issueBrokerFamily(ctx, "cli-bound", []string{scopeRead, scopeWrite}, 24*time.Hour)
+				unboundJWT, _, _ := h.issueBrokerFamily(ctx, "cli-unbound", []string{scopeRead}, 24*time.Hour)
+
+				// Propose & approve lease restricted to gmail_search with label=INBOX, query=label:INBOX, max_limit=3.
+				pReqBody := `{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"resource_constraints":{"label":"INBOX","query":"label:INBOX","max_limit":"3"},"duration_s":1800,"max_calls":10}`
+				pReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals", strings.NewReader(pReqBody))
+				pReq.Header.Set("Authorization", "Bearer "+boundJWT)
+
+				pRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec, pReq)
+
+				if pRec.Code != http.StatusCreated {
+					t.Fatalf("proposal = %d (%s)", pRec.Code, pRec.Body.String())
+				}
+
+				var propResp leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec.Body.Bytes(), &propResp)
+
+				summary, appCode, appBody := h.approveProposalEndToEnd(ctx, propResp.PairingRef, 1, 1)
+				if appCode != http.StatusCreated {
+					t.Fatalf("approve = %d (%s)", appCode, appBody)
+				}
+
+				boundSess := h.mcpInit(ctx, boundJWT)
+
+				// tools/list on bound family MUST hide writes, doctor, artifacts, and unapproved tools!
+				listReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
+				listReq.Header.Set("Authorization", "Bearer "+boundJWT)
+				listReq.Header.Set(headerMCPSessionID, boundSess)
+
+				listRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(listRec, listReq)
+
+				for _, forbidden := range []string{"workit_apply", "gmail_send", "workit_connection_status", "workit_artifact_fetch", "drive_list"} {
+					if strings.Contains(listRec.Body.String(), forbidden) {
+						t.Fatalf("tools/list on lease-bound family leaked %q", forbidden)
+					}
+				}
+
+				readsBefore := h.googleReadCount.Load()
+
+				deniedCalls := []struct {
+					name string
+					tool string
+					args any
+				}{
+					{"unapproved_op", toolDriveList, map[string]any{"account": "lease-alice@example.test"}},
+					{"wrong_account_shared_fallback", toolGmailSearch, map[string]any{"account": "shared-alice@example.test", "query": "label:INBOX", "max_results": 2}},
+					{"mismatched_query", toolGmailSearch, map[string]any{"query": "label:SENT", "max_results": 2}},
+					{"exceeds_max_limit", toolGmailSearch, map[string]any{"query": "label:INBOX", "max_results": 5}},
+					{"generic_url", toolGmailSearch, map[string]any{"query": "https://evil.example/a", "max_results": 2}},
+					{"write_gmail_send", "gmail_send", map[string]any{"to": "a@example.test", "subject": "hi", "body": "no"}},
+					{"write_workit_apply", toolNameWorkitApply, map[string]any{"op": "gmail.users.messages.send", "dry_run": true}},
+					{"doctor_status", "workit_connection_status", map[string]any{"check": true}},
+					{"artifact_fetch", "workit_artifact_fetch", map[string]any{"source": "drive", "file_id": "f1"}},
+					{"docx_inspect", "workit_docx_inspect", map[string]any{"artifact_id": "a1"}},
+				}
+
+				for _, dc := range deniedCalls {
+					_, resp := h.mcpCall(ctx, boundJWT, boundSess, dc.tool, dc.args)
+					if resp.Error == nil || resp.Error.Code != -32003 {
+						t.Fatalf("denied case %s got %+v, want -32003 policy denied", dc.name, resp)
+					}
+				}
+
+				// Management and token export HTTP routes MUST be rejected for lease-bound family!
+				for _, mc := range []struct {
+					method string
+					path   string
+				}{
+					{http.MethodGet, "/connections"},
+					{http.MethodPost, "/connections/google/start"},
+					{http.MethodPost, "/connections/google/token"},
+				} {
+					mReq := httptest.NewRequestWithContext(ctx, mc.method, mc.path, strings.NewReader(`{}`))
+					mReq.Header.Set("Authorization", "Bearer "+boundJWT)
+
+					mRec := httptest.NewRecorder()
+					h.srv.Handler().ServeHTTP(mRec, mReq)
+
+					if mRec.Code != http.StatusForbidden {
+						t.Fatalf("lease-bound %s %s = %d, want 403", mc.method, mc.path, mRec.Code)
+					}
+				}
+
+				if h.googleReadCount.Load() != readsBefore {
+					t.Fatalf("denied calls triggered %d upstream provider reads, want 0", h.googleReadCount.Load()-readsBefore)
+				}
+
+				// Revoke lease -> bound family MUST get unlock_required even for shared-alice@example.test (ZERO shared fallback!).
+				directJWT := h.issueDirectToken(h.sub, []string{scopeRead, scopeWrite})
+				delReq := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/leases/v1/"+summary.LeaseID, nil)
+				delReq.Header.Set("Authorization", "Bearer "+directJWT)
+
+				delRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(delRec, delReq)
+
+				if delRec.Code != http.StatusNoContent {
+					t.Fatalf("DELETE lease = %d", delRec.Code)
+				}
+
+				_, postRevoke := h.mcpCall(ctx, boundJWT, boundSess, toolGmailSearch, map[string]any{
+					"account":     "shared-alice@example.test",
+					"query":       "label:INBOX",
+					"max_results": 2,
+				})
+				if postRevoke.Error == nil || !strings.Contains(postRevoke.Error.Message, "unlock_required") {
+					t.Fatalf("revoked bound family targeting shared account = %+v, want unlock_required", postRevoke)
+				}
+
+				// Meanwhile, unrelated non-bound broker family reads its standing shared account unaffected!
+				unboundSess := h.mcpInit(ctx, unboundJWT)
+
+				_, sharedResp := h.mcpCall(ctx, unboundJWT, unboundSess, toolGmailSearch, map[string]any{
+					"account":          "shared-alice@example.test",
+					"query":            "in:inbox",
+					"max_results":      2,
+					"include_metadata": false,
+				})
+				if sharedResp.Error != nil {
+					t.Fatalf("unrelated non-bound family failed to read shared account: %+v", sharedResp.Error)
+				}
+
+				if h.googleReadCount.Load() != readsBefore+1 {
+					t.Fatalf("expected exactly 1 upstream read from unbound family, got %d", h.googleReadCount.Load()-readsBefore)
+				}
+			})
+
+			t.Run("4_concurrent_call_cap_race", func(t *testing.T) {
+				t.Parallel()
+
+				h := newLeaseTestHarness(ctx, t, backend, true)
+				h.enrollVaultAndGoogleGrant(ctx)
+				h.googleMu.Lock()
+				h.googleReadDelay = 10 * time.Millisecond
+				h.googleMu.Unlock()
+
+				brokerJWT, _, _ := h.issueBrokerFamily(ctx, "cli-race", []string{scopeRead}, 24*time.Hour)
+				pReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":1800,"max_calls":5}`))
+				pReq.Header.Set("Authorization", "Bearer "+brokerJWT)
+
+				pRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec, pReq)
+
+				var propResp leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec.Body.Bytes(), &propResp)
+
+				_, appCode, appBody := h.approveProposalEndToEnd(ctx, propResp.PairingRef, 1, 1)
+				if appCode != http.StatusCreated {
+					t.Fatalf("approve = %d (%s)", appCode, appBody)
+				}
+
+				sessID := h.mcpInit(ctx, brokerJWT)
+				startGate := make(chan struct{})
+
+				var (
+					wg       sync.WaitGroup
+					okCount  atomic.Int64
+					rejCount atomic.Int64
+				)
+
+				const workers = 20
+				for range workers {
+					wg.Add(1)
+
+					go func() {
+						defer wg.Done()
+
+						<-startGate
+
+						_, resp := h.mcpCall(ctx, brokerJWT, sessID, toolGmailSearch, map[string]any{
+							"query":            "race",
+							"include_metadata": false,
+						})
+						if resp.Error == nil {
+							var tr mcpToolResult
+							raw, _ := json.Marshal(resp.Result)
+							_ = json.Unmarshal(raw, &tr)
+
+							if !tr.IsError {
+								okCount.Add(1)
+								return
+							}
+						}
+
+						rejCount.Add(1)
+					}()
+				}
+
+				close(startGate)
+				wg.Wait()
+
+				if okCount.Load() != 5 || rejCount.Load() != 15 || h.googleReadCount.Load() != 5 {
+					t.Fatalf("concurrent cap race: ok=%d rej=%d upstream=%d, want 5/15/5", okCount.Load(), rejCount.Load(), h.googleReadCount.Load())
+				}
+			})
+
+			t.Run("5_exact_cutoffs_and_zero_extension", func(t *testing.T) {
+				t.Parallel()
+
+				h := newLeaseTestHarness(ctx, t, backend, true)
+				h.enrollVaultAndGoogleGrant(ctx)
+
+				// Provider access token expires in 120s -> cutoff MUST be now + (120s - 30s) = now + 90s!
+				h.googleMu.Lock()
+				h.googleAccessExpSec = 120
+				h.googleMu.Unlock()
+
+				brokerJWT, brokerRT, _ := h.issueBrokerFamily(ctx, "cli-cutoff", []string{scopeRead}, 24*time.Hour)
+				pReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":3600,"max_calls":10}`))
+				pReq.Header.Set("Authorization", "Bearer "+brokerJWT)
+
+				pRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec, pReq)
+
+				var propResp leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec.Body.Bytes(), &propResp)
+
+				baseNow := h.currentTime()
+
+				summary, appCode, appBody := h.approveProposalEndToEnd(ctx, propResp.PairingRef, 1, 1)
+				if appCode != http.StatusCreated {
+					t.Fatalf("approve = %d (%s)", appCode, appBody)
+				}
+
+				wantExp := baseNow.Add(90 * time.Second)
+				if !summary.ExpiresAt.Equal(wantExp) {
+					t.Fatalf("lease expires_at = %v, want %v (access_exp - 30s)", summary.ExpiresAt, wantExp)
+				}
+
+				// Activity + broker refresh rotation MUST NOT extend lease expiry!
+				sessID := h.mcpInit(ctx, brokerJWT)
+				h.advanceTime(45 * time.Second)
+
+				_, r1 := h.mcpCall(ctx, brokerJWT, sessID, toolGmailSearch, map[string]any{"query": "mid"})
+				if r1.Error != nil {
+					t.Fatalf("mid-lifetime read failed: %+v", r1.Error)
+				}
+
+				brokerJWT2, _, rotCode := h.rotateBrokerToken(ctx, "cli-cutoff", brokerRT)
+				if rotCode != http.StatusOK {
+					t.Fatalf("rotateBrokerToken = %d", rotCode)
+				}
+
+				// Advance past exact cutoff (46s more -> total 91s > 90s). Lease MUST NOT have been extended!
+				h.advanceTime(46 * time.Second)
+
+				_, r2 := h.mcpCall(ctx, brokerJWT2, sessID, toolGmailSearch, map[string]any{"query": "after-cutoff"})
+				if r2.Error == nil || !strings.Contains(r2.Error.Message, "unlock_required") {
+					t.Fatalf("post-cutoff read = %+v, want unlock_required (zero extension)", r2)
+				}
+
+				// Also verify family_exp shorter than 1h clamps expiry accurately.
+				h.googleMu.Lock()
+				h.googleAccessExpSec = 3600
+				h.googleMu.Unlock()
+
+				shortFamJWT, _, _ := h.issueBrokerFamily(ctx, "cli-short-fam", []string{scopeRead}, 180*time.Second)
+				pReq2 := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":3600,"max_calls":10}`))
+				pReq2.Header.Set("Authorization", "Bearer "+shortFamJWT)
+
+				pRec2 := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec2, pReq2)
+
+				var propResp2 leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec2.Body.Bytes(), &propResp2)
+
+				now2 := h.currentTime()
+
+				sum2, appCode2, appBody2 := h.approveProposalEndToEnd(ctx, propResp2.PairingRef, 1, 1)
+				if appCode2 != http.StatusCreated {
+					t.Fatalf("approve short family = %d (%s)", appCode2, appBody2)
+				}
+
+				if !sum2.ExpiresAt.Equal(now2.Add(180 * time.Second)) {
+					t.Fatalf("short family lease expires_at = %v, want %v", sum2.ExpiresAt, now2.Add(180*time.Second))
+				}
+			})
+
+			t.Run("6_immediate_revocation_all_triggers", func(t *testing.T) {
+				t.Parallel()
+
+				createActiveLease := func(h *leaseTestHarness, clientID string, epoch, revision int64) (string, string, string, leaseSummary) {
+					jwt, rt, _ := h.issueBrokerFamily(ctx, clientID, []string{scopeRead}, 24*time.Hour)
+					pReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+						strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":1800,"max_calls":10}`))
+					pReq.Header.Set("Authorization", "Bearer "+jwt)
+
+					pRec := httptest.NewRecorder()
+					h.srv.Handler().ServeHTTP(pRec, pReq)
+
+					if pRec.Code != http.StatusCreated {
+						t.Fatalf("proposal(%s) = %d (%s)", clientID, pRec.Code, pRec.Body.String())
+					}
+
+					var propResp leaseProposalCreateHTTPResponse
+					_ = json.Unmarshal(pRec.Body.Bytes(), &propResp)
+
+					sum, code, body := h.approveProposalEndToEnd(ctx, propResp.PairingRef, epoch, revision)
+					if code != http.StatusCreated {
+						t.Fatalf("approve(%s) = %d (%s)", clientID, code, body)
+					}
+
+					sessID := h.mcpInit(ctx, jwt)
+
+					return jwt, rt, sessID, sum
+				}
+
+				// 6a. Broker refresh reuse revokes family & immediately evicts RAM lease.
+				hReuse := newLeaseTestHarness(ctx, t, backend, true)
+				hReuse.enrollVaultAndGoogleGrant(ctx)
+				jwtA, rtA1, sessA, _ := createActiveLease(hReuse, "cli-reuse", 1, 1)
+
+				jwtA2, _, rotCode := hReuse.rotateBrokerToken(ctx, "cli-reuse", rtA1)
+				if rotCode != http.StatusOK {
+					t.Fatalf("first rotation failed: %d", rotCode)
+				}
+				// Replay old refresh token rtA1 -> reuse detection!
+				_, _, reuseCode := hReuse.rotateBrokerToken(ctx, "cli-reuse", rtA1)
+				if reuseCode != http.StatusBadRequest {
+					t.Fatalf("replayed refresh token returned %d, want 400", reuseCode)
+				}
+
+				if len(hReuse.srv.leases.ListOwnerLeases(hReuse.tenant)) != 0 {
+					t.Fatalf("expected 0 active leases after broker refresh reuse")
+				}
+
+				httpCodeReuse, _ := hReuse.mcpCall(ctx, jwtA2, sessA, toolGmailSearch, map[string]any{"query": "after-reuse"})
+				if httpCodeReuse != http.StatusUnauthorized {
+					t.Fatalf("post-reuse broker call returned %d, want 401", httpCodeReuse)
+				}
+
+				_ = jwtA
+
+				// 6b. Upstream 401 invalid provider token disables lease immediately & records invalid_token!
+				h401 := newLeaseTestHarness(ctx, t, backend, true)
+				h401.enrollVaultAndGoogleGrant(ctx)
+				jwt401, _, sess401, _ := createActiveLease(h401, "cli-401", 1, 1)
+				h401.googleMu.Lock()
+				h401.googleReturn401 = true
+				h401.googleMu.Unlock()
+
+				_, _ = h401.mcpCall(ctx, jwt401, sess401, toolGmailSearch, map[string]any{"query": "trigger-401"})
+
+				if len(h401.srv.leases.ListOwnerLeases(h401.tenant)) != 0 {
+					t.Fatalf("expected lease evicted immediately after upstream 401")
+				}
+
+				// Subsequent call gets unlock_required even if upstream stops returning 401!
+				h401.googleMu.Lock()
+				h401.googleReturn401 = false
+				h401.googleMu.Unlock()
+
+				_, after401 := h401.mcpCall(ctx, jwt401, sess401, toolGmailSearch, map[string]any{"query": "after-401"})
+				if after401.Error == nil || !strings.Contains(after401.Error.Message, "unlock_required") {
+					t.Fatalf("post-401 call = %+v, want unlock_required", after401)
+				}
+
+				_ = waitForLeaseEventKind(ctx, t, h401.leaseStore, LeaseEventInvalidToken)
+
+				// 6c. Vault slot removal evicts active lease immediately.
+				hSlot := newLeaseTestHarness(ctx, t, backend, true)
+				hSlot.enrollVaultAndGoogleGrant(ctx)
+
+				// Add a second passkey slot so we can remove one.
+				edPub2, edPriv2, _ := ed25519.GenerateKey(nil)
+				rawCred2 := bytes.Repeat([]byte{0x4b}, 16)
+				credID2 := hSlot.planeA.registerPasskeyWithDeviceType(hSlot.sub, rawCred2, encodeTestCOSEEd25519(edPub2), 0, true, "multiDevice", true)
+				flags := byte(vaultWebAuthnFlagUP | vaultWebAuthnFlagUV | vaultWebAuthnFlagBE | vaultWebAuthnFlagBS)
+				pAdd := issueTestVaultPermit(ctx, t, hSlot.srv, hSlot.resourceURL, hSlot.cookie, hSlot.csrf, vaultActionAddSlot, 1, 1, nil, credID2, edPriv2, vaultCOSEAlgEdDSA, flags, 0)
+				addBody, _ := json.Marshal(vaultSlotAddHTTPRequest{
+					PermitID:         pAdd,
+					VaultID:          encodeCanonicalBase64URL(hSlot.vaultID),
+					ExpectedEpoch:    1,
+					ExpectedRevision: 1,
+					Slot: vaultSlotHTTP{
+						Kind:       string(VaultSlotPasskey),
+						SlotID:     credID2,
+						Epoch:      1,
+						PRFInput:   encodeCanonicalBase64URL(bytes.Repeat([]byte{0x31}, 32)),
+						Salt:       encodeCanonicalBase64URL(bytes.Repeat([]byte{0x32}, 32)),
+						WrappedVMK: encodeCanonicalBase64URL(bytes.Repeat([]byte{0x33}, 60)),
+					},
+				})
+				addReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/slots/add", bytes.NewReader(addBody))
+				addReq.Header.Set("Origin", hSlot.resourceURL)
+				addReq.Header.Set(vaultCSRFHeader, hSlot.csrf)
+				addReq.AddCookie(hSlot.cookie)
+
+				addRec := httptest.NewRecorder()
+				hSlot.srv.Handler().ServeHTTP(addRec, addReq)
+
+				if addRec.Code != http.StatusOK {
+					t.Fatalf("add slot = %d (%s)", addRec.Code, addRec.Body.String())
+				}
+
+				jwtSlot, _, sessSlot, _ := createActiveLease(hSlot, "cli-slot", 1, 2)
+				pRem := issueTestVaultPermit(ctx, t, hSlot.srv, hSlot.resourceURL, hSlot.cookie, hSlot.csrf, vaultActionRemoveSlot, 1, 2, nil, hSlot.credID, hSlot.edPriv, vaultCOSEAlgEdDSA, flags, 0)
+				remBody, _ := json.Marshal(vaultSlotDeleteHTTPRequest{
+					PermitID:         pRem,
+					VaultID:          encodeCanonicalBase64URL(hSlot.vaultID),
+					ExpectedEpoch:    1,
+					ExpectedRevision: 2,
+				})
+				remReq := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/vault/v1/slots/"+credID2, bytes.NewReader(remBody))
+				remReq.Header.Set("Origin", hSlot.resourceURL)
+				remReq.Header.Set(vaultCSRFHeader, hSlot.csrf)
+				remReq.AddCookie(hSlot.cookie)
+
+				remRec := httptest.NewRecorder()
+				hSlot.srv.Handler().ServeHTTP(remRec, remReq)
+
+				if remRec.Code != http.StatusOK {
+					t.Fatalf("remove slot = %d (%s)", remRec.Code, remRec.Body.String())
+				}
+
+				if len(hSlot.srv.leases.ListOwnerLeases(hSlot.tenant)) != 0 {
+					t.Fatalf("expected active lease evicted on vault slot removal")
+				}
+
+				_, afterSlot := hSlot.mcpCall(ctx, jwtSlot, sessSlot, toolGmailSearch, map[string]any{"query": "after-slot"})
+				if afterSlot.Error == nil || !strings.Contains(afterSlot.Error.Message, "unlock_required") {
+					t.Fatalf("post-slot-removal call = %+v, want unlock_required", afterSlot)
+				}
+
+				// 6d. Vault epoch reset evicts active lease immediately.
+				hReset := newLeaseTestHarness(ctx, t, backend, true)
+				hReset.enrollVaultAndGoogleGrant(ctx)
+				jwtReset, _, sessReset, _ := createActiveLease(hReset, "cli-reset", 1, 1)
+				_, xPubNew, _ := grantseal.GenerateKeyPair()
+				pReset := issueTestVaultPermit(ctx, t, hReset.srv, hReset.resourceURL, hReset.cookie, hReset.csrf, vaultActionReset, 1, 1, nil, hReset.credID, hReset.edPriv, vaultCOSEAlgEdDSA, flags, 0)
+				resetBody, _ := json.Marshal(vaultResetHTTPRequest{
+					PermitID:           pReset,
+					Action:             vaultActionReset,
+					ConfirmDestructive: true,
+					VaultID:            encodeCanonicalBase64URL(hReset.vaultID),
+					ExpectedEpoch:      1,
+					ExpectedRevision:   1,
+					RecipientPK:        encodeCanonicalBase64URL(xPubNew.Bytes()),
+					SeedSalt:           encodeCanonicalBase64URL(bytes.Repeat([]byte{0x41}, 32)),
+					WrappedSeed:        encodeCanonicalBase64URL(bytes.Repeat([]byte{0x42}, 60)),
+					PasskeySlot: vaultCreateSlotInput{
+						SlotID:     hReset.credID,
+						PRFInput:   encodeCanonicalBase64URL(bytes.Repeat([]byte{0x43}, 32)),
+						Salt:       encodeCanonicalBase64URL(bytes.Repeat([]byte{0x44}, 32)),
+						WrappedVMK: encodeCanonicalBase64URL(bytes.Repeat([]byte{0x45}, 60)),
+					},
+					RecoverySlot: vaultCreateSlotInput{
+						SlotID:     encodeCanonicalBase64URL(bytes.Repeat([]byte{0x46}, 16)),
+						Salt:       encodeCanonicalBase64URL(bytes.Repeat([]byte{0x47}, 32)),
+						WrappedVMK: encodeCanonicalBase64URL(bytes.Repeat([]byte{0x48}, 60)),
+					},
+				})
+				rstReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/reset", bytes.NewReader(resetBody))
+				rstReq.Header.Set("Origin", hReset.resourceURL)
+				rstReq.Header.Set(vaultCSRFHeader, hReset.csrf)
+				rstReq.AddCookie(hReset.cookie)
+
+				rstRec := httptest.NewRecorder()
+				hReset.srv.Handler().ServeHTTP(rstRec, rstReq)
+
+				if rstRec.Code != http.StatusOK {
+					t.Fatalf("vault reset = %d (%s)", rstRec.Code, rstRec.Body.String())
+				}
+
+				if len(hReset.srv.leases.ListOwnerLeases(hReset.tenant)) != 0 {
+					t.Fatalf("expected active lease evicted on vault epoch reset")
+				}
+
+				_, afterReset := hReset.mcpCall(ctx, jwtReset, sessReset, toolGmailSearch, map[string]any{"query": "after-reset"})
+				if afterReset.Error == nil || !strings.Contains(afterReset.Error.Message, "unlock_required") {
+					t.Fatalf("post-reset call = %+v, want unlock_required", afterReset)
+				}
+
+				// 6e. Vault grant delete evicts active lease immediately.
+				hGDel := newLeaseTestHarness(ctx, t, backend, true)
+				hGDel.enrollVaultAndGoogleGrant(ctx)
+				jwtGDel, _, sessGDel, sumGDel := createActiveLease(hGDel, "cli-gdel", 1, 1)
+
+				rawGrantID, _ := decodeCanonicalBase64URL(hGDel.grantID, grantIDLen)
+
+				curGrantHead, gErr := hGDel.srv.connections.grants.GetGrant(ctx, hGDel.tenant, rawGrantID)
+				if gErr != nil {
+					t.Fatalf("GetGrant for delete revision: %v", gErr)
+				}
+
+				pGDel := issueTestVaultPermit(ctx, t, hGDel.srv, hGDel.resourceURL, hGDel.cookie, hGDel.csrf, vaultActionConnect, 1, curGrantHead.Revision, nil, hGDel.credID, hGDel.edPriv, vaultCOSEAlgEdDSA, flags, 0)
+				gDelBody, _ := json.Marshal(vaultGrantDeleteHTTPRequest{
+					PermitID:           pGDel,
+					Action:             vaultActionConnect,
+					ExpectedEpoch:      1,
+					ExpectedGeneration: sumGDel.Generation,
+					ExpectedRevision:   curGrantHead.Revision,
+				})
+				gDelReq := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/vault/v1/grants/"+hGDel.grantID, bytes.NewReader(gDelBody))
+				gDelReq.Header.Set("Origin", hGDel.resourceURL)
+				gDelReq.Header.Set(vaultCSRFHeader, hGDel.csrf)
+				gDelReq.AddCookie(hGDel.cookie)
+
+				gDelRec := httptest.NewRecorder()
+				hGDel.srv.Handler().ServeHTTP(gDelRec, gDelReq)
+
+				if gDelRec.Code != http.StatusNoContent {
+					t.Fatalf("grant delete = %d (%s)", gDelRec.Code, gDelRec.Body.String())
+				}
+
+				if len(hGDel.srv.leases.ListOwnerLeases(hGDel.tenant)) != 0 {
+					t.Fatalf("expected active lease evicted on vault grant delete")
+				}
+
+				_, afterGDel := hGDel.mcpCall(ctx, jwtGDel, sessGDel, toolGmailSearch, map[string]any{"query": "after-gdel"})
+				if afterGDel.Error == nil || !strings.Contains(afterGDel.Error.Message, "unlock_required") {
+					t.Fatalf("post-grant-delete call = %+v, want unlock_required", afterGDel)
+				}
+
+				// 6f. Provider disconnect (DELETE /connections/google/{account}) evicts active lease immediately.
+				hDisc := newLeaseTestHarness(ctx, t, backend, true)
+				hDisc.enrollVaultAndGoogleGrant(ctx)
+				jwtDisc, _, sessDisc, _ := createActiveLease(hDisc, "cli-disc", 1, 1)
+				directDisc := hDisc.issueDirectToken(hDisc.sub, []string{scopeRead, scopeWrite})
+				discReq := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/connections/google/lease-alice@example.test", nil)
+				discReq.Header.Set("Authorization", "Bearer "+directDisc)
+
+				discRec := httptest.NewRecorder()
+				hDisc.srv.Handler().ServeHTTP(discRec, discReq)
+
+				if discRec.Code != http.StatusNoContent {
+					t.Fatalf("provider disconnect = %d (%s)", discRec.Code, discRec.Body.String())
+				}
+
+				if len(hDisc.srv.leases.ListOwnerLeases(hDisc.tenant)) != 0 {
+					t.Fatalf("expected active lease evicted on provider disconnect")
+				}
+
+				_, afterDisc := hDisc.mcpCall(ctx, jwtDisc, sessDisc, toolGmailSearch, map[string]any{"query": "after-disc"})
+				if afterDisc.Error == nil || !strings.Contains(afterDisc.Error.Message, "unlock_required") {
+					t.Fatalf("post-disconnect call = %+v, want unlock_required", afterDisc)
+				}
+
+				// 6g. Revocation DURING in-flight refresh exchange (barrier-synchronized) MUST prevent publication!
+				hBarrier := newLeaseTestHarness(ctx, t, backend, true)
+				hBarrier.enrollVaultAndGoogleGrant(ctx)
+				jwtBar, _, _ := hBarrier.issueBrokerFamily(ctx, "cli-barrier", []string{scopeRead}, 24*time.Hour)
+
+				pReqBar := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":1800,"max_calls":10}`))
+				pReqBar.Header.Set("Authorization", "Bearer "+jwtBar)
+
+				pRecBar := httptest.NewRecorder()
+				hBarrier.srv.Handler().ServeHTTP(pRecBar, pReqBar)
+
+				var propBar leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRecBar.Body.Bytes(), &propBar)
+
+				enteredExch := make(chan struct{})
+				releaseExch := make(chan struct{})
+
+				hBarrier.srv.leases.mu.Lock()
+				hBarrier.srv.leases.testHookAfterExch = func(_ context.Context) {
+					close(enteredExch)
+					<-releaseExch
+				}
+				hBarrier.srv.leases.mu.Unlock()
+
+				approveDone := make(chan int, 1)
+
+				go func() {
+					_, code, _ := hBarrier.approveProposalEndToEnd(ctx, propBar.PairingRef, 1, 1)
+					approveDone <- code
+				}()
+
+				<-enteredExch
+
+				// Trigger DELETE /oauth/sessions WHILE approve is paused right after provider refresh exchange!
+				directBar := hBarrier.issueDirectToken(hBarrier.sub, []string{scopeRead, scopeWrite})
+				revBarReq := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/oauth/sessions", nil)
+				revBarReq.Header.Set("Authorization", "Bearer "+directBar)
+
+				revBarRec := httptest.NewRecorder()
+				hBarrier.srv.Handler().ServeHTTP(revBarRec, revBarReq)
+
+				if revBarRec.Code != http.StatusNoContent {
+					close(releaseExch)
+					t.Fatalf("DELETE /oauth/sessions during exchange = %d", revBarRec.Code)
+				}
+
+				close(releaseExch)
+
+				if appCode := <-approveDone; appCode == http.StatusCreated {
+					t.Fatalf("lease approve published despite mid-exchange revocation!")
+				}
+
+				if len(hBarrier.srv.leases.ListOwnerLeases(hBarrier.tenant)) != 0 {
+					t.Fatalf("lease leaked into RAM after mid-exchange revocation")
+				}
+			})
+
+			t.Run("7_audit_failure_semantics_zero_pii_and_ttl_purge", func(t *testing.T) {
+				t.Parallel()
+
+				h := newLeaseTestHarness(ctx, t, backend, true)
+				h.enrollVaultAndGoogleGrant(ctx)
+
+				faultStore := &faultInjectingLeaseStore{inner: h.leaseStore}
+				h.srv.leaseStore = faultStore
+				h.srv.leases.mu.Lock()
+				h.srv.leases.leaseStore = faultStore
+				h.srv.leases.mu.Unlock()
+
+				brokerJWT, _, famID := h.issueBrokerFamily(ctx, "cli-audit", []string{scopeRead}, 24*time.Hour)
+				pReq1 := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":1800,"max_calls":5}`))
+				pReq1.Header.Set("Authorization", "Bearer "+brokerJWT)
+
+				pRec1 := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec1, pReq1)
+
+				var prop1 leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec1.Body.Bytes(), &prop1)
+
+				// 7a. Required audit failure on issuance MUST fail cleanly WITHOUT publishing any RAM lease!
+				faultStore.failBindAndEvent.Store(true)
+
+				_, failCode, _ := h.approveProposalEndToEnd(ctx, prop1.PairingRef, 1, 1)
+				if failCode != http.StatusServiceUnavailable {
+					t.Fatalf("approve with failing audit store = %d, want 503", failCode)
+				}
+
+				if len(h.srv.leases.ListOwnerLeases(h.tenant)) != 0 {
+					t.Fatalf("lease published despite required audit failure!")
+				}
+
+				// 7b. Re-enable audit -> approve succeeds; then fail audit on dispatch -> dispatch fails with 0 provider calls!
+				faultStore.failBindAndEvent.Store(false)
+
+				pReq2 := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":1800,"max_calls":5}`))
+				pReq2.Header.Set("Authorization", "Bearer "+brokerJWT)
+
+				pRec2 := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec2, pReq2)
+
+				var prop2 leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec2.Body.Bytes(), &prop2)
+
+				sum, okCode, okBody := h.approveProposalEndToEnd(ctx, prop2.PairingRef, 1, 1)
+				if okCode != http.StatusCreated {
+					t.Fatalf("approve after audit recovery = %d (%s)", okCode, okBody)
+				}
+
+				sessID := h.mcpInit(ctx, brokerJWT)
+
+				faultStore.failRecordEvent.Store(true)
+
+				readsBefore := h.googleReadCount.Load()
+
+				_, failDisp := h.mcpCall(ctx, brokerJWT, sessID, toolGmailSearch, map[string]any{"query": "private-query-never-logged"})
+				if failDisp.Error == nil || failDisp.Error.Code != -32000 {
+					t.Fatalf("dispatch with failing required audit = %+v, want -32000", failDisp)
+				}
+
+				if h.googleReadCount.Load() != readsBefore {
+					t.Fatalf("failed audit dispatch still hit upstream provider!")
+				}
+
+				// 7c. Blocking/failing audit store MUST NEVER delay or block DELETE /leases/v1/{id} revocation!
+				// Finding 8: DELETE returns 204 IMMEDIATELY while the background audit writer is STILL blocked on the gate!
+				blockCh := make(chan struct{})
+				enteredCh := make(chan struct{}, 1)
+
+				faultStore.failRecordEvent.Store(false)
+				faultStore.setBlockGate(blockCh, enteredCh)
+
+				directJWT := h.issueDirectToken(h.sub, []string{scopeRead, scopeWrite})
+				start := time.Now()
+				delReq := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/leases/v1/"+sum.LeaseID, nil)
+				delReq.Header.Set("Authorization", "Bearer "+directJWT)
+
+				delRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(delRec, delReq)
+
+				elapsed := time.Since(start)
+
+				if delRec.Code != http.StatusNoContent {
+					close(blockCh)
+					t.Fatalf("DELETE lease while audit blocked = %d, want 204", delRec.Code)
+				}
+
+				if elapsed > 50*time.Millisecond {
+					close(blockCh)
+					t.Fatalf("DELETE lease blocked on audit logging for %v (want immediate non-blocking return)", elapsed)
+				}
+
+				// Confirm the background audit worker IS currently blocked on blockCh AFTER DELETE already returned 204!
+				select {
+				case <-enteredCh:
+				case <-time.After(time.Second):
+					close(blockCh)
+					t.Fatalf("background audit worker did not enter blocked RecordLeaseEvent")
+				}
+
+				// Unblock audit writer and verify the revoked event lands asynchronously.
+				close(blockCh)
+				faultStore.setBlockGate(nil, nil)
+				_ = waitForLeaseEventKind(ctx, t, h.leaseStore, LeaseEventRevoked)
+
+				if len(h.srv.leases.ListOwnerLeases(h.tenant)) != 0 {
+					t.Fatalf("lease still active after DELETE")
+				}
+
+				// 7d. Zero PII/tokens/accounts/raw sid in mcp_lease_events & 30-day TTL purge.
+				events, err := h.leaseStore.ListLeaseEvents(ctx, 0)
+				if err != nil || len(events) == 0 {
+					t.Fatalf("ListLeaseEvents = (%d, %v)", len(events), err)
+				}
+
+				for _, ev := range events {
+					for _, forbidden := range []string{
+						"lease-alice@example.test",
+						famID,
+						sum.LeaseID,
+						"cli-audit",
+						h.googleAccessToken,
+						h.googleRefreshToken,
+						"private-query-never-logged",
+					} {
+						if leaseEventHasRawSubstring(ev, forbidden) {
+							t.Fatalf("audit row leaked %q: %+v", forbidden, ev)
+						}
+					}
+				}
+
+				// Advance clock +31 days and trigger sweepExpiredGrants -> purges old audit rows!
+				h.advanceTime(31 * 24 * time.Hour)
+				h.srv.sweepExpiredGrants(h.srv.connections.grants) //nolint:contextcheck // Server sweep uses server-lifetime grantPurgeContext.
+
+				remaining, err := h.leaseStore.ListLeaseEvents(ctx, 0)
+				if err != nil || len(remaining) != 0 {
+					t.Fatalf("expected 0 audit events after 31-day TTL purge, got %d (%v)", len(remaining), err)
+				}
+			})
+
+			if backend == "sqlite" {
+				t.Run("8_cold_restart_and_9_offline_capture_audit", func(t *testing.T) {
+					t.Parallel()
+
+					h := newLeaseTestHarness(ctx, t, "sqlite", true)
+					h.enrollVaultAndGoogleGrant(ctx)
+
+					// Also plant a standing shared account on same tenant to verify restarted bound family NEVER falls back!
+					if err := h.store.Put(ctx, StoredCredential{
+						Tenant:       h.tenant,
+						Provider:     ProviderGoogle,
+						Account:      "shared-restart@example.test",
+						Scopes:       []string{"https://www.googleapis.com/auth/gmail.readonly"},
+						RefreshToken: "shared-rt-positive-control",
+						UpdatedAt:    h.currentTime(),
+					}); err != nil {
+						t.Fatalf("store shared cred: %v", err)
+					}
+
+					h.googleMu.Lock()
+					h.googleAccessToken = "goog-at-ram-only-never-on-disk"
+					h.googleRefreshToken = "goog-rt-sealed-only-never-plain"
+					h.googleMu.Unlock()
+
+					brokerJWT, _, famID := h.issueBrokerFamily(ctx, "cli-cold", []string{scopeRead}, 24*time.Hour)
+					pReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+						strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":3600,"max_calls":10}`))
+					pReq.Header.Set("Authorization", "Bearer "+brokerJWT)
+
+					pRec := httptest.NewRecorder()
+					h.srv.Handler().ServeHTTP(pRec, pReq)
+
+					var propResp leaseProposalCreateHTTPResponse
+					_ = json.Unmarshal(pRec.Body.Bytes(), &propResp)
+
+					sum, appCode, appBody := h.approveProposalEndToEnd(ctx, propResp.PairingRef, 1, 1)
+					if appCode != http.StatusCreated {
+						t.Fatalf("approve before restart = %d (%s)", appCode, appBody)
+					}
+
+					sess1 := h.mcpInit(ctx, brokerJWT)
+
+					_, r1 := h.mcpCall(ctx, brokerJWT, sess1, toolGmailSearch, map[string]any{"query": "pre-restart"})
+					if r1.Error != nil {
+						t.Fatalf("pre-restart read failed: %+v", r1.Error)
+					}
+
+					// 9. Offline SQLite + WAL + KEK capture audit BEFORE close (while active in RAM) and AFTER close!
+					for _, phase := range []string{"live_disk", "after_close"} {
+						if phase == "after_close" {
+							_ = h.srv.Close()
+							_ = h.sqliteStore.Close()
+						}
+
+						for _, suffix := range []string{"", "-wal"} {
+							rawBytes, readErr := os.ReadFile(h.dbPath + suffix)
+							if readErr != nil {
+								continue
+							}
+
+							for _, tokenMarker := range []string{
+								"goog-at-ram-only-never-on-disk",
+								"goog-rt-sealed-only-never-plain",
+								sum.LeaseID,
+							} {
+								if bytes.Contains(rawBytes, []byte(tokenMarker)) {
+									t.Fatalf("offline capture (%s, %s) leaked %q on disk!", phase, suffix, tokenMarker)
+								}
+							}
+						}
+					}
+
+					// 8. Cold restart: reopen SQLite DB and build fresh Server!
+					st2, err := NewSQLiteTokenStore(ctx, h.dbPath, h.masterKey)
+					if err != nil {
+						t.Fatalf("reopen sqlite after restart: %v", err)
+					}
+
+					st2.nowFn = h.currentTime
+					h.sqliteStore = st2
+					h.store = st2
+					h.leaseStore = st2
+
+					t.Cleanup(func() { _ = st2.Close() })
+
+					srv2 := h.buildServer(true)
+					h.srv = srv2
+
+					t.Cleanup(func() { _ = srv2.Close() })
+
+					// Previously active lease audit row MUST be marked interrupted on boot!
+					evs, err := st2.ListLeaseEvents(ctx, 0)
+					if err != nil {
+						t.Fatalf("ListLeaseEvents after restart: %v", err)
+					}
+
+					hasInterrupted := false
+
+					for _, ev := range evs {
+						if ev.Event == LeaseEventInterrupted && ev.Calls == 1 && ev.Reason == leaseReasonBootAbort {
+							hasInterrupted = true
+						}
+					}
+
+					if !hasInterrupted {
+						t.Fatalf("expected interrupted boot audit row with calls=1, got %+v", evs)
+					}
+
+					// ZERO leases restored into RAM!
+					if len(srv2.leases.ListOwnerLeases(h.tenant)) != 0 {
+						t.Fatalf("cold restart restored leases into RAM!")
+					}
+
+					// mcp_lease_families STILL marks famID -> live broker family stays locked (unlock_required) with ZERO shared fallback!
+					bound, err := st2.IsLeaseFamilyBound(ctx, famID)
+					if err != nil || !bound {
+						t.Fatalf("IsLeaseFamilyBound after restart = (%v, %v), want (true, nil)", bound, err)
+					}
+
+					sess2 := h.mcpInit(ctx, brokerJWT)
+
+					_, postRestart := h.mcpCall(ctx, brokerJWT, sess2, toolGmailSearch, map[string]any{
+						"account": "shared-restart@example.test",
+						"query":   "after-restart",
+					})
+					if postRestart.Error == nil || !strings.Contains(postRestart.Error.Message, "unlock_required") {
+						t.Fatalf("restarted bound family = %+v, want unlock_required without shared fallback", postRestart)
+					}
+				})
+			}
+
+			t.Run("9_r1_finding1_q_deadline_clamp_and_expiry_during_bind", func(t *testing.T) {
+				t.Parallel()
+
+				// 9a. Delayed approval (+5s advance after exchange on 120s proposal): expiresAt MUST clamp to signed Q.Deadline!
+				h := newLeaseTestHarness(ctx, t, backend, true)
+				h.enrollVaultAndGoogleGrant(ctx)
+
+				jwt1, _, _ := h.issueBrokerFamily(ctx, "cli-f1-delay", []string{scopeRead}, 24*time.Hour)
+				pReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":120,"max_calls":5}`))
+				pReq.Header.Set("Authorization", "Bearer "+jwt1)
+
+				pRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec, pReq)
+
+				if pRec.Code != http.StatusCreated {
+					t.Fatalf("proposal = %d (%s)", pRec.Code, pRec.Body.String())
+				}
+
+				var prop1 leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec.Body.Bytes(), &prop1)
+
+				wantQDeadline := h.currentTime().Add(120 * time.Second)
+
+				h.srv.leases.mu.Lock()
+				h.srv.leases.testHookAfterExch = func(_ context.Context) {
+					h.advanceTime(5 * time.Second)
+				}
+				h.srv.leases.mu.Unlock()
+
+				sum1, code1, body1 := h.approveProposalEndToEnd(ctx, prop1.PairingRef, 1, 1)
+				if code1 != http.StatusCreated {
+					t.Fatalf("delayed approve = %d (%s)", code1, body1)
+				}
+
+				if !sum1.ExpiresAt.Equal(wantQDeadline) {
+					t.Fatalf("delayed approve expires_at = %v, want clamped Q.Deadline %v (never +5s past Q)", sum1.ExpiresAt, wantQDeadline)
+				}
+
+				// 9b. Clock advances +121s DURING BindLeaseFamilyAndRecordEvent -> MUST reject (409), 0 RAM leases, terminal expired audit event!
+				hBind := newLeaseTestHarness(ctx, t, backend, true)
+				hBind.enrollVaultAndGoogleGrant(ctx)
+
+				faultStore := &faultInjectingLeaseStore{inner: hBind.leaseStore}
+				faultStore.setHooks(func(_ LeaseEventInput) {
+					hBind.advanceTime(121 * time.Second)
+				}, nil)
+				hBind.srv.leases.mu.Lock()
+				hBind.srv.leases.leaseStore = faultStore
+				hBind.srv.leases.mu.Unlock()
+
+				jwt2, _, _ := hBind.issueBrokerFamily(ctx, "cli-f1-bind", []string{scopeRead}, 24*time.Hour)
+				pReq2 := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":120,"max_calls":5}`))
+				pReq2.Header.Set("Authorization", "Bearer "+jwt2)
+
+				pRec2 := httptest.NewRecorder()
+				hBind.srv.Handler().ServeHTTP(pRec2, pReq2)
+
+				var prop2 leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec2.Body.Bytes(), &prop2)
+
+				_, code2, body2 := hBind.approveProposalEndToEnd(ctx, prop2.PairingRef, 1, 1)
+				if code2 != http.StatusConflict {
+					t.Fatalf("approve expired during bind = %d (%s), want 409", code2, body2)
+				}
+
+				if len(hBind.srv.leases.ListOwnerLeases(hBind.tenant)) != 0 {
+					t.Fatalf("expired-during-bind lease leaked into RAM!")
+				}
+
+				_ = waitForLeaseEventKind(ctx, t, hBind.leaseStore, LeaseEventExpired)
+			})
+
+			t.Run("10_r1_finding2_family_reservation_across_activation", func(t *testing.T) {
+				t.Parallel()
+
+				h := newLeaseTestHarness(ctx, t, backend, true)
+				h.enrollVaultAndGoogleGrant(ctx)
+
+				jwt, _, _ := h.issueBrokerFamily(ctx, "cli-f2-reserve", []string{scopeRead}, 24*time.Hour)
+				pReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":600,"max_calls":5}`))
+				pReq.Header.Set("Authorization", "Bearer "+jwt)
+
+				pRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec, pReq)
+
+				var prop leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec.Body.Bytes(), &prop)
+
+				concurrentStatus := 0
+
+				h.srv.leases.mu.Lock()
+				h.srv.leases.testHookAfterExch = func(_ context.Context) {
+					dupReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+						strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":600,"max_calls":5}`))
+					dupReq.Header.Set("Authorization", "Bearer "+jwt)
+
+					dupRec := httptest.NewRecorder()
+					h.srv.Handler().ServeHTTP(dupRec, dupReq)
+					concurrentStatus = dupRec.Code
+				}
+				h.srv.leases.mu.Unlock()
+
+				_, code, body := h.approveProposalEndToEnd(ctx, prop.PairingRef, 1, 1)
+				if code != http.StatusCreated {
+					t.Fatalf("approve = %d (%s)", code, body)
+				}
+
+				if concurrentStatus != http.StatusConflict {
+					t.Fatalf("concurrent CreateProposal during post-exchange activation = %d, want 409", concurrentStatus)
+				}
+
+				if got := len(h.srv.leases.ListOwnerLeases(h.tenant)); got != 1 {
+					t.Fatalf("active lease count = %d, want 1", got)
+				}
+			})
+
+			t.Run("11_r1_finding3_grant_replacement_invalidates_old_gen_leases", func(t *testing.T) {
+				t.Parallel()
+
+				// 11a. Delegated rotation sharing a grant evicts old-gen lease immediately!
+				h := newLeaseTestHarness(ctx, t, backend, true)
+				h.enrollVaultAndGoogleGrant(ctx)
+
+				jwt1, _, _ := h.issueBrokerFamily(ctx, "cli-f3-fam1", []string{scopeRead}, 24*time.Hour)
+				pReq1 := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":600,"max_calls":5}`))
+				pReq1.Header.Set("Authorization", "Bearer "+jwt1)
+
+				pRec1 := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec1, pReq1)
+
+				var prop1 leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec1.Body.Bytes(), &prop1)
+
+				sum1, code1, body1 := h.approveProposalEndToEnd(ctx, prop1.PairingRef, 1, 1)
+				if code1 != http.StatusCreated || sum1.Generation != 1 {
+					t.Fatalf("approve fam1 = (%d, gen=%d, %s)", code1, sum1.Generation, body1)
+				}
+
+				// Enable Google refresh rotation for fam2 approval -> rotates grant gen 1 -> gen 2!
+				h.googleMu.Lock()
+				h.googleRotateRefresh = true
+				h.googleMu.Unlock()
+
+				jwt2, _, _ := h.issueBrokerFamily(ctx, "cli-f3-fam2", []string{scopeRead}, 24*time.Hour)
+				pReq2 := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":600,"max_calls":5}`))
+				pReq2.Header.Set("Authorization", "Bearer "+jwt2)
+
+				pRec2 := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec2, pReq2)
+
+				var prop2 leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec2.Body.Bytes(), &prop2)
+
+				sum2, code2, body2 := h.approveProposalEndToEnd(ctx, prop2.PairingRef, 1, 1)
+				if code2 != http.StatusCreated || sum2.Generation != 2 || !sum2.Rotated {
+					t.Fatalf("approve fam2 rotated = (%d, gen=%d, rot=%v, %s)", code2, sum2.Generation, sum2.Rotated, body2)
+				}
+
+				listed := h.srv.leases.ListOwnerLeases(h.tenant)
+				if len(listed) != 1 || listed[0].LeaseID != sum2.LeaseID || listed[0].Generation != 2 {
+					t.Fatalf("after delegated rotation, owner leases = %+v, want ONLY gen-2 lease %s", listed, sum2.LeaseID)
+				}
+
+				// 11b. Interactive 1B execution rotating the same grant (gen 2 -> gen 3) evicts active gen-2 lease immediately!
+				execResp, execCode, execBody := h.executeInteractiveVaultRead(ctx, h.grantID, 1, 1)
+				if execCode != http.StatusOK || execResp.Generation != 3 || !execResp.Rotated {
+					t.Fatalf("interactive 1B rotation = (%d, gen=%d, rot=%v, %s)", execCode, execResp.Generation, execResp.Rotated, execBody)
+				}
+
+				afterInteractive := h.srv.leases.ListOwnerLeases(h.tenant)
+				if len(afterInteractive) != 0 {
+					t.Fatalf("after interactive 1B rotation, owner leases = %+v, want 0", afterInteractive)
+				}
+			})
+
+			t.Run("12_r1_finding4_exact_expiry_equality_during_dispatch_audit", func(t *testing.T) {
+				t.Parallel()
+
+				h := newLeaseTestHarness(ctx, t, backend, true)
+				h.enrollVaultAndGoogleGrant(ctx)
+
+				jwt, _, _ := h.issueBrokerFamily(ctx, "cli-f4-eq", []string{scopeRead}, 24*time.Hour)
+				pReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":120,"max_calls":5}`))
+				pReq.Header.Set("Authorization", "Bearer "+jwt)
+
+				pRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec, pReq)
+
+				var prop leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec.Body.Bytes(), &prop)
+
+				sum, code, body := h.approveProposalEndToEnd(ctx, prop.PairingRef, 1, 1)
+				if code != http.StatusCreated {
+					t.Fatalf("approve = %d (%s)", code, body)
+				}
+
+				// Advance clock to exact equality (now == sum.ExpiresAt) DURING synchronous dispatch audit!
+				faultStore := &faultInjectingLeaseStore{inner: h.leaseStore}
+				faultStore.setHooks(nil, func(ev LeaseEventInput) {
+					if ev.Event == LeaseEventDispatch {
+						h.clockMu.Lock()
+						h.now = sum.ExpiresAt
+						h.clockMu.Unlock()
+					}
+				})
+				h.srv.leases.mu.Lock()
+				h.srv.leases.leaseStore = faultStore
+				h.srv.leases.mu.Unlock()
+
+				sessID := h.mcpInit(ctx, jwt)
+				readsBefore := h.googleReadCount.Load()
+
+				_, rpc := h.mcpCall(ctx, jwt, sessID, toolGmailSearch, map[string]any{"query": "exact-eq"})
+				if rpc.Error == nil || !strings.Contains(rpc.Error.Message, "unlock_required") {
+					t.Fatalf("dispatch at exact equality now==expiresAt = %+v, want unlock_required", rpc)
+				}
+
+				if h.googleReadCount.Load() != readsBefore {
+					t.Fatalf("upstream provider was called despite exact expiry during audit!")
+				}
+
+				if len(h.srv.leases.ListOwnerLeases(h.tenant)) != 0 {
+					t.Fatalf("expired lease remained active after post-audit exact equality rejection")
+				}
+			})
+
+			t.Run("13_r1_finding5_out_of_order_completion_exhaustion", func(t *testing.T) {
+				t.Parallel()
+
+				h := newLeaseTestHarness(ctx, t, backend, true)
+				h.enrollVaultAndGoogleGrant(ctx)
+
+				jwt, _, famID := h.issueBrokerFamily(ctx, "cli-f5-ooo", []string{scopeRead}, 24*time.Hour)
+				pReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":600,"max_calls":2}`))
+				pReq.Header.Set("Authorization", "Bearer "+jwt)
+
+				pRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec, pReq)
+
+				var prop leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec.Body.Bytes(), &prop)
+
+				_, code, body := h.approveProposalEndToEnd(ctx, prop.PairingRef, 1, 1)
+				if code != http.StatusCreated {
+					t.Fatalf("approve = %d (%s)", code, body)
+				}
+
+				claims := TokenClaims{
+					Issuer:         h.resourceURL,
+					Subject:        h.sub,
+					ClientID:       "cli-f5-ooo",
+					SessionID:      famID,
+					Scopes:         []string{scopeRead},
+					UpstreamIssuer: h.planeA.issuer,
+				}
+				rawArgs := json.RawMessage(`{"query":"ooo"}`)
+
+				_, _, release1, err1 := h.srv.leases.PrepareDispatch(ctx, claims, toolGmailSearch, rawArgs)
+				if err1 != nil {
+					t.Fatalf("PrepareDispatch #1: %v", err1)
+				}
+
+				_, _, release2, err2 := h.srv.leases.PrepareDispatch(ctx, claims, toolGmailSearch, rawArgs)
+				if err2 != nil {
+					t.Fatalf("PrepareDispatch #2: %v", err2)
+				}
+
+				// Release #2 FIRST (it was the reservation that reached max_calls=2), then #1 LAST!
+				release2()
+
+				if got := len(h.srv.leases.ListOwnerLeases(h.tenant)); got != 1 {
+					t.Fatalf("while call #1 still in flight, active leases = %d, want 1", got)
+				}
+
+				release1()
+
+				if got := len(h.srv.leases.ListOwnerLeases(h.tenant)); got != 0 {
+					t.Fatalf("after out-of-order completion (#2 then #1), active leases = %d, want 0", got)
+				}
+
+				evs := waitForLeaseEventKind(ctx, t, h.leaseStore, LeaseEventExhausted)
+				exhaustedCount := 0
+
+				for _, ev := range evs {
+					if ev.Event == LeaseEventExhausted {
+						exhaustedCount++
+					}
+				}
+
+				if exhaustedCount != 1 {
+					t.Fatalf("exhausted event count = %d, want exactly 1", exhaustedCount)
+				}
+
+				// Fresh proposal for the same family MUST now succeed (HTTP 201)!
+				freshReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":600,"max_calls":2}`))
+				freshReq.Header.Set("Authorization", "Bearer "+jwt)
+
+				freshRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(freshRec, freshReq)
+
+				if freshRec.Code != http.StatusCreated {
+					t.Fatalf("fresh proposal after out-of-order exhaustion = %d (%s), want 201", freshRec.Code, freshRec.Body.String())
+				}
+			})
+
+			t.Run("14_r1_finding6_single_http_call_budget_gmail_and_drive", func(t *testing.T) {
+				t.Parallel()
+
+				h := newLeaseTestHarness(ctx, t, backend, true)
+				h.enrollVaultAndGoogleGrant(ctx)
+
+				// 14a. drive_read (2-step metadata+content) MUST be rejected at proposal time!
+				jwtDrvRead, _, _ := h.issueBrokerFamily(ctx, "cli-f6-dr", []string{scopeRead}, 24*time.Hour)
+				drReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["drive_read"],"duration_s":600,"max_calls":1}`))
+				drReq.Header.Set("Authorization", "Bearer "+jwtDrvRead)
+
+				drRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(drRec, drReq)
+
+				if drRec.Code != http.StatusBadRequest {
+					t.Fatalf("drive_read proposal = %d (%s), want 400", drRec.Code, drRec.Body.String())
+				}
+
+				// 14b. Default gmail_search (omitting include_metadata) under max_calls=1 MUST perform <= 1 upstream HTTP call!
+				jwtGmail, _, _ := h.issueBrokerFamily(ctx, "cli-f6-gmail", []string{scopeRead}, 24*time.Hour)
+				gReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":600,"max_calls":1}`))
+				gReq.Header.Set("Authorization", "Bearer "+jwtGmail)
+
+				gRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(gRec, gReq)
+
+				var gProp leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(gRec.Body.Bytes(), &gProp)
+
+				_, gCode, gBody := h.approveProposalEndToEnd(ctx, gProp.PairingRef, 1, 1)
+				if gCode != http.StatusCreated {
+					t.Fatalf("approve gmail max_calls=1 = %d (%s)", gCode, gBody)
+				}
+
+				sessGmail := h.mcpInit(ctx, jwtGmail)
+
+				// Explicit include_metadata:true MUST be rejected with 0 upstream calls!
+				readsBefore := h.googleReadCount.Load()
+
+				_, metaDenied := h.mcpCall(ctx, jwtGmail, sessGmail, toolGmailSearch, map[string]any{
+					"query":            "label:INBOX",
+					"include_metadata": true,
+				})
+				if metaDenied.Error == nil || metaDenied.Error.Code != -32003 {
+					t.Fatalf("gmail_search include_metadata=true = %+v, want -32003 policy denied", metaDenied)
+				}
+
+				if h.googleReadCount.Load() != readsBefore {
+					t.Fatalf("include_metadata=true still hit upstream provider!")
+				}
+
+				// Default gmail_search (include_metadata omitted) MUST succeed with EXACTLY 1 upstream HTTP call!
+				_, okGmail := h.mcpCall(ctx, jwtGmail, sessGmail, toolGmailSearch, map[string]any{"query": "label:INBOX"})
+				if okGmail.Error != nil {
+					t.Fatalf("default gmail_search under max_calls=1 failed: %+v", okGmail.Error)
+				}
+
+				if delta := h.googleReadCount.Load() - readsBefore; delta != 1 {
+					t.Fatalf("default gmail_search upstream HTTP calls = %d, want exactly 1", delta)
+				}
+
+				// 14c. Single-request Drive op (drive_list) under max_calls=1 performs <= 1 upstream HTTP call!
+				jwtDrive, _, _ := h.issueBrokerFamily(ctx, "cli-f6-drive", []string{scopeRead}, 24*time.Hour)
+				dReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["drive_list"],"duration_s":600,"max_calls":1}`))
+				dReq.Header.Set("Authorization", "Bearer "+jwtDrive)
+
+				dRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(dRec, dReq)
+
+				var dProp leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(dRec.Body.Bytes(), &dProp)
+
+				_, dCode, dBody := h.approveProposalEndToEnd(ctx, dProp.PairingRef, 1, 1)
+				if dCode != http.StatusCreated {
+					t.Fatalf("approve drive_list max_calls=1 = %d (%s)", dCode, dBody)
+				}
+
+				sessDrive := h.mcpInit(ctx, jwtDrive)
+				driveBefore := h.googleReadCount.Load()
+
+				_, okDrive := h.mcpCall(ctx, jwtDrive, sessDrive, toolDriveList, map[string]any{"page_size": 2})
+				if okDrive.Error != nil {
+					t.Fatalf("drive_list under max_calls=1 failed: %+v", okDrive.Error)
+				}
+
+				if delta := h.googleReadCount.Load() - driveBefore; delta != 1 {
+					t.Fatalf("drive_list upstream HTTP calls = %d, want exactly 1", delta)
+				}
+			})
+
+			t.Run("15_r1_finding7_canonical_typed_validation_and_provider_urls", func(t *testing.T) {
+				t.Parallel()
+
+				h := newLeaseTestHarness(ctx, t, backend, true)
+				h.enrollVaultAndGoogleGrant(ctx)
+				h.enrollM365Grant(ctx)
+
+				// 15a. Reject unsupported constraint+op combinations at proposal time!
+				badCombos := []struct {
+					name string
+					body string
+				}{
+					{"cal_on_gmail", `{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"resource_constraints":{"calendar_id":"primary"}}`},
+					{"folder_on_drive_search", `{"provider":"google","account":"lease-alice@example.test","allowed_ops":["drive_search"],"resource_constraints":{"folder":"fld-1"}}`},
+					{"label_on_drive_list", `{"provider":"google","account":"lease-alice@example.test","allowed_ops":["drive_list"],"resource_constraints":{"label":"INBOX"}}`},
+					{"target_on_gmail_search", `{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"resource_constraints":{"target":"msg-1"}}`},
+					{"max_limit_on_gmail_get", `{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_get"],"resource_constraints":{"max_limit":"5"}}`},
+					{"freebusy_over_cap_limit", `{"provider":"m365","account":"lease-m365@example.test","allowed_ops":["m365_calendar_freebusy"],"resource_constraints":{"max_limit":"6"}}`},
+				}
+
+				for _, tc := range badCombos {
+					jwt, _, famID := h.issueBrokerFamily(ctx, "cli-f7-bad-"+tc.name, []string{scopeRead}, 24*time.Hour)
+					req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals", strings.NewReader(tc.body))
+					req.Header.Set("Authorization", "Bearer "+jwt)
+
+					rec := httptest.NewRecorder()
+					h.srv.Handler().ServeHTTP(rec, req)
+					h.srv.leases.RevokeByFamily(famID, "cleanup")
+
+					if rec.Code != http.StatusBadRequest {
+						t.Fatalf("unsupported combo %s = %d (%s), want 400", tc.name, rec.Code, rec.Body.String())
+					}
+				}
+
+				// 15b. Drive folder constraint on drive_list: verifies exact upstream URL and rejects OR injection!
+				jwtDrive, _, _ := h.issueBrokerFamily(ctx, "cli-f7-drive", []string{scopeRead}, 24*time.Hour)
+				pReqD := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["drive_list"],"resource_constraints":{"folder":"fld_123","max_limit":"3"},"duration_s":600,"max_calls":5}`))
+				pReqD.Header.Set("Authorization", "Bearer "+jwtDrive)
+
+				pRecD := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRecD, pReqD)
+
+				var propD leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRecD.Body.Bytes(), &propD)
+
+				if _, c, b := h.approveProposalEndToEnd(ctx, propD.PairingRef, 1, 1); c != http.StatusCreated {
+					t.Fatalf("approve drive_list = %d (%s)", c, b)
+				}
+
+				sessD := h.mcpInit(ctx, jwtDrive)
+
+				// Injection attempt MUST be rejected!
+				_, injRes := h.mcpCall(ctx, jwtDrive, sessD, toolDriveList, map[string]any{
+					"query":     "'fld_123' in parents or trashed = false",
+					"page_size": 2,
+				})
+				if injRes.Error == nil || injRes.Error.Code != -32003 {
+					t.Fatalf("drive_list OR injection = %+v, want -32003", injRes)
+				}
+
+				// Alias smuggling (unknown param maxResults instead of page_size) MUST be rejected!
+				_, aliasRes := h.mcpCall(ctx, jwtDrive, sessD, toolDriveList, map[string]any{
+					"query":      "'fld_123' in parents and trashed = false",
+					"maxResults": 2,
+				})
+				if aliasRes.Error == nil || aliasRes.Error.Code != -32003 {
+					t.Fatalf("drive_list unknown field alias = %+v, want -32003", aliasRes)
+				}
+
+				// Canonical request succeeds and hits exact upstream URL with q and pageSize=3!
+				_, okD := h.mcpCall(ctx, jwtDrive, sessD, toolDriveList, map[string]any{
+					"query":     "'fld_123' in parents and trashed = false",
+					"page_size": 3,
+				})
+				if okD.Error != nil {
+					t.Fatalf("canonical drive_list failed: %+v", okD.Error)
+				}
+
+				h.googleMu.Lock()
+				gotDriveURL := h.lastGoogleURL
+				h.googleMu.Unlock()
+
+				parsedDriveURL, _ := url.Parse(gotDriveURL)
+				if parsedDriveURL.Query().Get("q") != "'fld_123' in parents and trashed = false" || parsedDriveURL.Query().Get("pageSize") != "3" {
+					t.Fatalf("drive_list upstream URL = %q, want canonical q and pageSize=3", gotDriveURL)
+				}
+
+				// 15c. M365 freebusy schedule cap (<= 5 schedules) + target constraint + actual JSON body check!
+				jwtFB, _, _ := h.issueBrokerFamily(ctx, "cli-f7-fb", []string{scopeRead}, 24*time.Hour)
+				pReqFB := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"m365","account":"lease-m365@example.test","allowed_ops":["m365_calendar_freebusy"],"resource_constraints":{"target":"lease-m365@example.test","max_limit":"2"},"duration_s":600,"max_calls":5}`))
+				pReqFB.Header.Set("Authorization", "Bearer "+jwtFB)
+
+				pRecFB := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRecFB, pReqFB)
+
+				if pRecFB.Code != http.StatusCreated {
+					t.Fatalf("freebusy proposal = %d (%s)", pRecFB.Code, pRecFB.Body.String())
+				}
+
+				var propFB leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRecFB.Body.Bytes(), &propFB)
+
+				if _, c, b := h.approveProposalEndToEnd(ctx, propFB.PairingRef, 1, 1); c != http.StatusCreated {
+					t.Fatalf("approve freebusy = %d (%s)", c, b)
+				}
+
+				sessFB := h.mcpInit(ctx, jwtFB)
+
+				// 6 schedules MUST be rejected!
+				_, overFB := h.mcpCall(ctx, jwtFB, sessFB, toolM365CalendarFreeBusy, map[string]any{
+					"users": []string{"a@example.test", "b@example.test", "c@example.test", "d@example.test", "e@example.test", "f@example.test"},
+					"from":  "2026-12-15T18:00:00Z",
+					"to":    "2026-12-15T19:00:00Z",
+				})
+				if overFB.Error == nil || overFB.Error.Code != -32003 {
+					t.Fatalf("freebusy 6 schedules = %+v, want -32003", overFB)
+				}
+
+				// Mismatched target user MUST be rejected!
+				_, wrongTargetFB := h.mcpCall(ctx, jwtFB, sessFB, toolM365CalendarFreeBusy, map[string]any{
+					"users": []string{"other@example.test"},
+					"from":  "2026-12-15T18:00:00Z",
+					"to":    "2026-12-15T19:00:00Z",
+				})
+				if wrongTargetFB.Error == nil || wrongTargetFB.Error.Code != -32003 {
+					t.Fatalf("freebusy mismatched target = %+v, want -32003", wrongTargetFB)
+				}
+
+				// Matching single target succeeds and sends exact Graph POST body!
+				_, okFB := h.mcpCall(ctx, jwtFB, sessFB, toolM365CalendarFreeBusy, map[string]any{
+					"users": []string{"lease-m365@example.test"},
+					"from":  "2026-12-15T18:00:00Z",
+					"to":    "2026-12-15T19:00:00Z",
+				})
+				if okFB.Error != nil {
+					t.Fatalf("canonical freebusy failed: %+v", okFB.Error)
+				}
+
+				h.m365Mu.Lock()
+				gotFBBody := h.lastM365Body
+				h.m365Mu.Unlock()
+
+				if !strings.Contains(gotFBBody, `"schedules":["lease-m365@example.test"]`) {
+					t.Fatalf("freebusy Graph POST body = %q, want single matching schedule", gotFBBody)
+				}
+			})
+
+			t.Run("16_r2_finding1_post_bind_commit_to_notify_barrier", func(t *testing.T) {
+				t.Parallel()
+
+				h := newLeaseTestHarness(ctx, t, backend, true)
+				h.enrollVaultAndGoogleGrant(ctx)
+
+				jwt, _, _ := h.issueBrokerFamily(ctx, "cli-r2-f1-barrier", []string{scopeRead}, 24*time.Hour)
+				pReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":600,"max_calls":5}`))
+				pReq.Header.Set("Authorization", "Bearer "+jwt)
+
+				pRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec, pReq)
+
+				if pRec.Code != http.StatusCreated {
+					t.Fatalf("proposal = %d (%s)", pRec.Code, pRec.Body.String())
+				}
+
+				var prop leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec.Body.Bytes(), &prop)
+
+				// Wrap onGrantReplaced so interactive rotation pauses at callback entry (after DB commit,
+				// while still holding lockSealedGrant) until released!
+				notifyEntered := make(chan struct{})
+				releaseNotify := make(chan struct{})
+
+				h.srv.vaultGrants.mu.Lock()
+				origOnReplaced := h.srv.vaultGrants.onGrantReplaced
+				h.srv.vaultGrants.onGrantReplaced = func(tenant TenantKey, grantID []byte, newGen int64, ownerOpSeq uint64) {
+					if ownerOpSeq == 0 {
+						close(notifyEntered)
+						<-releaseNotify
+					}
+
+					if origOnReplaced != nil {
+						origOnReplaced(tenant, grantID, newGen, ownerOpSeq)
+					}
+				}
+				h.srv.vaultGrants.mu.Unlock()
+
+				type interactiveResult struct {
+					resp vaultExecuteHTTPResponse
+					code int
+					body string
+				}
+
+				interactiveDone := make(chan interactiveResult, 1)
+
+				faultStore := &faultInjectingLeaseStore{inner: h.leaseStore}
+				faultStore.setHooks(func(_ LeaseEventInput) {
+					// Enable rotation for the interactive read so it commits gen 2 while lease approval is
+					// right between BindLeaseFamilyAndRecordEvent and finalizeLeasePublication!
+					h.googleMu.Lock()
+					h.googleRotateRefresh = true
+					h.googleMu.Unlock()
+
+					go func() {
+						resp, code, body := h.executeInteractiveVaultRead(ctx, h.grantID, 1, 1)
+						interactiveDone <- interactiveResult{resp: resp, code: code, body: body}
+					}()
+
+					select {
+					case <-notifyEntered:
+					case <-time.After(5 * time.Second):
+						t.Errorf("timed out waiting for interactive rotation to enter onGrantReplaced")
+						return
+					}
+
+					// Confirm gen 2 is already durably committed in grantStore before finalizeLeasePublication proceeds.
+					rawGrantID, decErr := decodeCanonicalBase64URL(h.grantID, grantIDLen)
+					if decErr != nil {
+						t.Errorf("decode grantID: %v", decErr)
+						return
+					}
+
+					head, headErr := h.srv.leases.grantStore.GetGrant(ctx, h.tenant, rawGrantID)
+					if headErr != nil || head.Generation != 2 {
+						t.Errorf("grant head at notify barrier = (%+v, %v), want generation 2", head, headErr)
+					}
+				}, nil)
+
+				h.srv.leases.mu.Lock()
+				h.srv.leases.leaseStore = faultStore
+				h.srv.leases.mu.Unlock()
+
+				type approveResult struct {
+					sum  leaseSummary
+					code int
+					body string
+				}
+
+				approveDone := make(chan approveResult, 1)
+
+				go func() {
+					sum, code, body := h.approveProposalEndToEnd(ctx, prop.PairingRef, 1, 1)
+					approveDone <- approveResult{sum: sum, code: code, body: body}
+				}()
+
+				// Wait until interactive rotation has committed gen 2 and entered onGrantReplaced.
+				select {
+				case <-notifyEntered:
+				case <-time.After(5 * time.Second):
+					close(releaseNotify)
+					t.Fatalf("interactive rotation never reached onGrantReplaced barrier")
+				}
+
+				// finalizeLeasePublication MUST block on lockSealedGrant rather than racing ahead to return 201!
+				select {
+				case res := <-approveDone:
+					close(releaseNotify)
+					t.Fatalf("stale approval completed prematurely while commit-to-notify lock was held: code=%d gen=%d body=%s", res.code, res.sum.Generation, res.body)
+				case <-time.After(40 * time.Millisecond):
+				}
+
+				close(releaseNotify)
+
+				appRes := <-approveDone
+				if appRes.code != http.StatusConflict {
+					t.Fatalf("stale post-bind approval = %d (gen=%d, body=%s), want 409 conflict", appRes.code, appRes.sum.Generation, appRes.body)
+				}
+
+				intRes := <-interactiveDone
+				if intRes.code != http.StatusOK || intRes.resp.Generation != 2 || !intRes.resp.Rotated {
+					t.Fatalf("interactive rotation = (%d, gen=%d, rot=%v, %s), want 200 gen=2 rotated", intRes.code, intRes.resp.Generation, intRes.resp.Rotated, intRes.body)
+				}
+
+				if active := h.srv.leases.ListOwnerLeases(h.tenant); len(active) != 0 {
+					t.Fatalf("owner leases after rejected stale publication = %+v, want 0", active)
+				}
+
+				evs := waitForLeaseEventKind(ctx, t, h.leaseStore, LeaseEventRevoked)
+				hasIssued := false
+				hasRevokedRotated := false
+
+				for _, ev := range evs {
+					if ev.Event == LeaseEventIssued {
+						hasIssued = true
+					}
+
+					if ev.Event == LeaseEventRevoked && ev.Reason == "grant_rotated" {
+						hasRevokedRotated = true
+					}
+				}
+
+				if !hasIssued || !hasRevokedRotated {
+					t.Fatalf("expected issued + reconciling grant_rotated revoked audit events, got %+v", evs)
+				}
+			})
+
+			t.Run("17_r2_finding3_workit_read_local_validation_before_reservation", func(t *testing.T) {
+				t.Parallel()
+
+				// 17a. Invalid-only batch on a 1-call gmail.users.messages.list lease (no max_limit) MUST NOT
+				// reserve calls, emit dispatch/exhausted, or exhaust the lease!
+				h := newLeaseTestHarness(ctx, t, backend, true)
+				h.enrollVaultAndGoogleGrant(ctx)
+
+				jwt1, _, _ := h.issueBrokerFamily(ctx, "cli-r2-f3-invalid", []string{scopeRead}, 24*time.Hour)
+				pReq1 := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail.users.messages.list","gmail.users.messages.get"],"duration_s":600,"max_calls":1}`))
+				pReq1.Header.Set("Authorization", "Bearer "+jwt1)
+
+				pRec1 := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec1, pReq1)
+
+				if pRec1.Code != http.StatusCreated {
+					t.Fatalf("proposal 17a = %d (%s)", pRec1.Code, pRec1.Body.String())
+				}
+
+				var prop1 leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec1.Body.Bytes(), &prop1)
+
+				if _, c, b := h.approveProposalEndToEnd(ctx, prop1.PairingRef, 1, 1); c != http.StatusCreated {
+					t.Fatalf("approve 17a = %d (%s)", c, b)
+				}
+
+				sess1 := h.mcpInit(ctx, jwt1)
+				readsBefore := h.googleReadCount.Load()
+
+				_, badOnlyResp := h.mcpCall(ctx, jwt1, sess1, toolNameWorkitRead, map[string]any{
+					"calls": []map[string]any{
+						{"id": "bad1", "op": "gmail.users.messages.list", "args": map[string]any{"maxResults": "not-an-int"}},
+					},
+				})
+				if badOnlyResp.Error != nil {
+					t.Fatalf("invalid-only workit_read returned RPC error %+v, want local item error result", badOnlyResp.Error)
+				}
+
+				rawBad, _ := json.Marshal(badOnlyResp.Result)
+				if !strings.Contains(string(rawBad), errCodeInvalidArguments) {
+					t.Fatalf("invalid-only workit_read result = %s, want %s", string(rawBad), errCodeInvalidArguments)
+				}
+
+				if h.googleReadCount.Load() != readsBefore {
+					t.Fatalf("invalid-only workit_read hit upstream provider (%d reads)", h.googleReadCount.Load()-readsBefore)
+				}
+
+				active1 := h.srv.leases.ListOwnerLeases(h.tenant)
+				if len(active1) != 1 || active1[0].UsedCalls != 0 || active1[0].MaxCalls != 1 {
+					t.Fatalf("after invalid-only batch, active leases = %+v, want 1 active lease with 0/1 used", active1)
+				}
+
+				evs1, err := h.leaseStore.ListLeaseEvents(ctx, 0)
+				if err != nil {
+					t.Fatalf("ListLeaseEvents 17a: %v", err)
+				}
+
+				for _, ev := range evs1 {
+					if ev.Event == LeaseEventDispatch || ev.Event == LeaseEventExhausted {
+						t.Fatalf("invalid-only batch emitted unexpected %q event: %+v", ev.Event, evs1)
+					}
+				}
+
+				// Missing call IDs and duplicate call IDs MUST also consume 0 calls and emit 0 dispatch events!
+				for _, badEnvelope := range []map[string]any{
+					{"calls": []map[string]any{{"id": "", "op": "gmail.users.messages.list"}}},
+					{"calls": []map[string]any{
+						{"id": "dup", "op": "gmail.users.messages.list"},
+						{"id": "dup", "op": "gmail.users.messages.list"},
+					}},
+				} {
+					_, envResp := h.mcpCall(ctx, jwt1, sess1, toolNameWorkitRead, badEnvelope)
+					if envResp.Error != nil {
+						t.Fatalf("missing/dup id returned RPC error %+v, want MCP tool IsError result", envResp.Error)
+					}
+
+					rawEnv, _ := json.Marshal(envResp.Result)
+					if !strings.Contains(string(rawEnv), `"isError":true`) {
+						t.Fatalf("missing/dup id result = %s, want isError:true", string(rawEnv))
+					}
+				}
+
+				if h.googleReadCount.Load() != readsBefore {
+					t.Fatalf("missing/dup id hit upstream provider!")
+				}
+
+				activeAfterEnv := h.srv.leases.ListOwnerLeases(h.tenant)
+				if len(activeAfterEnv) != 1 || activeAfterEnv[0].UsedCalls != 0 {
+					t.Fatalf("after missing/dup id, active leases = %+v, want 0/1 used", activeAfterEnv)
+				}
+
+				// 17b. Mixed batch on the SAME 1-call lease: invalid type + missing required param + 1 valid item!
+				// Must reserve ONLY 1 call, execute ONLY the valid item, and return all 3 results cleanly!
+				_, mixedResp := h.mcpCall(ctx, jwt1, sess1, toolNameWorkitRead, map[string]any{
+					"calls": []map[string]any{
+						{"id": "bad-type", "op": "gmail.users.messages.list", "args": map[string]any{"maxResults": "nope"}},
+						{"id": "missing-req", "op": "gmail.users.messages.get", "args": map[string]any{}},
+						{"id": "good-list", "op": "gmail.users.messages.list", "args": map[string]any{"maxResults": 5}},
+					},
+				})
+				if mixedResp.Error != nil {
+					t.Fatalf("mixed batch on 1-call lease failed: %+v", mixedResp.Error)
+				}
+
+				if gotReads := h.googleReadCount.Load() - readsBefore; gotReads != 1 {
+					t.Fatalf("mixed batch upstream provider reads = %d, want exactly 1", gotReads)
+				}
+
+				var toolRes mcpToolResult
+				rawMixed, _ := json.Marshal(mixedResp.Result)
+				_ = json.Unmarshal(rawMixed, &toolRes)
+
+				var envOut readEnvelopeResponse
+				if len(toolRes.Content) == 0 || json.Unmarshal([]byte(toolRes.Content[0].Text), &envOut) != nil {
+					t.Fatalf("decode mixed batch response failed: %s", string(rawMixed))
+				}
+
+				if len(envOut.Results) != 3 {
+					t.Fatalf("mixed batch result count = %d, want 3", len(envOut.Results))
+				}
+
+				if envOut.Results[0].Error == nil || envOut.Results[0].Error.Code != errCodeInvalidArguments {
+					t.Fatalf("mixed[0] = %+v, want invalid_arguments", envOut.Results[0])
+				}
+
+				if envOut.Results[1].Error == nil || envOut.Results[1].Error.Code != errCodeMissingRequiredParam {
+					t.Fatalf("mixed[1] = %+v, want missing_required_param", envOut.Results[1])
+				}
+
+				if envOut.Results[2].Error != nil || !envOut.Results[2].Complete {
+					t.Fatalf("mixed[2] = %+v, want completed live result", envOut.Results[2])
+				}
+
+				evsFinal := waitForLeaseEventKind(ctx, t, h.leaseStore, LeaseEventExhausted)
+				dispatchCount := 0
+
+				for _, ev := range evsFinal {
+					if ev.Event == LeaseEventDispatch {
+						dispatchCount++
+
+						if ev.Calls != 1 || ev.Ops != "gmail.users.messages.list" {
+							t.Fatalf("mixed batch dispatch audit = %+v, want calls=1 ops=gmail.users.messages.list", ev)
+						}
+					}
+				}
+
+				if dispatchCount != 1 {
+					t.Fatalf("expected exactly 1 dispatch audit event, got %d (%+v)", dispatchCount, evsFinal)
+				}
+			})
+
+			t.Run("18_r2_finding4_bounded_close_audit_drain_timeout", func(t *testing.T) {
+				t.Parallel()
+
+				// 18a. Uncooperative blocked audit writer ignoring ctx.Done(): Close() MUST return at auditDrainTimeout
+				// (< 150ms for 25ms timeout) BEFORE the blocked writer is released!
+				h := newLeaseTestHarness(ctx, t, backend, true)
+				h.enrollVaultAndGoogleGrant(ctx)
+
+				jwt, _, _ := h.issueBrokerFamily(ctx, "cli-r2-f4-close", []string{scopeRead}, 24*time.Hour)
+				pReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":600,"max_calls":5}`))
+				pReq.Header.Set("Authorization", "Bearer "+jwt)
+
+				pRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec, pReq)
+
+				var prop leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec.Body.Bytes(), &prop)
+
+				sum, c, b := h.approveProposalEndToEnd(ctx, prop.PairingRef, 1, 1)
+				if c != http.StatusCreated {
+					t.Fatalf("approve 18a = %d (%s)", c, b)
+				}
+
+				blockCh := make(chan struct{})
+				enteredCh := make(chan struct{}, 1)
+				unblocked := false
+
+				defer func() {
+					if !unblocked {
+						close(blockCh)
+					}
+				}()
+
+				faultStore := &faultInjectingLeaseStore{inner: h.leaseStore}
+				faultStore.setUncooperativeBlockGate(blockCh, enteredCh)
+
+				h.srv.leases.mu.Lock()
+				h.srv.leases.leaseStore = faultStore
+				h.srv.leases.auditDrainTimeout = 25 * time.Millisecond
+				auditDone := h.srv.leases.auditDone
+				h.srv.leases.mu.Unlock()
+
+				directJWT := h.issueDirectToken(h.sub, []string{scopeRead, scopeWrite})
+				delReq := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/leases/v1/"+sum.LeaseID, nil)
+				delReq.Header.Set("Authorization", "Bearer "+directJWT)
+
+				delRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(delRec, delReq)
+
+				if delRec.Code != http.StatusNoContent {
+					t.Fatalf("DELETE 18a = %d, want 204", delRec.Code)
+				}
+
+				select {
+				case <-enteredCh:
+				case <-time.After(time.Second):
+					t.Fatalf("audit worker did not enter uncooperative blocked writer")
+				}
+
+				closeStart := time.Now()
+				_ = h.srv.Close()
+				closeElapsed := time.Since(closeStart)
+
+				if closeElapsed > 150*time.Millisecond {
+					t.Fatalf("Close() with uncooperative blocked audit writer took %v, want < 150ms (auditDrainTimeout=25ms)", closeElapsed)
+				}
+
+				// Confirm writer is STILL blocked after Close() already returned!
+				select {
+				case <-auditDone:
+					t.Fatalf("auditDone was already closed while uncooperative gate was still held")
+				default:
+				}
+
+				// Release uncooperative gate and ensure background goroutine finishes cleanly without panic or race.
+				close(blockCh)
+				unblocked = true
+
+				select {
+				case <-auditDone:
+				case <-time.After(time.Second):
+					t.Fatalf("audit worker did not exit after uncooperative gate released")
+				}
+
+				// 18b. Built-in MemoryTokenStore mutex held across Close(): Close() returns promptly AND
+				// canceled best-effort write MUST NOT append a stale event after mutex unlock!
+				if backend == "memory" {
+					hMem := newLeaseTestHarness(ctx, t, "memory", true)
+					hMem.enrollVaultAndGoogleGrant(ctx)
+
+					jwtM, _, _ := hMem.issueBrokerFamily(ctx, "cli-r2-f4-memmu", []string{scopeRead}, 24*time.Hour)
+					pReqM := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+						strings.NewReader(`{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":600,"max_calls":5}`))
+					pReqM.Header.Set("Authorization", "Bearer "+jwtM)
+
+					pRecM := httptest.NewRecorder()
+					hMem.srv.Handler().ServeHTTP(pRecM, pReqM)
+
+					var propM leaseProposalCreateHTTPResponse
+					_ = json.Unmarshal(pRecM.Body.Bytes(), &propM)
+
+					sumM, cM, bM := hMem.approveProposalEndToEnd(ctx, propM.PairingRef, 1, 1)
+					if cM != http.StatusCreated {
+						t.Fatalf("approve 18b = %d (%s)", cM, bM)
+					}
+
+					memStore, ok := hMem.leaseStore.(*MemoryTokenStore)
+					if !ok {
+						t.Fatalf("expected *MemoryTokenStore")
+					}
+
+					beforeEvents, _ := memStore.ListLeaseEvents(ctx, 0)
+
+					hMem.srv.leases.mu.Lock()
+					hMem.srv.leases.auditDrainTimeout = 25 * time.Millisecond
+					memAuditDone := hMem.srv.leases.auditDone
+					hMem.srv.leases.mu.Unlock()
+
+					// Hold MemoryTokenStore mutex so the background audit write blocks on m.mu.Lock().
+					memStore.mu.Lock()
+					memUnlocked := false
+
+					defer func() {
+						if !memUnlocked {
+							memStore.mu.Unlock()
+						}
+					}()
+
+					if !hMem.srv.leases.RevokeByID(hMem.tenant, sumM.LeaseID, "owner_revoke") {
+						t.Fatalf("RevokeByID failed")
+					}
+
+					memCloseStart := time.Now()
+					_ = hMem.srv.Close()
+					memCloseElapsed := time.Since(memCloseStart)
+
+					if memCloseElapsed > 150*time.Millisecond {
+						t.Fatalf("Close() with MemoryTokenStore.mu held took %v, want < 150ms", memCloseElapsed)
+					}
+
+					memStore.mu.Unlock()
+					memUnlocked = true
+
+					select {
+					case <-memAuditDone:
+					case <-time.After(time.Second):
+						t.Fatalf("memory audit worker did not exit after store mutex unlocked")
+					}
+
+					afterEvents, _ := memStore.ListLeaseEvents(ctx, 0)
+					if len(afterEvents) != len(beforeEvents) {
+						t.Fatalf("canceled best-effort audit wrote stale event after MemoryTokenStore.mu unlock: before=%d after=%d", len(beforeEvents), len(afterEvents))
+					}
+				}
+			})
+		})
+	}
+}

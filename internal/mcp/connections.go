@@ -135,6 +135,7 @@ type connectionManager struct {
 	sealedGrantLocksMu          sync.Mutex
 	sealedGrantLocks            map[string]*refCountedMutex
 	onBeforeStoreSealedCallback func()
+	onDisconnect                func(tenant TenantKey, provider Provider, account string)
 }
 
 type connectionStartTicket struct {
@@ -647,7 +648,12 @@ func (m *connectionManager) recordDisconnect(tenant TenantKey, provider Provider
 		at:  now,
 		seq: m.disconnectSeq,
 	}
+	onDisconnect := m.onDisconnect
 	m.mu.Unlock()
+
+	if onDisconnect != nil {
+		onDisconnect(normTenant, provider, normAccount)
+	}
 }
 
 func (m *connectionManager) pruneSealedMapsLocked(now time.Time) {

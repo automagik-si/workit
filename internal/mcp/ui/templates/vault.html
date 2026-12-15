@@ -120,6 +120,24 @@
               <button class="button primary" id="vault-exec-btn" type="button">Execute approved read</button>
               <pre class="note" id="vault-exec-output"></pre>
             </section>
+
+            <section class="stack" aria-label="Delegated lease approval">
+              <h2>6. Delegated Lease Approval</h2>
+              <label class="note" for="lease-pairing-ref-input">Lease pairing reference</label>
+              <input id="lease-pairing-ref-input" type="text" autocomplete="off" spellcheck="false">
+              <button class="button secondary" id="lease-lookup-btn" type="button">Review lease request</button>
+              <pre class="note" id="lease-proposal-summary"></pre>
+              <label class="note" for="lease-approve-confirm">
+                <input id="lease-approve-confirm" type="checkbox">
+                Approve this read-only delegated lease for the exact client, account, operations, limits, and expiry shown above
+              </label>
+              <button class="button primary" id="lease-approve-btn" type="button">Approve delegated lease</button>
+              <p class="note" id="lease-active-list"></p>
+              <label class="note" for="lease-revoke-select">Active delegated lease</label>
+              <select id="lease-revoke-select"></select>
+              <button class="button secondary" id="lease-revoke-btn" type="button">Revoke selected lease</button>
+              <button class="button secondary" id="lease-refresh-btn" type="button">Refresh active leases</button>
+            </section>
           </div>
         </article>
       </main>

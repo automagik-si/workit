@@ -66,22 +66,24 @@ type oauthASConfig struct {
 }
 
 type oauthAS struct {
-	baseURL              string
-	resourceURL          string
-	upstreamIssuer       string
-	upstreamAuthURL      string
-	upstreamTokenURL     string
-	upstreamClientID     string
-	upstreamClientSecret string
-	masterKey            []byte
-	signingKey           ed25519.PrivateKey
-	publicKey            ed25519.PublicKey
-	keyID                string
-	upstreamJWKS         *EdDSAJWKSValidator
-	httpClient           *http.Client
-	cimdClient           *http.Client
-	nowFn                func() time.Time
-	stateStore           oauthStateStore
+	baseURL                 string
+	resourceURL             string
+	upstreamIssuer          string
+	upstreamAuthURL         string
+	upstreamTokenURL        string
+	upstreamClientID        string
+	upstreamClientSecret    string
+	masterKey               []byte
+	signingKey              ed25519.PrivateKey
+	publicKey               ed25519.PublicKey
+	keyID                   string
+	upstreamJWKS            *EdDSAJWKSValidator
+	httpClient              *http.Client
+	cimdClient              *http.Client
+	nowFn                   func() time.Time
+	stateStore              oauthStateStore
+	onFamilyRevoked         func(familyID string)
+	onTenantSessionsRevoked func(tenant TenantKey)
 }
 
 type registeredClient struct {
@@ -890,6 +892,10 @@ func (a *oauthAS) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request
 		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidGrant, "invalid refresh_token")
 		return
 	case refreshRotateReusedOrRevoked:
+		if a.onFamilyRevoked != nil && rec.FamilyID != "" {
+			a.onFamilyRevoked(rec.FamilyID)
+		}
+
 		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidGrant, "refresh_token reuse detected; family revoked")
 		return
 	case refreshRotateExpiredOrMismatch:
@@ -1011,6 +1017,10 @@ func (a *oauthAS) revokeTenantSessions(ctx context.Context, tenant TenantKey) er
 
 	if err := a.stateStore.RevokeTenantSessions(ctx, tenant); err != nil {
 		return fmt.Errorf("revoke tenant oauth sessions: %w", err)
+	}
+
+	if a.onTenantSessionsRevoked != nil {
+		a.onTenantSessionsRevoked(tenant)
 	}
 
 	return nil

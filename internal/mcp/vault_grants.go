@@ -123,6 +123,8 @@ type vaultGrantEngine struct {
 	nextOpID        uint64
 	inFlight        map[uint64]*vaultInFlightOp
 	onVaultCancel   func(tenant TenantKey, vaultID []byte)
+	onGrantDeleted  func(tenant TenantKey, grantID []byte)
+	onGrantReplaced func(tenant TenantKey, grantID []byte, newGen int64, ownerOpSeq uint64)
 
 	testHookBeforeCallbackCommit       func(ctx context.Context)
 	testHookAfterRefreshBeforeDispatch func(ctx context.Context)
@@ -470,7 +472,12 @@ func (e *vaultGrantEngine) cancelAndDrainTenant(tenant TenantKey, vaultID []byte
 		op.cancel()
 		waitChans = append(waitChans, op.done)
 	}
+	cancelHook := e.onVaultCancel
 	e.mu.Unlock()
+
+	if cancelHook != nil && len(vaultID) > 0 {
+		cancelHook(norm, cloneBytes(vaultID))
+	}
 
 	for _, ch := range waitChans {
 		<-ch
@@ -493,7 +500,12 @@ func (e *vaultGrantEngine) cancelAndDrainGrant(tenant TenantKey, grantID []byte)
 			waitChans = append(waitChans, op.done)
 		}
 	}
+	grantDeletedHook := e.onGrantDeleted
 	e.mu.Unlock()
+
+	if grantDeletedHook != nil {
+		grantDeletedHook(norm, cloneBytes(grantID))
+	}
 
 	for _, ch := range waitChans {
 		<-ch
@@ -2046,7 +2058,7 @@ func (e *vaultGrantEngine) executeVaultOffer(
 		return vaultExecuteHTTPResponse{}, errGrantVersionConflict
 	}
 
-	accessToken, accessExpiry, finalBinding, finalGen, rotated, err := e.exchangeAndPersistVaultGrant(opCtx, offer, innerBinding, string(refreshBytes))
+	accessToken, accessExpiry, finalBinding, finalGen, rotated, err := e.exchangeAndPersistVaultGrant(opCtx, offer, innerBinding, string(refreshBytes), 0)
 	if err != nil {
 		return vaultExecuteHTTPResponse{}, err
 	}
@@ -2156,6 +2168,7 @@ func (e *vaultGrantEngine) exchangeAndPersistVaultGrant(
 	offer *ephemeralVaultOffer,
 	innerBinding grantseal.GrantBinding,
 	refreshToken string,
+	ownerOpSeq uint64,
 ) (string, time.Time, grantseal.GrantBinding, int64, bool, error) {
 	// Canonical lock ordering: credentialLock -> lockSealedGrant (never held across tool read I/O!).
 	acctLock := e.providers.credentialLock(offer.tenant, offer.provider, offer.account)
@@ -2267,6 +2280,17 @@ func (e *vaultGrantEngine) exchangeAndPersistVaultGrant(
 		)
 		if rotErr != nil {
 			return "", time.Time{}, grantseal.GrantBinding{}, 0, false, rotErr
+		}
+
+		// Notify lease manager WHILE still holding lockSealedGrant(offer.grantID) so no concurrent
+		// lease publication can observe a gap between CommitVaultGrantReplacement and latestGrantGen.
+		// Preserves canonical lock ordering: credentialLock -> lockSealedGrant -> leaseManager.mu.
+		e.mu.Lock()
+		onReplaced := e.onGrantReplaced
+		e.mu.Unlock()
+
+		if onReplaced != nil {
+			onReplaced(offer.tenant, cloneBytes(offer.grantID), committedGen, ownerOpSeq)
 		}
 
 		return exchangeRes.AccessToken, exchangeRes.AccessExpiry, nextBinding, committedGen, true, nil
@@ -2547,8 +2571,13 @@ func (e *vaultGrantEngine) finalizeVaultGrantDeleteCleanup(
 	}
 
 	delete(e.grantAccounts, grantHex)
+	onGrantDeleted := e.onGrantDeleted
 	e.scheduleSweepLocked(e.nowFn().UTC())
 	e.mu.Unlock()
+
+	if onGrantDeleted != nil {
+		onGrantDeleted(norm, cloneBytes(grantID))
+	}
 
 	e.connections.cancelSealedGrant(norm, grantID)
 

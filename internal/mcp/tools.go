@@ -149,6 +149,8 @@ type toolRegistry struct {
 	writeCatalog  *googleWriteCatalog
 	cursors       *cursorCodec
 	artifacts     *artifactStore
+	leases        *leaseManager
+	leaseBaseURL  string
 	nowFn         func() time.Time
 	doctorTimeout time.Duration
 	applyTimeout  time.Duration
@@ -833,6 +835,153 @@ func (r *toolRegistry) listForClaims(profile string, claims TokenClaims) []mcpTo
 		}
 
 		out = append(out, def)
+	}
+
+	return out
+}
+
+func (r *toolRegistry) registerLeaseTools(leases *leaseManager, baseURL string) {
+	if r == nil || leases == nil {
+		return
+	}
+
+	r.leases = leases
+	r.leaseBaseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	leases.setToolRegistry(r)
+
+	r.defs = append(r.defs, mcpToolDefinition{
+		Name:        toolNameWorkitLeaseRequest,
+		Description: "Request a short-lived (<=1h) read-only delegated lease pairing reference for human approval at /unlock. Metadata-only: returns a pairing reference, never tokens or workspace data.",
+		InputSchema: objectSchema(map[string]any{
+			"provider": map[string]any{
+				"type":        paramTypeString,
+				"enum":        []string{string(ProviderGoogle), string(ProviderM365)},
+				"description": "Workspace provider for the delegated read-only lease (\"google\" or \"m365\").",
+			},
+			"account": map[string]any{
+				"type":        paramTypeString,
+				"description": "Single connected workspace account email to scope the lease to.",
+			},
+			"allowed_ops": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": paramTypeString},
+				"description": "Allowlisted read-only compiled catalog op IDs or dedicated read tools permitted by this lease.",
+			},
+			"resource_constraints": map[string]any{
+				"type":                 "object",
+				"additionalProperties": map[string]any{"type": paramTypeString},
+				"description":          "Optional closed-schema resource constraints (label, folder, query, calendar_id, target, max_limit).",
+			},
+			"duration_s": map[string]any{
+				"type":        paramTypeInteger,
+				"description": "Requested lease duration in seconds (1..3600, default 3600).",
+			},
+			"max_calls": map[string]any{
+				"type":        paramTypeInteger,
+				"description": "Maximum upstream provider read calls allowed on this lease (1..100, default 100).",
+			},
+		}, "provider", "account", "allowed_ops"),
+		Annotations: toolAnnotations(true, false, false, false),
+		Requires:    scopeRead,
+		Core:        true,
+	})
+
+	r.handlers[toolNameWorkitLeaseRequest] = r.toolLeaseRequest
+}
+
+func (r *toolRegistry) toolLeaseRequest(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
+	if r.leases == nil {
+		return nil, errDelegatedLeasesDisabled
+	}
+
+	args, err := decodeStrictLeaseArgs[leaseProposalCreateHTTPRequest](rawArgs)
+	if err != nil {
+		return nil, &safeToolError{
+			payload: map[string]any{
+				leaseFieldError:   errCodeLeaseProposalInvalid,
+				leaseFieldMessage: err.Error(),
+			},
+		}
+	}
+
+	prop, pairingRef, propErr := r.leases.CreateProposal(ctx, claims, leaseProposalInput{
+		Provider:            args.Provider,
+		Account:             args.Account,
+		AllowedOps:          args.AllowedOps,
+		ResourceConstraints: args.ResourceConstraints,
+		DurationSec:         args.DurationS,
+		MaxCalls:            args.MaxCalls,
+	})
+	if propErr != nil {
+		code := errCodeLeaseProposalInvalid
+
+		switch {
+		case errors.Is(propErr, errLeaseProposalConflict):
+			code = errCodeLeaseConflict
+		case errors.Is(propErr, errLeaseBrokerRequired):
+			code = errCodeLeaseBrokerRequired
+		case errors.Is(propErr, errLeaseFamilyInactive):
+			code = errCodeLeaseFamilyInactive
+		}
+
+		return nil, &safeToolError{
+			payload: map[string]any{
+				leaseFieldError:   code,
+				leaseFieldMessage: propErr.Error(),
+			},
+		}
+	}
+
+	unlockURL := vaultUnlockReturnPath
+	if r.leaseBaseURL != "" {
+		unlockURL = r.leaseBaseURL + vaultUnlockReturnPath
+	}
+
+	return leaseProposalCreateHTTPResponse{
+		PairingRef:          pairingRef,
+		ProposalDigest:      encodeCanonicalBase64URL(prop.proposalDigest[:]),
+		UnlockURL:           unlockURL,
+		ExpiresAt:           prop.expiresAt,
+		ClientID:            prop.clientID,
+		Provider:            prop.provider,
+		Account:             prop.account,
+		AllowedOps:          cloneStringSlice(prop.allowedOps),
+		ResourceConstraints: cloneStringMap(prop.resourceConstraints),
+		RequestedDurationS:  int64(prop.requestedDuration / time.Second),
+		MaxCalls:            prop.maxCalls,
+		DisclosureSummary:   prop.disclosureSummary,
+	}, nil
+}
+
+func (r *toolRegistry) listForLeaseBoundFamily(
+	profile string,
+	claims TokenClaims,
+	allowedTools map[string]struct{},
+	allowLeaseRequest bool,
+) []mcpToolDefinition {
+	all := r.listForClaims(profile, claims)
+	out := make([]mcpToolDefinition, 0, len(allowedTools)+1)
+
+	for _, def := range all {
+		if def.IsWrite {
+			continue
+		}
+
+		if def.Name == toolNameWorkitLeaseRequest {
+			if allowLeaseRequest {
+				out = append(out, def)
+			}
+
+			continue
+		}
+
+		if isForbiddenLeaseTool(def.Name) && def.Name != toolNameWorkitRead {
+			continue
+		}
+
+		if _, ok := allowedTools[def.Name]; ok {
+			out = append(out, def)
+		}
 	}
 
 	return out
@@ -1728,13 +1877,86 @@ func (r *toolRegistry) listDriveFiles(
 	}, nil
 }
 
+type toolDriveListArgs struct {
+	Account   string `json:"account"`
+	Query     string `json:"query"`
+	PageSize  int64  `json:"page_size"`
+	PageToken string `json:"page_token"`
+}
+
+type toolDriveSearchArgs struct {
+	Account  string `json:"account"`
+	Query    string `json:"query"`
+	PageSize int64  `json:"page_size"`
+}
+
+type toolDriveGetArgs struct {
+	Account string `json:"account"`
+	FileID  string `json:"file_id"`
+}
+
+type toolGmailSearchArgs struct {
+	Account         string `json:"account"`
+	Query           string `json:"query"`
+	MaxResults      int64  `json:"max_results"`
+	IncludeMetadata *bool  `json:"include_metadata"`
+}
+
+type toolGmailGetArgs struct {
+	Account   string `json:"account"`
+	MessageID string `json:"message_id"`
+	Format    string `json:"format"`
+}
+
+type toolCalendarListEventsArgs struct {
+	Account    string `json:"account"`
+	CalendarID string `json:"calendar_id"`
+	TimeMin    string `json:"time_min"`
+	TimeMax    string `json:"time_max"`
+	MaxResults int64  `json:"max_results"`
+}
+
+type toolM365OutlookSearchArgs struct {
+	Account string `json:"account"`
+	Query   string `json:"query"`
+	Top     int    `json:"top"`
+}
+
+type toolM365OutlookGetArgs struct {
+	Account   string `json:"account"`
+	MessageID string `json:"message_id"`
+}
+
+type toolM365CalendarEventsArgs struct {
+	Account string `json:"account"`
+	From    string `json:"from"`
+	To      string `json:"to"`
+	Top     int    `json:"top"`
+}
+
+type toolM365CalendarFreeBusyArgs struct {
+	Account string   `json:"account"`
+	Users   []string `json:"users"`
+	From    string   `json:"from"`
+	To      string   `json:"to"`
+}
+
+func canonicalDriveSearchQuery(rawQuery string) string {
+	q := strings.TrimSpace(rawQuery)
+	if q == "" {
+		return ""
+	}
+
+	if !strings.Contains(q, "fullText") && !strings.Contains(q, "name ") && !strings.Contains(q, "trashed") && !strings.Contains(q, " in parents") {
+		escaped := strings.ReplaceAll(q, `'`, `\'`)
+		return fmt.Sprintf("name contains '%s' and trashed = false", escaped)
+	}
+
+	return q
+}
+
 func (r *toolRegistry) toolDriveList(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
-	args, err := decodeToolArgs[struct {
-		Account   string `json:"account"`
-		Query     string `json:"query"`
-		PageSize  int64  `json:"page_size"`
-		PageToken string `json:"page_token"`
-	}](rawArgs)
+	args, err := decodeToolArgs[toolDriveListArgs](rawArgs)
 	if err != nil {
 		return nil, err
 	}
@@ -1763,11 +1985,7 @@ func (r *toolRegistry) toolDriveList(ctx context.Context, claims TokenClaims, ra
 }
 
 func (r *toolRegistry) toolDriveSearch(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
-	args, err := decodeToolArgs[struct {
-		Account  string `json:"account"`
-		Query    string `json:"query"`
-		PageSize int64  `json:"page_size"`
-	}](rawArgs)
+	args, err := decodeToolArgs[toolDriveSearchArgs](rawArgs)
 	if err != nil {
 		return nil, err
 	}
@@ -1777,11 +1995,7 @@ func (r *toolRegistry) toolDriveSearch(ctx context.Context, claims TokenClaims, 
 		return nil, fmt.Errorf("%w: query is required", errInvalidToolArgs)
 	}
 
-	driveQuery := q
-	if !strings.Contains(q, "fullText") && !strings.Contains(q, "name ") && !strings.Contains(q, "trashed") {
-		escaped := strings.ReplaceAll(q, `'`, `\'`)
-		driveQuery = fmt.Sprintf("name contains '%s' and trashed = false", escaped)
-	}
+	driveQuery := canonicalDriveSearchQuery(q)
 
 	res, err := r.listDriveFiles(ctx, claims.TenantKey(), driveFilesListRequest{
 		Account:  args.Account,
@@ -1800,10 +2014,7 @@ func (r *toolRegistry) toolDriveSearch(ctx context.Context, claims TokenClaims, 
 }
 
 func (r *toolRegistry) toolDriveGet(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
-	args, err := decodeToolArgs[struct {
-		Account string `json:"account"`
-		FileID  string `json:"file_id"`
-	}](rawArgs)
+	args, err := decodeToolArgs[toolDriveGetArgs](rawArgs)
 	if err != nil {
 		return nil, err
 	}
@@ -1964,22 +2175,24 @@ func clampGmailSearchLimit(val int64, includeMetadata bool) int64 {
 }
 
 func (r *toolRegistry) toolGmailSearch(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
-	args, err := decodeToolArgs[struct {
-		Account         string `json:"account"`
-		Query           string `json:"query"`
-		MaxResults      int64  `json:"max_results"`
-		IncludeMetadata *bool  `json:"include_metadata"`
-	}](rawArgs)
+	args, err := decodeToolArgs[toolGmailSearchArgs](rawArgs)
 	if err != nil {
 		return nil, err
+	}
+
+	includeMetadata := args.IncludeMetadata == nil || *args.IncludeMetadata
+	if exec, hasExec := resolvedGrantFromContext(ctx); hasExec && exec.isDelegatedLease {
+		if args.IncludeMetadata != nil && *args.IncludeMetadata {
+			return nil, fmt.Errorf("%w: include_metadata=true is not permitted on delegated leases", errLeaseOperationDenied)
+		}
+
+		includeMetadata = false
 	}
 
 	svc, cred, err := r.providers.gmailService(ctx, claims.TenantKey(), args.Account)
 	if err != nil {
 		return nil, err
 	}
-
-	includeMetadata := args.IncludeMetadata == nil || *args.IncludeMetadata
 
 	call := svc.Users.Messages.List("me").MaxResults(clampGmailSearchLimit(args.MaxResults, includeMetadata)).Context(ctx)
 	if q := strings.TrimSpace(args.Query); q != "" {
@@ -2143,11 +2356,7 @@ func applyGmailSearchMetadata(dst *gmailSearchMessage, meta *gmail.Message) {
 }
 
 func (r *toolRegistry) toolGmailGet(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
-	args, err := decodeToolArgs[struct {
-		Account   string `json:"account"`
-		MessageID string `json:"message_id"`
-		Format    string `json:"format"`
-	}](rawArgs)
+	args, err := decodeToolArgs[toolGmailGetArgs](rawArgs)
 	if err != nil {
 		return nil, err
 	}
@@ -2245,13 +2454,7 @@ func (r *toolRegistry) toolGmailGet(ctx context.Context, claims TokenClaims, raw
 }
 
 func (r *toolRegistry) toolCalendarListEvents(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
-	args, err := decodeToolArgs[struct {
-		Account    string `json:"account"`
-		CalendarID string `json:"calendar_id"`
-		TimeMin    string `json:"time_min"`
-		TimeMax    string `json:"time_max"`
-		MaxResults int64  `json:"max_results"`
-	}](rawArgs)
+	args, err := decodeToolArgs[toolCalendarListEventsArgs](rawArgs)
 	if err != nil {
 		return nil, err
 	}
@@ -2293,11 +2496,7 @@ func (r *toolRegistry) toolCalendarListEvents(ctx context.Context, claims TokenC
 }
 
 func (r *toolRegistry) toolM365OutlookSearch(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
-	args, err := decodeToolArgs[struct {
-		Account string `json:"account"`
-		Query   string `json:"query"`
-		Top     int    `json:"top"`
-	}](rawArgs)
+	args, err := decodeToolArgs[toolM365OutlookSearchArgs](rawArgs)
 	if err != nil {
 		return nil, err
 	}
@@ -2319,10 +2518,7 @@ func (r *toolRegistry) toolM365OutlookSearch(ctx context.Context, claims TokenCl
 }
 
 func (r *toolRegistry) toolM365OutlookGet(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
-	args, err := decodeToolArgs[struct {
-		Account   string `json:"account"`
-		MessageID string `json:"message_id"`
-	}](rawArgs)
+	args, err := decodeToolArgs[toolM365OutlookGetArgs](rawArgs)
 	if err != nil {
 		return nil, err
 	}
@@ -2344,12 +2540,7 @@ func (r *toolRegistry) toolM365OutlookGet(ctx context.Context, claims TokenClaim
 }
 
 func (r *toolRegistry) toolM365CalendarEvents(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
-	args, err := decodeToolArgs[struct {
-		Account string `json:"account"`
-		From    string `json:"from"`
-		To      string `json:"to"`
-		Top     int    `json:"top"`
-	}](rawArgs)
+	args, err := decodeToolArgs[toolM365CalendarEventsArgs](rawArgs)
 	if err != nil {
 		return nil, err
 	}
@@ -2371,14 +2562,22 @@ func (r *toolRegistry) toolM365CalendarEvents(ctx context.Context, claims TokenC
 }
 
 func (r *toolRegistry) toolM365CalendarFreeBusy(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
-	args, err := decodeToolArgs[struct {
-		Account string   `json:"account"`
-		Users   []string `json:"users"`
-		From    string   `json:"from"`
-		To      string   `json:"to"`
-	}](rawArgs)
+	args, err := decodeToolArgs[toolM365CalendarFreeBusyArgs](rawArgs)
 	if err != nil {
 		return nil, err
+	}
+
+	if exec, hasExec := resolvedGrantFromContext(ctx); hasExec && exec.isDelegatedLease {
+		cleaned := make([]string, 0, len(args.Users))
+		for _, u := range args.Users {
+			if trimmed := strings.TrimSpace(u); trimmed != "" {
+				cleaned = append(cleaned, trimmed)
+			}
+		}
+
+		if len(cleaned) == 0 || len(cleaned) > leaseMaxFreeBusySchedules {
+			return nil, fmt.Errorf("%w: m365_calendar_freebusy users must contain between 1 and %d schedules on delegated leases", errLeaseOperationDenied, leaseMaxFreeBusySchedules)
+		}
 	}
 
 	client, cred, err := r.providers.m365Client(ctx, claims.TenantKey(), args.Account)
