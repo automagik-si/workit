@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -16,8 +17,13 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/automagik-si/workit/internal/automagikid"
+	"github.com/automagik-si/workit/internal/cloudconn"
+	"github.com/automagik-si/workit/internal/secrets"
 )
 
 const (
@@ -213,9 +219,49 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 		`"serverUrl":"https://mcp.example.com/mcp"`,
 		`"url":"https://mcp.example.com/mcp"`,
 		"VS Code",
+		"~/.cursor/mcp.json",
+		"~/.gemini/config/mcp_config.json",
+		".agents/mcp_config.json",
+		".vscode/mcp.json",
+		"Hosted MCP — Read",
+		"51 compiled Google Workspace ops",
+		"workit_describe",
+		"workit_read",
+		"slides.presentations.get",
+		"slides.presentations.pages.get",
 		"Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, People",
 		"Microsoft 365 (read-only pilot)",
+		"Hosted MCP — Remote Workspace Writes",
+		"Hosted MCP — Staged Artifact Editing",
+		"Hosted MCP — Account Linking",
+		"gmail_send",
+		"calendar_create_event",
+		"workit_docx_track_replace",
+		"workit_artifact_upload",
+		"workit_connect_provider",
+		"NOT yet exposed as hosted MCP write tools",
+		"Native CLI (`wk`) — Extended Workspace & Local Tools",
+		"read-only Groups and Time",
+		"PDF conversion via LibreOffice",
+		"`wk slides`",
+		"`create-from-markdown`",
+		"`list-slides`",
+		"`read-slide`",
+		"`add-slide`",
+		"`replace-slide`",
+		"`update-notes`",
+		"`delete-slide`",
+		"`export`",
 		"OOXML DOCX",
+		"RFC 8628",
+		"wk auth id-login --resource https://mcp.example.com",
+		"wk auth id-login --device-code --resource https://mcp.example.com",
+		"requires `BaseURL` and `ResourceURL` to share the same origin",
+		"does not print a raw bearer token",
+		"starts browser provider consent",
+		"at+jwt",
+		"resource=https://mcp.example.com",
+		"Authorization: Bearer <token>",
 		"https://raw.githubusercontent.com/automagik-si/workit/dev/install.sh",
 		"wk auth id-login",
 		"wk auth connect google",
@@ -227,6 +273,16 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("/llms.txt missing %q", want)
+		}
+	}
+
+	for _, forbidden := range []string{
+		"~/.gemini/antigravity-cli/mcp_config.json",
+		"Native CLI (`wk`) — Full Read & Write",
+		"--server https://selfhost.example.com",
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("/llms.txt must not contain %q", forbidden)
 		}
 	}
 
@@ -251,10 +307,21 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 	for _, want := range []string{
 		"--read-only",
 		"--dry-run",
+		"does not block offline local `wk docx` file writes",
+		"does not prevent offline local `wk docx` file writes",
 		"--command-tier",
+		"Allowlists specific top-level command groups",
 		"WK_MCP_RESOURCE_URL",
 		"WK_MCP_MASTER_KEY",
 		"WK_MCP_SECRETS_DIR",
+		"Hosted MCP — Read",
+		"Hosted MCP — Remote Workspace Writes",
+		"Hosted MCP — Staged Artifact Editing",
+		"Hosted MCP — Account Linking",
+		"Native CLI (`wk`) — Extended Workspace & Local Tools",
+		"wk auth id-login --resource https://mcp.example.com",
+		"wk auth id-login --device-code --resource https://mcp.example.com",
+		"resource=https://mcp.example.com",
 	} {
 		if !strings.Contains(fullBody, want) {
 			t.Errorf("/llms-full.txt missing %q", want)
@@ -273,6 +340,312 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 		if postRec.Code != http.StatusMethodNotAllowed {
 			t.Fatalf("POST %s = %d, want 405", path, postRec.Code)
 		}
+	}
+
+	t.Run("default hosted resource omits --resource flag", func(t *testing.T) {
+		t.Parallel()
+
+		defaultSrv := newGEOTestServer(t, DefaultResourceURL, DefaultResourceURL)
+
+		defaultRec := tokenBrokerRequest(defaultSrv, http.MethodGet, "/llms.txt", "")
+		if defaultRec.Code != http.StatusOK {
+			t.Fatalf("GET /llms.txt = %d, want 200", defaultRec.Code)
+		}
+
+		defaultBody := defaultRec.Body.String()
+		if strings.Contains(defaultBody, "--resource "+DefaultResourceURL) {
+			t.Errorf("default deployment /llms.txt should not repeat --resource %s", DefaultResourceURL)
+		}
+
+		if strings.Contains(defaultBody, "--server ") {
+			t.Error("default deployment /llms.txt should not add --server flag")
+		}
+	})
+
+	t.Run("path-based self-hosted resource includes --resource and --server", func(t *testing.T) {
+		t.Parallel()
+
+		pathSrv := newGEOTestServer(t, "https://api.example", "https://api.example/mcp")
+
+		pathRec := tokenBrokerRequest(pathSrv, http.MethodGet, "/llms.txt", "")
+		if pathRec.Code != http.StatusOK {
+			t.Fatalf("GET /llms.txt = %d, want 200", pathRec.Code)
+		}
+
+		pathBody := pathRec.Body.String()
+		for _, want := range []string{
+			"wk auth id-login --resource https://api.example/mcp",
+			"wk auth id-login --device-code --resource https://api.example/mcp",
+			"\nwk auth connect google --server https://api.example\n",
+			"\nwk auth connect google --server https://api.example # starts browser provider consent\n",
+		} {
+			if !strings.Contains(pathBody, want) {
+				t.Errorf("path-based /llms.txt missing %q", want)
+			}
+		}
+	})
+
+	connectCases := []struct {
+		name        string
+		baseURL     string
+		resourceURL string
+		wantLines   []string
+		forbid      []string
+	}{
+		{
+			name:        "identical default urls omit --server",
+			baseURL:     DefaultResourceURL,
+			resourceURL: DefaultResourceURL,
+			wantLines: []string{
+				"\nwk auth id-login               # interactive browser login\n",
+				"\nwk auth id-login --device-code # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google\n",
+				"\nwk auth connect google # starts browser provider consent\n",
+			},
+			forbid: []string{
+				"--server ",
+				"requires `BaseURL` and `ResourceURL` to share the same origin",
+			},
+		},
+		{
+			name:        "identical custom urls omit --server",
+			baseURL:     "https://api.example",
+			resourceURL: "https://api.example",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://api.example               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://api.example # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google\n",
+				"\nwk auth connect google # starts browser provider consent\n",
+			},
+			forbid: []string{
+				"--server ",
+				"requires `BaseURL` and `ResourceURL` to share the same origin",
+			},
+		},
+		{
+			name:        "same-path https default port in resource emits --server",
+			baseURL:     "https://api.example",
+			resourceURL: "https://api.example:443",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://api.example:443               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://api.example:443 # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google --server https://api.example\n",
+				"\nwk auth connect google --server https://api.example # starts browser provider consent\n",
+			},
+		},
+		{
+			name:        "same-path https default port in base emits --server",
+			baseURL:     "https://api.example:443",
+			resourceURL: "https://api.example",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://api.example               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://api.example # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google --server https://api.example:443\n",
+				"\nwk auth connect google --server https://api.example:443 # starts browser provider consent\n",
+			},
+		},
+		{
+			name:        "same-path http loopback default port in resource emits --server",
+			baseURL:     "http://127.0.0.1",
+			resourceURL: "http://127.0.0.1:80",
+			wantLines: []string{
+				"\nwk auth id-login --resource http://127.0.0.1:80               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource http://127.0.0.1:80 # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google --server http://127.0.0.1\n",
+				"\nwk auth connect google --server http://127.0.0.1 # starts browser provider consent\n",
+			},
+		},
+		{
+			name:        "same-path http loopback default port in base emits --server",
+			baseURL:     "http://127.0.0.1:80",
+			resourceURL: "http://127.0.0.1",
+			wantLines: []string{
+				"\nwk auth id-login --resource http://127.0.0.1               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource http://127.0.0.1 # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google --server http://127.0.0.1:80\n",
+				"\nwk auth connect google --server http://127.0.0.1:80 # starts browser provider consent\n",
+			},
+		},
+		{
+			name:        "same-path leading-zero port in resource emits --server",
+			baseURL:     "https://api.example:8443",
+			resourceURL: "https://api.example:08443",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://api.example:08443               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://api.example:08443 # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google --server https://api.example:8443\n",
+				"\nwk auth connect google --server https://api.example:8443 # starts browser provider consent\n",
+			},
+		},
+		{
+			name:        "same-path leading-zero port in base emits --server",
+			baseURL:     "https://api.example:08443",
+			resourceURL: "https://api.example:8443",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://api.example:8443               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://api.example:8443 # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google --server https://api.example:08443\n",
+				"\nwk auth connect google --server https://api.example:08443 # starts browser provider consent\n",
+			},
+		},
+		{
+			name:        "same-path equivalent ipv6 loopback spellings emit --server",
+			baseURL:     "http://[::1]",
+			resourceURL: "http://[0:0:0:0:0:0:0:1]:80",
+			wantLines: []string{
+				"\nwk auth id-login --resource http://[0:0:0:0:0:0:0:1]:80               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource http://[0:0:0:0:0:0:0:1]:80 # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google --server http://[::1]\n",
+				"\nwk auth connect google --server http://[::1] # starts browser provider consent\n",
+			},
+		},
+		{
+			name:        "same-path equivalent idna host spellings emit --server",
+			baseURL:     "https://xn--bcher-kva.example",
+			resourceURL: "https://b\u00fccher.example",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://b\u00fccher.example               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://b\u00fccher.example # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google --server https://xn--bcher-kva.example\n",
+				"\nwk auth connect google --server https://xn--bcher-kva.example # starts browser provider consent\n",
+			},
+		},
+		{
+			name:        "default port resource with mcp path",
+			baseURL:     "https://api.example",
+			resourceURL: "https://api.example:443/mcp",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://api.example:443/mcp               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://api.example:443/mcp # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google --server https://api.example\n",
+				"\nwk auth connect google --server https://api.example # starts browser provider consent\n",
+			},
+		},
+		{
+			name:        "base url with path prefix and root resource",
+			baseURL:     "https://api.example/workit",
+			resourceURL: "https://api.example",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://api.example               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://api.example # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google --server https://api.example/workit\n",
+				"\nwk auth connect google --server https://api.example/workit # starts browser provider consent\n",
+			},
+		},
+		{
+			name:        "cross-origin base and resource omits --server and notes requirement",
+			baseURL:     "https://api.example",
+			resourceURL: "https://other.example",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://other.example               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://other.example # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google\n",
+				"\nwk auth connect google # starts browser provider consent\n",
+				"requires `BaseURL` and `ResourceURL` to share the same origin",
+			},
+			forbid: []string{
+				"--server https://api.example",
+				"--server ",
+			},
+		},
+		{
+			name:        "mixed ip literal and numeric idna host omits --server and notes requirement",
+			baseURL:     "https://192.0.2.1",
+			resourceURL: "https://192%E3%80%820%E3%80%822%E3%80%821/mcp",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://192%E3%80%820%E3%80%822%E3%80%821/mcp               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://192%E3%80%820%E3%80%822%E3%80%821/mcp # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google\n",
+				"\nwk auth connect google # starts browser provider consent\n",
+				"requires `BaseURL` and `ResourceURL` to share the same origin",
+			},
+			forbid: []string{
+				"--server https://192.0.2.1",
+				"--server ",
+			},
+		},
+		{
+			name:        "mixed numeric idna host and ip literal omits --server and notes requirement",
+			baseURL:     "https://192%E3%80%820%E3%80%822%E3%80%821",
+			resourceURL: "https://192.0.2.1/mcp",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://192.0.2.1/mcp               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://192.0.2.1/mcp # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google\n",
+				"\nwk auth connect google # starts browser provider consent\n",
+				"requires `BaseURL` and `ResourceURL` to share the same origin",
+			},
+			forbid: []string{
+				"--server https://192%E3%80%820%E3%80%822%E3%80%821",
+				"--server ",
+			},
+		},
+		{
+			name:        "ipv4-mapped ipv6 and ipv4 omits --server and notes requirement",
+			baseURL:     "http://[::ffff:127.0.0.1]",
+			resourceURL: "http://127.0.0.1",
+			wantLines: []string{
+				"\nwk auth id-login --resource http://127.0.0.1               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource http://127.0.0.1 # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google\n",
+				"\nwk auth connect google # starts browser provider consent\n",
+				"requires `BaseURL` and `ResourceURL` to share the same origin",
+			},
+			forbid: []string{
+				"--server ",
+			},
+		},
+	}
+
+	for _, tc := range connectCases {
+		t.Run("connect commands/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			caseSrv := newGEOTestServer(t, tc.baseURL, tc.resourceURL)
+
+			for _, docPath := range []string{"/llms.txt", "/llms-full.txt"} {
+				docRec := tokenBrokerRequest(caseSrv, http.MethodGet, docPath, "")
+				if docRec.Code != http.StatusOK {
+					t.Fatalf("GET %s = %d, want 200", docPath, docRec.Code)
+				}
+
+				docBody := docRec.Body.String()
+				for _, want := range tc.wantLines {
+					if !strings.Contains(docBody, want) {
+						t.Errorf("%s missing %q", docPath, want)
+					}
+				}
+
+				for _, forbidden := range tc.forbid {
+					if strings.Contains(docBody, forbidden) {
+						t.Errorf("%s must not contain %q", docPath, forbidden)
+					}
+				}
+			}
+
+			mdReq := httptest.NewRequest(http.MethodGet, "/", nil)
+			mdReq.Header.Set("Accept", "text/markdown")
+
+			mdRec := httptest.NewRecorder()
+			caseSrv.Handler().ServeHTTP(mdRec, mdReq)
+
+			if mdRec.Code != http.StatusOK {
+				t.Fatalf("GET / (markdown) = %d, want 200", mdRec.Code)
+			}
+
+			mdBody := mdRec.Body.String()
+			for _, want := range tc.wantLines {
+				if !strings.Contains(mdBody, want) {
+					t.Errorf("GET / (markdown) missing %q", want)
+				}
+			}
+
+			for _, forbidden := range tc.forbid {
+				if strings.Contains(mdBody, forbidden) {
+					t.Errorf("GET / (markdown) must not contain %q", forbidden)
+				}
+			}
+		})
 	}
 }
 
@@ -614,6 +987,8 @@ func TestGEO_LandingHeadJSONLDAndCSP(t *testing.T) {
 		assertBrowserBody(t, pageBody,
 			`<meta name="description" content="`,
 			`<link rel="canonical" href="https://workit.automagik.si`+path+`">`,
+			`<link rel="alternate" type="text/markdown" href="/llms.txt" title="LLM Documentation">`,
+			`<link rel="service-desc" type="application/json" href="/.well-known/mcp.json" title="MCP Server Card">`,
 			`<meta property="og:title" content="`,
 		)
 
@@ -625,6 +1000,266 @@ func TestGEO_LandingHeadJSONLDAndCSP(t *testing.T) {
 			t.Errorf("%s should not include noindex", path)
 		}
 	}
+}
+
+func TestGEO_HomeContentNegotiationAndDiscoveryLinks(t *testing.T) {
+	t.Parallel()
+
+	srv := newGEOTestServer(t, "https://workit.automagik.si", "https://workit.automagik.si")
+
+	llmsRec := tokenBrokerRequest(srv, http.MethodGet, "/llms.txt", "")
+	if llmsRec.Code != http.StatusOK {
+		t.Fatalf("GET /llms.txt = %d, want 200", llmsRec.Code)
+	}
+
+	wantMarkdownBody := llmsRec.Body.String()
+
+	homeRequest := func(method string, acceptHeaders ...string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/", nil)
+		for _, hdr := range acceptHeaders {
+			req.Header.Add("Accept", hdr)
+		}
+
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+
+		return rec
+	}
+
+	// 1. Default and browser Accept headers return HTML with Vary: Accept and <link> discovery tags.
+	htmlCases := []struct {
+		name   string
+		accept []string
+	}{
+		{name: "no accept header"},
+		{name: "browser default", accept: []string{"text/html,application/xhtml+xml,*/*;q=0.8"}},
+		{name: "wildcard only", accept: []string{"*/*"}},
+		{name: "text wildcard only", accept: []string{"text/*"}},
+		{name: "html higher weight than markdown", accept: []string{"text/html;q=1.0, text/markdown;q=0.5"}},
+		{name: "xhtml higher weight than markdown", accept: []string{"application/xhtml+xml;q=0.9, text/markdown;q=0.5"}},
+		{name: "markdown rejected with q=0", accept: []string{"text/markdown;q=0"}},
+		{name: "markdown rejected with q=0.000", accept: []string{"text/markdown;q=0.000"}},
+		{name: "markdown rejected with q=0.", accept: []string{"text/markdown;q=0."}},
+		{name: "markdown invalid q ignored", accept: []string{"text/markdown;q=invalid"}},
+		{name: "markdown q above 1 ignored", accept: []string{"text/markdown;q=1.5"}},
+		{name: "markdown negative q ignored", accept: []string{"text/markdown;q=-0.5"}},
+		{name: "markdown NaN q ignored", accept: []string{"text/markdown;q=NaN"}},
+		{name: "markdown invalid qvalue leading zero 01", accept: []string{"text/markdown;q=01"}},
+		{name: "markdown invalid qvalue 4 digits 0.1234", accept: []string{"text/markdown;q=0.1234"}},
+		{name: "markdown invalid qvalue float rounding 1.00000000000000001", accept: []string{"text/markdown;q=1.00000000000000001"}},
+		{name: "markdown invalid quoted qvalue", accept: []string{`text/markdown;q="0.9"`}},
+		{name: "quoted comma before q=0", accept: []string{`text/markdown;note="a,b";q=0, text/html;q=0.8`}},
+		{name: "quoted semicolon q=1 before q=0", accept: []string{`text/markdown;note="a;q=1;b";q=0, text/html;q=0.8`}},
+		{name: "quoted text/markdown inside application/json", accept: []string{`application/json;note="x,text/markdown,y", text/html`}},
+		{name: "escaped quote inside quoted parameter hides markdown", accept: []string{`application/json;note="a\"b,text/markdown", text/html`}},
+		{name: "escaped quote inside quoted parameter hides semicolon q=1", accept: []string{`text/markdown;note="a\"b;q=1";q=0, text/html;q=0.8`}},
+		{name: "escaped backslash before closing quote", accept: []string{`text/markdown;note="a\\";q=0, text/html;q=0.8`}},
+		{name: "text wildcard higher weight than markdown", accept: []string{"text/markdown;q=0.3, text/*;q=0.8"}},
+		{name: "any wildcard higher weight than markdown", accept: []string{"text/markdown;q=0.3, */*;q=0.8"}},
+		{name: "markdown non-utf8 charset rejected alongside html", accept: []string{"text/html, text/markdown;charset=iso-8859-1"}},
+		{name: "markdown non-utf8 charset alone rejected", accept: []string{"text/markdown;charset=iso-8859-1"}},
+		{name: "markdown non-utf8 charset after q rejected", accept: []string{"text/markdown;q=1;charset=iso-8859-1, text/html;q=0.8"}},
+		{name: "specific utf-8 markdown q=0 overrides bare markdown", accept: []string{"text/markdown;charset=utf-8;q=0, text/markdown;q=0.9"}},
+		{name: "specific utf-8 markdown after q=0 overrides bare markdown", accept: []string{"text/markdown;q=0;charset=utf-8, text/markdown;q=1, text/html;q=0.8"}},
+		{name: "unadvertised markdown variant parameter ignored", accept: []string{"text/markdown;q=0, text/markdown;variant=GFM;q=1, text/html;q=0.8"}},
+	}
+
+	for _, tc := range htmlCases {
+		t.Run("html/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			rec := homeRequest(http.MethodGet, tc.accept...)
+			assertBrowserPage(t, rec, http.StatusOK, false)
+
+			if gotVary := rec.Header().Get("Vary"); gotVary != "Accept" {
+				t.Errorf("Vary = %q, want %q", gotVary, "Accept")
+			}
+
+			body := rec.Body.String()
+			assertBrowserBody(t, body,
+				`<link rel="alternate" type="text/markdown" href="/llms.txt" title="LLM Documentation">`,
+				`<link rel="service-desc" type="application/json" href="/.well-known/mcp.json" title="MCP Server Card">`,
+			)
+
+			if strings.Contains(body, "noindex") {
+				t.Error("HTML home response must not include noindex")
+			}
+
+			assertNoSecretLeakage(t, "GET / (html)", body)
+
+			headRec := homeRequest(http.MethodHead, tc.accept...)
+			if headRec.Code != http.StatusOK {
+				t.Fatalf("HEAD / (html) = %d, want 200", headRec.Code)
+			}
+
+			assertBrowserHeaders(t, headRec.Header(), map[string]string{
+				"Content-Type":           "text/html; charset=utf-8",
+				"X-Content-Type-Options": "nosniff",
+				"Vary":                   "Accept",
+			})
+		})
+	}
+
+	// 2. Explicit text/markdown requests with q >= html q return /llms.txt body as text/markdown.
+	markdownCases := []struct {
+		name   string
+		accept []string
+	}{
+		{name: "exact text/markdown", accept: []string{"text/markdown"}},
+		{name: "markdown preferred over html", accept: []string{"text/markdown;q=0.9, text/html;q=0.5"}},
+		{name: "equal weight markdown and html", accept: []string{"text/markdown, text/html"}},
+		{name: "markdown with html q=0", accept: []string{"text/markdown;q=0.5, text/html;q=0"}},
+		{name: "uppercase media type and params", accept: []string{"TEXT/MARKDOWN; charset=utf-8; Q=0.8, text/html;q=0.7"}},
+		{name: "quoted uppercase utf-8 charset", accept: []string{`text/markdown;charset="UTF-8"`}},
+		{name: "utf-8 charset after q selects markdown", accept: []string{"text/markdown;q=1;charset=utf-8, text/html;q=0.8"}},
+		{name: "explicit html lower weight overrides higher text wildcard", accept: []string{"text/markdown;q=0.5, text/html;q=0.2, text/*;q=0.8"}},
+		{name: "markdown q=1.000", accept: []string{"text/markdown;q=1.000, text/html;q=0.9"}},
+		{name: "markdown q=1.", accept: []string{"text/markdown;q=1., text/html;q=0.9"}},
+		{name: "multiple accept headers", accept: []string{"text/html;q=0.5", "text/markdown;q=0.9"}},
+		{name: "highest markdown q wins", accept: []string{"text/markdown;q=0.2, text/markdown;q=0.9, text/html;q=0.8"}},
+	}
+
+	for _, tc := range markdownCases {
+		t.Run("markdown/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			rec := homeRequest(http.MethodGet, tc.accept...)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET / (markdown) = %d, want 200", rec.Code)
+			}
+
+			assertBrowserHeaders(t, rec.Header(), map[string]string{
+				"Content-Type":           "text/markdown; charset=utf-8",
+				"X-Content-Type-Options": "nosniff",
+				"Cache-Control":          homeMarkdownCacheValue,
+				"Vary":                   "Accept",
+			})
+
+			body := rec.Body.String()
+			if body != wantMarkdownBody {
+				t.Errorf("GET / markdown body does not match /llms.txt (got %d bytes, want %d bytes)", len(body), len(wantMarkdownBody))
+			}
+
+			assertNoSecretLeakage(t, "GET / (markdown)", body)
+
+			headRec := homeRequest(http.MethodHead, tc.accept...)
+			if headRec.Code != http.StatusOK {
+				t.Fatalf("HEAD / (markdown) = %d, want 200", headRec.Code)
+			}
+
+			assertBrowserHeaders(t, headRec.Header(), map[string]string{
+				"Content-Type":           "text/markdown; charset=utf-8",
+				"X-Content-Type-Options": "nosniff",
+				"Cache-Control":          homeMarkdownCacheValue,
+				"Vary":                   "Accept",
+			})
+
+			if headRec.Body.Len() != 0 {
+				t.Errorf("HEAD / (markdown) body len = %d, want 0", headRec.Body.Len())
+			}
+		})
+	}
+
+	// 3. HEAD / with Accept: text/markdown returns 200, markdown headers, Vary: Accept, and empty body.
+	headRec := homeRequest(http.MethodHead, "text/markdown")
+	if headRec.Code != http.StatusOK {
+		t.Fatalf("HEAD / (markdown) = %d, want 200", headRec.Code)
+	}
+
+	assertBrowserHeaders(t, headRec.Header(), map[string]string{
+		"Content-Type":           "text/markdown; charset=utf-8",
+		"X-Content-Type-Options": "nosniff",
+		"Cache-Control":          homeMarkdownCacheValue,
+		"Vary":                   "Accept",
+	})
+
+	if headRec.Body.Len() != 0 {
+		t.Errorf("HEAD / (markdown) body len = %d, want 0", headRec.Body.Len())
+	}
+
+	// 4. POST / returns 405 Method Not Allowed with Allow: GET, HEAD.
+	postRec := homeRequest(http.MethodPost, "text/markdown")
+	if postRec.Code != http.StatusMethodNotAllowed || postRec.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST / = %d Allow=%q, want 405 Allow=GET, HEAD", postRec.Code, postRec.Header().Get("Allow"))
+	}
+
+	// 5. Preexisting Vary header tokens are preserved across GET and HEAD for both HTML and Markdown.
+	varyCases := []struct {
+		name     string
+		seedVary []string
+		wantVary []string
+	}{
+		{
+			name:     "preserves Origin and Accept-Encoding",
+			seedVary: []string{"Origin", "Accept-Encoding"},
+			wantVary: []string{"Origin", "Accept-Encoding", "Accept"},
+		},
+		{
+			name:     "preserves wildcard",
+			seedVary: []string{"*"},
+			wantVary: []string{"*"},
+		},
+		{
+			name:     "deduplicates case-insensitive accept",
+			seedVary: []string{"Origin, accept"},
+			wantVary: []string{"Origin, accept"},
+		},
+	}
+
+	for _, tc := range varyCases {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			for _, format := range []struct {
+				name            string
+				accept          string
+				wantContentType string
+			}{
+				{name: "html", accept: "text/html", wantContentType: "text/html; charset=utf-8"},
+				{name: "markdown", accept: "text/markdown", wantContentType: "text/markdown; charset=utf-8"},
+			} {
+				subName := fmt.Sprintf("vary/%s/%s/%s", tc.name, method, format.name)
+				t.Run(subName, func(t *testing.T) {
+					t.Parallel()
+
+					req := httptest.NewRequest(method, "/", nil)
+					req.Header.Set("Accept", format.accept)
+
+					rec := httptest.NewRecorder()
+					for _, v := range tc.seedVary {
+						rec.Header().Add("Vary", v)
+					}
+
+					srv.Handler().ServeHTTP(rec, req)
+
+					if rec.Code != http.StatusOK {
+						t.Fatalf("%s / = %d, want 200", method, rec.Code)
+					}
+
+					if gotCT := rec.Header().Get("Content-Type"); gotCT != format.wantContentType {
+						t.Errorf("Content-Type = %q, want %q", gotCT, format.wantContentType)
+					}
+
+					if gotVary := rec.Header().Values("Vary"); !slices.Equal(gotVary, tc.wantVary) {
+						t.Errorf("Header.Values(Vary) = %q, want %q", gotVary, tc.wantVary)
+					}
+				})
+			}
+		}
+	}
+
+	t.Run("addVaryHeader helper edge cases", func(t *testing.T) {
+		t.Parallel()
+
+		h := http.Header{}
+		addVaryHeader(h, "Origin")
+		addVaryHeader(h, "Accept-Encoding")
+		addVaryHeader(h, "accept-encoding")
+		addVaryHeader(h, "")
+
+		want := []string{"Origin", "Accept-Encoding"}
+		if got := h.Values("Vary"); !slices.Equal(got, want) {
+			t.Errorf("addVaryHeader Values(Vary) = %q, want %q", got, want)
+		}
+	})
 }
 
 func TestGEO_AuthPagesNoIndex(t *testing.T) {
@@ -702,6 +1337,18 @@ func TestGEO_AuthPagesNoIndex(t *testing.T) {
 	cbRec := tokenBrokerRequest(srv, http.MethodGet, "/connections/google/callback?error=access_denied", "")
 	assertBrowserPage(t, cbRec, http.StatusBadRequest, true)
 	assertBrowserBody(t, cbRec.Body.String(), `<meta name="robots" content="noindex, nofollow">`)
+
+	for name, body := range map[string]string{
+		"/oauth/authorize":             authRec.Body.String(),
+		"/connections/google/begin":    beginRec.Body.String(),
+		"/connections/google/callback": cbRec.Body.String(),
+	} {
+		for _, forbidden := range []string{`rel="alternate"`, `rel="service-desc"`} {
+			if strings.Contains(body, forbidden) {
+				t.Errorf("%s noindex auth page must not emit %s", name, forbidden)
+			}
+		}
+	}
 }
 
 func TestGEO_RepoMetadataAndLicense(t *testing.T) {
@@ -1251,6 +1898,303 @@ func TestGEO_ReleaseWorkflowSemVerRegex(t *testing.T) {
 			ver := strings.TrimPrefix(tc.tag, "v")
 			if got := re.MatchString(ver); got != tc.want {
 				t.Errorf("SEMVER_RE.MatchString(%q) (from tag %q) = %v, want %v", ver, tc.tag, got, tc.want)
+			}
+		})
+	}
+}
+
+type geoRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f geoRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func extractGEOConnectServer(t *testing.T, surface, body string) string {
+	t.Helper()
+
+	re := regexp.MustCompile(`(?m)^wk auth connect google(?: --server (\S+))?(?: # starts browser provider consent)?$`)
+	matches := re.FindAllStringSubmatch(body, -1)
+
+	if len(matches) < 2 {
+		t.Fatalf("%s expected at least 2 connect command lines, got %d", surface, len(matches))
+	}
+
+	server := matches[0][1]
+	for i := 1; i < len(matches); i++ {
+		if matches[i][1] != server {
+			t.Fatalf("%s inconsistent --server across quick starts: %q vs %q", surface, server, matches[i][1])
+		}
+	}
+
+	return server
+}
+
+func TestGEO_ConnectCommandsMatchCloudConn(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("WK_KEYRING_BACKEND", "file")
+	t.Setenv("WK_KEYRING_PASSWORD", "fixture-keyring-password")
+	t.Setenv("WK_ID_SUBJECT", "")
+
+	store, err := secrets.OpenDefault()
+	if err != nil {
+		t.Fatalf("secrets.OpenDefault: %v", err)
+	}
+
+	cases := []struct {
+		name           string
+		baseURL        string
+		resourceURL    string
+		wantSameOrigin bool
+		wantServer     string
+	}{
+		{
+			name:           "identical default urls",
+			baseURL:        DefaultResourceURL,
+			resourceURL:    DefaultResourceURL,
+			wantSameOrigin: true,
+			wantServer:     "",
+		},
+		{
+			name:           "identical custom urls",
+			baseURL:        "https://api.example",
+			resourceURL:    "https://api.example",
+			wantSameOrigin: true,
+			wantServer:     "",
+		},
+		{
+			name:           "case-only host difference stays flag-free",
+			baseURL:        "https://API.example",
+			resourceURL:    "https://api.example",
+			wantSameOrigin: true,
+			wantServer:     "",
+		},
+		{
+			name:           "https default port in resource",
+			baseURL:        "https://api.example",
+			resourceURL:    "https://api.example:443",
+			wantSameOrigin: true,
+			wantServer:     "https://api.example",
+		},
+		{
+			name:           "https default port in base",
+			baseURL:        "https://api.example:443",
+			resourceURL:    "https://api.example",
+			wantSameOrigin: true,
+			wantServer:     "https://api.example:443",
+		},
+		{
+			name:           "http loopback default port in resource",
+			baseURL:        "http://127.0.0.1",
+			resourceURL:    "http://127.0.0.1:80",
+			wantSameOrigin: true,
+			wantServer:     "http://127.0.0.1",
+		},
+		{
+			name:           "http loopback default port in base",
+			baseURL:        "http://127.0.0.1:80",
+			resourceURL:    "http://127.0.0.1",
+			wantSameOrigin: true,
+			wantServer:     "http://127.0.0.1:80",
+		},
+		{
+			name:           "leading-zero port in resource",
+			baseURL:        "https://api.example:8443",
+			resourceURL:    "https://api.example:08443",
+			wantSameOrigin: true,
+			wantServer:     "https://api.example:8443",
+		},
+		{
+			name:           "leading-zero port in base",
+			baseURL:        "https://api.example:08443",
+			resourceURL:    "https://api.example:8443",
+			wantSameOrigin: true,
+			wantServer:     "https://api.example:08443",
+		},
+		{
+			name:           "equivalent ipv6 loopback spellings",
+			baseURL:        "http://[::1]",
+			resourceURL:    "http://[0:0:0:0:0:0:0:1]:80",
+			wantSameOrigin: true,
+			wantServer:     "http://[::1]",
+		},
+		{
+			name:           "equivalent idna host spellings",
+			baseURL:        "https://xn--bcher-kva.example",
+			resourceURL:    "https://b\u00fccher.example",
+			wantSameOrigin: true,
+			wantServer:     "https://xn--bcher-kva.example",
+		},
+		{
+			name:           "default port resource with mcp path",
+			baseURL:        "https://api.example",
+			resourceURL:    "https://api.example:443/mcp",
+			wantSameOrigin: true,
+			wantServer:     "https://api.example",
+		},
+		{
+			name:           "prefixed base url with root resource",
+			baseURL:        "https://api.example/workit",
+			resourceURL:    "https://api.example",
+			wantSameOrigin: true,
+			wantServer:     "https://api.example/workit",
+		},
+		{
+			name:           "cross-origin hosts",
+			baseURL:        "https://api.example",
+			resourceURL:    "https://other.example",
+			wantSameOrigin: false,
+			wantServer:     "",
+		},
+		{
+			name:           "mixed ip literal and numeric idna",
+			baseURL:        "https://192.0.2.1",
+			resourceURL:    "https://192%E3%80%820%E3%80%822%E3%80%821/mcp",
+			wantSameOrigin: false,
+			wantServer:     "",
+		},
+		{
+			name:           "mixed numeric idna and ip literal",
+			baseURL:        "https://192%E3%80%820%E3%80%822%E3%80%821",
+			resourceURL:    "https://192.0.2.1/mcp",
+			wantSameOrigin: false,
+			wantServer:     "",
+		},
+		{
+			name:           "ipv4-mapped ipv6 and ipv4",
+			baseURL:        "http://[::ffff:127.0.0.1]",
+			resourceURL:    "http://127.0.0.1",
+			wantSameOrigin: false,
+			wantServer:     "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newGEOTestServer(t, tc.baseURL, tc.resourceURL)
+			baseClean := strings.TrimRight(tc.baseURL, "/")
+
+			// Verify all three discovery surfaces agree on the emitted --server choice.
+			surfaces := map[string]string{}
+
+			for _, docPath := range []string{"/llms.txt", "/llms-full.txt"} {
+				rec := tokenBrokerRequest(srv, http.MethodGet, docPath, "")
+				if rec.Code != http.StatusOK {
+					t.Fatalf("GET %s = %d, want 200", docPath, rec.Code)
+				}
+
+				surfaces[docPath] = rec.Body.String()
+			}
+
+			mdReq := httptest.NewRequest(http.MethodGet, "/", nil)
+			mdReq.Header.Set("Accept", "text/markdown")
+
+			mdRec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(mdRec, mdReq)
+
+			if mdRec.Code != http.StatusOK {
+				t.Fatalf("GET / (markdown) = %d, want 200", mdRec.Code)
+			}
+
+			surfaces["GET / (markdown)"] = mdRec.Body.String()
+
+			var chosenServer string
+
+			first := true
+
+			for surface, body := range surfaces {
+				gotServer := extractGEOConnectServer(t, surface, body)
+				if gotServer != tc.wantServer {
+					t.Errorf("%s emitted --server %q, want %q", surface, gotServer, tc.wantServer)
+				}
+
+				if first {
+					chosenServer = gotServer
+					first = false
+				}
+			}
+
+			if _, saveErr := automagikid.SaveSession(store, automagikid.LoginResult{
+				Issuer:      DefaultUpstreamIssuer,
+				Subject:     "fixture-subject",
+				Resource:    tc.resourceURL,
+				AccessToken: "fixture-access-token",
+				ExpiresAt:   time.Now().Add(time.Hour),
+			}); saveErr != nil {
+				t.Fatalf("SaveSession: %v", saveErr)
+			}
+
+			ro := true
+
+			startResp, err := srv.connections.startConnection(
+				TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "fixture-subject"},
+				ProviderGoogle,
+				startConnectionRequest{Services: []string{"gmail"}, Readonly: &ro},
+			)
+			if err != nil {
+				t.Fatalf("startConnection: %v", err)
+			}
+
+			startBody, err := json.Marshal(startResp)
+			if err != nil {
+				t.Fatalf("marshal startConnection response: %v", err)
+			}
+
+			baseURLParsed, err := url.Parse(baseClean)
+			if err != nil {
+				t.Fatalf("parse baseURL %q: %v", baseClean, err)
+			}
+
+			wantStartPath := strings.TrimRight(baseURLParsed.EscapedPath(), "/") + "/connections/google/start"
+
+			hc := &http.Client{
+				Transport: geoRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if req.Method != http.MethodPost || req.URL.EscapedPath() != wantStartPath {
+						return &http.Response{
+							StatusCode: http.StatusNotFound,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader("not found")),
+							Request:    req,
+						}, nil
+					}
+
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(bytes.NewReader(startBody)),
+						Request:    req,
+					}, nil
+				}),
+			}
+
+			if !tc.wantSameOrigin {
+				if _, crossErr := cloudconn.New(t.Context(), store, baseClean, hc); crossErr == nil {
+					t.Fatalf("cloudconn.New(%q) unexpectedly succeeded for cross-origin resource %q", baseClean, tc.resourceURL)
+				}
+
+				return
+			}
+
+			client, err := cloudconn.New(t.Context(), store, chosenServer, hc)
+			if err != nil {
+				t.Fatalf("cloudconn.New(server=%q) failed: %v", chosenServer, err)
+			}
+
+			gotStart, err := client.Start(t.Context(), cloudconn.Google, cloudconn.StartRequest{})
+			if err != nil {
+				t.Fatalf("cloudconn.Client.Start(server=%q) failed: %v", chosenServer, err)
+			}
+
+			if gotStart.AuthURL != startResp.AuthURL {
+				t.Errorf("Start().AuthURL = %q, want %q", gotStart.AuthURL, startResp.AuthURL)
+			}
+
+			if chosenServer != "" {
+				implicitClient, implicitErr := cloudconn.New(t.Context(), store, "", hc)
+				if implicitErr == nil {
+					if _, startErr := implicitClient.Start(t.Context(), cloudconn.Google, cloudconn.StartRequest{}); startErr == nil {
+						t.Errorf("omitting --server unexpectedly succeeded for base=%q resource=%q", tc.baseURL, tc.resourceURL)
+					}
+				}
 			}
 		})
 	}

@@ -448,12 +448,36 @@ func (s *Server) handleRootOrNotFound(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	if !requireReadOnlyMethod(w, r) {
+		return
+	}
+
+	addVaryHeader(w.Header(), "Accept")
+
+	if prefersMarkdown(strings.Join(r.Header.Values("Accept"), ", ")) {
+		s.writeHomeMarkdown(w, r)
 		return
 	}
 
 	s.writeDocument(w, r, "home", s.cfg.AppName)
+}
+
+func addVaryHeader(h http.Header, token string) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return
+	}
+
+	for _, raw := range h.Values("Vary") {
+		for part := range strings.SplitSeq(raw, ",") {
+			existing := strings.TrimSpace(part)
+			if existing == "*" || strings.EqualFold(existing, token) {
+				return
+			}
+		}
+	}
+
+	h.Add("Vary", token)
 }
 
 func (s *Server) handlePrivacyPage(w http.ResponseWriter, r *http.Request) {
