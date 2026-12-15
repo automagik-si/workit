@@ -2243,3 +2243,220 @@ func TestVaultAuthCallbackExactRawClaims(t *testing.T) {
 		})
 	}
 }
+
+func newClockProbeVaultAuthManager(t *testing.T, deadline time.Time) (*vaultAuthManager, *int, *bool) {
+	t.Helper()
+
+	var (
+		clockCalls  int
+		sawUnlocked bool
+		m           *vaultAuthManager
+	)
+
+	m = &vaultAuthManager{
+		sessionCookieName: vaultSessionCookieHTTPS,
+		resourceOrigin:    "https://workit.automagik.si",
+		rpID:              defaultVaultRPID,
+		loginStates:       make(map[string]*vaultLoginState),
+		sessions:          make(map[string]*vaultSession),
+		challenges:        make(map[string]*vaultChallenge),
+		permits:           make(map[string]*vaultPermit),
+		nowFn: func() time.Time {
+			clockCalls++
+
+			if m.mu.TryLock() {
+				m.mu.Unlock()
+				sawUnlocked = true
+			}
+
+			return deadline
+		},
+	}
+
+	t.Cleanup(m.Close)
+
+	return m, &clockCalls, &sawUnlocked
+}
+
+func TestVaultAuthInsertionClockReadsUnderMutex(t *testing.T) {
+	t.Parallel()
+
+	deadline := time.Date(2026, 12, 15, 14, 5, 0, 0, time.UTC)
+	tenant := TenantKey{Issuer: "https://issuer.example", Subject: "user-clock"}.normalized()
+	baseSess := vaultSession{
+		SessionID: "sess-clock-1",
+		CSRFToken: "csrf-clock-1",
+		Tenant:    tenant,
+		Subject:   tenant.Subject,
+		Scopes:    []string{scopeRead, scopeWrite},
+		CreatedAt: deadline.Add(-vaultMaxSessionTTL),
+		ExpiresAt: deadline,
+	}
+
+	t.Run("insertChallenge", func(t *testing.T) {
+		t.Parallel()
+
+		m, clockCalls, sawUnlocked := newClockProbeVaultAuthManager(t, deadline)
+		sessCopy := baseSess
+		m.sessions[sessCopy.SessionID] = &sessCopy
+
+		ch := &vaultChallenge{
+			ChallengeID: "challenge-clock-1",
+			Challenge:   bytes.Repeat([]byte{0x11}, vaultChallengeBytes),
+			Tenant:      tenant,
+			SessionID:   sessCopy.SessionID,
+			Origin:      m.resourceOrigin,
+			RPID:        m.rpID,
+			Action:      "vault_unlock",
+		}
+
+		_, err := m.insertChallenge(ch, sessCopy)
+		if !errors.Is(err, errVaultSessionInactive) {
+			t.Fatalf("insertChallenge err = %v, want %v", err, errVaultSessionInactive)
+		}
+
+		if *clockCalls == 0 {
+			t.Fatal("insertChallenge did not read clock")
+		}
+
+		if *sawUnlocked {
+			t.Fatal("insertChallenge read clock while m.mu was unlocked")
+		}
+
+		if len(m.challenges) != 0 {
+			t.Fatalf("insertChallenge published %d challenges after session deadline, want 0", len(m.challenges))
+		}
+
+		if len(m.sessions) != 0 {
+			t.Fatalf("insertChallenge left %d expired sessions, want 0", len(m.sessions))
+		}
+	})
+
+	t.Run("insertPermit", func(t *testing.T) {
+		t.Parallel()
+
+		m, clockCalls, sawUnlocked := newClockProbeVaultAuthManager(t, deadline)
+		sessCopy := baseSess
+		m.sessions[sessCopy.SessionID] = &sessCopy
+
+		permit := &vaultPermit{
+			PermitID:     "permit-clock-1",
+			Tenant:       tenant,
+			SessionID:    sessCopy.SessionID,
+			CredentialID: bytes.Repeat([]byte{0x22}, 16),
+			Action:       "vault_unlock",
+		}
+
+		_, err := m.insertPermit(permit, sessCopy)
+		if !errors.Is(err, errVaultSessionInactive) {
+			t.Fatalf("insertPermit err = %v, want %v", err, errVaultSessionInactive)
+		}
+
+		if *clockCalls == 0 {
+			t.Fatal("insertPermit did not read clock")
+		}
+
+		if *sawUnlocked {
+			t.Fatal("insertPermit read clock while m.mu was unlocked")
+		}
+
+		if len(m.permits) != 0 {
+			t.Fatalf("insertPermit published %d permits after session deadline, want 0", len(m.permits))
+		}
+
+		if len(m.sessions) != 0 {
+			t.Fatalf("insertPermit left %d expired sessions, want 0", len(m.sessions))
+		}
+	})
+
+	t.Run("loadActiveSession", func(t *testing.T) {
+		t.Parallel()
+
+		m, clockCalls, sawUnlocked := newClockProbeVaultAuthManager(t, deadline)
+		sessCopy := baseSess
+		m.sessions[sessCopy.SessionID] = &sessCopy
+
+		req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/vault/v1/session", nil)
+		req.AddCookie(&http.Cookie{Name: m.sessionCookieName, Value: sessCopy.SessionID})
+
+		if _, ok := m.loadActiveSession(req); ok {
+			t.Fatal("loadActiveSession accepted session at exact expiry deadline")
+		}
+
+		if *clockCalls == 0 {
+			t.Fatal("loadActiveSession did not read clock")
+		}
+
+		if *sawUnlocked {
+			t.Fatal("loadActiveSession read clock while m.mu was unlocked")
+		}
+
+		if len(m.sessions) != 0 {
+			t.Fatalf("loadActiveSession left %d expired sessions, want 0", len(m.sessions))
+		}
+	})
+
+	t.Run("consumeChallenge", func(t *testing.T) {
+		t.Parallel()
+
+		m, clockCalls, sawUnlocked := newClockProbeVaultAuthManager(t, deadline)
+		m.challenges["challenge-clock-2"] = &vaultChallenge{
+			ChallengeID: "challenge-clock-2",
+			Challenge:   bytes.Repeat([]byte{0x33}, vaultChallengeBytes),
+			Tenant:      tenant,
+			SessionID:   baseSess.SessionID,
+			Origin:      m.resourceOrigin,
+			RPID:        m.rpID,
+			Action:      "vault_unlock",
+			ExpiresAt:   deadline,
+		}
+
+		got, ok := m.consumeChallenge("challenge-clock-2", baseSess)
+		if ok || got != nil {
+			t.Fatalf("consumeChallenge = (%v, %v), want (nil, false)", got, ok)
+		}
+
+		if *clockCalls == 0 {
+			t.Fatal("consumeChallenge did not read clock")
+		}
+
+		if *sawUnlocked {
+			t.Fatal("consumeChallenge read clock while m.mu was unlocked")
+		}
+
+		if len(m.challenges) != 0 {
+			t.Fatalf("consumeChallenge left %d expired challenges, want 0", len(m.challenges))
+		}
+	})
+
+	t.Run("consumePermit", func(t *testing.T) {
+		t.Parallel()
+
+		m, clockCalls, sawUnlocked := newClockProbeVaultAuthManager(t, deadline)
+		m.permits["permit-clock-2"] = &vaultPermit{
+			PermitID:     "permit-clock-2",
+			Tenant:       tenant,
+			SessionID:    baseSess.SessionID,
+			CredentialID: bytes.Repeat([]byte{0x44}, 16),
+			Action:       "vault_unlock",
+			ExpiresAt:    deadline,
+		}
+
+		credID, err := m.consumePermit(tenant, baseSess.SessionID, "permit-clock-2", "vault_unlock", 0, 0, nil)
+		if !errors.Is(err, errVaultPermitNotFound) || credID != nil {
+			t.Fatalf("consumePermit = (%v, %v), want (nil, %v)", credID, err, errVaultPermitNotFound)
+		}
+
+		if *clockCalls == 0 {
+			t.Fatal("consumePermit did not read clock")
+		}
+
+		if *sawUnlocked {
+			t.Fatal("consumePermit read clock while m.mu was unlocked")
+		}
+
+		if len(m.permits) != 0 {
+			t.Fatalf("consumePermit left %d expired permits, want 0", len(m.permits))
+		}
+	})
+}
