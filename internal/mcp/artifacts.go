@@ -175,6 +175,8 @@ type artifactStore struct {
 	mu                   sync.Mutex
 	closed               bool
 	activeRefs           int
+	finalized            bool
+	finalizeErr          error
 	committedBytes       int64
 	tenantCommittedBytes map[TenantKey]int64
 	tenantCommittedCount map[TenantKey]int
@@ -243,11 +245,18 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 
 	cleanupDir := func() {
 		if root != nil {
+			if ownedDir {
+				_ = cleanupOwnedArtifactRoot(root, dir)
+				return
+			}
+
 			_ = root.Close()
+
+			return
 		}
 
 		if ownedDir {
-			_ = os.RemoveAll(dir)
+			_ = os.Remove(dir)
 		}
 	}
 
@@ -888,7 +897,7 @@ func (s *artifactStore) reapExpired() {
 }
 
 func (s *artifactStore) Close() error {
-	var closeErr error
+	var immediateDrainErr error
 
 	s.closeOnce.Do(func() {
 		close(s.stopCh)
@@ -901,29 +910,37 @@ func (s *artifactStore) Close() error {
 			s.deleteEntryLocked(id, entry)
 		}
 
-		canFinalize := s.activeRefs == 0
+		hasRefs := s.activeRefs > 0
 		s.mu.Unlock()
 
-		drainErr := s.drainPendingRemovals()
-
-		var finErr error
-		if canFinalize {
-			finErr = s.finalizeDirAndLock()
+		if hasRefs {
+			immediateDrainErr = s.drainPendingRemovals()
 		}
-
-		closeErr = errors.Join(drainErr, finErr)
 	})
 
-	return closeErr
+	s.mu.Lock()
+	finalized := s.finalized
+	finErr := s.finalizeErr
+	canFinalize := s.closed && s.activeRefs == 0 && !s.finalized
+	s.mu.Unlock()
+
+	if canFinalize {
+		return s.finalizeDirAndLock()
+	}
+
+	if finalized {
+		return finErr
+	}
+
+	return immediateDrainErr
 }
 
 func (s *artifactStore) finalizeDirAndLock() error {
-	var retErr error
-
 	s.finalizeOnce.Do(func() {
-		drainErr := s.drainPendingRemovals()
-		if drainErr != nil {
-			retErr = drainErr
+		var errs []error
+
+		if drainErr := s.drainPendingRemovals(); drainErr != nil {
+			errs = append(errs, drainErr)
 		}
 
 		s.mu.Lock()
@@ -938,15 +955,13 @@ func (s *artifactStore) finalizeDirAndLock() error {
 
 		for _, name := range workDirs {
 			if err := s.removeInRoot(name, true); err != nil && !errors.Is(err, os.ErrNotExist) {
-				if retErr == nil {
-					retErr = fmt.Errorf("remove tracked work dir: %w", err)
-				}
+				errs = append(errs, fmt.Errorf("remove tracked work dir: %w", err))
 			}
 		}
 
 		if s.dirLock != nil {
-			if err := s.dirLock.Unlock(); err != nil && retErr == nil {
-				retErr = fmt.Errorf("unlock artifact dir: %w", err)
+			if err := s.dirLock.Unlock(); err != nil {
+				errs = append(errs, fmt.Errorf("unlock artifact dir: %w", err))
 			}
 		}
 
@@ -956,19 +971,94 @@ func (s *artifactStore) finalizeDirAndLock() error {
 		s.rootMu.Unlock()
 
 		if root != nil {
-			if err := root.Close(); err != nil && retErr == nil {
-				retErr = fmt.Errorf("close artifact dir root: %w", err)
+			if s.ownedDir {
+				if err := cleanupOwnedArtifactRoot(root, s.dir); err != nil {
+					errs = append(errs, err)
+				}
+			} else if err := root.Close(); err != nil {
+				errs = append(errs, fmt.Errorf("close artifact dir root: %w", err))
 			}
 		}
 
-		if s.ownedDir {
-			if err := os.RemoveAll(s.dir); err != nil && retErr == nil {
-				retErr = fmt.Errorf("remove ephemeral artifact dir: %w", err)
-			}
-		}
+		s.mu.Lock()
+		s.finalizeErr = errors.Join(errs...)
+		s.finalized = true
+		s.mu.Unlock()
 	})
 
+	s.mu.Lock()
+	retErr := s.finalizeErr
+	s.mu.Unlock()
+
 	return retErr
+}
+
+func removeRootContents(root *os.Root) error {
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return fmt.Errorf("open artifact dir root for cleanup: %w", err)
+	}
+
+	entries, readErr := dirFile.ReadDir(-1)
+	closeErr := dirFile.Close()
+
+	if readErr != nil {
+		return fmt.Errorf("read artifact dir root entries: %w", readErr)
+	}
+
+	var errs []error
+	if closeErr != nil {
+		errs = append(errs, fmt.Errorf("close artifact dir root handle: %w", closeErr))
+	}
+
+	for _, entry := range entries {
+		if rmErr := root.RemoveAll(entry.Name()); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("remove %q from ephemeral artifact dir: %w", entry.Name(), rmErr))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+func cleanupOwnedArtifactRoot(root *os.Root, dir string) error {
+	var errs []error
+
+	rootInfo, statErr := root.Stat(".")
+
+	if rmErr := removeRootContents(root); rmErr != nil {
+		errs = append(errs, rmErr)
+	}
+
+	if closeErr := root.Close(); closeErr != nil {
+		errs = append(errs, fmt.Errorf("close artifact dir root: %w", closeErr))
+	}
+
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+
+	if statErr != nil {
+		return fmt.Errorf("stat artifact dir root: %w", statErr)
+	}
+
+	pathInfo, lstatErr := os.Lstat(dir)
+	if lstatErr != nil {
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			return nil
+		}
+
+		return fmt.Errorf("lstat ephemeral artifact dir: %w", lstatErr)
+	}
+
+	if pathInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(rootInfo, pathInfo) {
+		return nil
+	}
+
+	if err := os.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove ephemeral artifact dir: %w", err)
+	}
+
+	return nil
 }
 
 func (s *artifactStore) createWorkDir() (string, func(), error) {
@@ -1625,7 +1715,7 @@ func (s *artifactStore) OpenVerified(tenant TenantKey, id string) (artifactMeta,
 
 			s.mu.Unlock()
 
-			if shouldDrain {
+			if shouldDrain && !shouldFinalize {
 				_ = s.drainPendingRemovals()
 			}
 

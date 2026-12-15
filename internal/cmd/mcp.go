@@ -54,6 +54,7 @@ var (
 	errMCPSecretTooLarge   = errors.New("secret file exceeds 64 KiB limit")
 	errMCPSecretNotRegular = errors.New("secret path is not a regular file")
 	errMCPSymlinkLoop      = errors.New("too many levels of symbolic links")
+	errMCPAmbiguousPath    = errors.New("cannot resolve parent traversal across missing path component")
 )
 
 type MCPCmd struct {
@@ -314,109 +315,220 @@ func (c *MCPServeCmd) resolveArtifactSettings(diskDBPath string, dbInMemory bool
 	return "", artifactDirSourceTemp, maxTotalBytes, false, nil
 }
 
-func resolveCanonicalWithMissingTail(path string) (string, error) {
-	const maxSymlinkHops = 40
+func splitRawPathSegments(p string) []string {
+	var segs []string
+	start := 0
 
-	absPath, err := filepath.Abs(path)
-	if err != nil {
-		return "", fmt.Errorf("resolve absolute path %q: %w", path, err)
+	for i := 0; i < len(p); i++ {
+		if p[i] == '/' || (filepath.Separator != '/' && p[i] == filepath.Separator) {
+			if i > start {
+				segs = append(segs, p[start:i])
+			}
+
+			start = i + 1
+		}
 	}
 
-	cur := filepath.Clean(absPath)
+	if start < len(p) {
+		segs = append(segs, p[start:])
+	}
+
+	return segs
+}
+
+func joinPathSegment(base, seg string) string {
+	if base == "" {
+		return seg
+	}
+
+	last := base[len(base)-1]
+	if last == filepath.Separator || last == '/' {
+		return base + seg
+	}
+
+	return base + string(filepath.Separator) + seg
+}
+
+func resolveCanonicalWithMissingTail(raw string) (string, error) {
+	const maxSymlinkHops = 40
 
 	var (
-		missingTail []string
-		linkHops    int
+		cur   string
+		queue []string
 	)
 
-	for {
-		resolved, evalErr := filepath.EvalSymlinks(cur)
-		if evalErr == nil {
-			parts := make([]string, 0, 1+len(missingTail))
-			parts = append(parts, filepath.Clean(resolved))
-
-			for i := len(missingTail) - 1; i >= 0; i-- {
-				parts = append(parts, missingTail[i])
-			}
-
-			return filepath.Clean(filepath.Join(parts...)), nil
+	if filepath.IsAbs(raw) {
+		vol := filepath.VolumeName(raw)
+		cur = vol + string(filepath.Separator)
+		queue = splitRawPathSegments(raw[len(vol):])
+	} else {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("resolve working directory for %q: %w", raw, err)
 		}
 
-		if !errors.Is(evalErr, fs.ErrNotExist) {
-			return "", fmt.Errorf("resolve symlinks for %q: %w", cur, evalErr)
+		canonWD, evalErr := filepath.EvalSymlinks(wd)
+		if evalErr != nil {
+			return "", fmt.Errorf("resolve working directory symlinks for %q: %w", raw, evalErr)
 		}
 
-		info, lstatErr := os.Lstat(cur)
-		if lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
-			linkHops++
-			if linkHops > maxSymlinkHops {
-				return "", fmt.Errorf("resolve symlink %q: %w", cur, errMCPSymlinkLoop)
-			}
+		cur = filepath.Clean(canonWD)
+		queue = splitRawPathSegments(raw)
+	}
 
-			target, readErr := os.Readlink(cur)
-			if readErr != nil {
-				return "", fmt.Errorf("read symlink %q: %w", cur, readErr)
-			}
+	var (
+		linkHops int
+		missing  bool
+		curIsDir = true
+	)
 
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(cur), target)
-			}
+	for len(queue) > 0 {
+		seg := queue[0]
+		queue = queue[1:]
 
-			cur = filepath.Clean(target)
+		if seg == "" {
+			continue
+		}
+
+		if seg == "." {
+			if !missing && !curIsDir {
+				return "", fmt.Errorf("traverse non-directory %q: %w", cur, syscall.ENOTDIR)
+			}
 
 			continue
 		}
 
-		if lstatErr != nil && !errors.Is(lstatErr, fs.ErrNotExist) {
-			return "", fmt.Errorf("lstat %q: %w", cur, lstatErr)
+		if missing {
+			if seg == ".." {
+				return "", fmt.Errorf("%w: %q", errMCPAmbiguousPath, raw)
+			}
+
+			cur = joinPathSegment(cur, seg)
+
+			continue
 		}
 
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", fmt.Errorf("resolve symlinks for %q: %w", cur, evalErr)
+		if !curIsDir {
+			return "", fmt.Errorf("traverse non-directory %q: %w", cur, syscall.ENOTDIR)
 		}
 
-		missingTail = append(missingTail, filepath.Base(cur))
-		cur = parent
+		if seg == ".." {
+			cur = filepath.Dir(cur)
+
+			continue
+		}
+
+		next := joinPathSegment(cur, seg)
+
+		info, lstatErr := os.Lstat(next)
+		if lstatErr != nil {
+			if errors.Is(lstatErr, fs.ErrNotExist) {
+				missing = true
+				cur = next
+
+				continue
+			}
+
+			return "", fmt.Errorf("lstat %q: %w", next, lstatErr)
+		}
+
+		if info.Mode()&os.ModeSymlink != 0 {
+			linkHops++
+			if linkHops > maxSymlinkHops {
+				return "", fmt.Errorf("resolve symlink %q: %w", next, errMCPSymlinkLoop)
+			}
+
+			target, readErr := os.Readlink(next)
+			if readErr != nil {
+				return "", fmt.Errorf("read symlink %q: %w", next, readErr)
+			}
+
+			var targetSegs []string
+			if filepath.IsAbs(target) {
+				vol := filepath.VolumeName(target)
+				cur = vol + string(filepath.Separator)
+				targetSegs = splitRawPathSegments(target[len(vol):])
+			} else {
+				targetSegs = splitRawPathSegments(target)
+			}
+
+			curIsDir = true
+			queue = append(targetSegs, queue...)
+
+			continue
+		}
+
+		cur = next
+		curIsDir = info.IsDir()
 	}
+
+	return filepath.Clean(cur), nil
+}
+
+func rawParentPath(raw string) (string, bool) {
+	vol := filepath.VolumeName(raw)
+	rest := raw[len(vol):]
+
+	trimmed := strings.TrimRight(rest, "/\\")
+	if trimmed == "" {
+		return "", false
+	}
+
+	idx := strings.LastIndexAny(trimmed, "/\\")
+
+	var base string
+	if idx < 0 {
+		base = trimmed
+	} else {
+		base = trimmed[idx+1:]
+	}
+
+	if base == "" || base == "." || base == ".." {
+		return "", false
+	}
+
+	if idx < 0 {
+		if vol != "" {
+			return vol + ".", true
+		}
+
+		return ".", true
+	}
+
+	if idx == 0 {
+		return vol + string(filepath.Separator), true
+	}
+
+	return vol + trimmed[:idx], true
 }
 
 func pathsOverlapForEphemeralDB(artifactDir, dbDiskPath string) (bool, error) {
-	absArt, err := filepath.Abs(artifactDir)
+	canonArt, err := resolveCanonicalWithMissingTail(artifactDir)
 	if err != nil {
-		return false, fmt.Errorf("resolve artifact-dir %q: %w", artifactDir, err)
+		return false, err
 	}
 
-	absArt = filepath.Clean(absArt)
-
-	absDB, err := filepath.Abs(dbDiskPath)
+	canonDB, err := resolveCanonicalWithMissingTail(dbDiskPath)
 	if err != nil {
-		return false, fmt.Errorf("resolve db-path %q: %w", dbDiskPath, err)
+		return false, err
 	}
 
-	absDB = filepath.Clean(absDB)
-	absDBDir := filepath.Dir(absDB)
-
-	if isSubpathOrEqual(absArt, absDB) || isSubpathOrEqual(absArt, absDBDir) {
+	if isSubpathOrEqual(canonArt, canonDB) || isSubpathOrEqual(canonArt, filepath.Dir(canonDB)) {
 		return true, nil
 	}
 
-	canonArt, err := resolveCanonicalWithMissingTail(absArt)
-	if err != nil {
-		return false, err
+	if rawParent, ok := rawParentPath(dbDiskPath); ok {
+		canonParent, parentErr := resolveCanonicalWithMissingTail(rawParent)
+		if parentErr != nil {
+			return false, parentErr
+		}
+
+		if isSubpathOrEqual(canonArt, canonParent) {
+			return true, nil
+		}
 	}
 
-	canonDB, err := resolveCanonicalWithMissingTail(absDB)
-	if err != nil {
-		return false, err
-	}
-
-	canonDBDir, err := resolveCanonicalWithMissingTail(absDBDir)
-	if err != nil {
-		return false, err
-	}
-
-	return isSubpathOrEqual(canonArt, canonDB) || isSubpathOrEqual(canonArt, canonDBDir), nil
+	return false, nil
 }
 
 func isSubpathOrEqual(parent, child string) bool {
@@ -573,7 +685,12 @@ func (c *MCPServeCmd) Run(ctx context.Context, flags *RootFlags) error {
 	}
 
 	if !dbInMemory && diskDBPath != "" {
-		if mkErr := os.MkdirAll(filepath.Dir(diskDBPath), 0o700); mkErr != nil {
+		canonDB, canonErr := resolveCanonicalWithMissingTail(diskDBPath)
+		if canonErr != nil {
+			return fmt.Errorf("resolve db-path dir: %w", canonErr)
+		}
+
+		if mkErr := os.MkdirAll(filepath.Dir(canonDB), 0o700); mkErr != nil {
 			return fmt.Errorf("ensure db-path dir: %w", mkErr)
 		}
 	}

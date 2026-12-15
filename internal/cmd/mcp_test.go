@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"net"
@@ -12,8 +11,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	_ "modernc.org/sqlite"
 
 	"github.com/automagik-si/workit/internal/mcp"
 )
@@ -774,11 +771,114 @@ func TestMCPServe_ArtifactFlagsPrecedenceDryRunAndEphemeralValidation(t *testing
 				t.Fatalf("expected artifact_ephemeral_required for dangling alias, got %v", err)
 			}
 		})
+		// Also verify symlink + parent traversal ("alias/../tokens.db",
+		// "file:alias/../tokens2.db", and dangling symlink targeting
+		// "alias/../pending") resolve symlinks before collapsing "..".
+		wd := t.TempDir()
+		t.Chdir(wd)
+
+		ephemeralDir := filepath.Join(wd, "artifacts")
+		if err := os.MkdirAll(filepath.Join(ephemeralDir, "subdir"), 0o700); err != nil {
+			t.Fatalf("mkdir artifacts/subdir: %v", err)
+		}
+
+		if err := os.Symlink(filepath.Join("artifacts", "subdir"), filepath.Join(wd, "alias")); err != nil {
+			t.Fatalf("symlink alias -> artifacts/subdir: %v", err)
+		}
+
+		if err := os.Symlink("alias/../pending", filepath.Join(wd, "dangling-pending")); err != nil {
+			t.Fatalf("symlink dangling-pending -> alias/../pending: %v", err)
+		}
+
+		for _, tc := range []struct {
+			name   string
+			dbPath string
+		}{
+			{name: "plain alias/../tokens.db", dbPath: "alias/../tokens.db"},
+			{name: "uri file:alias/../tokens2.db", dbPath: "file:alias/../tokens2.db"},
+			{name: "dangling symlink targeting alias/../pending", dbPath: "dangling-pending"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_ = captureStderr(t, func() {
+					err := Execute([]string{
+						"mcp", "serve",
+						"--addr", "127.0.0.1:0",
+						"--require-ephemeral-artifacts",
+						"--artifact-dir", ephemeralDir,
+						"--db-path", tc.dbPath,
+					})
+					if err == nil {
+						t.Fatalf("expected overlap error for %q", tc.dbPath)
+					}
+					if ExitCode(err) != 2 {
+						t.Fatalf("expected exit code 2 for %q, got %d (%v)", tc.dbPath, ExitCode(err), err)
+					}
+					if !strings.Contains(err.Error(), "artifact_ephemeral_required") {
+						t.Fatalf("expected artifact_ephemeral_required for %q, got %v", tc.dbPath, err)
+					}
+				})
+			})
+		}
+
+		// Conflicting URI modes must fail closed before opening or creating any file.
+		conflictDSN := "file:" + filepath.Join(ephemeralDir, "b.db") + "?mode=memory&mode=rwc"
+		_ = captureStderr(t, func() {
+			err := Execute([]string{
+				"mcp", "serve",
+				"--addr", "127.0.0.1:0",
+				"--require-ephemeral-artifacts",
+				"--artifact-dir", ephemeralDir,
+				"--db-path", conflictDSN,
+			})
+			if err == nil {
+				t.Fatalf("expected error for conflicting SQLite URI modes %q", conflictDSN)
+			}
+			if ExitCode(err) != 2 {
+				t.Fatalf("expected exit code 2 for conflicting modes, got %d (%v)", ExitCode(err), err)
+			}
+		})
+
+		if _, statErr := os.Stat(filepath.Join(ephemeralDir, "b.db")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected conflicting mode URI not to create b.db, statErr=%v", statErr)
+		}
+
+		// Plain leading-"?" filename inside artifact dir must be overlap-rejected.
+		t.Chdir(ephemeralDir)
+		_ = captureStderr(t, func() {
+			err := Execute([]string{
+				"mcp", "serve",
+				"--addr", "127.0.0.1:0",
+				"--require-ephemeral-artifacts",
+				"--artifact-dir", ephemeralDir,
+				"--db-path", "?tokens.db",
+			})
+			if err == nil {
+				t.Fatal("expected overlap error for plain ?tokens.db inside artifact dir")
+			}
+			if ExitCode(err) != 2 {
+				t.Fatalf("expected exit code 2 for ?tokens.db overlap, got %d (%v)", ExitCode(err), err)
+			}
+			if !strings.Contains(err.Error(), "artifact_ephemeral_required") {
+				t.Fatalf("expected artifact_ephemeral_required for ?tokens.db, got %v", err)
+			}
+		})
+
+		if _, statErr := os.Stat(filepath.Join(ephemeralDir, "?tokens.db")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected ?tokens.db not to be created inside artifact dir, statErr=%v", statErr)
+		}
 	})
 
 	t.Run("plain filename mode=memory.db classifies as disk file matching SQLite PRAGMA database_list", func(t *testing.T) {
 		wd := t.TempDir()
 		t.Chdir(wd)
+
+		if err := os.MkdirAll(filepath.Join(wd, "target", "subdir"), 0o700); err != nil {
+			t.Fatalf("mkdir target/subdir: %v", err)
+		}
+
+		if err := os.Symlink(filepath.Join("target", "subdir"), filepath.Join(wd, "alias")); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
 
 		// 1. CLI dry-run treats plain filename "mode=memory.db" as a disk DB (db-sibling artifact dir).
 		req := runMCPServeDryRunJSON(t, "--db-path", "mode=memory.db")
@@ -791,13 +891,22 @@ func TestMCPServe_ArtifactFlagsPrecedenceDryRunAndEphemeralValidation(t *testing
 			t.Fatalf("artifact_dir = %v, want %q for plain mode=memory.db", got, wantSibling)
 		}
 
-		// 2. Cross-check ResolveSQLiteDBPath against real SQLite PRAGMA database_list.
+		// 2. Cross-check ResolveSQLiteDBPath + resolveCanonicalWithMissingTail
+		// against real SQLiteTokenStore + PRAGMA database_list and 0600 perms.
+		masterKey, keyErr := mcp.ParseMasterKey(testMCPMasterKeyHex)
+		if keyErr != nil {
+			t.Fatalf("ParseMasterKey: %v", keyErr)
+		}
+
 		cases := []struct {
 			dsn        string
 			wantMemory bool
 		}{
 			{dsn: "mode=memory.db", wantMemory: false},
 			{dsn: "file:mode=memory.db", wantMemory: false},
+			{dsn: "?tokens.db", wantMemory: false},
+			{dsn: "alias/../tokens.db", wantMemory: false},
+			{dsn: "file:alias/../tokens2.db", wantMemory: false},
 			{dsn: ":memory:", wantMemory: true},
 			{dsn: "file::memory:?cache=shared", wantMemory: true},
 			{dsn: "file:named_mem.db?mode=memory&cache=shared", wantMemory: true},
@@ -813,9 +922,18 @@ func TestMCPServe_ArtifactFlagsPrecedenceDryRunAndEphemeralValidation(t *testing
 				t.Fatalf("ResolveSQLiteDBPath(%q) inMemory=%t, want %t (diskPath=%q)", tc.dsn, inMemory, tc.wantMemory, diskPath)
 			}
 
-			db, openErr := sql.Open("sqlite", tc.dsn)
+			var wantCanon string
+			if !tc.wantMemory {
+				var canonErr error
+				wantCanon, canonErr = resolveCanonicalWithMissingTail(diskPath)
+				if canonErr != nil {
+					t.Fatalf("resolveCanonicalWithMissingTail(%q): %v", diskPath, canonErr)
+				}
+			}
+
+			store, openErr := mcp.NewSQLiteTokenStore(context.Background(), tc.dsn, masterKey)
 			if openErr != nil {
-				t.Fatalf("sql.Open(%q): %v", tc.dsn, openErr)
+				t.Fatalf("NewSQLiteTokenStore(%q): %v", tc.dsn, openErr)
 			}
 
 			var (
@@ -824,8 +942,8 @@ func TestMCPServe_ArtifactFlagsPrecedenceDryRunAndEphemeralValidation(t *testing
 				filePath string
 			)
 
-			scanErr := db.QueryRowContext(context.Background(), `PRAGMA database_list;`).Scan(&seq, &dbName, &filePath)
-			_ = db.Close()
+			scanErr := store.DB().QueryRowContext(context.Background(), `PRAGMA database_list;`).Scan(&seq, &dbName, &filePath)
+			_ = store.Close()
 
 			if scanErr != nil {
 				t.Fatalf("PRAGMA database_list(%q): %v", tc.dsn, scanErr)
@@ -838,12 +956,21 @@ func TestMCPServe_ArtifactFlagsPrecedenceDryRunAndEphemeralValidation(t *testing
 			}
 
 			if !tc.wantMemory {
-				wantAbs, _ := filepath.Abs(diskPath)
-				wantCanon, _ := filepath.EvalSymlinks(wantAbs)
-				gotCanon, _ := filepath.EvalSymlinks(filePath)
+				gotCanon, evalErr := filepath.EvalSymlinks(filePath)
+				if evalErr != nil {
+					t.Fatalf("EvalSymlinks(%q): %v", filePath, evalErr)
+				}
 				if wantCanon != gotCanon {
-					t.Fatalf("DSN %q resolved disk path %q (canon %q) != SQLite file %q (canon %q)",
-						tc.dsn, diskPath, wantCanon, filePath, gotCanon)
+					t.Fatalf("DSN %q resolved canonical path %q != SQLite file %q (canon %q)",
+						tc.dsn, wantCanon, filePath, gotCanon)
+				}
+
+				info, statErr := os.Stat(gotCanon)
+				if statErr != nil {
+					t.Fatalf("stat %q: %v", gotCanon, statErr)
+				}
+				if perm := info.Mode().Perm(); perm != 0o600 {
+					t.Fatalf("DSN %q file %q mode = %o, want 0600", tc.dsn, gotCanon, perm)
 				}
 			}
 		}

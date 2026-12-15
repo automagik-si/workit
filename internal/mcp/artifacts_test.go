@@ -2922,4 +2922,183 @@ func TestDOCXSaveInRoot_PartialSaveFailedCleanupRetainsQuotas(t *testing.T) {
 			t.Fatal("expected Close() to report persistent partial DOCX scratch removal failure")
 		}
 	})
+
+	t.Run("deferred finalization failure after Close with live reader surfaces on follow-up Close", func(t *testing.T) {
+		dir := t.TempDir()
+
+		store, err := newArtifactStore(artifactStoreConfig{
+			Dir:              dir,
+			MaxArtifactBytes: quotaCap * 2,
+			MaxTenantBytes:   quotaCap,
+			MaxTotalBytes:    quotaCap,
+			ReapInterval:     time.Hour,
+		})
+		if err != nil {
+			t.Fatalf("newArtifactStore: %v", err)
+		}
+
+		meta, err := store.Put(tenantA, artifactPutParams{Filename: "live.bin"}, 0, bytes.NewReader([]byte("held-payload")))
+		if err != nil {
+			_ = store.Close()
+
+			t.Fatalf("Put: %v", err)
+		}
+
+		_, _, releaseReader, err := store.OpenVerified(tenantA, meta.ID)
+		if err != nil {
+			_ = store.Close()
+
+			t.Fatalf("OpenVerified: %v", err)
+		}
+
+		workDirName, cleanupWorkDir, err := store.createWorkDir()
+		if err != nil {
+			releaseReader()
+
+			_ = store.Close()
+
+			t.Fatalf("createWorkDir: %v", err)
+		}
+
+		workDirPath := filepath.Join(dir, workDirName)
+
+		t.Cleanup(func() {
+			_ = os.Chmod(workDirPath, 0o700)
+
+			releaseReader()
+			cleanupWorkDir()
+			_ = store.Close()
+		})
+
+		res, err := store.reserveUpTo(tenantA, partialLimit)
+		if err != nil {
+			t.Fatalf("reserveUpTo: %v", err)
+		}
+
+		// First Close() while verified reader is live must not deadlock.
+		if firstCloseErr := store.Close(); firstCloseErr != nil {
+			t.Fatalf("first Close() while reader held: %v", firstCloseErr)
+		}
+
+		session, err := docx.OpenReaderAt(bytes.NewReader(contractBytes), contractSize)
+		if err != nil {
+			t.Fatalf("docx.OpenReaderAt: %v", err)
+		}
+		defer session.Close()
+
+		session.AddRawPart("word/media/blob.bin", incompressible)
+
+		partialRel := filepath.Join(workDirName, "partial.docx")
+
+		written, saveErr := saveDOCXSessionInRoot(store, session, partialRel, res)
+		if !errors.Is(saveErr, docx.ErrOutputTooLarge) {
+			t.Fatalf("expected docx.ErrOutputTooLarge, got %v", saveErr)
+		}
+
+		if written <= 0 || written > partialLimit {
+			t.Fatalf("expected 0 < written <= %d, got %d", partialLimit, written)
+		}
+
+		if chmodErr := os.Chmod(workDirPath, 0o500); chmodErr != nil {
+			t.Fatalf("chmod workDir 0500: %v", chmodErr)
+		}
+
+		if rmErr := store.removeScratchFile(partialRel, res); rmErr == nil {
+			t.Fatal("expected removeScratchFile to fail on 0500 work dir")
+		}
+
+		cleanupWorkDir()
+
+		// Releasing the last reader triggers deferred finalizeDirAndLock().
+		releaseReader()
+
+		// A follow-up Close() must observe the deferred finalization error.
+		if secondCloseErr := store.Close(); secondCloseErr == nil {
+			t.Fatal("expected second Close() to surface deferred finalization error")
+		}
+
+		store.rootMu.RLock()
+		rootClosed := store.root == nil
+		store.rootMu.RUnlock()
+
+		if !rootClosed {
+			t.Fatal("expected store.root == nil after deferred finalization")
+		}
+	})
+}
+
+func TestArtifactStore_OwnedTempDirRelocationPreservesReplacementSentinel(t *testing.T) {
+	parentDir := t.TempDir()
+	t.Setenv("TMPDIR", parentDir)
+
+	store, err := newArtifactStore(artifactStoreConfig{
+		ReapInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("newArtifactStore (auto temp dir): %v", err)
+	}
+
+	if !store.ownedDir {
+		_ = store.Close()
+
+		t.Fatal("expected ownedDir=true for auto-created temp dir")
+	}
+
+	tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "temp-dir-sentinel-tenant"}
+	if _, putErr := store.Put(tenant, artifactPutParams{Filename: "owned.bin"}, 0, bytes.NewReader([]byte("ephemeral-bytes"))); putErr != nil {
+		_ = store.Close()
+
+		t.Fatalf("Put: %v", putErr)
+	}
+
+	origDir := store.dir
+	relocatedDir := filepath.Join(parentDir, "relocated-auto-temp")
+
+	if renameErr := os.Rename(origDir, relocatedDir); renameErr != nil {
+		_ = store.Close()
+
+		t.Fatalf("rename auto temp dir: %v", renameErr)
+	}
+
+	if mkdirErr := os.Mkdir(origDir, 0o700); mkdirErr != nil {
+		_ = store.Close()
+
+		t.Fatalf("create replacement dir at old path: %v", mkdirErr)
+	}
+
+	const sentinelContent = "do-not-delete-replacement-sentinel"
+
+	sentinelPath := filepath.Join(origDir, "sentinel.txt")
+	if writeErr := os.WriteFile(sentinelPath, []byte(sentinelContent), 0o600); writeErr != nil {
+		_ = store.Close()
+
+		t.Fatalf("write sentinel file: %v", writeErr)
+	}
+
+	if closeErr := store.Close(); closeErr != nil {
+		t.Fatalf("Close(): %v", closeErr)
+	}
+
+	gotSentinel, readErr := os.ReadFile(sentinelPath)
+	if readErr != nil {
+		t.Fatalf("expected replacement sentinel file to remain intact: %v", readErr)
+	}
+
+	if string(gotSentinel) != sentinelContent {
+		t.Fatalf("sentinel content = %q, want %q", string(gotSentinel), sentinelContent)
+	}
+
+	relocatedEntries, err := os.ReadDir(relocatedDir)
+	if err != nil {
+		t.Fatalf("ReadDir(relocatedDir): %v", err)
+	}
+
+	if len(relocatedEntries) != 0 {
+		names := make([]string, 0, len(relocatedEntries))
+		for _, e := range relocatedEntries {
+			names = append(names, e.Name())
+		}
+
+		t.Fatalf("expected all owned files inside relocated temp dir to be removed through root, found %v", names)
+	}
 }
