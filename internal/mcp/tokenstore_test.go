@@ -1590,27 +1590,80 @@ func TestSQLiteGrantHeadsMigrationFKEnforcementAndRollback(t *testing.T) {
 		t.Fatalf("expected pool recycling to close at least 1 idle physical connection, got MaxIdleClosed=%d", closed)
 	}
 
-	// Even an adversarial DSN attempting _pragma=foreign_keys(0) MUST enforce foreign_keys=1.
-	overridePath := filepath.Join(t.TempDir(), "override-fk.db")
-
-	overrideStore, err := NewSQLiteTokenStore(ctx, overridePath+"?_pragma=foreign_keys(0)", masterKey)
-	if err != nil {
-		t.Fatalf("NewSQLiteTokenStore override foreign_keys(0): %v", err)
+	// Even adversarial DSNs attempting _pragma=foreign_keys(0) or _pragma=busy_timeout(1000)
+	// MUST enforce foreign_keys=1 and busy_timeout=5000 on every recycled physical connection.
+	overrideCases := []struct {
+		name  string
+		query string
+	}{
+		{name: "foreign_keys_0", query: "?_pragma=foreign_keys(0)"},
+		{name: "busy_timeout_1000", query: "?_pragma=busy_timeout(1000)"},
+		{name: "foreign_keys_0_and_busy_timeout_1000", query: "?_pragma=foreign_keys(0)&_pragma=busy_timeout(1000)"},
 	}
 
-	overrideStore.DB().SetMaxIdleConns(0)
+	for _, tc := range overrideCases {
+		overridePath := filepath.Join(t.TempDir(), "override-"+tc.name+".db")
 
-	var overrideFK int
-	if fkErr := overrideStore.DB().QueryRowContext(ctx, `PRAGMA foreign_keys;`).Scan(&overrideFK); fkErr != nil {
+		overrideStore, openErr := NewSQLiteTokenStore(ctx, overridePath+tc.query, masterKey)
+		if openErr != nil {
+			t.Fatalf("NewSQLiteTokenStore %s: %v", tc.name, openErr)
+		}
+
+		overrideStore.DB().SetMaxIdleConns(0)
+		overrideStore.DB().SetConnMaxIdleTime(1 * time.Millisecond)
+
+		for connIdx := range 2 {
+			conn, connErr := overrideStore.DB().Conn(ctx)
+			if connErr != nil {
+				_ = overrideStore.Close()
+
+				t.Fatalf("%s conn %d: %v", tc.name, connIdx, connErr)
+			}
+
+			var (
+				overrideFK int
+				overrideBT int
+			)
+
+			if fkErr := conn.QueryRowContext(ctx, `PRAGMA foreign_keys;`).Scan(&overrideFK); fkErr != nil {
+				_ = conn.Close()
+				_ = overrideStore.Close()
+
+				t.Fatalf("%s conn %d PRAGMA foreign_keys: %v", tc.name, connIdx, fkErr)
+			}
+
+			if btErr := conn.QueryRowContext(ctx, `PRAGMA busy_timeout;`).Scan(&overrideBT); btErr != nil {
+				_ = conn.Close()
+				_ = overrideStore.Close()
+
+				t.Fatalf("%s conn %d PRAGMA busy_timeout: %v", tc.name, connIdx, btErr)
+			}
+
+			if closeConnErr := conn.Close(); closeConnErr != nil {
+				_ = overrideStore.Close()
+
+				t.Fatalf("%s conn %d close: %v", tc.name, connIdx, closeConnErr)
+			}
+
+			if overrideFK != 1 {
+				_ = overrideStore.Close()
+
+				t.Fatalf("%s conn %d PRAGMA foreign_keys = %d, want 1", tc.name, connIdx, overrideFK)
+			}
+
+			if overrideBT != 5000 {
+				_ = overrideStore.Close()
+
+				t.Fatalf("%s conn %d PRAGMA busy_timeout = %d, want 5000", tc.name, connIdx, overrideBT)
+			}
+		}
+
+		closed := overrideStore.DB().Stats().MaxIdleClosed
 		_ = overrideStore.Close()
 
-		t.Fatalf("query PRAGMA foreign_keys on override DSN: %v", fkErr)
-	}
-
-	_ = overrideStore.Close()
-
-	if overrideFK != 1 {
-		t.Fatalf("PRAGMA foreign_keys on override DSN = %d, want 1", overrideFK)
+		if closed < 2 {
+			t.Fatalf("%s expected MaxIdleClosed >= 2 after pool recycling, got %d", tc.name, closed)
+		}
 	}
 
 	fkRows, fkCheckErr := reopened.DB().QueryContext(ctx, `PRAGMA foreign_key_check;`)

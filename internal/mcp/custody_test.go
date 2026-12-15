@@ -951,6 +951,166 @@ func TestGrantDeadlinesAndRuntimePurge(t *testing.T) {
 				t.Fatalf("gen2 after late ACK = (%+v, %v), want locked rev=%d", gotLocked2, err, staged2.Revision+1)
 			}
 
+			// 5b. Gen > 1 replacement: expires_at elapsing BEFORE pending_until (T+61s when expires_at=T+60s,
+			//     pending_until=T+120s) fails errGrantExpired AND persists lock transition!
+			clockUnix.Store(baseNow.Unix())
+
+			hExpBeforePend := makeTestGrantHead(CustodyClient, 0x38, 0x11, 0x22, 0x33, baseNow.Add(60*time.Second).Unix(), baseNow.Add(120*time.Second).Unix())
+
+			pExpBeforePend, err := gs.CreatePendingGrant(ctx, alice, "gen2-exp-before-pend@example.test", hExpBeforePend)
+			if err != nil {
+				t.Fatalf("CreatePendingGrant gen2-exp-before-pend: %v", err)
+			}
+
+			cExpBeforePend, err := gs.CommitGrant(ctx, expectedFromHead(alice, pExpBeforePend), pExpBeforePend.BlobHash, pExpBeforePend.BindingHash)
+			if err != nil {
+				t.Fatalf("CommitGrant gen2-exp-before-pend: %v", err)
+			}
+
+			exchExpBeforePend, err := gs.BeginGrantExchange(ctx, expectedFromHead(alice, cExpBeforePend))
+			if err != nil {
+				t.Fatalf("BeginGrantExchange gen2-exp-before-pend: %v", err)
+			}
+
+			stagedExpBeforePend, err := gs.StageGrantReplacement(
+				ctx,
+				expectedFromHead(alice, exchExpBeforePend),
+				2,
+				testFixedBytes(0x43, grantHashLen),
+				testFixedBytes(0x44, grantHashLen),
+				baseNow.Add(120*time.Second).Unix(),
+			)
+			if err != nil {
+				t.Fatalf("StageGrantReplacement gen2-exp-before-pend: %v", err)
+			}
+
+			clockUnix.Store(baseNow.Add(61 * time.Second).Unix())
+
+			if _, ackErr := gs.CommitGrant(
+				ctx,
+				expectedFromHead(alice, stagedExpBeforePend),
+				stagedExpBeforePend.BlobHash,
+				stagedExpBeforePend.BindingHash,
+			); !errors.Is(ackErr, errGrantExpired) {
+				t.Fatalf("CommitGrant gen2 after expires_at before pending_until = %v, want errGrantExpired", ackErr)
+			}
+
+			gotLockedExpBeforePend, err := gs.GetGrant(ctx, alice, stagedExpBeforePend.GrantID)
+			if err != nil ||
+				gotLockedExpBeforePend.State != GrantStateLocked ||
+				gotLockedExpBeforePend.PendingUntil != nil ||
+				gotLockedExpBeforePend.Revision != stagedExpBeforePend.Revision+1 {
+				t.Fatalf(
+					"gen2 after expires_at before pending_until = (%+v, %v), want locked rev=%d nil pending_until",
+					gotLockedExpBeforePend,
+					err,
+					stagedExpBeforePend.Revision+1,
+				)
+			}
+
+			// 5c. Gen > 1 replacement: BOTH expires_at and pending_until elapsed (T+121s when expires_at=T+60s,
+			//     pending_until=T+120s) fails errGrantExpired AND persists lock transition!
+			clockUnix.Store(baseNow.Unix())
+
+			hExpBoth := makeTestGrantHead(CustodyClient, 0x39, 0x11, 0x22, 0x33, baseNow.Add(60*time.Second).Unix(), baseNow.Add(120*time.Second).Unix())
+
+			pExpBoth, err := gs.CreatePendingGrant(ctx, alice, "gen2-exp-both@example.test", hExpBoth)
+			if err != nil {
+				t.Fatalf("CreatePendingGrant gen2-exp-both: %v", err)
+			}
+
+			cExpBoth, err := gs.CommitGrant(ctx, expectedFromHead(alice, pExpBoth), pExpBoth.BlobHash, pExpBoth.BindingHash)
+			if err != nil {
+				t.Fatalf("CommitGrant gen2-exp-both: %v", err)
+			}
+
+			exchExpBoth, err := gs.BeginGrantExchange(ctx, expectedFromHead(alice, cExpBoth))
+			if err != nil {
+				t.Fatalf("BeginGrantExchange gen2-exp-both: %v", err)
+			}
+
+			stagedExpBoth, err := gs.StageGrantReplacement(
+				ctx,
+				expectedFromHead(alice, exchExpBoth),
+				2,
+				testFixedBytes(0x45, grantHashLen),
+				testFixedBytes(0x46, grantHashLen),
+				baseNow.Add(120*time.Second).Unix(),
+			)
+			if err != nil {
+				t.Fatalf("StageGrantReplacement gen2-exp-both: %v", err)
+			}
+
+			clockUnix.Store(baseNow.Add(121 * time.Second).Unix())
+
+			if _, ackErr := gs.CommitGrant(
+				ctx,
+				expectedFromHead(alice, stagedExpBoth),
+				stagedExpBoth.BlobHash,
+				stagedExpBoth.BindingHash,
+			); !errors.Is(ackErr, errGrantExpired) {
+				t.Fatalf("CommitGrant gen2 after both deadlines = %v, want errGrantExpired", ackErr)
+			}
+
+			gotLockedExpBoth, err := gs.GetGrant(ctx, alice, stagedExpBoth.GrantID)
+			if err != nil ||
+				gotLockedExpBoth.State != GrantStateLocked ||
+				gotLockedExpBoth.PendingUntil != nil ||
+				gotLockedExpBoth.Revision != stagedExpBoth.Revision+1 {
+				t.Fatalf(
+					"gen2 after both deadlines = (%+v, %v), want locked rev=%d nil pending_until",
+					gotLockedExpBoth,
+					err,
+					stagedExpBoth.Revision+1,
+				)
+			}
+
+			// 5d. StageGrantReplacement at exact expires_at == now MUST be rejected cleanly!
+			clockUnix.Store(baseNow.Unix())
+
+			hStageEq := makeTestGrantHead(CustodyClient, 0x3a, 0x11, 0x22, 0x33, baseNow.Add(60*time.Second).Unix(), baseNow.Add(30*time.Second).Unix())
+
+			pStageEq, err := gs.CreatePendingGrant(ctx, alice, "stage-at-exp@example.test", hStageEq)
+			if err != nil {
+				t.Fatalf("CreatePendingGrant stage-at-exp: %v", err)
+			}
+
+			cStageEq, err := gs.CommitGrant(ctx, expectedFromHead(alice, pStageEq), pStageEq.BlobHash, pStageEq.BindingHash)
+			if err != nil {
+				t.Fatalf("CommitGrant stage-at-exp: %v", err)
+			}
+
+			exchStageEq, err := gs.BeginGrantExchange(ctx, expectedFromHead(alice, cStageEq))
+			if err != nil {
+				t.Fatalf("BeginGrantExchange stage-at-exp: %v", err)
+			}
+
+			clockUnix.Store(baseNow.Add(60 * time.Second).Unix())
+
+			if _, stageEqErr := gs.StageGrantReplacement(
+				ctx,
+				expectedFromHead(alice, exchStageEq),
+				2,
+				testFixedBytes(0x47, grantHashLen),
+				testFixedBytes(0x48, grantHashLen),
+				baseNow.Add(120*time.Second).Unix(),
+			); !errors.Is(stageEqErr, errGrantExpired) {
+				t.Fatalf("StageGrantReplacement at expires_at == now = %v, want errGrantExpired", stageEqErr)
+			}
+
+			gotStageEq, err := gs.GetGrant(ctx, alice, exchStageEq.GrantID)
+			if err != nil ||
+				gotStageEq.State != GrantStateExchanging ||
+				gotStageEq.Generation != 1 ||
+				gotStageEq.Revision != exchStageEq.Revision {
+				t.Fatalf(
+					"head after rejected StageGrantReplacement at expires_at == now = (%+v, %v), want exchanging gen=1 rev=%d",
+					gotStageEq,
+					err,
+					exchStageEq.Revision,
+				)
+			}
+
 			// 6. BeginGrantExchange and ReplaceGrantCurrent reject expired grants (after expires_at, before sweep)!
 			clockUnix.Store(baseNow.Unix())
 

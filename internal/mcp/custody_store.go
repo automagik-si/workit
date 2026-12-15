@@ -865,11 +865,15 @@ func (s *SQLiteTokenStore) CommitGrant(
 			return errGrantCASConflict
 		}
 
-		if cur.ExpiresAt < nowSec {
-			return errGrantExpired
-		}
+		expiresElapsed := cur.ExpiresAt < nowSec
+		pendingElapsed := cur.PendingUntil == nil || *cur.PendingUntil < nowSec
 
-		if cur.PendingUntil == nil || *cur.PendingUntil < nowSec {
+		if expiresElapsed || pendingElapsed {
+			deadlineErr := errGrantPendingExpired
+			if expiresElapsed {
+				deadlineErr = errGrantExpired
+			}
+
 			if cur.Generation > 1 {
 				const lockSQL = `
 				UPDATE mcp_grant_heads
@@ -905,12 +909,12 @@ func (s *SQLiteTokenStore) CommitGrant(
 				}
 
 				// Return nil so withImmediateTx commits the lock transition cleanly.
-				transitionErr = errGrantPendingExpired
+				transitionErr = deadlineErr
 
 				return nil
 			}
 
-			return errGrantPendingExpired
+			return deadlineErr
 		}
 
 		const updateSQL = `
@@ -1176,7 +1180,7 @@ func (s *SQLiteTokenStore) StageGrantReplacement(
 			return errGrantCASConflict
 		}
 
-		if cur.ExpiresAt < nowSec {
+		if cur.ExpiresAt <= nowSec {
 			return errGrantExpired
 		}
 
@@ -1187,7 +1191,7 @@ func (s *SQLiteTokenStore) StageGrantReplacement(
 		WHERE grant_id = ? AND owner_tag = ? AND provider = ? AND mode = ?
 		  AND vault_id IS ? AND epoch = ? AND recipient_hash = ?
 		  AND generation = ? AND state = 'exchanging' AND revision = ?
-		  AND expires_at >= ?`
+		  AND expires_at > ?`
 
 		res, execErr := conn.ExecContext(
 			txCtx,
@@ -1934,11 +1938,15 @@ func (m *MemoryTokenStore) CommitGrant(
 		return GrantHead{}, errGrantCASConflict
 	}
 
-	if cur.ExpiresAt < nowSec {
-		return GrantHead{}, errGrantExpired
-	}
+	expiresElapsed := cur.ExpiresAt < nowSec
+	pendingElapsed := cur.PendingUntil == nil || *cur.PendingUntil < nowSec
 
-	if cur.PendingUntil == nil || *cur.PendingUntil < nowSec {
+	if expiresElapsed || pendingElapsed {
+		deadlineErr := errGrantPendingExpired
+		if expiresElapsed {
+			deadlineErr = errGrantExpired
+		}
+
 		if cur.Generation > 1 {
 			cur.State = GrantStateLocked
 			cur.PendingUntil = nil
@@ -1946,7 +1954,7 @@ func (m *MemoryTokenStore) CommitGrant(
 			m.grants[idKey] = cloneGrantHead(cur)
 		}
 
-		return GrantHead{}, errGrantPendingExpired
+		return GrantHead{}, deadlineErr
 	}
 
 	cur.State = GrantStateCurrent
@@ -2092,7 +2100,7 @@ func (m *MemoryTokenStore) StageGrantReplacement(
 		return GrantHead{}, errGrantCASConflict
 	}
 
-	if cur.ExpiresAt < nowSec {
+	if cur.ExpiresAt <= nowSec {
 		return GrantHead{}, errGrantExpired
 	}
 

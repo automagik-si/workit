@@ -428,7 +428,7 @@ func filterSQLiteForeignKeysPragma(query string) string {
 			unescaped, err := url.QueryUnescape(val)
 			if err == nil {
 				lower := strings.ToLower(strings.TrimSpace(unescaped))
-				if strings.HasPrefix(lower, "foreign_keys") {
+				if strings.HasPrefix(lower, "foreign_keys") || strings.HasPrefix(lower, "busy_timeout") {
 					continue
 				}
 			}
