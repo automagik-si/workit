@@ -61,6 +61,7 @@ var readOnlyClassification = map[string]readOnlyClass{
 	"auth service-account status":           roRead,
 	"auth service-account unset":            roWrite, // local credential state; blocked by the nested-verb rule
 	"auth services":                         roRead,
+	"auth sessions revoke":                  roWrite, // revokes remote MCP OAuth sessions on Workit
 	"auth status":                           roRead,
 	"auth tokens delete":                    roWrite, // local credential state; blocked by the nested-verb rule
 	"auth tokens export":                    roLocal,

@@ -194,8 +194,18 @@ func (c *Client) List(ctx context.Context) ([]Connection, error) {
 	return result.Connections, nil
 }
 
+func (c *Client) Server() string {
+	return c.server
+}
+
 func (c *Client) Disconnect(ctx context.Context, provider, account string) error {
 	return c.do(ctx, http.MethodDelete, connectionPath(provider, account), nil, nil)
+}
+
+// RevokeOAuthSessions calls DELETE /oauth/sessions using the direct Automagik ID
+// session bearer token and requires a 204 No Content response.
+func (c *Client) RevokeOAuthSessions(ctx context.Context) error {
+	return c.doExpecting(ctx, http.MethodDelete, "/oauth/sessions", nil, nil, http.StatusNoContent)
 }
 
 func connectionPath(provider, account string) string {
@@ -208,6 +218,10 @@ func connectionPath(provider, account string) string {
 }
 
 func (c *Client) do(ctx context.Context, method, path string, in, out any) error {
+	return c.doExpecting(ctx, method, path, in, out, 0)
+}
+
+func (c *Client) doExpecting(ctx context.Context, method, path string, in, out any, exactStatus int) error {
 	session, err := automagikid.ValidAccessToken(ctx, c.store, c.opts)
 	if err != nil {
 		return fmt.Errorf("get Automagik ID access token: %w", err)
@@ -247,6 +261,10 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return connectionHTTPError(resp)
+	}
+
+	if exactStatus != 0 && resp.StatusCode != exactStatus {
+		return fmt.Errorf("%w %d (expected %d)", errServerStatus, resp.StatusCode, exactStatus)
 	}
 
 	if out != nil {

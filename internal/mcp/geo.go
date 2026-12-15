@@ -5,8 +5,10 @@ import (
 	"encoding/xml"
 	"fmt"
 	"html/template"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -22,6 +24,8 @@ const (
 	termsDescription               = "Terms of service for Workit by Automagik MCP server and workspace connections."
 	geoPublicCacheValue            = "public, max-age=300"
 	protectedResourceWellKnownPath = "/.well-known/oauth-protected-resource"
+	defaultAccountLoginURL         = "https://id.automagik.si/account"
+	httpsScheme                    = "https"
 )
 
 type sitemapURLSet struct {
@@ -122,6 +126,47 @@ func (s *Server) protectedResourceMetadataURL() string {
 	return protectedResourceMetadataURL(s.cfg.ResourceURL)
 }
 
+func accountLoginURL(issuer string) string {
+	trimmed := strings.TrimSpace(issuer)
+	if trimmed == "" {
+		return defaultAccountLoginURL
+	}
+
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme != httpsScheme || u.User != nil {
+		return defaultAccountLoginURL
+	}
+
+	host := u.Hostname()
+	if host == "" {
+		return defaultAccountLoginURL
+	}
+
+	canonicalHost := host
+	if strings.Contains(host, ":") {
+		canonicalHost = "[" + host + "]"
+	}
+
+	if port := u.Port(); port != "" {
+		portNum, parseErr := strconv.ParseUint(port, 10, 16)
+		if parseErr != nil || portNum == 0 {
+			return defaultAccountLoginURL
+		}
+
+		canonicalHost = net.JoinHostPort(host, port)
+	}
+
+	if u.Host != canonicalHost {
+		return defaultAccountLoginURL
+	}
+
+	return (&url.URL{
+		Scheme: httpsScheme,
+		Host:   canonicalHost,
+		Path:   "/account",
+	}).String()
+}
+
 func (s *Server) newDocumentPage(name, title string) documentPage {
 	baseURL := strings.TrimRight(s.cfg.BaseURL, "/")
 	page := documentPage{
@@ -134,6 +179,7 @@ func (s *Server) newDocumentPage(name, title string) documentPage {
 		BaseURL:      baseURL,
 		ResourceURL:  strings.TrimRight(s.cfg.ResourceURL, "/"),
 		MCPEndpoint:  s.mcpEndpointURL(),
+		LoginURL:     accountLoginURL(s.cfg.UpstreamIssuer),
 		OperatorName: s.cfg.OperatorName,
 		SupportEmail: s.cfg.SupportEmail,
 	}

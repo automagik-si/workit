@@ -897,7 +897,7 @@ func (a *oauthAS) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request
 	case refreshRotateOK:
 	}
 
-	accessToken, err := a.signAccessToken(clientID, rec.Subject, rec.UpstreamIssuer, rec.Scopes)
+	accessToken, err := a.signAccessToken(clientID, rec.Subject, rec.UpstreamIssuer, rec.FamilyID, rec.Scopes)
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to sign access token")
 		return
@@ -914,9 +914,9 @@ func (a *oauthAS) issueNewBrokerTokenPair(
 	upstreamIssuer string,
 	scopes []string,
 ) {
-	accessToken, err := a.signAccessToken(clientID, subject, upstreamIssuer, scopes)
+	familyID, err := randomURLToken(16)
 	if err != nil {
-		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to sign access token")
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to create token family")
 		return
 	}
 
@@ -926,9 +926,9 @@ func (a *oauthAS) issueNewBrokerTokenPair(
 		return
 	}
 
-	familyID, err := randomURLToken(16)
+	accessToken, err := a.signAccessToken(clientID, subject, upstreamIssuer, familyID, scopes)
 	if err != nil {
-		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to create token family")
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, "failed to sign access token")
 		return
 	}
 
@@ -950,6 +950,18 @@ func (a *oauthAS) issueNewBrokerTokenPair(
 	writeBrokerTokenResponse(w, accessToken, newRefresh, scopes)
 }
 
+func (a *oauthAS) revokeTenantSessions(ctx context.Context, tenant TenantKey) error {
+	if a == nil || a.stateStore == nil {
+		return errNilDatabase
+	}
+
+	if err := a.stateStore.RevokeTenantSessions(ctx, tenant); err != nil {
+		return fmt.Errorf("revoke tenant oauth sessions: %w", err)
+	}
+
+	return nil
+}
+
 func writeBrokerTokenResponse(w http.ResponseWriter, accessToken, refreshToken string, scopes []string) {
 	resp := map[string]any{
 		"access_token":  accessToken,
@@ -962,7 +974,13 @@ func writeBrokerTokenResponse(w http.ResponseWriter, accessToken, refreshToken s
 	writeJSONResponse(w, http.StatusOK, resp)
 }
 
-func (a *oauthAS) signAccessToken(clientID, subject, upstreamIssuer string, scopes []string) (string, error) {
+func (a *oauthAS) signAccessToken(
+	clientID string,
+	subject string,
+	upstreamIssuer string,
+	familyID string,
+	scopes []string,
+) (string, error) {
 	now := a.nowFn().UTC()
 
 	jti, err := randomURLToken(16)
@@ -986,6 +1004,10 @@ func (a *oauthAS) signAccessToken(clientID, subject, upstreamIssuer string, scop
 		"iat":          now.Unix(),
 		"exp":          now.Add(defaultBrokerTokenTTL).Unix(),
 		"jti":          jti,
+	}
+
+	if sid := strings.TrimSpace(familyID); sid != "" {
+		claims["sid"] = sid
 	}
 
 	return signEdDSAJWT(a.signingKey, header, claims)

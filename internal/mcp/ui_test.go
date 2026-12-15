@@ -1,6 +1,8 @@
 package mcp
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -42,6 +44,33 @@ func TestBrowserAssets(t *testing.T) {
 			})
 		})
 	}
+
+	t.Run("versioned workit.css", func(t *testing.T) {
+		t.Parallel()
+
+		digest, ok := strings.CutPrefix(workitCSSHref, "/assets/workit.css?v=")
+		if !ok || len(digest) != stylesheetDigestLen {
+			t.Fatalf("workitCSSHref = %q, want %d-char digest suffix", workitCSSHref, stylesheetDigestLen)
+		}
+
+		rec := tokenBrokerRequest(srv, http.MethodGet, workitCSSHref, "")
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "--stage:") {
+			t.Fatalf("GET %s status = %d, bytes = %d", workitCSSHref, rec.Code, rec.Body.Len())
+		}
+
+		sum := sha256.Sum256(rec.Body.Bytes())
+
+		wantDigest := hex.EncodeToString(sum[:])[:stylesheetDigestLen]
+		if digest != wantDigest {
+			t.Fatalf("workitCSSHref digest = %q, want %q", digest, wantDigest)
+		}
+
+		assertBrowserHeaders(t, rec.Header(), map[string]string{
+			"Content-Type":           "text/css; charset=utf-8",
+			"X-Content-Type-Options": "nosniff",
+			"Cache-Control":          "public, max-age=86400",
+		})
+	})
 
 	for _, path := range []string{
 		"/assets/unknown.svg",
@@ -383,6 +412,293 @@ func TestBrowserEscapesProviderAccountAndError(t *testing.T) {
 	}
 }
 
+func TestBrowserLandingHero(t *testing.T) {
+	t.Parallel()
+
+	srv := newGEOTestServer(t, "https://workit.automagik.si", "https://workit.automagik.si")
+	rec := tokenBrokerRequest(srv, http.MethodGet, "/", "")
+	assertBrowserPage(t, rec, http.StatusOK, false)
+
+	body := rec.Body.String()
+	assertBrowserBody(t, body,
+		`<title>Workit MCP</title>`,
+		`class="hero-eyebrow"`,
+		`Open Source`,
+		`Apache-2.0`,
+		`id="page-title"`,
+		`<span class="product">`+DefaultAppName+`</span>`,
+		`Google Workspace`,
+		`Microsoft 365`,
+		`DOCX Redlines`,
+		`Remote MCP &amp; CLI`,
+		`<a class="button primary" href="https://id.automagik.si/account">Sign in with Automagik ID</a>`,
+		`<a class="button secondary" href="https://github.com/automagik-si/workit">GitHub</a>`,
+		`Connect in seconds`,
+		`<div class="connect-tabs" role="group" aria-label="Choose your AI client or CLI">`,
+		`<div class="connect-bar">`,
+		`id="tab-claude" checked`,
+		`id="tab-codex"`,
+		`id="tab-cursor"`,
+		`id="tab-web"`,
+		`id="tab-cli"`,
+		`for="tab-claude"`,
+		`for="tab-codex"`,
+		`for="tab-cursor"`,
+		`for="tab-web"`,
+		`for="tab-cli"`,
+		`claude mcp add --transport http workit https://workit.automagik.si/mcp`,
+		`codex mcp add workit --url https://workit.automagik.si/mcp`,
+		`~/.cursor/mcp.json`,
+		`wk auth id-login`,
+		`wk auth connect google`,
+		`href="https://automagik.si"`,
+		`href="https://id.automagik.si"`,
+		`href="/privacy"`,
+		`href="/terms"`,
+		`href="mailto:`+DefaultSupportEmail+`"`,
+		`Operated by `+DefaultOperatorName,
+		`For LLMs &amp; agents`,
+		`href="/llms.txt"`,
+		`href="/llms-full.txt"`,
+		`href="/.well-known/mcp.json"`,
+		`href="/.well-known/oauth-protected-resource"`,
+	)
+
+	_, bodyHTML, ok := strings.Cut(body, "<body>")
+	if !ok {
+		t.Fatal("landing page missing <body>")
+	}
+
+	if strings.Contains(bodyHTML, "<script") {
+		t.Fatal("landing page <body> must not contain any <script> tags")
+	}
+
+	// Ensure the LLM/agent metadata strip sits at the bottom after the human connect section.
+	connectIdx := strings.Index(bodyHTML, "Connect in seconds")
+
+	agentsIdx := strings.Index(bodyHTML, "For LLMs &amp; agents")
+	if connectIdx < 0 || agentsIdx < 0 || agentsIdx <= connectIdx {
+		t.Fatalf("expected For LLMs & agents strip (%d) after Connect in seconds (%d)", agentsIdx, connectIdx)
+	}
+
+	assertNoSecretLeakage(t, "/", body)
+}
+
+func TestBrowserLandingHeroCustomConfig(t *testing.T) {
+	t.Parallel()
+
+	store, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(Config{
+		BaseURL:              "https://workit.selfhost.example",
+		ResourceURL:          "https://workit.selfhost.example",
+		AppName:              "Example Workspace",
+		OperatorName:         "Example Operator",
+		SupportEmail:         "support@example.com",
+		UpstreamClientSecret: testSentinelUpstreamSecret,
+		MasterKey:            testMasterKey(t),
+		TokenStore:           store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := tokenBrokerRequest(srv, http.MethodGet, "/", "")
+	assertBrowserPage(t, rec, http.StatusOK, false)
+
+	fullHTML := rec.Body.String()
+
+	headHTML, bodyHTML, ok := strings.Cut(fullHTML, "<body>")
+	if !ok || !strings.Contains(headHTML, "</head>") {
+		t.Fatal("landing page missing expected <head>/<body> structure")
+	}
+
+	assertBrowserBody(t, headHTML, `<title>Example Workspace</title>`)
+	assertBrowserBody(t, bodyHTML,
+		`<span class="product">Example Workspace</span>`,
+		"Example Workspace",
+		"Operated by Example Operator",
+		"Example Operator",
+		`href="mailto:support@example.com"`,
+		"mailto:support@example.com",
+	)
+	assertNoSecretLeakage(t, "/", fullHTML)
+}
+
+func TestBrowserLandingHeroLoginURL(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		issuer string
+		want   string
+	}{
+		{
+			name:   "default automagik id issuer with api path",
+			issuer: DefaultUpstreamIssuer,
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "custom self-hosted issuer origin",
+			issuer: "https://id.selfhost.example/",
+			want:   "https://id.selfhost.example/account",
+		},
+		{
+			name:   "custom self-hosted issuer with subpath and query stripped",
+			issuer: "https://id.selfhost.example/api/auth?secret=topsecret#frag",
+			want:   "https://id.selfhost.example/account",
+		},
+		{
+			name:   "custom port is preserved",
+			issuer: "https://id.example:8443/api/auth",
+			want:   "https://id.example:8443/account",
+		},
+		{
+			name:   "ipv6 literal with custom port is preserved",
+			issuer: "https://[::1]:8443/api/auth",
+			want:   "https://[::1]:8443/account",
+		},
+		{
+			name:   "ipv6 literal without port is preserved",
+			issuer: "https://[::1]/api/auth",
+			want:   "https://[::1]/account",
+		},
+		{
+			name:   "empty hostname with port falls back",
+			issuer: "https://:443/api/auth",
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "port above 65535 falls back",
+			issuer: "https://id.example:65536/api/auth",
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "port zero falls back",
+			issuer: "https://id.example:0/api/auth",
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "non-numeric port falls back",
+			issuer: "https://id.example:abc/api/auth",
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "trailing empty port falls back",
+			issuer: "https://id.example:/api/auth",
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "ipv6 trailing empty port falls back",
+			issuer: "https://[::1]:/api/auth",
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "non-https issuer falls back",
+			issuer: "http://id.selfhost.example/api/auth",
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "javascript scheme falls back",
+			issuer: "javascript:alert(1)",
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "issuer with embedded credentials falls back",
+			issuer: "https://user:supersecret@id.selfhost.example/api/auth",
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "malformed issuer falls back",
+			issuer: "://not-a-valid-url",
+			want:   "https://id.automagik.si/account",
+		},
+		{
+			name:   "empty issuer falls back",
+			issuer: "",
+			want:   "https://id.automagik.si/account",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := accountLoginURL(tc.issuer); got != tc.want {
+				t.Errorf("accountLoginURL(%q) = %q, want %q", tc.issuer, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("rendered home page uses custom issuer without leaking secrets", func(t *testing.T) {
+		t.Parallel()
+
+		store, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		srv, err := NewServer(Config{
+			BaseURL:              "https://workit.selfhost.example",
+			ResourceURL:          "https://workit.selfhost.example",
+			UpstreamIssuer:       "https://id.selfhost.example/api/auth",
+			UpstreamClientID:     "workit-mcp",
+			UpstreamClientSecret: testSentinelUpstreamSecret,
+			MasterKey:            testMasterKey(t),
+			TokenStore:           store,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rec := tokenBrokerRequest(srv, http.MethodGet, "/", "")
+		assertBrowserPage(t, rec, http.StatusOK, false)
+
+		body := rec.Body.String()
+		assertBrowserBody(t, body, `<a class="button primary" href="https://id.selfhost.example/account">Sign in with Automagik ID</a>`)
+		assertNoSecretLeakage(t, "/", body)
+	})
+
+	for _, tc := range []struct {
+		name   string
+		issuer string
+	}{
+		{name: "non-https issuer", issuer: "http://insecure.example/api/auth"},
+		{name: "empty hostname with port", issuer: "https://:443/api/auth"},
+		{name: "port above 65535", issuer: "https://id.example:65536/api/auth"},
+		{name: "port zero", issuer: "https://id.example:0/api/auth"},
+		{name: "non-numeric port", issuer: "https://id.example:abc/api/auth"},
+		{name: "trailing empty port", issuer: "https://id.example:/api/auth"},
+	} {
+		t.Run("rendered home page falls back on "+tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			store, err := NewMemoryTokenStore(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			srv, err := NewServer(Config{
+				BaseURL:        "https://workit.selfhost.example",
+				ResourceURL:    "https://workit.selfhost.example",
+				UpstreamIssuer: tc.issuer,
+				MasterKey:      testMasterKey(t),
+				TokenStore:     store,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			rec := tokenBrokerRequest(srv, http.MethodGet, "/", "")
+			assertBrowserPage(t, rec, http.StatusOK, false)
+			assertBrowserBody(t, rec.Body.String(), `<a class="button primary" href="https://id.automagik.si/account">Sign in with Automagik ID</a>`)
+		})
+	}
+}
+
 func assertBrowserBody(t *testing.T, body string, expected ...string) {
 	t.Helper()
 
@@ -424,7 +740,7 @@ func assertBrowserPage(t *testing.T, rec *httptest.ResponseRecorder, status int,
 	}
 
 	body := rec.Body.String()
-	assertBrowserBody(t, body, `href="/assets/workit.css"`, `href="/assets/icon.png"`, `<picture>`,
+	assertBrowserBody(t, body, `href="`+workitCSSHref+`"`, `href="/assets/icon.png"`, `<picture>`,
 		"/assets/automagik-lockup-three-colours-cream-header.svg",
 		"/assets/automagik-lockup-three-colours-ink-header.svg",
 		`class="sky sky-left"`, `class="sky sky-right"`, `class="card"`)
