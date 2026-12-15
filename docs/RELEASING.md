@@ -35,7 +35,7 @@ Recommended required checks:
 
 ## 0) Prereqs
 - Clean working tree on `dev`.
-- Go toolchain installed (Go 1.25+, matching `go.mod`).
+- Go toolchain installed (Go 1.26+, matching `go.mod`).
 - `make` works locally.
 
 ## 1) Verify build is green

@@ -187,7 +187,7 @@ See [INSTALL.md](INSTALL.md) for installer flags, keyring setup, and platform no
 <details>
 <summary>Build from source</summary>
 
-Requires Go 1.25+ (see `go.mod`).
+Requires Go 1.26+ (see `go.mod`).
 
 ```bash
 git clone https://github.com/automagik-si/workit.git

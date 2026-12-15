@@ -26,6 +26,7 @@ const (
 	brokerSessionIDEncodedLen = 22
 	scopeRead                 = "workit:read"
 	scopeWrite                = "workit:write"
+	jwtTypeAccessToken        = "at+jwt"
 	defaultUpstreamIssuer     = "https://id.automagik.si/api/auth"
 )
 
@@ -314,7 +315,7 @@ func decodeJWTJSONObjectStrict(data []byte) (map[string]any, error) {
 func isAllowedJWTType(typ string, allowed []string) bool {
 	trimmed := strings.TrimSpace(typ)
 	if len(allowed) == 0 {
-		return strings.EqualFold(trimmed, "at+jwt") ||
+		return strings.EqualFold(trimmed, jwtTypeAccessToken) ||
 			strings.EqualFold(trimmed, "application/at+jwt")
 	}
 
@@ -794,7 +795,7 @@ func (d *DualBearerValidator) validateBroker(
 		ExpectedUpstreamIssuer: upstreamIssuer,
 		RequireUpstreamIssuer:  true,
 		RequireBrokerClaims:    true,
-		AllowedTypes:           []string{"at+jwt", "application/at+jwt"},
+		AllowedTypes:           []string{jwtTypeAccessToken, "application/at+jwt"},
 	})
 	if err != nil {
 		return TokenClaims{}, err
@@ -836,7 +837,7 @@ func (d *DualBearerValidator) validateDirect(
 		claims, err = d.UpstreamJWKS.Verify(ctx, token, VerifyOptions{
 			ExpectedIssuer:   upstreamIssuer,
 			ExpectedAudience: resourceURL,
-			AllowedTypes:     []string{"at+jwt", "application/at+jwt"},
+			AllowedTypes:     []string{jwtTypeAccessToken, "application/at+jwt"},
 		})
 	default:
 		return TokenClaims{}, ErrInvalidIssuer

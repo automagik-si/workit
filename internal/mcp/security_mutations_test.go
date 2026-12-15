@@ -2462,7 +2462,8 @@ func TestSecurityMutation18_ImmediateBrokerRevocationAcrossRoutesAndBackends(t *
 				// Immediately after revocation: BOTH access1 and access2 MUST be rejected (401) across ALL routes!
 				for tokName, tok := range map[string]string{"initial": access1, "rotated": access2} {
 					// 1. POST /mcp (tools/call invoking Google provider)
-					postReq := httptest.NewRequest(
+					postReq := httptest.NewRequestWithContext(
+						t.Context(),
 						http.MethodPost,
 						"/mcp",
 						strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"workit_gmail_search","arguments":{"query":"in:inbox"}}}`),
@@ -2480,7 +2481,7 @@ func TestSecurityMutation18_ImmediateBrokerRevocationAcrossRoutesAndBackends(t *
 					assertNoSIDLeak(t, postRec, aliceFam)
 
 					// 2. GET /mcp (SSE admission)
-					getReq := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+					getReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/mcp", nil)
 					getReq.Header.Set("Authorization", "Bearer "+tok)
 					getReq.Header.Set(headerMCPSessionID, mcpSessionID)
 					getRec := httptest.NewRecorder()
@@ -2491,7 +2492,7 @@ func TestSecurityMutation18_ImmediateBrokerRevocationAcrossRoutesAndBackends(t *
 					}
 
 					// 3. DELETE /mcp
-					delMCPReq := httptest.NewRequest(http.MethodDelete, "/mcp", nil)
+					delMCPReq := httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "/mcp", nil)
 					delMCPReq.Header.Set("Authorization", "Bearer "+tok)
 					delMCPReq.Header.Set(headerMCPSessionID, mcpSessionID)
 					delMCPRec := httptest.NewRecorder()
@@ -2780,7 +2781,7 @@ func TestSecurityMutation19_BrokerLiveFamilyRestartExpiryBoundariesAndFailClosed
 
 	cancelCtx, cancel := context.WithCancel(ctx)
 	cancel()
-	cancelReq := httptest.NewRequest(http.MethodGet, "/connections", nil).WithContext(cancelCtx)
+	cancelReq := httptest.NewRequestWithContext(cancelCtx, http.MethodGet, "/connections", nil)
 	cancelReq.Header.Set("Authorization", "Bearer "+tokHealthy)
 	cancelRec := httptest.NewRecorder()
 	srv2.Handler().ServeHTTP(cancelRec, cancelReq)
@@ -2926,7 +2927,7 @@ func TestSecurityMutation20_ValidatorWiringSSEAndConcurrentRotateDeleteBarriers(
 	sseSessionID := initializeTestSession(t, wrappedSrv, sseBrokerTok)
 
 	sseCtx, sseCancel := context.WithCancel(ctx)
-	sseReq := httptest.NewRequest(http.MethodGet, "/mcp", nil).WithContext(sseCtx)
+	sseReq := httptest.NewRequestWithContext(sseCtx, http.MethodGet, "/mcp", nil)
 	sseReq.Header.Set("Authorization", "Bearer "+sseBrokerTok)
 	sseReq.Header.Set(headerMCPSessionID, sseSessionID)
 	sseRec := &flushingSignalRecorder{
@@ -2959,7 +2960,7 @@ func TestSecurityMutation20_ValidatorWiringSSEAndConcurrentRotateDeleteBarriers(
 		t.Fatalf("DELETE /oauth/sessions before SSE check = %d (%s), want 204", delRec.Code, delRec.Body.String())
 	}
 
-	deniedSSEReq := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	deniedSSEReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/mcp", nil)
 	deniedSSEReq.Header.Set("Authorization", "Bearer "+sseBrokerTok)
 	deniedSSEReq.Header.Set(headerMCPSessionID, sseSessionID)
 	deniedSSERec := httptest.NewRecorder()

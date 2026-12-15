@@ -10,7 +10,7 @@
 # Build for both platforms (the Go toolchain cross-compiles, no emulation):
 #   docker buildx build --platform linux/amd64,linux/arm64 -t workit .
 
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
 
 WORKDIR /src
 
