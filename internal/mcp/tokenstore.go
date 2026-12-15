@@ -9,11 +9,13 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -54,10 +56,12 @@ var (
 	// ErrInvalidMasterKey indicates the AEAD master key is missing or not 32 bytes.
 	ErrInvalidMasterKey = errors.New("mcp: master key must be 32 bytes (hex or base64)")
 	// ErrDecryptFailed indicates AES-256-GCM decryption or AAD authentication failed.
-	ErrDecryptFailed      = errors.New("mcp: failed to decrypt credential")
-	errNilDatabase        = errors.New("mcp: sqlite database is not initialized")
-	errEmptyDBPath        = errors.New("mcp: sqlite db path is required")
-	errOAuthStateMismatch = errors.New("mcp: oauth state payload key mismatch")
+	ErrDecryptFailed           = errors.New("mcp: failed to decrypt credential")
+	errNilDatabase             = errors.New("mcp: sqlite database is not initialized")
+	errEmptyDBPath             = errors.New("mcp: sqlite db path is required")
+	errOAuthStateMismatch      = errors.New("mcp: oauth state payload key mismatch")
+	errInconsistentFamilyOwner = errors.New("mcp: oauth refresh family has inconsistent tenant ownership")
+	errOwnerFieldTooLarge      = errors.New("mcp: tenant owner field exceeds uint32 length")
 )
 
 // TenantKey uniquely isolates a caller by verified OIDC issuer and subject.
@@ -225,12 +229,13 @@ func decryptWithAAD(key, aad, ciphertext []byte) ([]byte, error) {
 
 // SQLiteTokenStore implements ProviderTokenStore backed by SQLite with AES-256-GCM encryption.
 type SQLiteTokenStore struct {
-	db                *sql.DB
-	masterKey         []byte
-	oauthClientsKey   []byte
-	oauthAuthCodesKey []byte
-	oauthRefreshKey   []byte
-	maxOAuthClients   int
+	db                 *sql.DB
+	masterKey          []byte
+	oauthClientsKey    []byte
+	oauthAuthCodesKey  []byte
+	oauthRefreshKey    []byte
+	oauthOwnerIndexKey []byte
+	maxOAuthClients    int
 }
 
 // NewSQLiteTokenStore opens or initializes a SQLite multi-tenant encrypted token store.
@@ -260,6 +265,11 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 		return nil, err
 	}
 
+	oauthOwnerIndexKey, err := deriveSubkey(masterKey, "workit-mcp:oauth-owner-index")
+	if err != nil {
+		return nil, err
+	}
+
 	// Lock the database file down before SQLite touches it: the -wal and -shm
 	// sidecars inherit the mode of the main file when WAL mode creates them.
 	dbFile, onDisk := sqliteDiskPath(trimmedPath)
@@ -282,6 +292,22 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 		return nil, err
 	}
 
+	store := &SQLiteTokenStore{
+		db:                 db,
+		masterKey:          subkey,
+		oauthClientsKey:    oauthClientsKey,
+		oauthAuthCodesKey:  oauthAuthCodesKey,
+		oauthRefreshKey:    oauthRefreshKey,
+		oauthOwnerIndexKey: oauthOwnerIndexKey,
+		maxOAuthClients:    maxPersistedOAuthClients,
+	}
+
+	if err := store.backfillOAuthRefreshFamilyOwners(ctx); err != nil {
+		_ = db.Close()
+
+		return nil, err
+	}
+
 	if onDisk {
 		if restrictErr := restrictSQLiteFiles(dbFile, false); restrictErr != nil {
 			_ = db.Close()
@@ -290,14 +316,7 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 		}
 	}
 
-	return &SQLiteTokenStore{
-		db:                db,
-		masterKey:         subkey,
-		oauthClientsKey:   oauthClientsKey,
-		oauthAuthCodesKey: oauthAuthCodesKey,
-		oauthRefreshKey:   oauthRefreshKey,
-		maxOAuthClients:   maxPersistedOAuthClients,
-	}, nil
+	return store, nil
 }
 
 func isMemorySQLitePath(dbPath string) bool {
@@ -424,7 +443,8 @@ func initSQLiteTokenSchema(ctx context.Context, db *sql.DB) error {
 	CREATE TABLE IF NOT EXISTS mcp_oauth_refresh_families (
 		family_id TEXT PRIMARY KEY,
 		revoked INTEGER NOT NULL DEFAULT 0,
-		updated_at INTEGER NOT NULL
+		updated_at INTEGER NOT NULL,
+		owner_digest TEXT NOT NULL DEFAULT ''
 	);
 	CREATE TABLE IF NOT EXISTS mcp_oauth_refresh_tokens (
 		token_hash TEXT PRIMARY KEY,
@@ -448,7 +468,70 @@ func initSQLiteTokenSchema(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("create sqlite token table: %w", err)
 	}
 
+	if err := ensureOAuthRefreshFamilyOwnerColumn(ctx, db); err != nil {
+		return err
+	}
+
 	return nil
+}
+
+func ensureOAuthRefreshFamilyOwnerColumn(ctx context.Context, db *sql.DB) error {
+	hasColumn, err := sqliteTableHasColumn(ctx, db, "mcp_oauth_refresh_families", "owner_digest")
+	if err != nil {
+		return err
+	}
+
+	if !hasColumn {
+		if _, alterErr := db.ExecContext(
+			ctx,
+			`ALTER TABLE mcp_oauth_refresh_families ADD COLUMN owner_digest TEXT NOT NULL DEFAULT ''`,
+		); alterErr != nil {
+			return fmt.Errorf("add owner_digest column to mcp_oauth_refresh_families: %w", alterErr)
+		}
+	}
+
+	if _, idxErr := db.ExecContext(
+		ctx,
+		`CREATE INDEX IF NOT EXISTS idx_mcp_oauth_refresh_families_owner ON mcp_oauth_refresh_families (owner_digest)`,
+	); idxErr != nil {
+		return fmt.Errorf("create owner_digest index on mcp_oauth_refresh_families: %w", idxErr)
+	}
+
+	return nil
+}
+
+func sqliteTableHasColumn(ctx context.Context, db *sql.DB, tableName, columnName string) (bool, error) {
+	rows, err := db.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, tableName))
+	if err != nil {
+		return false, fmt.Errorf("inspect sqlite table %s: %w", tableName, err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+
+		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); scanErr != nil {
+			return false, fmt.Errorf("scan sqlite table_info for %s: %w", tableName, scanErr)
+		}
+
+		if name == columnName {
+			return true, nil
+		}
+	}
+
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("iterate sqlite table_info for %s: %w", tableName, err)
+	}
+
+	return false, nil
 }
 
 // Close closes the underlying SQLite database connection.
@@ -1036,6 +1119,35 @@ type oauthStateStore interface {
 		newExpiresAt time.Time,
 		now time.Time,
 	) (refreshTokenRecord, refreshRotateStatus, error)
+	RevokeTenantSessions(ctx context.Context, tenant TenantKey) error
+}
+
+func oauthOwnerDigest(key []byte, tenant TenantKey) (string, error) {
+	if len(key) != masterKeyLen {
+		return "", ErrInvalidMasterKey
+	}
+
+	norm := tenant.normalized()
+	if err := norm.Validate(); err != nil {
+		return "", err
+	}
+
+	if len(norm.Issuer) > math.MaxUint32 || len(norm.Subject) > math.MaxUint32 {
+		return "", errOwnerFieldTooLarge
+	}
+
+	mac := hmac.New(sha256.New, key)
+	var lenBuf [4]byte
+
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(norm.Issuer))) //nolint:gosec // Length bounded by MaxUint32 check above.
+	_, _ = mac.Write(lenBuf[:])
+	_, _ = mac.Write([]byte(norm.Issuer))
+
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(norm.Subject))) //nolint:gosec // Length bounded by MaxUint32 check above.
+	_, _ = mac.Write(lenBuf[:])
+	_, _ = mac.Write([]byte(norm.Subject))
+
+	return hex.EncodeToString(mac.Sum(nil)), nil
 }
 
 func oauthClientAAD(clientID string) []byte {
@@ -1385,6 +1497,146 @@ func (s *SQLiteTokenStore) consumeOAuthAuthCode(
 	return rec, ok, nil
 }
 
+type encryptedRefreshTokenRow struct {
+	tokenHash string
+	ct        []byte
+}
+
+func (s *SQLiteTokenStore) backfillOAuthRefreshFamilyOwners(ctx context.Context) error {
+	return s.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		familyIDs, err := selectRefreshFamiliesByOwner(txCtx, conn, "")
+		if err != nil {
+			return fmt.Errorf("select unindexed oauth refresh families: %w", err)
+		}
+
+		for _, familyID := range familyIDs {
+			tokens, tokErr := selectRefreshFamilyTokens(txCtx, conn, familyID)
+			if tokErr != nil {
+				return fmt.Errorf("select refresh tokens for family %s: %w", familyID, tokErr)
+			}
+
+			// Orphaned empty legacy families have no token rows to attribute;
+			// leave them untouched so startup stays healthy without skipping populated families.
+			if len(tokens) == 0 {
+				continue
+			}
+
+			var (
+				familyTenant TenantKey
+				hasTenant    bool
+			)
+
+			for _, tok := range tokens {
+				plain, decErr := decryptWithAAD(s.oauthRefreshKey, oauthRefreshTokenAAD(tok.tokenHash, familyID), tok.ct)
+				if decErr != nil {
+					return fmt.Errorf("backfill decrypt refresh token for family %s: %w", familyID, decErr)
+				}
+
+				var rec refreshTokenRecord
+				if unmarshalErr := json.Unmarshal(plain, &rec); unmarshalErr != nil {
+					return fmt.Errorf("backfill unmarshal refresh token for family %s: %w", familyID, unmarshalErr)
+				}
+
+				if rec.FamilyID != familyID {
+					return fmt.Errorf("backfill family %s: %w", familyID, errOAuthStateMismatch)
+				}
+
+				tenant := TenantKey{Issuer: rec.UpstreamIssuer, Subject: rec.Subject}.normalized()
+				if valErr := tenant.Validate(); valErr != nil {
+					return fmt.Errorf("backfill validate owner for family %s: %w", familyID, valErr)
+				}
+
+				if !hasTenant {
+					familyTenant = tenant
+					hasTenant = true
+				} else if tenant != familyTenant {
+					return fmt.Errorf("%w: family %s", errInconsistentFamilyOwner, familyID)
+				}
+			}
+
+			digest, digestErr := oauthOwnerDigest(s.oauthOwnerIndexKey, familyTenant)
+			if digestErr != nil {
+				return digestErr
+			}
+
+			if _, updErr := conn.ExecContext(
+				txCtx,
+				`UPDATE mcp_oauth_refresh_families SET owner_digest = ? WHERE family_id = ?`,
+				digest,
+				familyID,
+			); updErr != nil {
+				return fmt.Errorf("backfill update oauth refresh family %s: %w", familyID, updErr)
+			}
+		}
+
+		return nil
+	})
+}
+
+func selectRefreshFamiliesByOwner(ctx context.Context, conn *sql.Conn, ownerDigest string) ([]string, error) {
+	rows, err := conn.QueryContext(
+		ctx,
+		`SELECT family_id FROM mcp_oauth_refresh_families WHERE owner_digest = ?`,
+		ownerDigest,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query oauth refresh families by owner: %w", err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	var familyIDs []string
+
+	for rows.Next() {
+		var familyID string
+		if scanErr := rows.Scan(&familyID); scanErr != nil {
+			return nil, fmt.Errorf("scan oauth refresh family id: %w", scanErr)
+		}
+
+		familyIDs = append(familyIDs, familyID)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate oauth refresh family rows: %w", err)
+	}
+
+	return familyIDs, nil
+}
+
+func selectRefreshFamilyTokens(
+	ctx context.Context,
+	conn *sql.Conn,
+	familyID string,
+) ([]encryptedRefreshTokenRow, error) {
+	rows, err := conn.QueryContext(
+		ctx,
+		`SELECT token_hash, ciphertext FROM mcp_oauth_refresh_tokens WHERE family_id = ?`,
+		familyID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query oauth refresh family tokens: %w", err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	var out []encryptedRefreshTokenRow
+
+	for rows.Next() {
+		var row encryptedRefreshTokenRow
+		if scanErr := rows.Scan(&row.tokenHash, &row.ct); scanErr != nil {
+			return nil, fmt.Errorf("scan oauth refresh token row: %w", scanErr)
+		}
+
+		out = append(out, row)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate oauth refresh token rows: %w", err)
+	}
+
+	return out, nil
+}
+
 func (s *SQLiteTokenStore) createOAuthRefreshToken(
 	ctx context.Context,
 	familyID string,
@@ -1396,8 +1648,20 @@ func (s *SQLiteTokenStore) createOAuthRefreshToken(
 		return errNilDatabase
 	}
 
+	tenant := TenantKey{Issuer: rec.UpstreamIssuer, Subject: rec.Subject}.normalized()
+	if err := tenant.Validate(); err != nil {
+		return err
+	}
+
+	ownerDigest, err := oauthOwnerDigest(s.oauthOwnerIndexKey, tenant)
+	if err != nil {
+		return err
+	}
+
 	rec.Token = ""
 	rec.FamilyID = familyID
+	rec.UpstreamIssuer = tenant.Issuer
+	rec.Subject = tenant.Subject
 	rec.Used = false
 
 	raw, err := json.Marshal(rec)
@@ -1422,9 +1686,10 @@ func (s *SQLiteTokenStore) createOAuthRefreshToken(
 
 		if _, err := conn.ExecContext(
 			txCtx,
-			`INSERT INTO mcp_oauth_refresh_families (family_id, revoked, updated_at) VALUES (?, 0, ?)`,
+			`INSERT INTO mcp_oauth_refresh_families (family_id, revoked, updated_at, owner_digest) VALUES (?, 0, ?, ?)`,
 			familyID,
 			nowNano,
+			ownerDigest,
 		); err != nil {
 			return fmt.Errorf("insert oauth refresh family: %w", err)
 		}
@@ -1438,6 +1703,51 @@ func (s *SQLiteTokenStore) createOAuthRefreshToken(
 			expNano,
 		); err != nil {
 			return fmt.Errorf("insert oauth refresh token: %w", err)
+		}
+
+		return nil
+	})
+}
+
+// RevokeTenantSessions atomically deletes all OAuth refresh token families and
+// every associated refresh token row (including spent members) owned by tenant.
+func (s *SQLiteTokenStore) RevokeTenantSessions(ctx context.Context, tenant TenantKey) error {
+	if s == nil || s.db == nil {
+		return errNilDatabase
+	}
+
+	normTenant := tenant.normalized()
+	if err := normTenant.Validate(); err != nil {
+		return err
+	}
+
+	ownerDigest, err := oauthOwnerDigest(s.oauthOwnerIndexKey, normTenant)
+	if err != nil {
+		return err
+	}
+
+	return s.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		familyIDs, selErr := selectRefreshFamiliesByOwner(txCtx, conn, ownerDigest)
+		if selErr != nil {
+			return selErr
+		}
+
+		for _, familyID := range familyIDs {
+			if _, delTokErr := conn.ExecContext(
+				txCtx,
+				`DELETE FROM mcp_oauth_refresh_tokens WHERE family_id = ?`,
+				familyID,
+			); delTokErr != nil {
+				return fmt.Errorf("delete tenant oauth refresh tokens: %w", delTokErr)
+			}
+
+			if _, delFamErr := conn.ExecContext(
+				txCtx,
+				`DELETE FROM mcp_oauth_refresh_families WHERE family_id = ?`,
+				familyID,
+			); delFamErr != nil {
+				return fmt.Errorf("delete tenant oauth refresh family: %w", delFamErr)
+			}
 		}
 
 		return nil
@@ -1651,6 +1961,7 @@ type memoryOAuthClientEntry struct {
 }
 
 type memoryRefreshFamily struct {
+	owner     TenantKey
 	revoked   bool
 	updatedAt time.Time
 }
@@ -1860,6 +2171,11 @@ func (m *memoryOAuthStateStore) createOAuthRefreshToken(
 		return fmt.Errorf("create memory oauth refresh token: %w", err)
 	}
 
+	tenant := TenantKey{Issuer: rec.UpstreamIssuer, Subject: rec.Subject}.normalized()
+	if err := tenant.Validate(); err != nil {
+		return err
+	}
+
 	nowUTC := now.UTC()
 	tokenHash := sha256Hex(token)
 
@@ -1868,14 +2184,60 @@ func (m *memoryOAuthStateStore) createOAuthRefreshToken(
 
 	m.pruneRefreshLocked(nowUTC)
 
-	m.families[familyID] = &memoryRefreshFamily{updatedAt: nowUTC}
+	m.families[familyID] = &memoryRefreshFamily{
+		owner:     tenant,
+		updatedAt: nowUTC,
+	}
 	recCopy := rec
 	recCopy.Token = ""
 	recCopy.FamilyID = familyID
+	recCopy.UpstreamIssuer = tenant.Issuer
+	recCopy.Subject = tenant.Subject
 
 	recCopy.Scopes = append([]string(nil), rec.Scopes...)
 	recCopy.Used = false
 	m.refreshTokens[tokenHash] = &recCopy
+
+	return nil
+}
+
+func (m *memoryOAuthStateStore) RevokeTenantSessions(ctx context.Context, tenant TenantKey) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("revoke memory oauth sessions: %w", err)
+	}
+
+	normTenant := tenant.normalized()
+	if err := normTenant.Validate(); err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	matchedFamilies := make(map[string]struct{})
+
+	for famID, fam := range m.families {
+		if fam.owner == normTenant {
+			matchedFamilies[famID] = struct{}{}
+		}
+	}
+
+	for _, tok := range m.refreshTokens {
+		tokTenant := TenantKey{Issuer: tok.UpstreamIssuer, Subject: tok.Subject}.normalized()
+		if tokTenant == normTenant {
+			matchedFamilies[tok.FamilyID] = struct{}{}
+		}
+	}
+
+	for tokenHash, tok := range m.refreshTokens {
+		if _, matched := matchedFamilies[tok.FamilyID]; matched {
+			delete(m.refreshTokens, tokenHash)
+		}
+	}
+
+	for famID := range matchedFamilies {
+		delete(m.families, famID)
+	}
 
 	return nil
 }

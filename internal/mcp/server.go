@@ -343,6 +343,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/oauth/callback", noStoreUnbuffered(s.oauthAS.handleCallback))
 	s.mux.HandleFunc("/oauth/token", noStoreUnbuffered(s.oauthAS.handleToken))
 	s.mux.HandleFunc("/oauth/jwks", noStoreUnbuffered(s.oauthAS.handleJWKS))
+	s.mux.HandleFunc("/oauth/sessions", noStoreUnbuffered(s.handleOAuthSessions))
 
 	s.mux.HandleFunc("/mcp", noStoreUnbuffered(s.handleMCP))
 	s.mux.HandleFunc("/connections", noStoreUnbuffered(s.handleConnectionsRoot))
@@ -556,6 +557,60 @@ func (s *Server) handleConnectionsSubpath(w http.ResponseWriter, r *http.Request
 	http.NotFound(w, r)
 }
 
+// handleOAuthSessions implements DELETE /oauth/sessions for direct Automagik ID
+// callers. It atomically revokes all persisted MCP OAuth refresh sessions for
+// the authenticated tenant immediately while leaving provider connections,
+// upstream identity, and other tenants untouched. Existing short-lived 300s
+// broker access tokens expire within <= 330s (300s TTL + 30s clock skew) until
+// follow-up live-family sid enforcement rolls out after the 330s drain window.
+func (s *Server) handleOAuthSessions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		w.Header().Set("Allow", http.MethodDelete)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+
+		return
+	}
+
+	if r.URL.RawQuery != "" || r.URL.ForceQuery {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "unexpected query parameters")
+		return
+	}
+
+	if !s.validateOrigin(w, r) {
+		return
+	}
+
+	claims, ok := s.authenticateBearerWithScope(w, r, scopeWrite)
+	if !ok {
+		return
+	}
+
+	if claims.IsBrokerIssued() {
+		writeOAuthError(
+			w,
+			http.StatusForbidden,
+			"direct_token_required",
+			"direct Automagik ID token required to revoke MCP sessions",
+		)
+
+		return
+	}
+
+	if !claims.HasScope(scopeWrite) {
+		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer error="insufficient_scope", scope="%s"`, scopeWrite))
+		writeOAuthError(w, http.StatusForbidden, "insufficient_scope", "workit:write scope required")
+
+		return
+	}
+
+	if err := s.oauthAS.revokeTenantSessions(r.Context(), claims.TenantKey()); err != nil {
+		writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "failed to revoke oauth sessions")
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	if !s.validateOrigin(w, r) {
 		return
@@ -609,39 +664,47 @@ func (s *Server) validateOrigin(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func (s *Server) authenticateBearer(w http.ResponseWriter, r *http.Request) (TokenClaims, bool) {
+	return s.authenticateBearerWithScope(w, r, scopeRead)
+}
+
+func (s *Server) authenticateBearerWithScope(
+	w http.ResponseWriter,
+	r *http.Request,
+	requiredScope string,
+) (TokenClaims, bool) {
 	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
 	if !strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
-		s.writeUnauthorized(w)
+		s.writeUnauthorizedWithScope(w, requiredScope)
 		return TokenClaims{}, false
 	}
 
 	rawToken := strings.TrimSpace(authHeader[len("bearer "):])
 	if rawToken == "" {
-		s.writeUnauthorized(w)
+		s.writeUnauthorizedWithScope(w, requiredScope)
 		return TokenClaims{}, false
 	}
 
 	claims, err := s.validator.ValidateBearer(r.Context(), rawToken)
 	if err != nil {
-		s.writeUnauthorized(w)
+		s.writeUnauthorizedWithScope(w, requiredScope)
 		return TokenClaims{}, false
 	}
 
 	if tenantErr := claims.TenantKey().Validate(); tenantErr != nil {
-		s.writeUnauthorized(w)
+		s.writeUnauthorizedWithScope(w, requiredScope)
 		return TokenClaims{}, false
 	}
 
 	return claims, true
 }
 
-func (s *Server) writeUnauthorized(w http.ResponseWriter) {
+func (s *Server) writeUnauthorizedWithScope(w http.ResponseWriter, requiredScope string) {
 	w.Header().Set(
 		"WWW-Authenticate",
 		fmt.Sprintf(
 			`Bearer resource_metadata="%s/.well-known/oauth-protected-resource", scope="%s"`,
 			s.cfg.BaseURL,
-			scopeRead,
+			requiredScope,
 		),
 	)
 	writeJSONResponse(w, http.StatusUnauthorized, map[string]string{
