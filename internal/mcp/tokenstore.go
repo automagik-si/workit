@@ -242,8 +242,19 @@ type SQLiteTokenStore struct {
 	oauthAuthCodesKey   []byte
 	oauthRefreshKey     []byte
 	oauthOwnerIndexKey  []byte
+	grantOwnerTagKey    []byte
+	grantAccountTagKey  []byte
 	maxOAuthClients     int
 	familyLookupTimeout time.Duration
+	nowFn               func() time.Time
+}
+
+func (s *SQLiteTokenStore) now() time.Time {
+	if s != nil && s.nowFn != nil {
+		return s.nowFn().UTC()
+	}
+
+	return time.Now().UTC()
 }
 
 // NewSQLiteTokenStore opens or initializes a SQLite multi-tenant encrypted token store.
@@ -278,6 +289,16 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 		return nil, err
 	}
 
+	grantOwnerTagKey, err := deriveSubkey(masterKey, grantOwnerTagDomain)
+	if err != nil {
+		return nil, err
+	}
+
+	grantAccountTagKey, err := deriveSubkey(masterKey, grantAccountTagDomain)
+	if err != nil {
+		return nil, err
+	}
+
 	// Lock the database file down before SQLite touches it: the -wal and -shm
 	// sidecars inherit the mode of the main file when WAL mode creates them.
 	dbFile, inMemory, resolveErr := ResolveSQLiteDBPath(trimmedPath)
@@ -292,7 +313,9 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 		}
 	}
 
-	db, err := sql.Open("sqlite", trimmedPath)
+	openDSN := withSQLiteForeignKeysDSN(trimmedPath)
+
+	db, err := sql.Open("sqlite", openDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite token store: %w", err)
 	}
@@ -313,10 +336,18 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 		oauthAuthCodesKey:  oauthAuthCodesKey,
 		oauthRefreshKey:    oauthRefreshKey,
 		oauthOwnerIndexKey: oauthOwnerIndexKey,
+		grantOwnerTagKey:   grantOwnerTagKey,
+		grantAccountTagKey: grantAccountTagKey,
 		maxOAuthClients:    maxPersistedOAuthClients,
 	}
 
 	if err := store.backfillOAuthRefreshFamilyOwners(ctx); err != nil {
+		_ = db.Close()
+
+		return nil, err
+	}
+
+	if err := store.runGrantBootHygiene(ctx, store.now()); err != nil {
 		_ = db.Close()
 
 		return nil, err
@@ -335,6 +366,78 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 
 func (s *SQLiteTokenStore) isPersistentOAuthStateStore() bool {
 	return s != nil && s.persistent && s.db != nil
+}
+
+func withSQLiteForeignKeysDSN(dsn string) string {
+	trimmed := strings.TrimSpace(dsn)
+	if trimmed == "" {
+		return trimmed
+	}
+
+	// Literal filenames starting with "?" must use a file: URI with %3F so
+	// modernc.org/sqlite can parse our trailing ?_pragma=... query parameters.
+	if strings.HasPrefix(trimmed, "?") {
+		escaped := strings.ReplaceAll(trimmed, "%", "%25")
+		escaped = strings.ReplaceAll(escaped, "?", "%3F")
+		escaped = strings.ReplaceAll(escaped, "#", "%23")
+
+		return "file:" + escaped + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
+	}
+
+	base := trimmed
+	frag := ""
+	hasFrag := false
+
+	if strings.HasPrefix(trimmed, "file:") {
+		base, frag, hasFrag = strings.Cut(trimmed, "#")
+	}
+
+	const requiredPragmas = "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
+
+	var rebuilt string
+
+	if pathPart, query, hasQuery := strings.Cut(base, "?"); hasQuery {
+		filtered := filterSQLiteForeignKeysPragma(query)
+		if filtered == "" {
+			rebuilt = pathPart + "?" + requiredPragmas
+		} else {
+			rebuilt = pathPart + "?" + filtered + "&" + requiredPragmas
+		}
+	} else {
+		rebuilt = base + "?" + requiredPragmas
+	}
+
+	if hasFrag {
+		rebuilt += "#" + frag
+	}
+
+	return rebuilt
+}
+
+func filterSQLiteForeignKeysPragma(query string) string {
+	parts := strings.Split(query, "&")
+	kept := make([]string, 0, len(parts))
+
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+
+		key, val, hasEq := strings.Cut(part, "=")
+		if hasEq && key == "_pragma" {
+			unescaped, err := url.QueryUnescape(val)
+			if err == nil {
+				lower := strings.ToLower(strings.TrimSpace(unescaped))
+				if strings.HasPrefix(lower, "foreign_keys") || strings.HasPrefix(lower, "busy_timeout") {
+					continue
+				}
+			}
+		}
+
+		kept = append(kept, part)
+	}
+
+	return strings.Join(kept, "&")
 }
 
 var (
@@ -471,6 +574,18 @@ func restrictSQLiteFiles(dbFile string, create bool) error {
 }
 
 func initSQLiteTokenSchema(ctx context.Context, db *sql.DB) error {
+	initConn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire sqlite connection for schema init: %w", err)
+	}
+
+	fkErr := ensureSQLiteForeignKeys(ctx, initConn)
+	_ = initConn.Close()
+
+	if fkErr != nil {
+		return fkErr
+	}
+
 	if _, err := db.ExecContext(ctx, `PRAGMA journal_mode=WAL;`); err != nil {
 		return fmt.Errorf("enable sqlite wal: %w", err)
 	}
@@ -547,6 +662,10 @@ func initSQLiteTokenSchema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 
+	if err := ensureGrantHeadsSchema(ctx, db); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -600,6 +719,10 @@ func ensureOAuthRefreshOneCurrentIndex(ctx context.Context, db *sql.DB) error {
 	}
 
 	defer func() { _ = conn.Close() }()
+
+	if fkErr := ensureSQLiteForeignKeys(ctx, conn); fkErr != nil {
+		return fkErr
+	}
 
 	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
 		return fmt.Errorf("begin immediate sqlite migration tx: %w", err)
@@ -909,53 +1032,162 @@ func (s *SQLiteTokenStore) Put(ctx context.Context, cred StoredCredential) error
 		return err
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	err = s.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		hasSealed, sealedErr := s.hasSealedGrantTx(txCtx, conn, norm.Tenant, norm.Provider, norm.Account)
+		if sealedErr != nil {
+			return sealedErr
+		}
+
+		if hasSealed {
+			return errCustodyModeConflict
+		}
+
+		// Replace legacy aliases atomically with the newly sealed canonical row.
+		const deleteAliases = `
+		DELETE FROM mcp_provider_tokens
+		WHERE issuer = ? AND subject = ? AND provider = ?
+			AND account COLLATE mcp_account = ? AND account <> ?;`
+		if _, execErr := conn.ExecContext(txCtx, deleteAliases, norm.Tenant.Issuer, norm.Tenant.Subject,
+			string(norm.Provider), norm.Account, norm.Account); execErr != nil {
+			return fmt.Errorf("delete legacy sqlite account aliases: %w", execErr)
+		}
+
+		const upsert = `
+		INSERT INTO mcp_provider_tokens (
+			issuer, subject, provider, account, scopes_json, confirmed_scopes_json, refresh_token_ct, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (issuer, subject, provider, account) DO UPDATE SET
+			scopes_json = excluded.scopes_json,
+			confirmed_scopes_json = excluded.confirmed_scopes_json,
+			refresh_token_ct = excluded.refresh_token_ct,
+			updated_at = excluded.updated_at;`
+
+		if _, execErr := conn.ExecContext(
+			txCtx,
+			upsert,
+			norm.Tenant.Issuer,
+			norm.Tenant.Subject,
+			string(norm.Provider),
+			norm.Account,
+			string(scopesJSON),
+			confirmedScopesJSON,
+			ct,
+			norm.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		); execErr != nil {
+			return fmt.Errorf("upsert sqlite token: %w", execErr)
+		}
+
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("begin sqlite token update: %w", err)
-	}
-
-	defer func() { _ = tx.Rollback() }()
-
-	// Replace legacy aliases atomically with the newly sealed canonical row.
-	const deleteAliases = `
-	DELETE FROM mcp_provider_tokens
-	WHERE issuer = ? AND subject = ? AND provider = ?
-		AND account COLLATE mcp_account = ? AND account <> ?;`
-	if _, err := tx.ExecContext(ctx, deleteAliases, norm.Tenant.Issuer, norm.Tenant.Subject,
-		string(norm.Provider), norm.Account, norm.Account); err != nil {
-		return fmt.Errorf("delete legacy sqlite account aliases: %w", err)
-	}
-
-	const upsert = `
-	INSERT INTO mcp_provider_tokens (
-		issuer, subject, provider, account, scopes_json, confirmed_scopes_json, refresh_token_ct, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	ON CONFLICT (issuer, subject, provider, account) DO UPDATE SET
-		scopes_json = excluded.scopes_json,
-		confirmed_scopes_json = excluded.confirmed_scopes_json,
-		refresh_token_ct = excluded.refresh_token_ct,
-		updated_at = excluded.updated_at;`
-
-	if _, err := tx.ExecContext(
-		ctx,
-		upsert,
-		norm.Tenant.Issuer,
-		norm.Tenant.Subject,
-		string(norm.Provider),
-		norm.Account,
-		string(scopesJSON),
-		confirmedScopesJSON,
-		ct,
-		norm.UpdatedAt.UTC().Format(time.RFC3339Nano),
-	); err != nil {
-		return fmt.Errorf("upsert sqlite token: %w", err)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit sqlite token update: %w", err)
+		return err
 	}
 
 	return nil
+}
+
+func (s *SQLiteTokenStore) updateSharedIfExists(ctx context.Context, cred StoredCredential) error {
+	if s == nil || s.db == nil {
+		return errNilDatabase
+	}
+
+	norm, err := normalizeAndValidateCred(cred)
+	if err != nil {
+		return err
+	}
+
+	scopesJSON, err := json.Marshal(norm.Scopes)
+	if err != nil {
+		return fmt.Errorf("marshal scopes: %w", err)
+	}
+
+	var confirmedScopesJSON sql.NullString
+
+	if len(norm.ConfirmedScopes) > 0 {
+		rawConfirmed, marshalErr := json.Marshal(norm.ConfirmedScopes)
+		if marshalErr != nil {
+			return fmt.Errorf("marshal confirmed scopes: %w", marshalErr)
+		}
+
+		confirmedScopesJSON = sql.NullString{
+			String: string(rawConfirmed),
+			Valid:  true,
+		}
+	}
+
+	aad := credentialAAD(norm.Tenant, norm.Provider, norm.Account)
+
+	ct, err := encryptWithAAD(s.masterKey, aad, []byte(norm.RefreshToken))
+	if err != nil {
+		return err
+	}
+
+	return s.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		hasSealed, sealedErr := s.hasSealedGrantTx(txCtx, conn, norm.Tenant, norm.Provider, norm.Account)
+		if sealedErr != nil {
+			return sealedErr
+		}
+
+		if hasSealed {
+			return errCustodyModeConflict
+		}
+
+		var exists int
+
+		existErr := conn.QueryRowContext(
+			txCtx,
+			`SELECT 1 FROM mcp_provider_tokens
+			 WHERE issuer = ? AND subject = ? AND provider = ? AND account COLLATE mcp_account = ?
+			 LIMIT 1`,
+			norm.Tenant.Issuer,
+			norm.Tenant.Subject,
+			string(norm.Provider),
+			norm.Account,
+		).Scan(&exists)
+		if existErr != nil {
+			if errors.Is(existErr, sql.ErrNoRows) {
+				return ErrCredentialNotFound
+			}
+
+			return fmt.Errorf("check existing sqlite token: %w", existErr)
+		}
+
+		const deleteAliases = `
+		DELETE FROM mcp_provider_tokens
+		WHERE issuer = ? AND subject = ? AND provider = ?
+			AND account COLLATE mcp_account = ? AND account <> ?;`
+		if _, execErr := conn.ExecContext(txCtx, deleteAliases, norm.Tenant.Issuer, norm.Tenant.Subject,
+			string(norm.Provider), norm.Account, norm.Account); execErr != nil {
+			return fmt.Errorf("delete legacy sqlite account aliases: %w", execErr)
+		}
+
+		const upsert = `
+		INSERT INTO mcp_provider_tokens (
+			issuer, subject, provider, account, scopes_json, confirmed_scopes_json, refresh_token_ct, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (issuer, subject, provider, account) DO UPDATE SET
+			scopes_json = excluded.scopes_json,
+			confirmed_scopes_json = excluded.confirmed_scopes_json,
+			refresh_token_ct = excluded.refresh_token_ct,
+			updated_at = excluded.updated_at;`
+
+		if _, execErr := conn.ExecContext(
+			txCtx,
+			upsert,
+			norm.Tenant.Issuer,
+			norm.Tenant.Subject,
+			string(norm.Provider),
+			norm.Account,
+			string(scopesJSON),
+			confirmedScopesJSON,
+			ct,
+			norm.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		); execErr != nil {
+			return fmt.Errorf("update sqlite token: %w", execErr)
+		}
+
+		return nil
+	})
 }
 
 // Get retrieves and decrypts a single tenant-scoped workspace credential.
@@ -1013,6 +1245,57 @@ func (s *SQLiteTokenStore) Get(
 	}
 
 	return s.decodeRow(normTenant, provider, storedAccount, scopesJSON, confirmedScopesJSON, ct, updatedRaw)
+}
+
+func (s *SQLiteTokenStore) hasSharedCredential(
+	ctx context.Context,
+	tenant TenantKey,
+	provider Provider,
+	account string,
+) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, errNilDatabase
+	}
+
+	normTenant := tenant.normalized()
+	if err := normTenant.Validate(); err != nil {
+		return false, err
+	}
+
+	if err := provider.Validate(); err != nil {
+		return false, err
+	}
+
+	normAccount := normalizeAccount(account)
+	if normAccount == "" {
+		return false, ErrMissingAccount
+	}
+
+	const query = `
+	SELECT 1
+	FROM mcp_provider_tokens
+	WHERE issuer = ? AND subject = ? AND provider = ? AND account COLLATE mcp_account = ?
+	LIMIT 1;`
+
+	var marker int
+
+	err := s.db.QueryRowContext(
+		ctx,
+		query,
+		normTenant.Issuer,
+		normTenant.Subject,
+		string(provider),
+		normAccount,
+	).Scan(&marker)
+	if err == nil {
+		return true, nil
+	}
+
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+
+	return false, fmt.Errorf("check sqlite shared credential existence: %w", err)
 }
 
 // List returns all credentials owned by the specified tenant.
@@ -1191,10 +1474,23 @@ type memoryCredEntry struct {
 
 // MemoryTokenStore is an in-memory encrypted ProviderTokenStore primarily for tests.
 type MemoryTokenStore struct {
-	mu         sync.RWMutex
-	masterKey  []byte
-	entries    map[memoryCredKey]memoryCredEntry
-	oauthState *memoryOAuthStateStore
+	mu                 sync.RWMutex
+	masterKey          []byte
+	grantOwnerTagKey   []byte
+	grantAccountTagKey []byte
+	entries            map[memoryCredKey]memoryCredEntry
+	grants             map[string]GrantHead
+	grantByAccount     map[memoryGrantAccountKey]string
+	oauthState         *memoryOAuthStateStore
+	nowFn              func() time.Time
+}
+
+func (m *MemoryTokenStore) now() time.Time {
+	if m != nil && m.nowFn != nil {
+		return m.nowFn().UTC()
+	}
+
+	return time.Now().UTC()
 }
 
 // NewMemoryTokenStore constructs an in-memory encrypted token store.
@@ -1217,10 +1513,24 @@ func NewMemoryTokenStore(masterKey []byte) (*MemoryTokenStore, error) {
 		return nil, err
 	}
 
+	grantOwnerTagKey, err := deriveSubkey(rawKey, grantOwnerTagDomain)
+	if err != nil {
+		return nil, err
+	}
+
+	grantAccountTagKey, err := deriveSubkey(rawKey, grantAccountTagDomain)
+	if err != nil {
+		return nil, err
+	}
+
 	return &MemoryTokenStore{
-		masterKey:  subkey,
-		entries:    make(map[memoryCredKey]memoryCredEntry),
-		oauthState: newMemoryOAuthStateStore(),
+		masterKey:          subkey,
+		grantOwnerTagKey:   grantOwnerTagKey,
+		grantAccountTagKey: grantAccountTagKey,
+		entries:            make(map[memoryCredKey]memoryCredEntry),
+		grants:             make(map[string]GrantHead),
+		grantByAccount:     make(map[memoryGrantAccountKey]string),
+		oauthState:         newMemoryOAuthStateStore(),
 	}, nil
 }
 
@@ -1320,6 +1630,65 @@ func (m *MemoryTokenStore) Put(ctx context.Context, cred StoredCredential) error
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	hasSealed, sealedErr := m.hasSealedGrantLocked(norm.Tenant, norm.Provider, norm.Account)
+	if sealedErr != nil {
+		return sealedErr
+	}
+
+	if hasSealed {
+		return errCustodyModeConflict
+	}
+
+	m.entries[key] = memoryCredEntry{
+		scopes:          cloneStringSlice(norm.Scopes),
+		confirmedScopes: cloneStringSlice(norm.ConfirmedScopes),
+		refreshTokenCT:  ct,
+		updatedAt:       norm.UpdatedAt,
+	}
+
+	return nil
+}
+
+func (m *MemoryTokenStore) updateSharedIfExists(ctx context.Context, cred StoredCredential) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("update memory token: %w", err)
+	}
+
+	norm, err := normalizeAndValidateCred(cred)
+	if err != nil {
+		return err
+	}
+
+	aad := credentialAAD(norm.Tenant, norm.Provider, norm.Account)
+
+	ct, err := encryptWithAAD(m.masterKey, aad, []byte(norm.RefreshToken))
+	if err != nil {
+		return err
+	}
+
+	key := memoryCredKey{
+		issuer:   norm.Tenant.Issuer,
+		subject:  norm.Tenant.Subject,
+		provider: norm.Provider,
+		account:  norm.Account,
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	hasSealed, sealedErr := m.hasSealedGrantLocked(norm.Tenant, norm.Provider, norm.Account)
+	if sealedErr != nil {
+		return sealedErr
+	}
+
+	if hasSealed {
+		return errCustodyModeConflict
+	}
+
+	if _, exists := m.entries[key]; !exists {
+		return ErrCredentialNotFound
+	}
+
 	m.entries[key] = memoryCredEntry{
 		scopes:          cloneStringSlice(norm.Scopes),
 		confirmedScopes: cloneStringSlice(norm.ConfirmedScopes),
@@ -1386,6 +1755,44 @@ func (m *MemoryTokenStore) Get(
 		RefreshToken:    string(plain),
 		UpdatedAt:       entry.updatedAt,
 	}, nil
+}
+
+func (m *MemoryTokenStore) hasSharedCredential(
+	ctx context.Context,
+	tenant TenantKey,
+	provider Provider,
+	account string,
+) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, fmt.Errorf("check memory shared credential existence: %w", err)
+	}
+
+	normTenant := tenant.normalized()
+	if err := normTenant.Validate(); err != nil {
+		return false, err
+	}
+
+	if err := provider.Validate(); err != nil {
+		return false, err
+	}
+
+	normAccount := normalizeAccount(account)
+	if normAccount == "" {
+		return false, ErrMissingAccount
+	}
+
+	key := memoryCredKey{
+		issuer:   normTenant.Issuer,
+		subject:  normTenant.Subject,
+		provider: provider,
+		account:  normAccount,
+	}
+
+	m.mu.RLock()
+	_, exists := m.entries[key]
+	m.mu.RUnlock()
+
+	return exists, nil
 }
 
 // List returns all credentials owned by tenant in deterministic order.
@@ -1699,6 +2106,10 @@ func (s *SQLiteTokenStore) withImmediateTx(
 	}
 
 	defer func() { _ = conn.Close() }()
+
+	if fkErr := ensureSQLiteForeignKeys(ctx, conn); fkErr != nil {
+		return fkErr
+	}
 
 	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
 		return fmt.Errorf("begin immediate sqlite tx: %w", err)

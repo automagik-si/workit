@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -2524,9 +2525,9 @@ func TestSecurityMutation18_ImmediateBrokerRevocationAcrossRoutesAndBackends(t *
 						"/connections/m365/token",
 						"/connections/m365/alice@example.test/token",
 					} {
-						rec := tokenBrokerRequest(srv, http.MethodGet, exportPath, tok)
+						rec := tokenBrokerRequest(srv, http.MethodPost, exportPath, tok)
 						if rec.Code != http.StatusUnauthorized {
-							t.Fatalf("%s GET %s after revoke = %d (%s), want 401", tokName, exportPath, rec.Code, rec.Body.String())
+							t.Fatalf("%s POST %s after revoke = %d (%s), want 401", tokName, exportPath, rec.Code, rec.Body.String())
 						}
 
 						assertNoSIDLeak(t, rec, aliceFam)
@@ -3118,4 +3119,1450 @@ func (r *flushingSignalRecorder) Flush() {
 	r.flushOnce.Do(func() {
 		close(r.flushed)
 	})
+}
+
+type staticDirectValidator struct {
+	tokens map[string]TokenClaims
+}
+
+func (v *staticDirectValidator) ValidateBearer(_ context.Context, token string) (TokenClaims, error) {
+	claims, ok := v.tokens[token]
+	if !ok {
+		return TokenClaims{}, ErrInvalidToken
+	}
+
+	return claims, nil
+}
+
+type recordingGrantSink struct {
+	mu      sync.Mutex
+	results []SealedCallbackResult
+	onCall  func(ctx context.Context, res SealedCallbackResult) error
+}
+
+func (s *recordingGrantSink) HandleSealedCallback(ctx context.Context, res SealedCallbackResult) error {
+	s.mu.Lock()
+	s.results = append(s.results, res)
+	cb := s.onCall
+	s.mu.Unlock()
+
+	if cb != nil {
+		return cb(ctx, res)
+	}
+
+	return nil
+}
+
+func (s *recordingGrantSink) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return len(s.results)
+}
+
+func runConnectionConsentFlow(
+	ctx context.Context,
+	t *testing.T,
+	srv *Server,
+	provider Provider,
+	authURL string,
+	code string,
+) (*httptest.ResponseRecorder, string) {
+	t.Helper()
+
+	u, err := url.Parse(authURL)
+	if err != nil {
+		t.Fatalf("parse auth url: %v", err)
+	}
+
+	// Step 1: GET /connections/{provider}/begin?ticket=...
+	getReq := httptest.NewRequestWithContext(ctx, http.MethodGet, u.RequestURI(), nil)
+	getRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(getRec, getReq)
+
+	if getRec.Code != http.StatusOK {
+		return getRec, ""
+	}
+
+	var bindCookie, csrfCookie *http.Cookie
+
+	for _, c := range getRec.Result().Cookies() {
+		switch c.Name {
+		case connBindCookieName:
+			bindCookie = c
+		case connCSRFCookieName:
+			csrfCookie = c
+		}
+	}
+
+	if bindCookie == nil || csrfCookie == nil {
+		t.Fatalf("missing bind/csrf cookies from begin GET")
+	}
+
+	// Step 2: POST /connections/{provider}/begin with CSRF + bind cookies.
+	form := url.Values{
+		"ticket":     {u.Query().Get("ticket")},
+		"csrf_token": {csrfCookie.Value},
+		"decision":   {"approve"},
+	}
+	postReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/connections/"+string(provider)+"/begin", strings.NewReader(form.Encode()))
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postReq.AddCookie(bindCookie)
+	postReq.AddCookie(csrfCookie)
+
+	postRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(postRec, postReq)
+
+	if postRec.Code != http.StatusSeeOther && postRec.Code != http.StatusFound {
+		return postRec, ""
+	}
+
+	loc, err := url.Parse(postRec.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse redirect Location: %v", err)
+	}
+
+	state := loc.Query().Get("state")
+
+	// Step 3: GET /connections/{provider}/callback?state=...&code=...
+	cbPath := fmt.Sprintf("/connections/%s/callback?state=%s&code=%s", provider, url.QueryEscape(state), url.QueryEscape(code))
+	cbReq := httptest.NewRequestWithContext(ctx, http.MethodGet, cbPath, nil)
+	cbReq.AddCookie(bindCookie)
+
+	cbRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(cbRec, cbReq)
+
+	return cbRec, state
+}
+
+type countingTokenStore struct {
+	ProviderTokenStore
+	GrantStore
+	oauthStateStore
+	clockedOAuthStateStore
+	sharedCredentialExistenceChecker
+	conditionalSharedUpdater
+
+	putCalls    atomic.Int64
+	getCalls    atomic.Int64
+	listCalls   atomic.Int64
+	deleteCalls atomic.Int64
+	existsCalls atomic.Int64
+
+	errMu     sync.Mutex
+	existsErr error
+}
+
+func wrapCountingTokenStore(st any) *countingTokenStore {
+	return &countingTokenStore{
+		ProviderTokenStore:               st.(ProviderTokenStore),
+		GrantStore:                       st.(GrantStore),
+		oauthStateStore:                  st.(oauthStateStore),
+		clockedOAuthStateStore:           st.(clockedOAuthStateStore),
+		sharedCredentialExistenceChecker: st.(sharedCredentialExistenceChecker),
+		conditionalSharedUpdater:         st.(conditionalSharedUpdater),
+	}
+}
+
+func (c *countingTokenStore) setExistsErr(err error) {
+	c.errMu.Lock()
+	c.existsErr = err
+	c.errMu.Unlock()
+}
+
+var errSimulatedExistsFailure = errors.New("simulated sqlite io error")
+
+func (c *countingTokenStore) Put(ctx context.Context, cred StoredCredential) error {
+	c.putCalls.Add(1)
+
+	if err := c.ProviderTokenStore.Put(ctx, cred); err != nil {
+		return fmt.Errorf("counting put: %w", err)
+	}
+
+	return nil
+}
+
+func (c *countingTokenStore) Get(ctx context.Context, tenant TenantKey, provider Provider, account string) (StoredCredential, error) {
+	c.getCalls.Add(1)
+
+	cred, err := c.ProviderTokenStore.Get(ctx, tenant, provider, account)
+	if err != nil {
+		return StoredCredential{}, fmt.Errorf("counting get: %w", err)
+	}
+
+	return cred, nil
+}
+
+func (c *countingTokenStore) List(ctx context.Context, tenant TenantKey) ([]StoredCredential, error) {
+	c.listCalls.Add(1)
+
+	list, err := c.ProviderTokenStore.List(ctx, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("counting list: %w", err)
+	}
+
+	return list, nil
+}
+
+func (c *countingTokenStore) Delete(ctx context.Context, tenant TenantKey, provider Provider, account string) error {
+	c.deleteCalls.Add(1)
+
+	if err := c.ProviderTokenStore.Delete(ctx, tenant, provider, account); err != nil {
+		return fmt.Errorf("counting delete: %w", err)
+	}
+
+	return nil
+}
+
+func (c *countingTokenStore) hasSharedCredential(ctx context.Context, tenant TenantKey, provider Provider, account string) (bool, error) {
+	c.existsCalls.Add(1)
+
+	c.errMu.Lock()
+	injected := c.existsErr
+	c.errMu.Unlock()
+
+	if injected != nil {
+		return false, injected
+	}
+
+	return c.sharedCredentialExistenceChecker.hasSharedCredential(ctx, tenant, provider, account)
+}
+
+// Invariant 22: Explicit custody boundary, mcp_grant_heads store, single active mode
+// per (tenant, provider, account), SealedOnly isolation, late callback & disconnect race,
+// cross-ticket separation, zero export / zero sibling fallback, boot crash recovery,
+// FK enforcement, and Memory vs SQLite parity.
+func TestSecurityMutation_22_CustodyModeIsolationAndGrantHeads(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	masterKey := testFixedBytes(0x6c, masterKeyLen)
+	aliceTenant := TenantKey{Issuer: "https://id.example.test", Subject: "alice-custody"}
+	bobTenant := TenantKey{Issuer: "https://id.example.test", Subject: "bob-custody"}
+	now := time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC)
+
+	var providerAPICalls atomic.Int64
+
+	mockOAuth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/google/token":
+			_ = r.ParseForm()
+			if r.Form.Get("grant_type") == "refresh_token" {
+				providerAPICalls.Add(1)
+			}
+
+			accTok := "acc-1"
+			if code := r.Form.Get("code"); code == "code-preexisting-shared" {
+				accTok = "acc-shared-sibling"
+			} else if code == "code-shared-watermark" {
+				accTok = "acc-shared-wm"
+			} else if code == "code-race-same" {
+				accTok = "acc-race-same"
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  accTok,
+				"refresh_token": "tok-1",
+				"token_type":    "Bearer",
+				"expires_in":    3600,
+				"scope":         "openid email https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.readonly",
+			})
+		case r.URL.Path == "/google/userinfo":
+			email := "sealed-alice@example.test"
+
+			switch r.Header.Get("Authorization") {
+			case "Bearer acc-shared-sibling":
+				email = "shared-sibling@example.test"
+			case "Bearer acc-shared-wm":
+				email = "shared-wm@example.test"
+			case "Bearer acc-race-same":
+				email = "race-same@example.test"
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"email": email,
+			})
+		case strings.HasSuffix(r.URL.Path, "/oauth2/v2.0/token"):
+			_ = r.ParseForm()
+			if r.Form.Get("grant_type") == "refresh_token" {
+				providerAPICalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "acc-2",
+					"refresh_token": "m365-2",
+					"token_type":    "Bearer",
+					"expires_in":    3600,
+					"scope":         "offline_access Mail.Read Calendars.Read",
+				})
+
+				return
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "acc-3",
+				"refresh_token": "m365-1",
+				"token_type":    "Bearer",
+				"expires_in":    3600,
+				"scope":         "offline_access Mail.Read Calendars.Read",
+			})
+		case r.URL.Path == "/m365/me":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"mail": "sealed-m365@example.test",
+			})
+		default:
+			providerAPICalls.Add(1)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(mockOAuth.Close)
+
+	backends := []struct {
+		name      string
+		isSQLite  bool
+		makeStore func(t *testing.T) (*countingTokenStore, GrantStore, *SQLiteTokenStore, func())
+	}{
+		{
+			name: "memory",
+			makeStore: func(t *testing.T) (*countingTokenStore, GrantStore, *SQLiteTokenStore, func()) {
+				t.Helper()
+
+				st, err := NewMemoryTokenStore(masterKey)
+				if err != nil {
+					t.Fatalf("NewMemoryTokenStore: %v", err)
+				}
+
+				st.nowFn = func() time.Time { return now }
+				wrapped := wrapCountingTokenStore(st)
+
+				return wrapped, wrapped, nil, func() {}
+			},
+		},
+		{
+			name:     "sqlite",
+			isSQLite: true,
+			makeStore: func(t *testing.T) (*countingTokenStore, GrantStore, *SQLiteTokenStore, func()) {
+				t.Helper()
+
+				dbPath := filepath.Join(t.TempDir(), "mutation22.db")
+
+				st, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
+				if err != nil {
+					t.Fatalf("NewSQLiteTokenStore: %v", err)
+				}
+
+				st.nowFn = func() time.Time { return now }
+				wrapped := wrapCountingTokenStore(st)
+
+				return wrapped, wrapped, st, func() { _ = st.Close() }
+			},
+		},
+	}
+
+	for _, backend := range backends {
+		t.Run(backend.name, func(t *testing.T) {
+			t.Parallel()
+
+			store, grantStore, sqliteStore, cleanup := backend.makeStore(t)
+			defer cleanup()
+
+			directValidator := &staticDirectValidator{
+				tokens: map[string]TokenClaims{
+					"tok-alice-direct": {
+						Issuer:   aliceTenant.Issuer,
+						Subject:  aliceTenant.Subject,
+						Scopes:   []string{scopeRead, scopeWrite},
+						ClientID: "cli-direct",
+					},
+					"tok-bob-direct": {
+						Issuer:   bobTenant.Issuer,
+						Subject:  bobTenant.Subject,
+						Scopes:   []string{scopeRead, scopeWrite},
+						ClientID: "cli-direct",
+					},
+				},
+			}
+
+			srv, err := NewServer(Config{
+				BaseURL:            "https://workit.example.test",
+				ResourceURL:        "https://workit.example.test",
+				UpstreamIssuer:     aliceTenant.Issuer,
+				MasterKey:          masterKey,
+				TokenStore:         store,
+				BearerValidator:    directValidator,
+				GoogleClientID:     "gid-aaa",
+				GoogleClientSecret: "gcred-aaa",
+				GoogleAuthURL:      mockOAuth.URL + "/google/auth",
+				GoogleTokenURL:     mockOAuth.URL + "/google/token",
+				GoogleUserinfoURL:  mockOAuth.URL + "/google/userinfo",
+				GoogleAPIEndpoint:  mockOAuth.URL + "/google/api",
+				M365ClientID:       "mid-aaa",
+				M365TenantID:       "organizations",
+				M365AuthBaseURL:    mockOAuth.URL,
+				M365GraphMeURL:     mockOAuth.URL + "/m365/me",
+				M365GraphBaseURL:   mockOAuth.URL + "/m365/graph",
+				HTTPClient:         mockOAuth.Client(),
+				Now:                func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatalf("NewServer: %v", err)
+			}
+
+			defer func() { _ = srv.Close() }()
+
+			// 1. Mode isolation: sealed client callback routes ONLY to GrantSink with 0 rows in mcp_provider_tokens!
+			roTrue := true
+			clientSink := &recordingGrantSink{
+				onCall: func(cbCtx context.Context, res SealedCallbackResult) error {
+					pu := now.Add(5 * time.Minute).Unix()
+
+					_, createErr := grantStore.CreatePendingGrant(cbCtx, res.Transaction.Tenant, res.Account, GrantHead{
+						GrantID:       res.Transaction.GrantID,
+						Provider:      res.Provider,
+						Mode:          res.Transaction.Mode,
+						VaultID:       res.Transaction.VaultID,
+						Epoch:         res.Transaction.Epoch,
+						RecipientHash: res.Transaction.RecipientHash,
+						Generation:    1,
+						BlobHash:      testFixedBytes(0x91, grantHashLen),
+						BindingHash:   testFixedBytes(0x92, grantHashLen),
+						ExpiresAt:     now.Add(24 * time.Hour).Unix(),
+						State:         GrantStatePending,
+						PendingUntil:  &pu,
+						Revision:      1,
+					})
+					if createErr != nil {
+						return fmt.Errorf("create pending client grant: %w", createErr)
+					}
+
+					return nil
+				},
+			}
+
+			sealedStart, err := srv.connections.startSealedConnection(SealedStartRequest{
+				GrantID:       testFixedBytes(0x11, grantIDLen),
+				Mode:          CustodyClient,
+				Tenant:        aliceTenant,
+				Provider:      ProviderGoogle,
+				RecipientHash: testFixedBytes(0x21, grantHashLen),
+				Services:      []string{"gmail"},
+				Readonly:      &roTrue,
+				Sink:          clientSink,
+			})
+			if err != nil {
+				t.Fatalf("startSealedConnection client: %v", err)
+			}
+
+			googlePutsBefore := store.putCalls.Load()
+			googleGetsBefore := store.getCalls.Load()
+
+			cbRec, sealedState := runConnectionConsentFlow(ctx, t, srv, ProviderGoogle, sealedStart.AuthURL, "code-sealed-1")
+			if cbRec.Code != http.StatusOK {
+				t.Fatalf("sealed client callback = %d (%s), want 200", cbRec.Code, cbRec.Body.String())
+			}
+
+			if clientSink.count() != 1 {
+				t.Fatalf("sealed client sink calls = %d, want 1", clientSink.count())
+			}
+
+			if store.putCalls.Load() != googlePutsBefore || store.getCalls.Load() != googleGetsBefore {
+				t.Fatalf(
+					"Google sealed callback invoked shared store Put=%d Get=%d, want 0 and 0",
+					store.putCalls.Load()-googlePutsBefore,
+					store.getCalls.Load()-googleGetsBefore,
+				)
+			}
+
+			// Verify 0 rows in ProviderTokenStore AND 0 rows in SQLite mcp_provider_tokens!
+			sharedList, err := store.List(ctx, aliceTenant)
+			if err != nil || len(sharedList) != 0 {
+				t.Fatalf("shared ProviderTokenStore after sealed callback = (%d rows, %v), want 0 rows", len(sharedList), err)
+			}
+
+			if sqliteStore != nil {
+				var rowCount int
+				if cntErr := sqliteStore.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM mcp_provider_tokens`).Scan(&rowCount); cntErr != nil {
+					t.Fatalf("count mcp_provider_tokens: %v", cntErr)
+				}
+
+				if rowCount != 0 {
+					t.Fatalf("mcp_provider_tokens row count = %d after sealed callback, want 0", rowCount)
+				}
+			}
+
+			// Commit the pending client grant head -> current.
+			pendingHead, err := grantStore.GetGrant(ctx, aliceTenant, sealedStart.GrantID)
+			if err != nil {
+				t.Fatalf("GetGrant sealed client: %v", err)
+			}
+
+			committedHead, err := grantStore.CommitGrant(ctx, expectedFromHead(aliceTenant, pendingHead), pendingHead.BlobHash, pendingHead.BindingHash)
+			if err != nil || committedHead.State != GrantStateCurrent {
+				t.Fatalf("CommitGrant sealed client = (%+v, %v), want current", committedHead, err)
+			}
+
+			// Also verify vault mode callback isolation for M365.
+			vaultSink := &recordingGrantSink{
+				onCall: func(cbCtx context.Context, res SealedCallbackResult) error {
+					pu := now.Add(5 * time.Minute).Unix()
+
+					_, createErr := grantStore.CreatePendingGrant(cbCtx, res.Transaction.Tenant, res.Account, GrantHead{
+						GrantID:       res.Transaction.GrantID,
+						Provider:      res.Provider,
+						Mode:          res.Transaction.Mode,
+						VaultID:       res.Transaction.VaultID,
+						Epoch:         res.Transaction.Epoch,
+						RecipientHash: res.Transaction.RecipientHash,
+						Generation:    1,
+						BlobHash:      testFixedBytes(0x93, grantHashLen),
+						BindingHash:   testFixedBytes(0x94, grantHashLen),
+						ExpiresAt:     now.Add(24 * time.Hour).Unix(),
+						State:         GrantStatePending,
+						PendingUntil:  &pu,
+						Revision:      1,
+					})
+					if createErr != nil {
+						return fmt.Errorf("create pending vault grant: %w", createErr)
+					}
+
+					return nil
+				},
+			}
+
+			vaultStart, err := srv.connections.startSealedConnection(SealedStartRequest{
+				GrantID:       testFixedBytes(0x12, grantIDLen),
+				Mode:          CustodyVault,
+				VaultID:       testFixedBytes(0x72, grantVaultIDLen),
+				Epoch:         1,
+				Tenant:        aliceTenant,
+				Provider:      ProviderM365,
+				RecipientHash: testFixedBytes(0x22, grantHashLen),
+				Readonly:      &roTrue,
+				Sink:          vaultSink,
+			})
+			if err != nil {
+				t.Fatalf("startSealedConnection vault m365: %v", err)
+			}
+
+			m365PutsBefore := store.putCalls.Load()
+			m365GetsBefore := store.getCalls.Load()
+
+			vaultRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderM365, vaultStart.AuthURL, "code-vault-1")
+			if vaultRec.Code != http.StatusOK || vaultSink.count() != 1 {
+				t.Fatalf("vault m365 callback = %d sink=%d, want 200 and 1", vaultRec.Code, vaultSink.count())
+			}
+
+			if store.putCalls.Load() != m365PutsBefore || store.getCalls.Load() != m365GetsBefore {
+				t.Fatalf(
+					"M365 sealed callback invoked shared store Put=%d Get=%d, want 0 and 0",
+					store.putCalls.Load()-m365PutsBefore,
+					store.getCalls.Load()-m365GetsBefore,
+				)
+			}
+
+			// 2. Single-mode exclusivity: legacy shared callback for sealed-alice@example.test MUST fail closed 409!
+			sharedStart, err := srv.connections.startConnection(aliceTenant, ProviderGoogle, startConnectionRequest{
+				Services: []string{"gmail"},
+				Readonly: &roTrue,
+			})
+			if err != nil {
+				t.Fatalf("startConnection shared: %v", err)
+			}
+
+			conflictRec, sharedState := runConnectionConsentFlow(ctx, t, srv, ProviderGoogle, sharedStart.AuthURL, "code-shared-conflict")
+			if conflictRec.Code != http.StatusConflict {
+				t.Fatalf("legacy shared callback against sealed account = %d (%s), want 409", conflictRec.Code, conflictRec.Body.String())
+			}
+
+			if _, getErr := store.Get(ctx, aliceTenant, ProviderGoogle, "sealed-alice@example.test"); !errors.Is(getErr, ErrCredentialNotFound) {
+				t.Fatalf("shared credential unexpectedly written for sealed account: %v", getErr)
+			}
+
+			// 3. No cross-ticket confusion:
+			//    - Legacy openTicket/openAndConsumeState MUST reject sealed handles.
+			//    - Sealed handlers MUST reject shared tickets/states and cross-prefix handles.
+			if _, openErr := srv.connections.openTicket(ProviderGoogle, sealedStart.BeginHandle, false); openErr == nil {
+				t.Fatal("legacy openTicket unexpectedly accepted sealed begin handle")
+			}
+
+			if _, stateErr := srv.connections.openAndConsumeState(ProviderGoogle, sealedState, "bind-aaa"); stateErr == nil {
+				t.Fatal("legacy openAndConsumeState unexpectedly accepted sealed callback handle")
+			}
+
+			sharedURL, _ := url.Parse(sharedStart.AuthURL)
+			rawSharedTicket := sharedURL.Query().Get("ticket")
+
+			if _, peekErr := srv.connections.peekSealedBeginTx(ProviderGoogle, rawSharedTicket); !errors.Is(peekErr, errSealedTxNotFound) {
+				t.Fatalf("peekSealedBeginTx on shared ticket = %v, want errSealedTxNotFound", peekErr)
+			}
+
+			if _, cbErr := srv.connections.consumeSealedCallbackTx(ProviderGoogle, sharedState, "bind-aaa"); !errors.Is(cbErr, errSealedTxNotFound) {
+				t.Fatalf("consumeSealedCallbackTx on shared state = %v, want errSealedTxNotFound", cbErr)
+			}
+
+			if _, crossErr := srv.connections.consumeSealedCallbackTx(ProviderGoogle, sealedStart.BeginHandle, "bind-aaa"); !errors.Is(crossErr, errSealedTxNotFound) {
+				t.Fatalf("consumeSealedCallbackTx on sealed begin handle = %v, want errSealedTxNotFound", crossErr)
+			}
+
+			// 4. Unsupported paths & ZERO fallback to sibling shared account!
+			// Seed a sibling shared Google account for Alice.
+			if putErr := store.Put(ctx, StoredCredential{
+				Tenant:          aliceTenant,
+				Provider:        ProviderGoogle,
+				Account:         "shared-sibling@example.test",
+				Scopes:          []string{"openid", "email", "https://www.googleapis.com/auth/gmail.readonly"},
+				ConfirmedScopes: []string{"https://www.googleapis.com/auth/gmail.readonly"},
+				RefreshToken:    "tok-2",
+				UpdatedAt:       now,
+			}); putErr != nil {
+				t.Fatalf("seed sibling shared account: %v", putErr)
+			}
+
+			// Creating a sealed grant head for an account that ALREADY has a shared credential MUST fail closed!
+			pu := now.Add(5 * time.Minute).Unix()
+			if _, conflictErr := grantStore.CreatePendingGrant(ctx, aliceTenant, "shared-sibling@example.test", makeTestGrantHead(
+				CustodyClient, 0x19, 0x29, 0x39, 0x49, now.Add(time.Hour).Unix(), pu,
+			)); !errors.Is(conflictErr, errCustodyModeConflict) {
+				t.Fatalf("CreatePendingGrant against existing shared account = %v, want errCustodyModeConflict", conflictErr)
+			}
+
+			callsBefore := providerAPICalls.Load()
+
+			// Direct Automagik ID caller MUST be denied 403 on ALL 4 /connections/.../token paths for sealed accounts!
+			for _, exportPath := range []string{
+				"/connections/google/sealed-alice@example.test/token",
+				"/connections/google/token",
+				"/connections/m365/sealed-m365@example.test/token",
+				"/connections/m365/token",
+			} {
+				rec := tokenBrokerRequest(srv, http.MethodPost, exportPath, "tok-alice-direct")
+				if rec.Code != http.StatusForbidden {
+					t.Fatalf("direct POST %s for sealed account = %d (%s), want 403", exportPath, rec.Code, rec.Body.String())
+				}
+			}
+
+			// Provider resolution for explicit sealed account AND blank account MUST return errSealedGrantUnlockRequired
+			// and MUST NEVER fall back to shared-sibling@example.test!
+			if _, resErr := srv.tools.providers.resolveCredential(ctx, aliceTenant, ProviderGoogle, "sealed-alice@example.test"); !errors.Is(resErr, errSealedGrantUnlockRequired) {
+				t.Fatalf("resolveCredential explicit sealed = %v, want errSealedGrantUnlockRequired", resErr)
+			}
+
+			if _, resErr := srv.tools.providers.resolveCredential(ctx, aliceTenant, ProviderGoogle, ""); !errors.Is(resErr, errSealedGrantUnlockRequired) {
+				t.Fatalf("resolveCredential blank with sealed+sibling = %v, want errSealedGrantUnlockRequired", resErr)
+			}
+
+			if _, _, snapErr := srv.tools.providers.snapshotGoogleCredential(ctx, aliceTenant, "sealed-alice@example.test", nil); !errors.Is(snapErr, errSealedGrantUnlockRequired) {
+				t.Fatalf("snapshotGoogleCredential explicit sealed = %v, want errSealedGrantUnlockRequired", snapErr)
+			}
+
+			// Explicit shared sibling still resolves when explicitly named (non-SealedOnly server).
+			sibCred, err := srv.tools.providers.resolveCredential(ctx, aliceTenant, ProviderGoogle, "shared-sibling@example.test")
+			if err != nil || sibCred.Account != "shared-sibling@example.test" {
+				t.Fatalf("explicit sibling shared resolve = (%+v, %v), want shared-sibling@example.test", sibCred, err)
+			}
+
+			// workit_connection_status check=true returns explicit "locked" for sealed account (zero sibling fallback).
+			sessID := initializeTestSession(t, srv, "tok-alice-direct")
+
+			statusResp := callMCPTool(t, srv, "tok-alice-direct", sessID, "workit_connection_status", map[string]any{
+				"check":   true,
+				"account": "sealed-alice@example.test",
+			})
+			if statusResp.Error != nil {
+				t.Fatalf("workit_connection_status error: %+v", statusResp.Error)
+			}
+
+			rawResult, err := json.Marshal(statusResp.Result)
+			if err != nil {
+				t.Fatalf("marshal status result: %v", err)
+			}
+
+			var toolRes mcpToolResult
+			if unmErr := json.Unmarshal(rawResult, &toolRes); unmErr != nil {
+				t.Fatalf("decode tool result: %v", unmErr)
+			}
+
+			var statusPayload map[string]any
+			if unmErr := json.Unmarshal([]byte(toolRes.Content[0].Text), &statusPayload); unmErr != nil {
+				t.Fatalf("decode status payload: %v", unmErr)
+			}
+
+			if statusPayload["google"] != doctorStatusLocked {
+				t.Fatalf("doctor google status for sealed account = %v, want %q", statusPayload["google"], doctorStatusLocked)
+			}
+
+			if providerAPICalls.Load() != callsBefore {
+				t.Fatalf("sealed denial/locked paths triggered %d upstream calls, want 0", providerAPICalls.Load()-callsBefore)
+			}
+
+			// 5. Delayed M365 refresh rotation guard: cannot resurrect deleted account or conflict with sealed mode!
+			if putErr := store.Put(ctx, StoredCredential{
+				Tenant:       bobTenant,
+				Provider:     ProviderM365,
+				Account:      "bob-m365@example.test",
+				Scopes:       []string{"offline_access", "Mail.Read", "Calendars.Read"},
+				RefreshToken: "m365-1",
+				UpdatedAt:    now,
+			}); putErr != nil {
+				t.Fatalf("seed bob m365 shared: %v", putErr)
+			}
+
+			// Delete bob-m365@example.test, then simulate delayed rotation write-back -> MUST fail ErrCredentialNotFound (no resurrection!).
+			if delErr := store.Delete(ctx, bobTenant, ProviderM365, "bob-m365@example.test"); delErr != nil {
+				t.Fatalf("delete bob m365: %v", delErr)
+			}
+
+			delayedErr := srv.tools.providers.persistRotatedM365Credential(ctx, StoredCredential{
+				Tenant:       bobTenant,
+				Provider:     ProviderM365,
+				Account:      "bob-m365@example.test",
+				Scopes:       []string{"offline_access", "Mail.Read", "Calendars.Read"},
+				RefreshToken: "m365-3",
+				UpdatedAt:    now,
+			})
+			if !errors.Is(delayedErr, ErrCredentialNotFound) {
+				t.Fatalf("delayed m365 rotation after delete = %v, want ErrCredentialNotFound", delayedErr)
+			}
+
+			if _, getErr := store.Get(ctx, bobTenant, ProviderM365, "bob-m365@example.test"); !errors.Is(getErr, ErrCredentialNotFound) {
+				t.Fatalf("delayed m365 rotation resurrected deleted credential: %v", getErr)
+			}
+
+			// Now create a sealed M365 head for bob-m365@example.test and verify delayed rotation fails errCustodyModeConflict!
+			bobSealedM365 := makeTestGrantHead(CustodyClient, 0x1a, 0x2a, 0x3a, 0x4a, now.Add(time.Hour).Unix(), pu)
+			bobSealedM365.Provider = ProviderM365
+
+			if _, createErr := grantStore.CreatePendingGrant(ctx, bobTenant, "bob-m365@example.test", bobSealedM365); createErr != nil {
+				t.Fatalf("CreatePendingGrant bob m365: %v", createErr)
+			}
+
+			delayedConflict := srv.tools.providers.persistRotatedM365Credential(ctx, StoredCredential{
+				Tenant:       bobTenant,
+				Provider:     ProviderM365,
+				Account:      "bob-m365@example.test",
+				Scopes:       []string{"offline_access", "Mail.Read", "Calendars.Read"},
+				RefreshToken: "m365-4",
+				UpdatedAt:    now,
+			})
+			if !errors.Is(delayedConflict, errCustodyModeConflict) {
+				t.Fatalf("delayed m365 rotation against sealed head = %v, want errCustodyModeConflict", delayedConflict)
+			}
+
+			// 6. Late callback & disconnect race:
+			//    a) Start a sealed flow, complete begin -> get callback handle, then cancel before callback arrives -> callback blocked, sink NOT called!
+			lateSink := &recordingGrantSink{}
+
+			lateStart, err := srv.connections.startSealedConnection(SealedStartRequest{
+				GrantID:       testFixedBytes(0x1b, grantIDLen),
+				Mode:          CustodyClient,
+				Tenant:        bobTenant,
+				Provider:      ProviderGoogle,
+				RecipientHash: testFixedBytes(0x2b, grantHashLen),
+				Services:      []string{"gmail"},
+				Readonly:      &roTrue,
+				Sink:          lateSink,
+			})
+			if err != nil {
+				t.Fatalf("startSealedConnection late: %v", err)
+			}
+
+			// Advance to callback handle without running callback yet.
+			lateBeginURL, _ := url.Parse(lateStart.AuthURL)
+			getRec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(getRec, httptest.NewRequestWithContext(ctx, http.MethodGet, lateBeginURL.RequestURI(), nil))
+
+			var lateBind, lateCSRF *http.Cookie
+
+			for _, c := range getRec.Result().Cookies() {
+				if c.Name == connBindCookieName {
+					lateBind = c
+				}
+
+				if c.Name == connCSRFCookieName {
+					lateCSRF = c
+				}
+			}
+
+			lateForm := url.Values{
+				"ticket":     {lateBeginURL.Query().Get("ticket")},
+				"csrf_token": {lateCSRF.Value},
+				"decision":   {"approve"},
+			}
+			postReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/connections/google/begin", strings.NewReader(lateForm.Encode()))
+			postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			postReq.AddCookie(lateBind)
+			postReq.AddCookie(lateCSRF)
+
+			postRec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(postRec, postReq)
+
+			lateLoc, _ := url.Parse(postRec.Header().Get("Location"))
+			lateState := lateLoc.Query().Get("state")
+
+			// Cancel the pending sealed grant BEFORE callback arrives.
+			srv.connections.cancelSealedGrant(bobTenant, lateStart.GrantID)
+
+			lateCBReq := httptest.NewRequestWithContext(
+				ctx,
+				http.MethodGet,
+				"/connections/google/callback?state="+url.QueryEscape(lateState)+"&code=late-code-1",
+				nil,
+			)
+			lateCBReq.AddCookie(lateBind)
+
+			lateCBRec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(lateCBRec, lateCBReq)
+
+			if lateCBRec.Code == http.StatusOK || lateSink.count() != 0 {
+				t.Fatalf("canceled late callback = %d sink=%d, want non-200 and 0 sink calls", lateCBRec.Code, lateSink.count())
+			}
+
+			//    b) Disconnect active sealed grant via DELETE /connections/google/sealed-alice@example.test -> 204,
+			//       and late CAS ACK / LockGrant MUST fail errGrantNotFound (never resurrect!).
+			delRec := tokenBrokerRequest(srv, http.MethodDelete, "/connections/google/sealed-alice@example.test", "tok-alice-direct")
+			if delRec.Code != http.StatusNoContent {
+				t.Fatalf("DELETE sealed connection = %d (%s), want 204", delRec.Code, delRec.Body.String())
+			}
+
+			if _, lateAckErr := grantStore.CommitGrant(ctx, expectedFromHead(aliceTenant, pendingHead), pendingHead.BlobHash, pendingHead.BindingHash); !errors.Is(lateAckErr, errGrantNotFound) {
+				t.Fatalf("late CommitGrant after DELETE = %v, want errGrantNotFound", lateAckErr)
+			}
+
+			if _, getDeleted := grantStore.GetGrant(ctx, aliceTenant, sealedStart.GrantID); !errors.Is(getDeleted, errGrantNotFound) {
+				t.Fatalf("deleted grant head resurrected: %v", getDeleted)
+			}
+
+			//    c) Shared callback disconnect watermark: older pre-DELETE shared consent completing AFTER DELETE
+			//       MUST fail 409 Conflict and NOT recreate the shared account, while fresh reconnect after DELETE succeeds!
+			if putErr := store.Put(ctx, StoredCredential{
+				Tenant:       bobTenant,
+				Provider:     ProviderGoogle,
+				Account:      "shared-wm@example.test",
+				Scopes:       []string{"openid", "email", "https://www.googleapis.com/auth/gmail.readonly"},
+				RefreshToken: "tok-3",
+				UpdatedAt:    now,
+			}); putErr != nil {
+				t.Fatalf("seed bob shared-wm: %v", putErr)
+			}
+
+			oldSharedStart, err := srv.connections.startConnection(bobTenant, ProviderGoogle, startConnectionRequest{
+				Services: []string{"gmail"},
+				Readonly: &roTrue,
+			})
+			if err != nil {
+				t.Fatalf("startConnection pre-DELETE shared: %v", err)
+			}
+
+			oldBeginURL, _ := url.Parse(oldSharedStart.AuthURL)
+			oldGetRec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(oldGetRec, httptest.NewRequestWithContext(ctx, http.MethodGet, oldBeginURL.RequestURI(), nil))
+
+			var oldBind, oldCSRF *http.Cookie
+
+			for _, c := range oldGetRec.Result().Cookies() {
+				if c.Name == connBindCookieName {
+					oldBind = c
+				}
+
+				if c.Name == connCSRFCookieName {
+					oldCSRF = c
+				}
+			}
+
+			oldForm := url.Values{
+				"ticket":     {oldBeginURL.Query().Get("ticket")},
+				"csrf_token": {oldCSRF.Value},
+				"decision":   {"approve"},
+			}
+			oldPostReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/connections/google/begin", strings.NewReader(oldForm.Encode()))
+			oldPostReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			oldPostReq.AddCookie(oldBind)
+			oldPostReq.AddCookie(oldCSRF)
+
+			oldPostRec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(oldPostRec, oldPostReq)
+
+			oldLoc, _ := url.Parse(oldPostRec.Header().Get("Location"))
+			oldSharedState := oldLoc.Query().Get("state")
+
+			// DELETE /connections/google/shared-wm@example.test BEFORE older callback completes.
+			delWM := tokenBrokerRequest(srv, http.MethodDelete, "/connections/google/shared-wm@example.test", "tok-bob-direct")
+			if delWM.Code != http.StatusNoContent {
+				t.Fatalf("DELETE shared-wm = %d (%s), want 204", delWM.Code, delWM.Body.String())
+			}
+
+			oldCBReq := httptest.NewRequestWithContext(
+				ctx,
+				http.MethodGet,
+				"/connections/google/callback?state="+url.QueryEscape(oldSharedState)+"&code=code-shared-watermark",
+				nil,
+			)
+			oldCBReq.AddCookie(oldBind)
+
+			oldCBRec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(oldCBRec, oldCBReq)
+
+			if oldCBRec.Code != http.StatusConflict {
+				t.Fatalf("stale pre-DELETE shared callback = %d (%s), want 409", oldCBRec.Code, oldCBRec.Body.String())
+			}
+
+			if _, getWM := store.Get(ctx, bobTenant, ProviderGoogle, "shared-wm@example.test"); !errors.Is(getWM, ErrCredentialNotFound) {
+				t.Fatalf("stale pre-DELETE shared callback recreated deleted account: %v", getWM)
+			}
+
+			// Fresh shared reconnect started AFTER DELETE MUST succeed!
+			freshSharedStart, err := srv.connections.startConnection(bobTenant, ProviderGoogle, startConnectionRequest{
+				Services: []string{"gmail"},
+				Readonly: &roTrue,
+			})
+			if err != nil {
+				t.Fatalf("startConnection fresh shared reconnect: %v", err)
+			}
+
+			freshRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderGoogle, freshSharedStart.AuthURL, "code-shared-watermark")
+			if freshRec.Code != http.StatusOK {
+				t.Fatalf("fresh post-DELETE shared reconnect = %d (%s), want 200", freshRec.Code, freshRec.Body.String())
+			}
+
+			if _, getFresh := store.Get(ctx, bobTenant, ProviderGoogle, "shared-wm@example.test"); getFresh != nil {
+				t.Fatalf("fresh post-DELETE shared reconnect did not persist credential: %v", getFresh)
+			}
+
+			//    d) Barrier-synchronized concurrent disconnect + callback race for the SAME account!
+			for round := range 4 {
+				raceAccount := "race-same@example.test"
+
+				// Seed an existing sealed head and a staged artifact for raceAccount so DELETE always has
+				// live state + artifacts to tear down while an overlapping callback races for the same account.
+				preRaceHead := makeTestGrantHead(CustodyClient, byte(0x50+round), 0x2c, 0x3c, 0x4c, now.Add(time.Hour).Unix(), pu)
+
+				preCreated, preErr := grantStore.CreatePendingGrant(ctx, bobTenant, raceAccount, preRaceHead)
+				if preErr != nil {
+					t.Fatalf("round %d CreatePendingGrant pre-race: %v", round, preErr)
+				}
+
+				if _, cErr := grantStore.CommitGrant(ctx, expectedFromHead(bobTenant, preCreated), preCreated.BlobHash, preCreated.BindingHash); cErr != nil {
+					t.Fatalf("round %d CommitGrant pre-race: %v", round, cErr)
+				}
+
+				artGen := srv.artifacts.CaptureGeneration(bobTenant, ProviderGoogle, raceAccount)
+
+				stagedArt, artErr := srv.artifacts.Put(bobTenant, artifactPutParams{
+					Provider: ProviderGoogle,
+					Account:  raceAccount,
+					SourceOp: "drive.files.export",
+					SourceID: "file-1",
+					Filename: "race.txt",
+					MimeType: "text/plain",
+				}, artGen, strings.NewReader("staged-artifact-body"))
+				if artErr != nil {
+					t.Fatalf("round %d stage artifact: %v", round, artErr)
+				}
+
+				raceGrantID := testFixedBytes(byte(0x60+round), grantIDLen)
+
+				raceSink := &recordingGrantSink{
+					onCall: func(cbCtx context.Context, res SealedCallbackResult) error {
+						_, createErr := grantStore.CreatePendingGrant(cbCtx, res.Transaction.Tenant, res.Account, GrantHead{
+							GrantID:       res.Transaction.GrantID,
+							Provider:      res.Provider,
+							Mode:          res.Transaction.Mode,
+							VaultID:       res.Transaction.VaultID,
+							Epoch:         res.Transaction.Epoch,
+							RecipientHash: res.Transaction.RecipientHash,
+							Generation:    1,
+							BlobHash:      testFixedBytes(0x95, grantHashLen),
+							BindingHash:   testFixedBytes(0x96, grantHashLen),
+							ExpiresAt:     now.Add(time.Hour).Unix(),
+							State:         GrantStatePending,
+							PendingUntil:  &pu,
+							Revision:      1,
+						})
+						// Duplicate account is expected when preRaceHead is still present before DELETE.
+						if errors.Is(createErr, errGrantAlreadyExists) {
+							return nil
+						}
+
+						if createErr != nil {
+							return fmt.Errorf("race sink create pending grant: %w", createErr)
+						}
+
+						return nil
+					},
+				}
+
+				raceStart, raceStartErr := srv.connections.startSealedConnection(SealedStartRequest{
+					GrantID:       raceGrantID,
+					Mode:          CustodyClient,
+					Tenant:        bobTenant,
+					Provider:      ProviderGoogle,
+					RecipientHash: testFixedBytes(0x2d, grantHashLen),
+					Services:      []string{"gmail"},
+					Readonly:      &roTrue,
+					Sink:          raceSink,
+				})
+				if raceStartErr != nil {
+					t.Fatalf("round %d startSealedConnection race: %v", round, raceStartErr)
+				}
+
+				// Advance to callback state before releasing the race barrier.
+				raceBeginURL, _ := url.Parse(raceStart.AuthURL)
+				rGetRec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(rGetRec, httptest.NewRequestWithContext(ctx, http.MethodGet, raceBeginURL.RequestURI(), nil))
+
+				var rBind, rCSRF *http.Cookie
+
+				for _, c := range rGetRec.Result().Cookies() {
+					if c.Name == connBindCookieName {
+						rBind = c
+					}
+
+					if c.Name == connCSRFCookieName {
+						rCSRF = c
+					}
+				}
+
+				rForm := url.Values{
+					"ticket":     {raceBeginURL.Query().Get("ticket")},
+					"csrf_token": {rCSRF.Value},
+					"decision":   {"approve"},
+				}
+				rPostReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/connections/google/begin", strings.NewReader(rForm.Encode()))
+				rPostReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				rPostReq.AddCookie(rBind)
+				rPostReq.AddCookie(rCSRF)
+
+				rPostRec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(rPostRec, rPostReq)
+
+				rLoc, _ := url.Parse(rPostRec.Header().Get("Location"))
+				rState := rLoc.Query().Get("state")
+
+				var (
+					readyWG   sync.WaitGroup
+					doneWG    sync.WaitGroup
+					releaseCh = make(chan struct{})
+					cbCode    int
+					delCode   int
+				)
+
+				readyWG.Add(2)
+				doneWG.Add(2)
+
+				go func() {
+					defer doneWG.Done()
+
+					readyWG.Done()
+					<-releaseCh
+
+					cbReq := httptest.NewRequestWithContext(
+						ctx,
+						http.MethodGet,
+						"/connections/google/callback?state="+url.QueryEscape(rState)+"&code=code-race-same",
+						nil,
+					)
+					cbReq.AddCookie(rBind)
+
+					cbRec := httptest.NewRecorder()
+					srv.Handler().ServeHTTP(cbRec, cbReq)
+					cbCode = cbRec.Code
+				}()
+
+				go func() {
+					defer doneWG.Done()
+
+					readyWG.Done()
+					<-releaseCh
+
+					dRec := tokenBrokerRequest(srv, http.MethodDelete, "/connections/google/"+raceAccount, "tok-bob-direct")
+					delCode = dRec.Code
+				}()
+
+				readyWG.Wait()
+				close(releaseCh)
+				doneWG.Wait()
+
+				if delCode != http.StatusNoContent {
+					t.Fatalf("round %d concurrent DELETE = %d, want 204", round, delCode)
+				}
+
+				if cbCode != http.StatusOK && cbCode != http.StatusConflict {
+					t.Fatalf("round %d concurrent callback = %d, want 200 or 409", round, cbCode)
+				}
+
+				// Final invariant across BOTH scheduling orders:
+				// 0 grant heads, 0 shared tokens, 0 remaining artifacts, zero resurrection!
+				if _, gErr := grantStore.GetGrantByAccount(ctx, bobTenant, ProviderGoogle, raceAccount); !errors.Is(gErr, errGrantNotFound) {
+					t.Fatalf("round %d grant head remained after concurrent disconnect+callback: %v", round, gErr)
+				}
+
+				if _, sErr := store.Get(ctx, bobTenant, ProviderGoogle, raceAccount); !errors.Is(sErr, ErrCredentialNotFound) {
+					t.Fatalf("round %d shared credential appeared after concurrent disconnect+callback: %v", round, sErr)
+				}
+
+				if _, f, rel, openArtErr := srv.artifacts.OpenVerified(bobTenant, stagedArt.ID); openArtErr == nil {
+					if rel != nil {
+						rel()
+					}
+
+					if f != nil {
+						_ = f.Close()
+					}
+
+					t.Fatalf("round %d staged artifact survived concurrent disconnect+callback", round)
+				}
+
+				if _, lateAckErr := grantStore.CommitGrant(ctx, expectedFromHead(bobTenant, preCreated), preCreated.BlobHash, preCreated.BindingHash); !errors.Is(lateAckErr, errGrantNotFound) {
+					t.Fatalf("round %d late CommitGrant resurrected grant: %v", round, lateAckErr)
+				}
+			}
+
+			//    e) Barrier-synchronized concurrent initial sealed callback + DELETE (no pre-existing head)
+			//       and concurrent cancelSealedGrant + callback delivery overlap!
+			{
+				initRaceAcc := "race-same@example.test"
+				initGrantID := testFixedBytes(0x6f, grantIDLen)
+
+				var createdPendingHead atomic.Pointer[GrantHead]
+
+				initSink := &recordingGrantSink{
+					onCall: func(cbCtx context.Context, res SealedCallbackResult) error {
+						head, createErr := grantStore.CreatePendingGrant(cbCtx, res.Transaction.Tenant, res.Account, GrantHead{
+							GrantID:       res.Transaction.GrantID,
+							Provider:      res.Provider,
+							Mode:          res.Transaction.Mode,
+							VaultID:       res.Transaction.VaultID,
+							Epoch:         res.Transaction.Epoch,
+							RecipientHash: res.Transaction.RecipientHash,
+							Generation:    1,
+							BlobHash:      testFixedBytes(0x97, grantHashLen),
+							BindingHash:   testFixedBytes(0x98, grantHashLen),
+							ExpiresAt:     now.Add(time.Hour).Unix(),
+							State:         GrantStatePending,
+							PendingUntil:  &pu,
+							Revision:      1,
+						})
+						if createErr != nil {
+							return fmt.Errorf("init race sink create pending grant: %w", createErr)
+						}
+
+						createdPendingHead.Store(&head)
+
+						return nil
+					},
+				}
+
+				initStart, initErr := srv.connections.startSealedConnection(SealedStartRequest{
+					GrantID:       initGrantID,
+					Mode:          CustodyClient,
+					Tenant:        bobTenant,
+					Provider:      ProviderGoogle,
+					RecipientHash: testFixedBytes(0x2e, grantHashLen),
+					Services:      []string{"gmail"},
+					Readonly:      &roTrue,
+					Sink:          initSink,
+				})
+				if initErr != nil {
+					t.Fatalf("startSealedConnection init race: %v", initErr)
+				}
+
+				initBeginURL, _ := url.Parse(initStart.AuthURL)
+				iGetRec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(iGetRec, httptest.NewRequestWithContext(ctx, http.MethodGet, initBeginURL.RequestURI(), nil))
+
+				var iBind, iCSRF *http.Cookie
+
+				for _, c := range iGetRec.Result().Cookies() {
+					if c.Name == connBindCookieName {
+						iBind = c
+					}
+
+					if c.Name == connCSRFCookieName {
+						iCSRF = c
+					}
+				}
+
+				iForm := url.Values{
+					"ticket":     {initBeginURL.Query().Get("ticket")},
+					"csrf_token": {iCSRF.Value},
+					"decision":   {"approve"},
+				}
+				iPostReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/connections/google/begin", strings.NewReader(iForm.Encode()))
+				iPostReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				iPostReq.AddCookie(iBind)
+				iPostReq.AddCookie(iCSRF)
+
+				iPostRec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(iPostRec, iPostReq)
+
+				iLoc, _ := url.Parse(iPostRec.Header().Get("Location"))
+				iState := iLoc.Query().Get("state")
+
+				var (
+					iReady   sync.WaitGroup
+					iDone    sync.WaitGroup
+					iRelease = make(chan struct{})
+					iCBCode  int
+					iDelCode int
+				)
+
+				iReady.Add(2)
+				iDone.Add(2)
+
+				go func() {
+					defer iDone.Done()
+
+					iReady.Done()
+					<-iRelease
+
+					cbReq := httptest.NewRequestWithContext(
+						ctx,
+						http.MethodGet,
+						"/connections/google/callback?state="+url.QueryEscape(iState)+"&code=code-race-same",
+						nil,
+					)
+					cbReq.AddCookie(iBind)
+
+					cbRec := httptest.NewRecorder()
+					srv.Handler().ServeHTTP(cbRec, cbReq)
+					iCBCode = cbRec.Code
+				}()
+
+				go func() {
+					defer iDone.Done()
+
+					iReady.Done()
+					<-iRelease
+
+					dRec := tokenBrokerRequest(srv, http.MethodDelete, "/connections/google/"+initRaceAcc, "tok-bob-direct")
+					iDelCode = dRec.Code
+				}()
+
+				iReady.Wait()
+				close(iRelease)
+				iDone.Wait()
+
+				if (iCBCode != http.StatusOK && iCBCode != http.StatusConflict) ||
+					(iDelCode != http.StatusNoContent && iDelCode != http.StatusNotFound) {
+					t.Fatalf("init race codes: cb=%d del=%d", iCBCode, iDelCode)
+				}
+
+				if _, gErr := grantStore.GetGrantByAccount(ctx, bobTenant, ProviderGoogle, initRaceAcc); !errors.Is(gErr, errGrantNotFound) {
+					t.Fatalf("init race left grant head behind: %v", gErr)
+				}
+
+				if headPtr := createdPendingHead.Load(); headPtr != nil {
+					if _, lateErr := grantStore.CommitGrant(ctx, expectedFromHead(bobTenant, *headPtr), headPtr.BlobHash, headPtr.BindingHash); !errors.Is(lateErr, errGrantNotFound) {
+						t.Fatalf("init race late CommitGrant resurrected grant: %v", lateErr)
+					}
+				}
+
+				// Concurrent cancelSealedGrant + handleSealedCallback overlap: cancellation and sink delivery
+				// MUST serialize cleanly under sealedGrantLock without racing or overlapping!
+				cancelGrantID := testFixedBytes(0x6e, grantIDLen)
+
+				var (
+					sinkEntered    = make(chan struct{})
+					sinkRelease    = make(chan struct{})
+					sinkInProgress atomic.Bool
+					cancelDone     = make(chan struct{})
+				)
+
+				cancelRaceSink := &recordingGrantSink{
+					onCall: func(context.Context, SealedCallbackResult) error {
+						sinkInProgress.Store(true)
+						close(sinkEntered)
+						<-sinkRelease
+						sinkInProgress.Store(false)
+
+						return nil
+					},
+				}
+
+				cStart, cStartErr := srv.connections.startSealedConnection(SealedStartRequest{
+					GrantID:       cancelGrantID,
+					Mode:          CustodyClient,
+					Tenant:        bobTenant,
+					Provider:      ProviderGoogle,
+					RecipientHash: testFixedBytes(0x2f, grantHashLen),
+					Services:      []string{"gmail"},
+					Readonly:      &roTrue,
+					Sink:          cancelRaceSink,
+				})
+				if cStartErr != nil {
+					t.Fatalf("startSealedConnection cancel overlap: %v", cStartErr)
+				}
+
+				var cCBWG sync.WaitGroup
+
+				cCBWG.Add(1)
+
+				go func() {
+					defer cCBWG.Done()
+
+					_, _ = runConnectionConsentFlow(ctx, t, srv, ProviderGoogle, cStart.AuthURL, "code-race-same")
+				}()
+
+				<-sinkEntered
+
+				go func() {
+					srv.connections.cancelSealedGrant(bobTenant, cancelGrantID)
+					close(cancelDone)
+				}()
+
+				// While sink holds sealedGrantLock, cancelSealedGrant MUST wait until sink finishes.
+				select {
+				case <-cancelDone:
+					t.Fatal("cancelSealedGrant returned while sealed sink delivery was still in progress")
+				case <-time.After(25 * time.Millisecond):
+				}
+
+				close(sinkRelease)
+				<-cancelDone
+
+				if sinkInProgress.Load() {
+					t.Fatal("sink still marked in progress after cancelSealedGrant returned")
+				}
+
+				cCBWG.Wait()
+			}
+
+			// 7. SealedOnly server mode: rejects ALL shared writes and ALL shared reads even with pre-existing shared rows!
+			sealedSrv, err := NewServer(Config{
+				BaseURL:            "https://workit.example.test",
+				ResourceURL:        "https://workit.example.test",
+				UpstreamIssuer:     aliceTenant.Issuer,
+				MasterKey:          masterKey,
+				TokenStore:         store, // already contains shared-sibling@example.test!
+				BearerValidator:    directValidator,
+				CustodyPolicy:      CustodyPolicy{SealedOnly: true},
+				GoogleClientID:     "gid-aaa",
+				GoogleClientSecret: "gcred-aaa",
+				GoogleAuthURL:      mockOAuth.URL + "/google/auth",
+				GoogleTokenURL:     mockOAuth.URL + "/google/token",
+				GoogleUserinfoURL:  mockOAuth.URL + "/google/userinfo",
+				M365ClientID:       "mid-aaa",
+				HTTPClient:         mockOAuth.Client(),
+				Now:                func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatalf("NewServer SealedOnly: %v", err)
+			}
+
+			defer func() { _ = sealedSrv.Close() }()
+
+			// SealedOnly callback against pre-existing shared-sibling@example.test MUST detect conflict via
+			// metadata-only hasSharedCredential with ZERO shared Get (decrypt) calls and ZERO shared Put calls!
+			sealedConflictSink := &recordingGrantSink{}
+
+			sealedConflictStart, err := sealedSrv.connections.startSealedConnection(SealedStartRequest{
+				GrantID:       testFixedBytes(0x7a, grantIDLen),
+				Mode:          CustodyClient,
+				Tenant:        aliceTenant,
+				Provider:      ProviderGoogle,
+				RecipientHash: testFixedBytes(0x7b, grantHashLen),
+				Services:      []string{"gmail"},
+				Readonly:      &roTrue,
+				Sink:          sealedConflictSink,
+			})
+			if err != nil {
+				t.Fatalf("startSealedConnection SealedOnly conflict: %v", err)
+			}
+
+			soGetsBefore := store.getCalls.Load()
+			soPutsBefore := store.putCalls.Load()
+			soExistsBefore := store.existsCalls.Load()
+
+			soConflictRec, _ := runConnectionConsentFlow(ctx, t, sealedSrv, ProviderGoogle, sealedConflictStart.AuthURL, "code-preexisting-shared")
+			if soConflictRec.Code != http.StatusConflict || sealedConflictSink.count() != 0 {
+				t.Fatalf("SealedOnly callback against pre-existing shared = %d sink=%d, want 409 and 0", soConflictRec.Code, sealedConflictSink.count())
+			}
+
+			if store.getCalls.Load() != soGetsBefore {
+				t.Fatalf("SealedOnly callback called shared Get %d times, want 0 (zero decrypts!)", store.getCalls.Load()-soGetsBefore)
+			}
+
+			if store.putCalls.Load() != soPutsBefore {
+				t.Fatalf("SealedOnly callback called shared Put %d times, want 0", store.putCalls.Load()-soPutsBefore)
+			}
+
+			if store.existsCalls.Load() <= soExistsBefore {
+				t.Fatalf("SealedOnly callback did not use metadata-only hasSharedCredential (delta=%d)", store.existsCalls.Load()-soExistsBefore)
+			}
+
+			// Unexpected DB/store error in hasSharedCredential MUST fail closed (500), NEVER treated as absence!
+			store.setExistsErr(errSimulatedExistsFailure)
+
+			sealedErrSink := &recordingGrantSink{}
+
+			sealedErrStart, err := sealedSrv.connections.startSealedConnection(SealedStartRequest{
+				GrantID:       testFixedBytes(0x7c, grantIDLen),
+				Mode:          CustodyClient,
+				Tenant:        aliceTenant,
+				Provider:      ProviderGoogle,
+				RecipientHash: testFixedBytes(0x7d, grantHashLen),
+				Services:      []string{"gmail"},
+				Readonly:      &roTrue,
+				Sink:          sealedErrSink,
+			})
+			if err != nil {
+				t.Fatalf("startSealedConnection SealedOnly error propagation: %v", err)
+			}
+
+			soErrRec, _ := runConnectionConsentFlow(ctx, t, sealedSrv, ProviderGoogle, sealedErrStart.AuthURL, "code-sealed-err")
+
+			store.setExistsErr(nil)
+
+			if soErrRec.Code != http.StatusInternalServerError || sealedErrSink.count() != 0 {
+				t.Fatalf("SealedOnly callback on metadata check error = %d sink=%d, want 500 and 0", soErrRec.Code, sealedErrSink.count())
+			}
+
+			// Reject shared write via POST /connections/google/start.
+			startDenied := tokenBrokerRequest(sealedSrv, http.MethodPost, "/connections/google/start", "tok-alice-direct")
+			if startDenied.Code != http.StatusForbidden {
+				t.Fatalf("SealedOnly POST /connections/google/start = %d (%s), want 403", startDenied.Code, startDenied.Body.String())
+			}
+
+			// Reject direct shared Put on server's wrapped store.
+			if putErr := sealedSrv.connections.store.Put(ctx, StoredCredential{
+				Tenant:       aliceTenant,
+				Provider:     ProviderGoogle,
+				Account:      "new-shared@example.test",
+				Scopes:       []string{"openid"},
+				RefreshToken: "tok-4",
+				UpdatedAt:    now,
+			}); !errors.Is(putErr, errSharedCustodyDisabled) {
+				t.Fatalf("SealedOnly store.Put = %v, want errSharedCustodyDisabled", putErr)
+			}
+
+			// Reject shared reads of pre-existing shared-sibling@example.test via resolveCredential, snapshot, and /token!
+			if _, readErr := sealedSrv.tools.providers.resolveCredential(ctx, aliceTenant, ProviderGoogle, "shared-sibling@example.test"); !errors.Is(readErr, errSharedCustodyDisabled) {
+				t.Fatalf("SealedOnly resolveCredential on pre-existing shared = %v, want errSharedCustodyDisabled", readErr)
+			}
+
+			if _, _, snapErr := sealedSrv.tools.providers.snapshotGoogleCredential(ctx, aliceTenant, "shared-sibling@example.test", nil); !errors.Is(snapErr, errSharedCustodyDisabled) {
+				t.Fatalf("SealedOnly snapshotGoogleCredential on pre-existing shared = %v, want errSharedCustodyDisabled", snapErr)
+			}
+
+			tokDenied := tokenBrokerRequest(sealedSrv, http.MethodPost, "/connections/google/shared-sibling@example.test/token", "tok-alice-direct")
+			if tokDenied.Code != http.StatusForbidden {
+				t.Fatalf("SealedOnly POST /connections/google/shared-sibling/token = %d (%s), want 403", tokDenied.Code, tokDenied.Body.String())
+			}
+
+			// GET /connections in SealedOnly omits legacy shared rows cleanly.
+			listRec := tokenBrokerRequest(sealedSrv, http.MethodGet, "/connections", "tok-alice-direct")
+			if listRec.Code != http.StatusOK || strings.Contains(listRec.Body.String(), "shared-sibling@example.test") {
+				t.Fatalf("SealedOnly GET /connections = %d (%s), want 200 without shared rows", listRec.Code, listRec.Body.String())
+			}
+
+			// Legacy shared row remains deletable even in SealedOnly mode.
+			delLegacy := tokenBrokerRequest(sealedSrv, http.MethodDelete, "/connections/google/shared-sibling@example.test", "tok-alice-direct")
+			if delLegacy.Code != http.StatusNoContent {
+				t.Fatalf("SealedOnly DELETE legacy shared row = %d (%s), want 204", delLegacy.Code, delLegacy.Body.String())
+			}
+		})
+	}
 }

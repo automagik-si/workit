@@ -34,6 +34,9 @@ var (
 
 type providerFactoryConfig struct {
 	TokenStore         ProviderTokenStore
+	GrantStore         GrantStore
+	GrantUseResolver   GrantUseResolver
+	CustodyPolicy      CustodyPolicy
 	GoogleClientID     string
 	GoogleClientSecret string
 	GoogleTokenURL     string
@@ -46,6 +49,9 @@ type providerFactoryConfig struct {
 
 type providerFactory struct {
 	store                    ProviderTokenStore
+	grants                   GrantStore
+	grantUse                 GrantUseResolver
+	policy                   CustodyPolicy
 	googleClientID           string
 	googleClientSecret       string
 	googleTokenURL           string
@@ -73,6 +79,9 @@ func newProviderFactory(cfg providerFactoryConfig) *providerFactory {
 
 	return &providerFactory{
 		store:               cfg.TokenStore,
+		grants:              cfg.GrantStore,
+		grantUse:            cfg.GrantUseResolver,
+		policy:              cfg.CustodyPolicy,
 		lockSeed:            maphash.MakeSeed(),
 		googleClientID:      strings.TrimSpace(cfg.GoogleClientID),
 		googleClientSecret:  strings.TrimSpace(cfg.GoogleClientSecret),
@@ -97,6 +106,51 @@ func (f *providerFactory) providerConfigured(provider Provider) bool {
 	}
 }
 
+func (f *providerFactory) checkAccountNotSealed(
+	ctx context.Context,
+	tenant TenantKey,
+	provider Provider,
+	account string,
+) error {
+	if f.grants == nil {
+		return nil
+	}
+
+	_, err := f.grants.GetGrantByAccount(ctx, tenant, provider, account)
+	if err == nil {
+		return errSealedGrantUnlockRequired
+	}
+
+	if errors.Is(err, errGrantNotFound) {
+		return nil
+	}
+
+	return fmt.Errorf("check sealed grant for %s %s: %w", provider, account, err)
+}
+
+func (f *providerFactory) hasProviderSealedGrant(
+	ctx context.Context,
+	tenant TenantKey,
+	provider Provider,
+) (bool, error) {
+	if f.grants == nil {
+		return false, nil
+	}
+
+	heads, err := f.grants.ListGrantsByOwner(ctx, tenant)
+	if err != nil {
+		return false, fmt.Errorf("list sealed grants for %s: %w", provider, err)
+	}
+
+	for _, head := range heads {
+		if head.Provider == provider {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
 func (f *providerFactory) resolveCredential(
 	ctx context.Context,
 	tenant TenantKey,
@@ -105,12 +159,33 @@ func (f *providerFactory) resolveCredential(
 ) (StoredCredential, error) {
 	trimmed := strings.TrimSpace(account)
 	if trimmed != "" {
+		if err := f.checkAccountNotSealed(ctx, tenant, provider, trimmed); err != nil {
+			return StoredCredential{}, err
+		}
+
+		if f.policy.SealedOnly {
+			return StoredCredential{}, errSharedCustodyDisabled
+		}
+
 		cred, err := f.store.Get(ctx, tenant, provider, trimmed)
 		if err != nil {
 			return StoredCredential{}, fmt.Errorf("load %s credential for %s: %w", provider, trimmed, err)
 		}
 
 		return cred, nil
+	}
+
+	hasSealed, sealedErr := f.hasProviderSealedGrant(ctx, tenant, provider)
+	if sealedErr != nil {
+		return StoredCredential{}, sealedErr
+	}
+
+	if hasSealed {
+		return StoredCredential{}, errSealedGrantUnlockRequired
+	}
+
+	if f.policy.SealedOnly {
+		return StoredCredential{}, errSharedCustodyDisabled
 	}
 
 	all, err := f.store.List(ctx, tenant)
@@ -179,6 +254,14 @@ func (f *providerFactory) snapshotGoogleCredential(
 	lock.Lock()
 	defer lock.Unlock()
 
+	if err := f.checkAccountNotSealed(ctx, tenant, ProviderGoogle, targetAccount); err != nil {
+		return StoredCredential{}, 0, err
+	}
+
+	if f.policy.SealedOnly {
+		return StoredCredential{}, 0, errSharedCustodyDisabled
+	}
+
 	cred, err := f.store.Get(ctx, tenant, ProviderGoogle, targetAccount)
 	if err != nil {
 		if errors.Is(err, ErrCredentialNotFound) && strings.TrimSpace(account) == "" {
@@ -239,6 +322,16 @@ func (f *providerFactory) snapshotGoogleDoctorCredential(
 
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			resCh <- snapshotResult{err: fmt.Errorf("load %s credential for %s: %w", ProviderGoogle, targetAccount, ctxErr)}
+			return
+		}
+
+		if sealedErr := f.checkAccountNotSealed(ctx, tenant, ProviderGoogle, targetAccount); sealedErr != nil {
+			resCh <- snapshotResult{err: sealedErr}
+			return
+		}
+
+		if f.policy.SealedOnly {
+			resCh <- snapshotResult{err: errSharedCustodyDisabled}
 			return
 		}
 
@@ -458,6 +551,87 @@ func (f *providerFactory) googleWriteRefreshToken(
 	}
 
 	return tok, nil
+}
+
+// googleAccessTokenHTTPClient builds an operation-local, access-token-only
+// *http.Client with no refreshing oauth2.TokenSource and no global token cache.
+func (f *providerFactory) googleAccessTokenHTTPClient(
+	ctx context.Context,
+	accessToken string,
+	checkRedirect func(*http.Request, []*http.Request) error,
+) (*http.Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("create google access token client: %w", err)
+	}
+
+	trimmed := strings.TrimSpace(accessToken)
+	if trimmed == "" {
+		return nil, errInvalidAccessToken
+	}
+
+	baseTransport := f.googleBaseTransport
+	if baseTransport == nil {
+		baseTransport = googleapi.NewBaseTransport()
+	}
+
+	return &http.Client{
+		Transport: &staticBearerTransport{
+			accessToken: trimmed,
+			base:        baseTransport,
+		},
+		CheckRedirect: checkRedirect,
+	}, nil
+}
+
+// m365AccessTokenClient builds an operation-local, access-token-only Microsoft
+// Graph client with no refreshing oauth2.TokenSource and no global token cache.
+func (f *providerFactory) m365AccessTokenClient(
+	ctx context.Context,
+	accessToken string,
+) (*msgraph.Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("create m365 access token client: %w", err)
+	}
+
+	trimmed := strings.TrimSpace(accessToken)
+	if trimmed == "" {
+		return nil, errInvalidAccessToken
+	}
+
+	hc := &http.Client{
+		Transport: &staticBearerTransport{
+			accessToken: trimmed,
+			base: &http.Transport{
+				Proxy:                 http.ProxyFromEnvironment,
+				ResponseHeaderTimeout: defaultJWKSHTTPTime,
+			},
+		},
+	}
+
+	opts := []msgraph.Option{msgraph.WithHTTPClient(hc)}
+	if f.m365GraphBaseURL != "" {
+		opts = append(opts, msgraph.WithBaseURL(f.m365GraphBaseURL))
+	}
+
+	return msgraph.NewClientWithTokenSource(nil, opts...), nil
+}
+
+// useGrant invokes the configured constrained GrantUseResolver for a sealed grant.
+func (f *providerFactory) useGrant(ctx context.Context, req GrantUseRequest) (GrantUseResult, error) {
+	if f.grantUse == nil {
+		return GrantUseResult{}, errSealedGrantUnlockRequired
+	}
+
+	res, err := f.grantUse.UseGrant(ctx, req)
+	if err != nil {
+		return GrantUseResult{}, fmt.Errorf("resolve sealed grant use: %w", err)
+	}
+
+	if res.HTTPClient == nil {
+		return GrantUseResult{}, errInvalidAccessToken
+	}
+
+	return res, nil
 }
 
 // googleWriteHTTPClient builds a single-attempt, no-redirect *http.Client for
@@ -697,6 +871,16 @@ func (f *providerFactory) m365DoctorClient(
 			return
 		}
 
+		if sealedErr := f.checkAccountNotSealed(ctx, tenant, ProviderM365, targetAccount); sealedErr != nil {
+			resCh <- acquireResult{err: sealedErr}
+			return
+		}
+
+		if f.policy.SealedOnly {
+			resCh <- acquireResult{err: errSharedCustodyDisabled}
+			return
+		}
+
 		cred, err := f.store.Get(ctx, tenant, ProviderM365, targetAccount)
 		if err != nil {
 			if errors.Is(err, ErrCredentialNotFound) && strings.TrimSpace(account) == "" {
@@ -749,7 +933,7 @@ func (f *providerFactory) m365DoctorClient(
 
 		if rotated := strings.TrimSpace(tok.RefreshToken); rotated != "" && rotated != cred.RefreshToken {
 			cred.RefreshToken = rotated
-			if putErr := f.store.Put(refreshCtx, cred); putErr != nil {
+			if putErr := f.persistRotatedM365Credential(refreshCtx, cred); putErr != nil {
 				resCh <- acquireResult{session: session, err: fmt.Errorf("persist rotated m365 refresh token: %w", putErr)}
 				return
 			}
@@ -817,6 +1001,14 @@ func (f *providerFactory) refreshM365(ctx context.Context, tenant TenantKey, acc
 	lock.Lock()
 	defer lock.Unlock()
 
+	if sealedErr := f.checkAccountNotSealed(ctx, tenant, ProviderM365, account); sealedErr != nil {
+		return StoredCredential{}, nil, sealedErr
+	}
+
+	if f.policy.SealedOnly {
+		return StoredCredential{}, nil, errSharedCustodyDisabled
+	}
+
 	cred, err := f.store.Get(ctx, tenant, ProviderM365, account)
 	if err != nil {
 		return StoredCredential{}, nil, fmt.Errorf("load m365 connection for refresh: %w", err)
@@ -841,12 +1033,43 @@ func (f *providerFactory) refreshM365(ctx context.Context, tenant TenantKey, acc
 
 	if rotated := strings.TrimSpace(tok.RefreshToken); rotated != "" && rotated != cred.RefreshToken {
 		cred.RefreshToken = rotated
-		if err := f.store.Put(refreshCtx, cred); err != nil {
+		if err := f.persistRotatedM365Credential(refreshCtx, cred); err != nil {
 			return StoredCredential{}, nil, fmt.Errorf("persist rotated m365 refresh token: %w", err)
 		}
 	}
 
 	return cred, tok, nil
+}
+
+func (f *providerFactory) persistRotatedM365Credential(ctx context.Context, cred StoredCredential) error {
+	if f.policy.SealedOnly {
+		return errSharedCustodyDisabled
+	}
+
+	if f.grants != nil {
+		_, err := f.grants.GetGrantByAccount(ctx, cred.Tenant, ProviderM365, cred.Account)
+		if err == nil {
+			return errCustodyModeConflict
+		}
+
+		if !errors.Is(err, errGrantNotFound) {
+			return fmt.Errorf("check sealed grant conflict before m365 refresh write: %w", err)
+		}
+	}
+
+	if updater, ok := f.store.(conditionalSharedUpdater); ok {
+		return updater.updateSharedIfExists(ctx, cred)
+	}
+
+	if _, err := f.store.Get(ctx, cred.Tenant, ProviderM365, cred.Account); err != nil {
+		return fmt.Errorf("verify m365 credential before refresh write: %w", err)
+	}
+
+	if err := f.store.Put(ctx, cred); err != nil {
+		return fmt.Errorf("write rotated m365 credential: %w", err)
+	}
+
+	return nil
 }
 
 func (f *providerFactory) requestM365Refresh(ctx context.Context, refreshToken string, scopes []string) (*oauth2.Token, error) {

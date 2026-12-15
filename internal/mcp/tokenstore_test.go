@@ -1429,3 +1429,453 @@ func TestSQLiteTokenStore_LiveFamilyLookupBudgetEnforcedAfterPostScanWork(t *tes
 		t.Fatalf("within-budget live lookup = (%t, %v), want (true, nil)", live, lookupErr)
 	}
 }
+
+func TestSQLiteGrantHeadsMigrationFKEnforcementAndRollback(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	masterKey := testFixedBytes(0x5a, masterKeyLen)
+	dbPath := filepath.Join(t.TempDir(), "grant-migration.db")
+	alice := TenantKey{Issuer: "https://id.example.test", Subject: "alice-mig"}
+	now := time.Now().UTC()
+
+	// 1. Fresh open enables foreign_keys=1, passes foreign_key_check, creates exact schema.
+	store, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
+	if err != nil {
+		t.Fatalf("NewSQLiteTokenStore fresh: %v", err)
+	}
+
+	var fkEnabled int
+	if fkErr := store.DB().QueryRowContext(ctx, `PRAGMA foreign_keys;`).Scan(&fkEnabled); fkErr != nil {
+		t.Fatalf("query PRAGMA foreign_keys: %v", fkErr)
+	}
+
+	if fkEnabled != 1 {
+		t.Fatalf("PRAGMA foreign_keys = %d, want 1", fkEnabled)
+	}
+
+	// Verify zero credential/ciphertext/client-secret columns in mcp_grant_heads.
+	colRows, colErr := store.DB().QueryContext(ctx, `PRAGMA table_info('mcp_grant_heads')`)
+	if colErr != nil {
+		t.Fatalf("PRAGMA table_info(mcp_grant_heads): %v", colErr)
+	}
+
+	defer func() { _ = colRows.Close() }()
+
+	var cols []string
+
+	for colRows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if scanErr := colRows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); scanErr != nil {
+			t.Fatalf("scan table_info: %v", scanErr)
+		}
+
+		cols = append(cols, name)
+	}
+
+	if iterErr := colRows.Err(); iterErr != nil {
+		t.Fatalf("iterate table_info: %v", iterErr)
+	}
+
+	if closeErr := colRows.Close(); closeErr != nil {
+		t.Fatalf("close table_info: %v", closeErr)
+	}
+
+	if len(cols) != len(expectedGrantHeadColumns) {
+		t.Fatalf("mcp_grant_heads column count = %d (%v), want %d", len(cols), cols, len(expectedGrantHeadColumns))
+	}
+
+	for _, col := range cols {
+		if _, ok := expectedGrantHeadColumns[col]; !ok {
+			t.Fatalf("unexpected column %q in mcp_grant_heads", col)
+		}
+	}
+
+	// Insert a current head, an exchanging head (crash simulation), and an expired initial pending head.
+	curHead := makeTestGrantHead(CustodyClient, 0xa1, 0x11, 0x22, 0x33, now.Add(24*time.Hour).Unix(), now.Add(5*time.Minute).Unix())
+
+	c1, err := store.CreatePendingGrant(ctx, alice, "cur@example.test", curHead)
+	if err != nil {
+		t.Fatalf("CreatePendingGrant cur: %v", err)
+	}
+
+	if _, commitErr := store.CommitGrant(ctx, expectedFromHead(alice, c1), c1.BlobHash, c1.BindingHash); commitErr != nil {
+		t.Fatalf("CommitGrant cur: %v", commitErr)
+	}
+
+	exchHead := makeTestGrantHead(CustodyClient, 0xa2, 0x11, 0x22, 0x33, now.Add(24*time.Hour).Unix(), now.Add(5*time.Minute).Unix())
+
+	e1, err := store.CreatePendingGrant(ctx, alice, "exch@example.test", exchHead)
+	if err != nil {
+		t.Fatalf("CreatePendingGrant exch: %v", err)
+	}
+
+	e2, err := store.CommitGrant(ctx, expectedFromHead(alice, e1), e1.BlobHash, e1.BindingHash)
+	if err != nil {
+		t.Fatalf("CommitGrant exch: %v", err)
+	}
+
+	if _, exchErr := store.BeginGrantExchange(ctx, expectedFromHead(alice, e2)); exchErr != nil {
+		t.Fatalf("BeginGrantExchange exch: %v", exchErr)
+	}
+
+	// Seed an initial pending grant in the past using a controlled clock so it is expired on reopen.
+	seedPast := now.Add(-10 * time.Minute)
+	store.nowFn = func() time.Time { return seedPast }
+
+	expPending := makeTestGrantHead(CustodyClient, 0xa3, 0x11, 0x22, 0x33, now.Add(24*time.Hour).Unix(), seedPast.Add(2*time.Minute).Unix())
+	if _, pendErr := store.CreatePendingGrant(ctx, alice, "expired@example.test", expPending); pendErr != nil {
+		t.Fatalf("CreatePendingGrant expired pending: %v", pendErr)
+	}
+
+	store.nowFn = nil
+
+	// Repeat migration idempotently on open DB before reopen.
+	if migErr := ensureGrantHeadsSchema(ctx, store.DB()); migErr != nil {
+		t.Fatalf("repeat ensureGrantHeadsSchema: %v", migErr)
+	}
+
+	if closeErr := store.Close(); closeErr != nil {
+		t.Fatalf("close store: %v", closeErr)
+	}
+
+	// 2. Reopen verifies FK enabled, repeat migration idempotent, exchanging->locked, expired pending purged.
+	reopened, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
+	if err != nil {
+		t.Fatalf("NewSQLiteTokenStore reopen: %v", err)
+	}
+
+	defer func() { _ = reopened.Close() }()
+
+	if fkReopenErr := reopened.DB().QueryRowContext(ctx, `PRAGMA foreign_keys;`).Scan(&fkEnabled); fkReopenErr != nil {
+		t.Fatalf("query PRAGMA foreign_keys after reopen: %v", fkReopenErr)
+	}
+
+	if fkEnabled != 1 {
+		t.Fatalf("PRAGMA foreign_keys after reopen = %d, want 1", fkEnabled)
+	}
+
+	// Force pool connection recycling so database/sql closes the old physical connection
+	// and opens a brand new physical connection; DSN _pragma=foreign_keys(1) must keep FK=1.
+	reopened.DB().SetMaxIdleConns(0)
+	reopened.DB().SetConnMaxIdleTime(1 * time.Millisecond)
+
+	var recycledFK int
+	if recycleErr := reopened.DB().QueryRowContext(ctx, `PRAGMA foreign_keys;`).Scan(&recycledFK); recycleErr != nil {
+		t.Fatalf("query PRAGMA foreign_keys after pool recycle: %v", recycleErr)
+	}
+
+	if recycledFK != 1 {
+		t.Fatalf("PRAGMA foreign_keys on recycled physical connection = %d, want 1", recycledFK)
+	}
+
+	// Run one more query so stats reflect the closed idle physical connection.
+	var recycledFK2 int
+	if recycleErr := reopened.DB().QueryRowContext(ctx, `PRAGMA foreign_keys;`).Scan(&recycledFK2); recycleErr != nil {
+		t.Fatalf("second query PRAGMA foreign_keys after pool recycle: %v", recycleErr)
+	}
+
+	if recycledFK2 != 1 {
+		t.Fatalf("PRAGMA foreign_keys on second recycled physical connection = %d, want 1", recycledFK2)
+	}
+
+	if closed := reopened.DB().Stats().MaxIdleClosed; closed == 0 {
+		t.Fatalf("expected pool recycling to close at least 1 idle physical connection, got MaxIdleClosed=%d", closed)
+	}
+
+	// Even adversarial DSNs attempting _pragma=foreign_keys(0) or _pragma=busy_timeout(1000)
+	// MUST enforce foreign_keys=1 and busy_timeout=5000 on every recycled physical connection.
+	overrideCases := []struct {
+		name  string
+		query string
+	}{
+		{name: "foreign_keys_0", query: "?_pragma=foreign_keys(0)"},
+		{name: "busy_timeout_1000", query: "?_pragma=busy_timeout(1000)"},
+		{name: "foreign_keys_0_and_busy_timeout_1000", query: "?_pragma=foreign_keys(0)&_pragma=busy_timeout(1000)"},
+	}
+
+	for _, tc := range overrideCases {
+		overridePath := filepath.Join(t.TempDir(), "override-"+tc.name+".db")
+
+		overrideStore, openErr := NewSQLiteTokenStore(ctx, overridePath+tc.query, masterKey)
+		if openErr != nil {
+			t.Fatalf("NewSQLiteTokenStore %s: %v", tc.name, openErr)
+		}
+
+		overrideStore.DB().SetMaxIdleConns(0)
+		overrideStore.DB().SetConnMaxIdleTime(1 * time.Millisecond)
+
+		for connIdx := range 2 {
+			conn, connErr := overrideStore.DB().Conn(ctx)
+			if connErr != nil {
+				_ = overrideStore.Close()
+
+				t.Fatalf("%s conn %d: %v", tc.name, connIdx, connErr)
+			}
+
+			var (
+				overrideFK int
+				overrideBT int
+			)
+
+			if fkErr := conn.QueryRowContext(ctx, `PRAGMA foreign_keys;`).Scan(&overrideFK); fkErr != nil {
+				_ = conn.Close()
+				_ = overrideStore.Close()
+
+				t.Fatalf("%s conn %d PRAGMA foreign_keys: %v", tc.name, connIdx, fkErr)
+			}
+
+			if btErr := conn.QueryRowContext(ctx, `PRAGMA busy_timeout;`).Scan(&overrideBT); btErr != nil {
+				_ = conn.Close()
+				_ = overrideStore.Close()
+
+				t.Fatalf("%s conn %d PRAGMA busy_timeout: %v", tc.name, connIdx, btErr)
+			}
+
+			if closeConnErr := conn.Close(); closeConnErr != nil {
+				_ = overrideStore.Close()
+
+				t.Fatalf("%s conn %d close: %v", tc.name, connIdx, closeConnErr)
+			}
+
+			if overrideFK != 1 {
+				_ = overrideStore.Close()
+
+				t.Fatalf("%s conn %d PRAGMA foreign_keys = %d, want 1", tc.name, connIdx, overrideFK)
+			}
+
+			if overrideBT != 5000 {
+				_ = overrideStore.Close()
+
+				t.Fatalf("%s conn %d PRAGMA busy_timeout = %d, want 5000", tc.name, connIdx, overrideBT)
+			}
+		}
+
+		closed := overrideStore.DB().Stats().MaxIdleClosed
+		_ = overrideStore.Close()
+
+		if closed < 2 {
+			t.Fatalf("%s expected MaxIdleClosed >= 2 after pool recycling, got %d", tc.name, closed)
+		}
+	}
+
+	fkRows, fkCheckErr := reopened.DB().QueryContext(ctx, `PRAGMA foreign_key_check;`)
+	if fkCheckErr != nil {
+		t.Fatalf("PRAGMA foreign_key_check: %v", fkCheckErr)
+	}
+
+	defer func() { _ = fkRows.Close() }()
+
+	if fkRows.Next() {
+		t.Fatal("PRAGMA foreign_key_check returned violations on reopened DB")
+	}
+
+	if iterErr := fkRows.Err(); iterErr != nil {
+		t.Fatalf("iterate PRAGMA foreign_key_check: %v", iterErr)
+	}
+
+	if closeErr := fkRows.Close(); closeErr != nil {
+		t.Fatalf("close PRAGMA foreign_key_check: %v", closeErr)
+	}
+
+	gotCur, err := reopened.GetGrant(ctx, alice, curHead.GrantID)
+	if err != nil || gotCur.State != GrantStateCurrent {
+		t.Fatalf("current head after reopen = (%+v, %v), want state=current", gotCur, err)
+	}
+
+	gotExch, err := reopened.GetGrant(ctx, alice, exchHead.GrantID)
+	if err != nil || gotExch.State != GrantStateLocked || gotExch.Revision != 4 {
+		t.Fatalf("exchanging head after reopen = (%+v, %v), want state=locked rev=4", gotExch, err)
+	}
+
+	if _, getExpErr := reopened.GetGrant(ctx, alice, expPending.GrantID); !errors.Is(getExpErr, errGrantNotFound) {
+		t.Fatalf("expired initial pending head after reopen = %v, want errGrantNotFound", getExpErr)
+	}
+
+	// 3. Rollback & refusal on tampered mcp_grant_heads schema (e.g. extra disallowed column).
+	tamperedPath := filepath.Join(t.TempDir(), "tampered.db")
+
+	rawDB, err := sql.Open("sqlite", tamperedPath)
+	if err != nil {
+		t.Fatalf("open tampered db: %v", err)
+	}
+
+	if _, execErr := rawDB.ExecContext(ctx, `
+		CREATE TABLE mcp_grant_heads (
+			grant_id BLOB PRIMARY KEY NOT NULL,
+			expires_at INTEGER NOT NULL,
+			refresh_token_ct BLOB
+		);
+	`); execErr != nil {
+		_ = rawDB.Close()
+
+		t.Fatalf("seed tampered table: %v", execErr)
+	}
+
+	_ = rawDB.Close()
+
+	if _, openErr := NewSQLiteTokenStore(ctx, tamperedPath, masterKey); !errors.Is(openErr, errInvalidGrantHeadsSchema) {
+		t.Fatalf("NewSQLiteTokenStore on tampered mcp_grant_heads = %v, want errInvalidGrantHeadsSchema", openErr)
+	}
+
+	// Verify rollback left no dangling idx_grant_expiry after failed migration.
+	verifyDB, err := sql.Open("sqlite", tamperedPath)
+	if err != nil {
+		t.Fatalf("reopen tampered db for rollback check: %v", err)
+	}
+
+	var idxCount int
+	if scanErr := verifyDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_grant_expiry'`).Scan(&idxCount); scanErr != nil {
+		_ = verifyDB.Close()
+
+		t.Fatalf("check rollback index count: %v", scanErr)
+	}
+
+	_ = verifyDB.Close()
+
+	if idxCount != 0 {
+		t.Fatalf("failed migration did not roll back idx_grant_expiry (count=%d)", idxCount)
+	}
+
+	// 3b. Rollback & refusal on same-column constraint-drift tables populated with existing rows!
+	constraintDriftCases := []struct {
+		name string
+		ddl  string
+	}{
+		{
+			name: "missing_unique_constraint",
+			ddl: `CREATE TABLE mcp_grant_heads (
+				grant_id BLOB PRIMARY KEY NOT NULL CHECK(length(grant_id)=16),
+				owner_tag BLOB NOT NULL, account_tag BLOB NOT NULL, provider TEXT NOT NULL,
+				mode TEXT NOT NULL CHECK(mode IN ('client','vault')), vault_id BLOB,
+				epoch INTEGER NOT NULL, recipient_hash BLOB NOT NULL,
+				generation INTEGER NOT NULL CHECK(generation>0), blob_hash BLOB NOT NULL,
+				binding_hash BLOB NOT NULL, expires_at INTEGER NOT NULL,
+				state TEXT NOT NULL CHECK(state IN ('pending','current','exchanging','locked')),
+				pending_until INTEGER, revision INTEGER NOT NULL,
+				CHECK((mode='client' AND vault_id IS NULL AND epoch=0)
+				   OR (mode='vault' AND vault_id IS NOT NULL AND epoch>0))
+			);`,
+		},
+		{
+			name: "missing_check_constraint",
+			ddl: `CREATE TABLE mcp_grant_heads (
+				grant_id BLOB PRIMARY KEY NOT NULL,
+				owner_tag BLOB NOT NULL, account_tag BLOB NOT NULL, provider TEXT NOT NULL,
+				mode TEXT NOT NULL, vault_id BLOB,
+				epoch INTEGER NOT NULL, recipient_hash BLOB NOT NULL,
+				generation INTEGER NOT NULL, blob_hash BLOB NOT NULL,
+				binding_hash BLOB NOT NULL, expires_at INTEGER NOT NULL,
+				state TEXT NOT NULL,
+				pending_until INTEGER, revision INTEGER NOT NULL,
+				UNIQUE(owner_tag,provider,account_tag)
+			);`,
+		},
+	}
+
+	for _, drift := range constraintDriftCases {
+		driftPath := filepath.Join(t.TempDir(), drift.name+".db")
+
+		driftDB, openErr := sql.Open("sqlite", driftPath)
+		if openErr != nil {
+			t.Fatalf("%s: open drift db: %v", drift.name, openErr)
+		}
+
+		if _, execErr := driftDB.ExecContext(ctx, drift.ddl); execErr != nil {
+			_ = driftDB.Close()
+
+			t.Fatalf("%s: create drift table: %v", drift.name, execErr)
+		}
+
+		const seedRowSQL = `
+			INSERT INTO mcp_grant_heads (
+				grant_id, owner_tag, account_tag, provider, mode, vault_id, epoch,
+				recipient_hash, generation, blob_hash, binding_hash, expires_at,
+				state, pending_until, revision
+			) VALUES (?, ?, ?, 'google', 'client', NULL, 0, ?, 1, ?, ?, ?, 'current', NULL, 2)`
+
+		for _, idByte := range []byte{0xc1, 0xc2} {
+			if _, insErr := driftDB.ExecContext(
+				ctx,
+				seedRowSQL,
+				testFixedBytes(idByte, grantIDLen),
+				testFixedBytes(0xd1, grantTagLen),
+				testFixedBytes(idByte, grantTagLen),
+				testFixedBytes(0xd2, grantHashLen),
+				testFixedBytes(0xd3, grantHashLen),
+				testFixedBytes(0xd4, grantHashLen),
+				now.Add(24*time.Hour).Unix(),
+			); insErr != nil {
+				_ = driftDB.Close()
+
+				t.Fatalf("%s: seed row: %v", drift.name, insErr)
+			}
+		}
+
+		_ = driftDB.Close()
+
+		if _, openErr := NewSQLiteTokenStore(ctx, driftPath, masterKey); !errors.Is(openErr, errInvalidGrantHeadsSchema) {
+			t.Fatalf("%s: NewSQLiteTokenStore = %v, want errInvalidGrantHeadsSchema", drift.name, openErr)
+		}
+
+		checkDB, chkErr := sql.Open("sqlite", driftPath)
+		if chkErr != nil {
+			t.Fatalf("%s: reopen drift db: %v", drift.name, chkErr)
+		}
+
+		var driftIdxCount, preservedRows int
+		if scanErr := checkDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_grant_expiry'`).Scan(&driftIdxCount); scanErr != nil {
+			_ = checkDB.Close()
+
+			t.Fatalf("%s: check drift idx count: %v", drift.name, scanErr)
+		}
+
+		if scanErr := checkDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM mcp_grant_heads`).Scan(&preservedRows); scanErr != nil {
+			_ = checkDB.Close()
+
+			t.Fatalf("%s: check preserved rows: %v", drift.name, scanErr)
+		}
+
+		_ = checkDB.Close()
+
+		if driftIdxCount != 0 {
+			t.Fatalf("%s: failed migration did not roll back idx_grant_expiry (count=%d)", drift.name, driftIdxCount)
+		}
+
+		if preservedRows != 2 {
+			t.Fatalf("%s: failed migration altered existing rows (count=%d, want 2)", drift.name, preservedRows)
+		}
+	}
+
+	// 4. Fail closed when PRAGMA foreign_key_check detects an existing FK violation.
+	fkViolPath := filepath.Join(t.TempDir(), "fk-violation.db")
+
+	fkDB, err := sql.Open("sqlite", fkViolPath)
+	if err != nil {
+		t.Fatalf("open fk-violation db: %v", err)
+	}
+
+	if _, fkExecErr := fkDB.ExecContext(ctx, `
+		PRAGMA foreign_keys = OFF;
+		CREATE TABLE fk_parent (id INTEGER PRIMARY KEY);
+		CREATE TABLE fk_child (parent_id INTEGER NOT NULL REFERENCES fk_parent(id));
+		INSERT INTO fk_child (parent_id) VALUES (999);
+	`); fkExecErr != nil {
+		_ = fkDB.Close()
+
+		t.Fatalf("seed fk violation: %v", fkExecErr)
+	}
+
+	_ = fkDB.Close()
+
+	if _, openErr := NewSQLiteTokenStore(ctx, fkViolPath, masterKey); !errors.Is(openErr, errForeignKeyCheckFailed) {
+		t.Fatalf("NewSQLiteTokenStore with FK violation = %v, want errForeignKeyCheckFailed", openErr)
+	}
+}

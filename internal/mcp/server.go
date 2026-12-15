@@ -68,6 +68,8 @@ type Config struct {
 	M365GraphBaseURL          string
 	MasterKey                 []byte
 	TokenStore                ProviderTokenStore
+	GrantUseResolver          GrantUseResolver
+	CustodyPolicy             CustodyPolicy
 	BearerValidator           BearerValidator
 	UpstreamJWKS              *EdDSAJWKSValidator
 	BrokerSigningKey          ed25519.PrivateKey
@@ -81,6 +83,7 @@ type Config struct {
 	OperatorName              string
 	SessionTTL                time.Duration
 	HeartbeatInterval         time.Duration
+	GrantPurgeInterval        time.Duration
 	ArtifactDir               string
 	ArtifactMaxTotalBytes     int64
 	RequireEphemeralArtifacts bool
@@ -122,6 +125,10 @@ type Server struct {
 
 	httpServerMu sync.Mutex
 	httpServer   *http.Server
+
+	closeOnce      sync.Once
+	grantPurgeStop chan struct{}
+	grantPurgeDone chan struct{}
 }
 
 // NewServer constructs a configured Streamable HTTP MCP Server.
@@ -136,6 +143,10 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, errMissingTokenStore
 	}
 
+	if err := cfg.CustodyPolicy.Validate(); err != nil {
+		return nil, err
+	}
+
 	if cfg.BaseURL == cfg.UpstreamIssuer {
 		return nil, errEqualTokenIssuers
 	}
@@ -143,6 +154,16 @@ func NewServer(cfg Config) (*Server, error) {
 	oauthState, ok := cfg.TokenStore.(oauthStateStore)
 	if !ok {
 		return nil, errMissingOAuthStateStore
+	}
+
+	grantStore, _ := cfg.TokenStore.(GrantStore)
+	if cfg.CustodyPolicy.SealedOnly && grantStore == nil {
+		return nil, errMissingGrantStore
+	}
+
+	providerStore := cfg.TokenStore
+	if cfg.CustodyPolicy.SealedOnly {
+		providerStore = sealedOnlyProviderStore{inner: cfg.TokenStore}
 	}
 
 	hostedOAuthMode := strings.TrimSpace(cfg.UpstreamClientID) != "" || cfg.RequireEphemeralArtifacts
@@ -210,7 +231,9 @@ func NewServer(cfg Config) (*Server, error) {
 	conns, err := newConnectionManager(connectionManagerConfig{
 		BaseURL:            cfg.BaseURL,
 		MasterKey:          cfg.MasterKey,
-		TokenStore:         cfg.TokenStore,
+		TokenStore:         providerStore,
+		GrantStore:         grantStore,
+		CustodyPolicy:      cfg.CustodyPolicy,
 		GoogleClientID:     cfg.GoogleClientID,
 		GoogleClientSecret: cfg.GoogleClientSecret,
 		GoogleAuthURL:      cfg.GoogleAuthURL,
@@ -228,7 +251,10 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	providers := newProviderFactory(providerFactoryConfig{
-		TokenStore:         cfg.TokenStore,
+		TokenStore:         providerStore,
+		GrantStore:         grantStore,
+		GrantUseResolver:   cfg.GrantUseResolver,
+		CustodyPolicy:      cfg.CustodyPolicy,
 		GoogleClientID:     cfg.GoogleClientID,
 		GoogleClientSecret: cfg.GoogleClientSecret,
 		GoogleTokenURL:     cfg.GoogleTokenURL,
@@ -281,6 +307,13 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	srv.registerRoutes()
+
+	if grantStore != nil {
+		srv.grantPurgeStop = make(chan struct{})
+		srv.grantPurgeDone = make(chan struct{})
+
+		startGrantPurgeWorker(srv, grantStore, cfg.GrantPurgeInterval)
+	}
 
 	return srv, nil
 }
@@ -343,6 +376,10 @@ func normalizeServerConfig(cfg Config) Config {
 
 	if cfg.HeartbeatInterval <= 0 {
 		cfg.HeartbeatInterval = defaultHeartbeat
+	}
+
+	if cfg.GrantPurgeInterval <= 0 {
+		cfg.GrantPurgeInterval = defaultGrantPurgeInterval
 	}
 
 	if cfg.Now == nil {
@@ -458,11 +495,69 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 // Close releases background workers and ephemeral artifact storage.
 func (s *Server) Close() error {
+	s.closeOnce.Do(func() {
+		if s.grantPurgeStop != nil {
+			close(s.grantPurgeStop)
+		}
+
+		if s.grantPurgeDone != nil {
+			<-s.grantPurgeDone
+		}
+	})
+
 	if s.artifacts != nil {
 		return s.artifacts.Close()
 	}
 
 	return nil
+}
+
+// startGrantPurgeWorker launches the server-lifetime background grant purge worker.
+// It is stopped deterministically by Server.Close rather than bound to a caller context.
+var startGrantPurgeWorker = func(s *Server, grants GrantStore, interval time.Duration) {
+	go s.runGrantPurgeLoop(grants, interval)
+}
+
+func (s *Server) runGrantPurgeLoop(grants GrantStore, interval time.Duration) {
+	defer close(s.grantPurgeDone)
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.grantPurgeStop:
+			return
+		case <-ticker.C:
+			s.sweepExpiredGrants(grants)
+		}
+	}
+}
+
+type grantPurgeContext struct {
+	stop <-chan struct{}
+}
+
+func (c grantPurgeContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+
+func (c grantPurgeContext) Done() <-chan struct{} { return c.stop }
+
+func (c grantPurgeContext) Err() error {
+	select {
+	case <-c.stop:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+func (c grantPurgeContext) Value(any) any { return nil }
+
+func (s *Server) sweepExpiredGrants(grants GrantStore) {
+	sweepCtx := grantPurgeContext{stop: s.grantPurgeStop}
+	now := s.nowFn().UTC()
+	_, _ = grants.PurgeExpiredPendingGrants(sweepCtx, now)
+	_, _ = grants.PurgeExpiredGrants(sweepCtx, now)
 }
 
 func (s *Server) providerConfigured(provider Provider) bool {
