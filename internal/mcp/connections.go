@@ -124,6 +124,7 @@ type connectionManager struct {
 	nowFn              func() time.Time
 
 	mu                sync.Mutex
+	closed            bool
 	usedNonces        map[string]time.Time
 	sealedBeginTxs    map[string]SealedPendingTx
 	sealedCallbackTxs map[string]SealedPendingTx
@@ -131,8 +132,9 @@ type connectionManager struct {
 	disconnectSeq     uint64
 	disconnectedAt    map[memoryCredKey]disconnectWatermark
 
-	sealedGrantLocksMu sync.Mutex
-	sealedGrantLocks   map[string]*refCountedMutex
+	sealedGrantLocksMu          sync.Mutex
+	sealedGrantLocks            map[string]*refCountedMutex
+	onBeforeStoreSealedCallback func()
 }
 
 type connectionStartTicket struct {
@@ -461,6 +463,13 @@ func (m *connectionManager) startSealedConnection(req SealedStartRequest) (Seale
 	}
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		wipeSealedPendingTx(&tx)
+
+		return SealedStartResponse{}, errCustodyEngineClosed
+	}
+
 	m.pruneSealedMapsLocked(now)
 	tx.StartSeq = m.disconnectSeq
 	m.sealedBeginTxs[beginHandle] = cloneSealedPendingTx(tx)
@@ -533,21 +542,86 @@ func (m *connectionManager) cancelSealedGrant(tenant TenantKey, grantID []byte) 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.closed {
+		return
+	}
+
 	m.pruneSealedMapsLocked(now)
 
 	for handle, tx := range m.sealedBeginTxs {
 		if tx.Tenant == normTenant && hex.EncodeToString(tx.GrantID) == grantHex {
+			wipeSealedPendingTx(&tx)
 			delete(m.sealedBeginTxs, handle)
 		}
 	}
 
 	for handle, tx := range m.sealedCallbackTxs {
 		if tx.Tenant == normTenant && hex.EncodeToString(tx.GrantID) == grantHex {
+			wipeSealedPendingTx(&tx)
 			delete(m.sealedCallbackTxs, handle)
 		}
 	}
 
 	m.canceledGrants[grantHex] = now.Add(defaultConnStateTTL)
+}
+
+func (m *connectionManager) Close() {
+	if m == nil {
+		return
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.closed = true
+
+	for h, tx := range m.sealedBeginTxs {
+		wipeSealedPendingTx(&tx)
+		delete(m.sealedBeginTxs, h)
+	}
+
+	for h, tx := range m.sealedCallbackTxs {
+		wipeSealedPendingTx(&tx)
+		delete(m.sealedCallbackTxs, h)
+	}
+
+	clear(m.canceledGrants)
+	clear(m.usedNonces)
+}
+
+func (m *connectionManager) Sweep(now time.Time) {
+	if m == nil {
+		return
+	}
+
+	if now.IsZero() {
+		now = m.nowFn()
+	}
+
+	nowUTC := now.UTC()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.closed {
+		return
+	}
+
+	m.pruneSealedMapsLocked(nowUTC)
+}
+
+func wipeSealedPendingTx(tx *SealedPendingTx) {
+	if tx == nil {
+		return
+	}
+
+	clear(tx.GrantID)
+	clear(tx.VaultID)
+	clear(tx.RecipientHash)
+	clear(tx.Services)
+	clear(tx.RequestedScopes)
+
+	*tx = SealedPendingTx{}
 }
 
 func (m *connectionManager) recordDisconnect(tenant TenantKey, provider Provider, account string) {
@@ -579,12 +653,14 @@ func (m *connectionManager) recordDisconnect(tenant TenantKey, provider Provider
 func (m *connectionManager) pruneSealedMapsLocked(now time.Time) {
 	for h, tx := range m.sealedBeginTxs {
 		if now.After(tx.ExpiresAt) {
+			wipeSealedPendingTx(&tx)
 			delete(m.sealedBeginTxs, h)
 		}
 	}
 
 	for h, tx := range m.sealedCallbackTxs {
 		if now.After(tx.ExpiresAt) {
+			wipeSealedPendingTx(&tx)
 			delete(m.sealedCallbackTxs, h)
 		}
 	}
@@ -650,6 +726,10 @@ func (m *connectionManager) isSealedTxAborted(tx SealedPendingTx, provider Provi
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if m.closed {
+		return true
+	}
 
 	if exp, canceled := m.canceledGrants[grantHex]; canceled && !now.After(exp) {
 		return true
@@ -965,7 +1045,13 @@ func (m *connectionManager) handleBeginGet(w http.ResponseWriter, r *http.Reques
 func (m *connectionManager) handleSealedBeginGet(w http.ResponseWriter, provider Provider, rawHandle string) {
 	tx, err := m.peekSealedBeginTx(provider, rawHandle)
 	if err != nil {
+		if errors.Is(err, errCustodyEngineClosed) {
+			writeConnectionHTML(w, http.StatusServiceUnavailable, "Service Unavailable", "Server is shutting down; please restart your connection.")
+			return
+		}
+
 		writeConnectionHTML(w, http.StatusBadRequest, "Expired Connection Link", "This connection link has expired or was already used.")
+
 		return
 	}
 
@@ -1134,7 +1220,13 @@ func (m *connectionManager) handleSealedBeginPost(
 ) {
 	tx, err := m.consumeSealedBeginTx(provider, rawHandle)
 	if err != nil {
+		if errors.Is(err, errCustodyEngineClosed) {
+			writeConnectionHTML(w, http.StatusServiceUnavailable, "Service Unavailable", "Server is shutting down; please restart your connection.")
+			return
+		}
+
 		writeConnectionHTML(w, http.StatusBadRequest, "Expired Connection Link", "This connection link has expired or was already used.")
+
 		return
 	}
 
@@ -1194,7 +1286,19 @@ func (m *connectionManager) handleSealedBeginPost(
 
 	callbackHandle := sealedCallbackPrefix + rawCallbackHandle
 
+	if m.onBeforeStoreSealedCallback != nil {
+		m.onBeforeStoreSealedCallback()
+	}
+
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		wipeSealedPendingTx(&cbTx)
+		writeConnectionHTML(w, http.StatusServiceUnavailable, "Service Unavailable", "Server is shutting down; please restart your connection.")
+
+		return
+	}
+
 	m.pruneSealedMapsLocked(now)
 	m.sealedCallbackTxs[callbackHandle] = cloneSealedPendingTx(cbTx)
 	m.mu.Unlock()
@@ -1377,7 +1481,13 @@ func (m *connectionManager) handleSealedCallback(
 ) {
 	tx, err := m.consumeSealedCallbackTx(provider, rawHandle, bindCookieValue)
 	if err != nil {
+		if errors.Is(err, errCustodyEngineClosed) {
+			writeConnectionHTML(w, http.StatusServiceUnavailable, "Service Unavailable", "Server is shutting down; please restart your connection.")
+			return
+		}
+
 		writeConnectionHTML(w, http.StatusBadRequest, "Invalid or Expired State", "The authorization session expired, mismatched browser binding, or was already used.")
+
 		return
 	}
 
@@ -1860,6 +1970,10 @@ func (m *connectionManager) peekSealedBeginTx(provider Provider, rawHandle strin
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.closed {
+		return SealedPendingTx{}, errCustodyEngineClosed
+	}
+
 	m.pruneSealedMapsLocked(now)
 
 	tx, ok := m.sealedBeginTxs[rawHandle]
@@ -1868,7 +1982,9 @@ func (m *connectionManager) peekSealedBeginTx(provider Provider, rawHandle strin
 	}
 
 	if exp, canceled := m.canceledGrants[hex.EncodeToString(tx.GrantID)]; canceled && !now.After(exp) {
+		wipeSealedPendingTx(&tx)
 		delete(m.sealedBeginTxs, rawHandle)
+
 		return SealedPendingTx{}, errSealedTxCanceled
 	}
 
@@ -1885,6 +2001,10 @@ func (m *connectionManager) consumeSealedBeginTx(provider Provider, rawHandle st
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.closed {
+		return SealedPendingTx{}, errCustodyEngineClosed
+	}
+
 	m.pruneSealedMapsLocked(now)
 
 	tx, ok := m.sealedBeginTxs[rawHandle]
@@ -1896,13 +2016,16 @@ func (m *connectionManager) consumeSealedBeginTx(provider Provider, rawHandle st
 		return SealedPendingTx{}, errSealedTxNotFound
 	}
 
+	cloned := cloneSealedPendingTx(tx)
+	wipeSealedPendingTx(&tx)
 	delete(m.sealedBeginTxs, rawHandle)
 
-	if exp, canceled := m.canceledGrants[hex.EncodeToString(tx.GrantID)]; canceled && !now.After(exp) {
+	if exp, canceled := m.canceledGrants[hex.EncodeToString(cloned.GrantID)]; canceled && !now.After(exp) {
+		wipeSealedPendingTx(&cloned)
 		return SealedPendingTx{}, errSealedTxCanceled
 	}
 
-	return cloneSealedPendingTx(tx), nil
+	return cloned, nil
 }
 
 func (m *connectionManager) consumeSealedCallbackTx(
@@ -1920,6 +2043,10 @@ func (m *connectionManager) consumeSealedCallbackTx(
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.closed {
+		return SealedPendingTx{}, errCustodyEngineClosed
+	}
+
 	m.pruneSealedMapsLocked(now)
 
 	tx, ok := m.sealedCallbackTxs[rawHandle]
@@ -1932,13 +2059,16 @@ func (m *connectionManager) consumeSealedCallbackTx(
 		return SealedPendingTx{}, errSealedTxNotFound
 	}
 
+	cloned := cloneSealedPendingTx(tx)
+	wipeSealedPendingTx(&tx)
 	delete(m.sealedCallbackTxs, rawHandle)
 
-	if exp, canceled := m.canceledGrants[hex.EncodeToString(tx.GrantID)]; canceled && !now.After(exp) {
+	if exp, canceled := m.canceledGrants[hex.EncodeToString(cloned.GrantID)]; canceled && !now.After(exp) {
+		wipeSealedPendingTx(&cloned)
 		return SealedPendingTx{}, errSealedTxCanceled
 	}
 
-	return cloneSealedPendingTx(tx), nil
+	return cloned, nil
 }
 
 type googleCodeExchangeResult struct {

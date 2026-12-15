@@ -571,6 +571,10 @@ func (s *Server) Close() error {
 		if s.custody != nil {
 			s.custody.Close()
 		}
+
+		if s.connections != nil {
+			s.connections.Close()
+		}
 	})
 
 	if s.artifacts != nil {
@@ -637,6 +641,10 @@ func (s *Server) sweepExpiredGrants(grants GrantStore) {
 
 	if s.custody != nil {
 		s.custody.Sweep(now)
+	}
+
+	if s.connections != nil {
+		s.connections.Sweep(now)
 	}
 }
 

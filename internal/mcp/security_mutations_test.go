@@ -3240,6 +3240,59 @@ func runConnectionConsentFlow(
 	return cbRec, state
 }
 
+func prepareConnectionBeginPost(
+	ctx context.Context,
+	t *testing.T,
+	srv *Server,
+	provider Provider,
+	authURL string,
+) *http.Request {
+	t.Helper()
+
+	u, err := url.Parse(authURL)
+	if err != nil {
+		t.Fatalf("parse auth url: %v", err)
+	}
+
+	getReq := httptest.NewRequestWithContext(ctx, http.MethodGet, u.RequestURI(), nil)
+	getRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(getRec, getReq)
+
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("begin GET HTTP %d, want 200", getRec.Code)
+	}
+
+	resp := getRec.Result()
+	defer func() { _ = resp.Body.Close() }()
+
+	var bindCookie, csrfCookie *http.Cookie
+
+	for _, c := range resp.Cookies() {
+		switch c.Name {
+		case connBindCookieName:
+			bindCookie = c
+		case connCSRFCookieName:
+			csrfCookie = c
+		}
+	}
+
+	if bindCookie == nil || csrfCookie == nil {
+		t.Fatalf("missing bind/csrf cookies from begin GET")
+	}
+
+	form := url.Values{
+		"ticket":     {u.Query().Get("ticket")},
+		"csrf_token": {csrfCookie.Value},
+		"decision":   {"approve"},
+	}
+	postReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/connections/"+string(provider)+"/begin", strings.NewReader(form.Encode()))
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postReq.AddCookie(bindCookie)
+	postReq.AddCookie(csrfCookie)
+
+	return postReq
+}
+
 type countingTokenStore struct {
 	ProviderTokenStore
 	GrantStore
@@ -5709,12 +5762,29 @@ func TestSecurityMutation_23_ClientCustodyEndToEndAndCrashSafety(t *testing.T) {
 				}
 
 				// 11a. Synthetic Google refresh_token_expires_in = 3600 -> 1h lifetime (NOT 90d), pending_until = min(5m, 1h) = 5m.
+				want1hExpiry := now.Add(3600 * time.Second).Unix()
+				want5mPending := now.Add(defaultSealedPendingTTL).Unix()
+
 				var observedPendingUntil *int64
 				ttlAPI.onBeforeAck = func(ackReq grantclient.AckRequest) {
 					if ackReq.Generation == 1 {
 						h, hErr := ttlGrantStore.GetGrant(ctx, aliceTenant, ackReq.GrantID)
 						if hErr != nil {
 							t.Fatalf("GetGrant pending gen 1: %v", hErr)
+						}
+
+						preRec, rErr := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, ackReq.GrantID)
+						if rErr != nil {
+							t.Fatalf("LoadRecord staged gen 1 before ACK: %v", rErr)
+						}
+
+						if preRec.Generation != 1 || !preRec.PendingAck {
+							t.Fatalf("pre-ACK gen 1 local record = (gen=%d pending_ack=%v), want gen=1 pending_ack=true", preRec.Generation, preRec.PendingAck)
+						}
+
+						preBinding, _, iErr := grantseal.InspectGrant(preRec.Blob)
+						if iErr != nil || int64(preBinding.ExpiresAt) != want1hExpiry || int64(preBinding.ExpiresAt) != h.ExpiresAt {
+							t.Fatalf("pre-ACK gen 1 GrantBinding.ExpiresAt = %d (err=%v), want %d and head.ExpiresAt=%d", preBinding.ExpiresAt, iErr, want1hExpiry, h.ExpiresAt)
 						}
 
 						if h.PendingUntil != nil {
@@ -5742,9 +5812,6 @@ func TestSecurityMutation_23_ClientCustodyEndToEndAndCrashSafety(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Enroll with refresh_token_expires_in=3600: %v", err)
 				}
-
-				want1hExpiry := now.Add(3600 * time.Second).Unix()
-				want5mPending := now.Add(defaultSealedPendingTTL).Unix()
 
 				if observedPendingUntil == nil || *observedPendingUntil != want5mPending {
 					t.Fatalf("pending_until for 1h grant = %v, want %d", observedPendingUntil, want5mPending)
@@ -5823,6 +5890,20 @@ func TestSecurityMutation_23_ClientCustodyEndToEndAndCrashSafety(t *testing.T) {
 							t.Fatalf("GetGrant staged gen 3 before ACK: %v", hErr)
 						}
 
+						preRec, rErr := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, ackReq.GrantID)
+						if rErr != nil {
+							t.Fatalf("LoadRecord staged gen 3 before ACK: %v", rErr)
+						}
+
+						if preRec.Generation != 3 || !preRec.PendingAck {
+							t.Fatalf("pre-ACK gen 3 local record = (gen=%d pending_ack=%v), want gen=3 pending_ack=true", preRec.Generation, preRec.PendingAck)
+						}
+
+						preBinding, _, iErr := grantseal.InspectGrant(preRec.Blob)
+						if iErr != nil || int64(preBinding.ExpiresAt) != wantClampedExp || int64(preBinding.ExpiresAt) != h.ExpiresAt {
+							t.Fatalf("pre-ACK gen 3 GrantBinding.ExpiresAt = %d (err=%v), want %d and head.ExpiresAt=%d", preBinding.ExpiresAt, iErr, wantClampedExp, h.ExpiresAt)
+						}
+
 						observedPreAckHead = h
 						sawPreAckGen3 = true
 					}
@@ -5888,6 +5969,20 @@ func TestSecurityMutation_23_ClientCustodyEndToEndAndCrashSafety(t *testing.T) {
 						h, hErr := ttlGrantStore.GetGrant(ctx, aliceTenant, ackReq.GrantID)
 						if hErr != nil {
 							t.Fatalf("GetGrant staged gen 4 before ACK: %v", hErr)
+						}
+
+						preRec, rErr := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, ackReq.GrantID)
+						if rErr != nil {
+							t.Fatalf("LoadRecord staged gen 4 before ACK: %v", rErr)
+						}
+
+						if preRec.Generation != 4 || !preRec.PendingAck {
+							t.Fatalf("pre-ACK gen 4 local record = (gen=%d pending_ack=%v), want gen=4 pending_ack=true", preRec.Generation, preRec.PendingAck)
+						}
+
+						preBinding, _, iErr := grantseal.InspectGrant(preRec.Blob)
+						if iErr != nil || int64(preBinding.ExpiresAt) != wantShortOnlyExp || int64(preBinding.ExpiresAt) != h.ExpiresAt {
+							t.Fatalf("pre-ACK gen 4 GrantBinding.ExpiresAt = %d (err=%v), want %d and head.ExpiresAt=%d", preBinding.ExpiresAt, iErr, wantShortOnlyExp, h.ExpiresAt)
 						}
 
 						observedPreAckGen4 = h
@@ -5977,12 +6072,27 @@ func TestSecurityMutation_23_ClientCustodyEndToEndAndCrashSafety(t *testing.T) {
 				// 11d. Short refresh_token_expires_in = 120s (< 5m pending window): pending_until MUST be capped to grantExpiresAt!
 				emailMode.Store(2)
 				enrollRefreshTTL.Store(120)
+				wantShortExp := nowFn().Add(120 * time.Second).Unix()
 				observedPendingUntil = nil
 
 				ttlAPI.onBeforeAck = func(ackReq grantclient.AckRequest) {
 					h, hErr := ttlGrantStore.GetGrant(ctx, aliceTenant, ackReq.GrantID)
 					if hErr != nil {
 						t.Fatalf("GetGrant pending short grant: %v", hErr)
+					}
+
+					preRec, rErr := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, ackReq.GrantID)
+					if rErr != nil {
+						t.Fatalf("LoadRecord pending short grant before ACK: %v", rErr)
+					}
+
+					if preRec.Generation != 1 || !preRec.PendingAck {
+						t.Fatalf("pre-ACK short grant local record = (gen=%d pending_ack=%v), want gen=1 pending_ack=true", preRec.Generation, preRec.PendingAck)
+					}
+
+					preBinding, _, iErr := grantseal.InspectGrant(preRec.Blob)
+					if iErr != nil || int64(preBinding.ExpiresAt) != wantShortExp || int64(preBinding.ExpiresAt) != h.ExpiresAt {
+						t.Fatalf("pre-ACK short grant GrantBinding.ExpiresAt = %d (err=%v), want %d and head.ExpiresAt=%d", preBinding.ExpiresAt, iErr, wantShortExp, h.ExpiresAt)
 					}
 
 					if h.PendingUntil != nil {
@@ -6010,7 +6120,6 @@ func TestSecurityMutation_23_ClientCustodyEndToEndAndCrashSafety(t *testing.T) {
 					t.Fatalf("Enroll with refresh_token_expires_in=120: %v", err)
 				}
 
-				wantShortExp := nowFn().Add(120 * time.Second).Unix()
 				if observedPendingUntil == nil || *observedPendingUntil != wantShortExp {
 					t.Fatalf("pending_until for 120s grant = %v, want capped %d", observedPendingUntil, wantShortExp)
 				}
@@ -6809,6 +6918,20 @@ func TestSecurityMutation_24_M365ClientCustodyRotationAndReplacementAck(t *testi
 							t.Fatalf("GetGrant m365 staged gen 2: %v", hErr)
 						}
 
+						preRec, rErr := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, ackReq.GrantID)
+						if rErr != nil {
+							t.Fatalf("LoadRecord m365 staged gen 2 before ACK: %v", rErr)
+						}
+
+						if preRec.Generation != 2 || !preRec.PendingAck {
+							t.Fatalf("m365 pre-ACK gen 2 local record = (gen=%d pending_ack=%v), want gen=2 pending_ack=true", preRec.Generation, preRec.PendingAck)
+						}
+
+						preBinding, _, iErr := grantseal.InspectGrant(preRec.Blob)
+						if iErr != nil || int64(preBinding.ExpiresAt) != want240Exp || int64(preBinding.ExpiresAt) != h.ExpiresAt {
+							t.Fatalf("m365 pre-ACK gen 2 GrantBinding.ExpiresAt = %d (err=%v), want %d and head.ExpiresAt=%d", preBinding.ExpiresAt, iErr, want240Exp, h.ExpiresAt)
+						}
+
 						preAckGen2 = h
 						sawPreAckGen2 = true
 					}
@@ -6855,6 +6978,34 @@ func TestSecurityMutation_24_M365ClientCustodyRotationAndReplacementAck(t *testi
 				setRefreshBehavior(true, 120, "", "offline_access Mail.Read")
 
 				want120Exp := now.Add(120 * time.Second).Unix()
+				var preAckGen3 GrantHead
+				sawPreAckGen3 := false
+
+				ttlAPI.onBeforeAck = func(ackReq grantclient.AckRequest) {
+					if ackReq.Generation == 3 {
+						h, hErr := ttlGrantStore.GetGrant(ctx, aliceTenant, ackReq.GrantID)
+						if hErr != nil {
+							t.Fatalf("GetGrant m365 staged gen 3: %v", hErr)
+						}
+
+						preRec, rErr := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, ackReq.GrantID)
+						if rErr != nil {
+							t.Fatalf("LoadRecord m365 staged gen 3 before ACK: %v", rErr)
+						}
+
+						if preRec.Generation != 3 || !preRec.PendingAck {
+							t.Fatalf("m365 pre-ACK gen 3 local record = (gen=%d pending_ack=%v), want gen=3 pending_ack=true", preRec.Generation, preRec.PendingAck)
+						}
+
+						preBinding, _, iErr := grantseal.InspectGrant(preRec.Blob)
+						if iErr != nil || int64(preBinding.ExpiresAt) != want120Exp || int64(preBinding.ExpiresAt) != h.ExpiresAt {
+							t.Fatalf("m365 pre-ACK gen 3 GrantBinding.ExpiresAt = %d (err=%v), want %d and head.ExpiresAt=%d", preBinding.ExpiresAt, iErr, want120Exp, h.ExpiresAt)
+						}
+
+						preAckGen3 = h
+						sawPreAckGen3 = true
+					}
+				}
 
 				resShortScope, err := ttlAdapter.ExecuteRead(ctx, grantclient.ReadRequest{
 					GrantID:    gidA,
@@ -6867,8 +7018,14 @@ func TestSecurityMutation_24_M365ClientCustodyRotationAndReplacementAck(t *testi
 						"top":     5,
 					},
 				})
+				ttlAPI.onBeforeAck = nil
+
 				if err != nil || !resShortScope.Rotated || resShortScope.Generation != 3 {
 					t.Fatalf("m365 shorter scope-change refresh = (%+v, %v), want rotated gen=3", resShortScope, err)
+				}
+
+				if !sawPreAckGen3 || preAckGen3.State != GrantStatePending || preAckGen3.ExpiresAt != want120Exp || preAckGen3.PendingUntil == nil || *preAckGen3.PendingUntil != want120Exp {
+					t.Fatalf("m365 pre-ACK gen 3 head = (saw=%v %+v), want pending expires_at=%d pending_until=%d", sawPreAckGen3, preAckGen3, want120Exp, want120Exp)
 				}
 
 				head120, err := ttlGrantStore.GetGrant(ctx, aliceTenant, gidA)
@@ -9273,10 +9430,43 @@ func TestClientCustodyR2_Finding2_ScheduledExpirySweepsRAMState(t *testing.T) {
 			// 3. Unused Offer on grant 2 -> 1 unused offer in RAM.
 			makeOfferAndUse(gid2, "alice-swp-2@example.test", false)
 
+			// 4. Two pending client starts: one awaiting browser consent (sealedBeginTxs) and one
+			//    approved to provider redirect (sealedCallbackTxs).
+			startPendingConsent := func(advanceToCallback bool) {
+				pendingPriv, _, kErr := grantseal.GenerateKeyPair()
+				if kErr != nil {
+					t.Fatalf("GenerateKeyPair: %v", kErr)
+				}
+
+				started, sErr := api.StartClientCustody(ctx, grantclient.StartRequest{
+					Mode:           string(CustodyClient),
+					Provider:       "m365",
+					Readonly:       &roTrue,
+					OwnerPublicKey: pendingPriv.PublicKeyBytes(),
+				})
+				if sErr != nil {
+					t.Fatalf("StartClientCustody: %v", sErr)
+				}
+
+				if !advanceToCallback {
+					return
+				}
+
+				postReq := prepareConnectionBeginPost(ctx, t, srv, ProviderM365, started.AuthorizeURL)
+				postRec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(postRec, postReq)
+
+				if postRec.Code != http.StatusSeeOther && postRec.Code != http.StatusFound {
+					t.Fatalf("begin POST HTTP %d, want redirect", postRec.Code)
+				}
+			}
+
+			startPendingConsent(false)
+			startPendingConsent(true)
+
 			// Inspect RAM before advancing clock.
-			inspectRAM := func() (claims, withheld, offers, handles int) {
+			inspectRAM := func() (claims, withheld, offers, handles, startTxs, callbackTxs int) {
 				srv.custody.mu.Lock()
-				defer srv.custody.mu.Unlock()
 
 				claims = len(srv.custody.claims)
 				for _, c := range srv.custody.claims {
@@ -9287,55 +9477,64 @@ func TestClientCustodyR2_Finding2_ScheduledExpirySweepsRAMState(t *testing.T) {
 
 				offers = len(srv.custody.offers)
 				handles = len(srv.custody.handles)
+				srv.custody.mu.Unlock()
 
-				return claims, withheld, offers, handles
+				srv.connections.mu.Lock()
+				startTxs = len(srv.connections.sealedBeginTxs)
+				callbackTxs = len(srv.connections.sealedCallbackTxs)
+				srv.connections.mu.Unlock()
+
+				return claims, withheld, offers, handles, startTxs, callbackTxs
 			}
 
-			c0, w0, o0, h0 := inspectRAM()
-			if c0 != 1 || w0 != 1 || o0 != 1 || h0 != 1 {
-				t.Fatalf("initial RAM counts = (claims=%d withheld=%d offers=%d handles=%d), want (1,1,1,1)", c0, w0, o0, h0)
+			c0, w0, o0, h0, s0, cb0 := inspectRAM()
+			if c0 != 3 || w0 != 1 || o0 != 1 || h0 != 1 || s0 != 1 || cb0 != 1 {
+				t.Fatalf("initial RAM counts = (claims=%d withheld=%d offers=%d handles=%d start=%d callback=%d), want (3,1,1,1,1,1)", c0, w0, o0, h0, s0, cb0)
 			}
 
-			// Advance clock +61s WITHOUT sending ANY further custody request and run server sweep!
+			// Advance clock +61s WITHOUT sending ANY further custody or connection request and run server sweep!
 			setTime(baseNow.Add(61 * time.Second))
 			srv.sweepExpiredGrants(grantStore) //nolint:contextcheck // Server sweep uses server-lifetime grantPurgeContext.
 
-			c1, w1, o1, h1 := inspectRAM()
-			if w1 != 0 || o1 != 0 || h1 != 0 || c1 != 1 {
-				t.Fatalf("after +61s sweep RAM counts = (claims=%d withheld=%d offers=%d handles=%d), want (1,0,0,0)", c1, w1, o1, h1)
+			c1, w1, o1, h1, s1, cb1 := inspectRAM()
+			if w1 != 0 || o1 != 0 || h1 != 0 || c1 != 3 || s1 != 1 || cb1 != 1 {
+				t.Fatalf("after +61s sweep RAM counts = (claims=%d withheld=%d offers=%d handles=%d start=%d callback=%d), want (3,0,0,0,1,1)", c1, w1, o1, h1, s1, cb1)
 			}
 
-			// Advance clock +361s WITHOUT sending ANY further custody request and run server sweep!
-			setTime(baseNow.Add(361 * time.Second))
+			// Advance clock +301s WITHOUT sending ANY further custody or connection request and run server sweep!
+			setTime(baseNow.Add(301 * time.Second))
 			srv.sweepExpiredGrants(grantStore) //nolint:contextcheck // Server sweep uses server-lifetime grantPurgeContext.
 
-			c2, w2, o2, h2 := inspectRAM()
-			if c2 != 0 || w2 != 0 || o2 != 0 || h2 != 0 {
-				t.Fatalf("after +361s sweep RAM counts = (claims=%d withheld=%d offers=%d handles=%d), want (0,0,0,0)", c2, w2, o2, h2)
+			c2, w2, o2, h2, s2, cb2 := inspectRAM()
+			if c2 != 0 || w2 != 0 || o2 != 0 || h2 != 0 || s2 != 0 || cb2 != 0 {
+				t.Fatalf("after +301s sweep RAM counts = (claims=%d withheld=%d offers=%d handles=%d start=%d callback=%d), want (0,0,0,0,0,0)", c2, w2, o2, h2, s2, cb2)
 			}
 
-			// Also verify idle periodic background sweep evicts an expired offer automatically
-			// with ZERO manual Sweep calls and ZERO further custody requests!
+			// Also verify idle periodic background sweep evicts expired offer AND pending start/callback
+			// entries automatically with ZERO manual Sweep calls and ZERO further requests!
 			setTime(baseNow.Add(400 * time.Second))
 			makeOfferAndUse(gid2, "alice-swp-2@example.test", false)
+			startPendingConsent(false)
+			startPendingConsent(true)
 
-			if _, _, oBefore, _ := inspectRAM(); oBefore != 1 {
-				t.Fatalf("before idle ticker sweep offers = %d, want 1", oBefore)
+			if _, _, oBefore, _, sBefore, cbBefore := inspectRAM(); oBefore != 1 || sBefore != 1 || cbBefore != 1 {
+				t.Fatalf("before idle ticker sweep (offers=%d start=%d callback=%d), want (1,1,1)", oBefore, sBefore, cbBefore)
 			}
 
-			setTime(baseNow.Add(461 * time.Second))
+			setTime(baseNow.Add(701 * time.Second))
 
 			deadline := time.Now().Add(2 * time.Second)
 			for time.Now().Before(deadline) {
-				if _, _, oNow, _ := inspectRAM(); oNow == 0 {
+				cNow, _, oNow, _, sNow, cbNow := inspectRAM()
+				if cNow == 0 && oNow == 0 && sNow == 0 && cbNow == 0 {
 					break
 				}
 
 				time.Sleep(5 * time.Millisecond)
 			}
 
-			if _, _, oAfter, _ := inspectRAM(); oAfter != 0 {
-				t.Fatalf("idle background ticker did not evict expired offer (remaining=%d)", oAfter)
+			if cAfter, _, oAfter, _, sAfter, cbAfter := inspectRAM(); cAfter != 0 || oAfter != 0 || sAfter != 0 || cbAfter != 0 {
+				t.Fatalf("idle background ticker did not evict expired state (claims=%d offers=%d start=%d callback=%d)", cAfter, oAfter, sAfter, cbAfter)
 			}
 
 			// Verify Close() stops background purge worker & sweep timer cleanly with no leaks.
@@ -9354,8 +9553,14 @@ func TestClientCustodyR2_Finding2_ScheduledExpirySweepsRAMState(t *testing.T) {
 			timerNil := srv.custody.sweepTimer == nil
 			srv.custody.mu.Unlock()
 
-			if !closed || !timerNil {
-				t.Fatalf("after Close(): custody closed=%v timerNil=%v, want true, true", closed, timerNil)
+			srv.connections.mu.Lock()
+			connClosed := srv.connections.closed
+			connStarts := len(srv.connections.sealedBeginTxs)
+			connCallbacks := len(srv.connections.sealedCallbackTxs)
+			srv.connections.mu.Unlock()
+
+			if !closed || !timerNil || !connClosed || connStarts != 0 || connCallbacks != 0 {
+				t.Fatalf("after Close(): custody closed=%v timerNil=%v connClosed=%v start=%d callback=%d", closed, timerNil, connClosed, connStarts, connCallbacks)
 			}
 		})
 	}
@@ -9844,19 +10049,89 @@ func TestClientCustodyFinding4_ShutdownDuringInFlightRefreshLeavesRAMEmpty(t *te
 				// Wait deterministically until the in-flight provider refresh request is inside the mock server.
 				<-refreshEntered
 
-				// Close the server mid-exchange, then release the mock provider response.
+				// Populate additional pending browser consent state before Close():
+				// 1. One pending start awaiting consent (sealedBeginTxs).
+				// 2. One approved consent awaiting provider callback (sealedCallbackTxs).
+				// 3. One racing begin-to-callback transition parked right before callback map insertion.
+				startExtra := func() grantclient.StartResponse {
+					extraPriv, _, kErr := grantseal.GenerateKeyPair()
+					if kErr != nil {
+						t.Fatalf("GenerateKeyPair: %v", kErr)
+					}
+
+					started, sErr := api.StartClientCustody(ctx, grantclient.StartRequest{
+						Mode:           string(CustodyClient),
+						Provider:       "m365",
+						Services:       []string{"outlook"},
+						Readonly:       &roTrue,
+						OwnerPublicKey: extraPriv.PublicKeyBytes(),
+					})
+					if sErr != nil {
+						t.Fatalf("StartClientCustody before Close(): %v", sErr)
+					}
+
+					return started
+				}
+
+				_ = startExtra()
+
+				cbStart := startExtra()
+				cbPostReq := prepareConnectionBeginPost(ctx, t, srv, ProviderM365, cbStart.AuthorizeURL)
+				cbPostRec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(cbPostRec, cbPostReq)
+
+				if cbPostRec.Code != http.StatusSeeOther && cbPostRec.Code != http.StatusFound {
+					t.Fatalf("callback-pending begin POST HTTP %d, want redirect", cbPostRec.Code)
+				}
+
+				raceStart := startExtra()
+				racePostReq := prepareConnectionBeginPost(ctx, t, srv, ProviderM365, raceStart.AuthorizeURL)
+
+				beginTransitionEntered := make(chan struct{})
+				releaseBeginTransition := make(chan struct{})
+				srv.connections.onBeforeStoreSealedCallback = func() {
+					close(beginTransitionEntered)
+					<-releaseBeginTransition
+				}
+
+				racePostDone := make(chan int, 1)
+
+				go func() {
+					raceRec := httptest.NewRecorder()
+					srv.Handler().ServeHTTP(raceRec, racePostReq)
+
+					racePostDone <- raceRec.Code
+				}()
+
+				<-beginTransitionEntered
+
+				srv.connections.mu.Lock()
+				preCloseStarts := len(srv.connections.sealedBeginTxs)
+				preCloseCallbacks := len(srv.connections.sealedCallbackTxs)
+				srv.connections.mu.Unlock()
+
+				if preCloseStarts != 1 || preCloseCallbacks != 1 {
+					t.Fatalf("pre-Close() connection maps = (start=%d callback=%d), want (1,1)", preCloseStarts, preCloseCallbacks)
+				}
+
+				// Close the server mid-exchange & mid-consent-transition, then release both blocked operations.
 				if closeErr := srv.Close(); closeErr != nil {
 					t.Fatalf("srv.Close: %v", closeErr)
 				}
 
 				close(releaseRefresh)
+				close(releaseBeginTransition)
 
 				res := <-useDone
 				if res.err == nil {
 					t.Fatalf("expected UseClientCustody to fail after mid-exchange Close(), got %+v", res.resp)
 				}
 
-				// Post-close OfferClientCustody MUST also fail and never repopulate RAM.
+				if raceCode := <-racePostDone; raceCode != http.StatusServiceUnavailable {
+					t.Fatalf("racing begin-to-callback POST HTTP %d, want 503 after Close()", raceCode)
+				}
+
+				// Post-close OfferClientCustody and StartClientCustody MUST fail and never repopulate RAM.
 				if _, postOfferErr := api.OfferClientCustody(ctx, grantclient.OfferRequest{
 					Blob:           rec1.Blob,
 					SignerID:       rec1.SignerID,
@@ -9867,7 +10142,29 @@ func TestClientCustodyFinding4_ShutdownDuringInFlightRefreshLeavesRAMEmpty(t *te
 					t.Fatal("expected OfferClientCustody after Close() to fail")
 				}
 
-				// Assert ZERO entries across ALL custody RAM maps and nil sweep timer!
+				if _, postStartErr := api.StartClientCustody(ctx, grantclient.StartRequest{
+					Mode:           string(CustodyClient),
+					Provider:       "m365",
+					Services:       []string{"outlook"},
+					Readonly:       &roTrue,
+					OwnerPublicKey: ownerPriv.PublicKeyBytes(),
+				}); postStartErr == nil {
+					t.Fatal("expected StartClientCustody after Close() to fail")
+				}
+
+				if _, directStartErr := srv.connections.startSealedConnection(SealedStartRequest{
+					Mode:          CustodyClient,
+					Tenant:        aliceTenant,
+					Provider:      ProviderM365,
+					RecipientHash: make([]byte, grantHashLen),
+					Services:      []string{"outlook"},
+					Readonly:      &roTrue,
+					Sink:          &clientCustodyGrantSink{engine: srv.custody},
+				}); !errors.Is(directStartErr, errCustodyEngineClosed) {
+					t.Fatalf("direct startSealedConnection after Close() = %v, want errCustodyEngineClosed", directStartErr)
+				}
+
+				// Assert ZERO entries across ALL custody RAM maps, nil sweep timer, AND empty connection maps!
 				srv.custody.mu.Lock()
 				gotClaims := len(srv.custody.claims)
 				gotOffers := len(srv.custody.offers)
@@ -9877,15 +10174,25 @@ func TestClientCustodyFinding4_ShutdownDuringInFlightRefreshLeavesRAMEmpty(t *te
 				gotClosed := srv.custody.closed
 				srv.custody.mu.Unlock()
 
-				if !gotClosed || gotClaims != 0 || gotOffers != 0 || gotHandles != 0 || gotGrantAccounts != 0 || !gotTimerNil {
+				srv.connections.mu.Lock()
+				gotConnClosed := srv.connections.closed
+				gotStartTxs := len(srv.connections.sealedBeginTxs)
+				gotCallbackTxs := len(srv.connections.sealedCallbackTxs)
+				srv.connections.mu.Unlock()
+
+				if !gotClosed || gotClaims != 0 || gotOffers != 0 || gotHandles != 0 || gotGrantAccounts != 0 || !gotTimerNil ||
+					!gotConnClosed || gotStartTxs != 0 || gotCallbackTxs != 0 {
 					t.Fatalf(
-						"closed custody engine RAM not clean: closed=%v claims=%d offers=%d handles=%d grantAccounts=%d timerNil=%v",
+						"closed server RAM not clean: closed=%v claims=%d offers=%d handles=%d grantAccounts=%d timerNil=%v connClosed=%v start=%d callback=%d",
 						gotClosed,
 						gotClaims,
 						gotOffers,
 						gotHandles,
 						gotGrantAccounts,
 						gotTimerNil,
+						gotConnClosed,
+						gotStartTxs,
+						gotCallbackTxs,
 					)
 				}
 
