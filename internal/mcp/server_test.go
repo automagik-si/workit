@@ -535,6 +535,7 @@ func TestServer_MCPInitializeInstructions(t *testing.T) {
 		want := "Call workit_connection_status first to check linked accounts and available providers. " +
 			"If no account is linked, call workit_connect_provider and share the authorization link with the user. " +
 			"Use dedicated tools for simple requests, workit_read to batch up to 8 Google Workspace reads, and workit_describe to discover compiled operations. " +
+			"For compiled Google Workspace writes, call workit_describe with kind=\"write\", preview with workit_apply (dry_run=true), confirm with the user, and only then execute with workit_apply (dry_run=false). " +
 			"Ask the user before sending email, creating calendar events, or uploading files."
 		if got != want {
 			t.Fatalf("read-write instructions =\n%q\nwant:\n%q", got, want)

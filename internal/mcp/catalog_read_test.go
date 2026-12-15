@@ -959,7 +959,7 @@ func TestServer_MCPSessionProfilesCoreAndFull(t *testing.T) {
 		t.Fatalf("expected 400/-32602 for conflicting profiles, got %d %s", conflictRec.Code, conflictRec.Body.String())
 	}
 
-	// 3. Header X-Workit-MCP-Profile: core -> only 4 core tools, listChanged=false, legacy tool rejected with -32601.
+	// 3. Header X-Workit-MCP-Profile: core -> 5 core tools for eligible Google writer, listChanged=false, legacy tool rejected with -32601.
 	coreRec := initWith("/mcp", "core")
 	if coreRec.Code != http.StatusOK || !strings.Contains(coreRec.Body.String(), `"listChanged":false`) {
 		t.Fatalf("unexpected core initialize: %d %s", coreRec.Code, coreRec.Body.String())
@@ -979,8 +979,8 @@ func TestServer_MCPSessionProfilesCoreAndFull(t *testing.T) {
 	}
 	_ = json.Unmarshal(listRec.Body.Bytes(), &listResp)
 
-	if len(listResp.Result.Tools) != 4 {
-		t.Fatalf("expected 4 core tools, got %d: %+v", len(listResp.Result.Tools), listResp.Result.Tools)
+	if len(listResp.Result.Tools) != 5 {
+		t.Fatalf("expected 5 core tools for eligible Google writer, got %d: %+v", len(listResp.Result.Tools), listResp.Result.Tools)
 	}
 
 	gotNames := map[string]bool{}
@@ -988,7 +988,7 @@ func TestServer_MCPSessionProfilesCoreAndFull(t *testing.T) {
 		gotNames[tool.Name] = true
 	}
 
-	for _, want := range []string{"workit_connection_status", "workit_connect_provider", "workit_describe", "workit_read"} {
+	for _, want := range []string{"workit_connection_status", "workit_connect_provider", "workit_describe", "workit_read", "workit_apply"} {
 		if !gotNames[want] {
 			t.Fatalf("missing core tool %q in core profile: %+v", want, gotNames)
 		}

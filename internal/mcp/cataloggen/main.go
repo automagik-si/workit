@@ -63,6 +63,7 @@ var (
 	errInvalidRequiredAnyOf = errors.New("cataloggen: invalid required_any_of overlay")
 	errInvalidExample       = errors.New("cataloggen: operation example violates compiled parameter contract")
 	errInvalidRequiresField = errors.New("cataloggen: requires_fields set on operation that does not support fields")
+	errInvalidCatalogKind   = errors.New("cataloggen: unsupported -kind flag (expected read or write)")
 )
 
 type serviceSpec struct {
@@ -423,6 +424,7 @@ type discoveryMethod struct {
 	Parameters          map[string]discoveryParam `json:"parameters"`
 	Scopes              []string                  `json:"scopes"`
 	SupportsMediaUpload bool                      `json:"supportsMediaUpload"` //nolint:tagliatelle // Google Discovery schema.
+	Request             *discoverySchemaRef       `json:"request"`
 	Response            *discoverySchemaRef       `json:"response"`
 }
 
@@ -498,12 +500,18 @@ func main() {
 
 func run(args []string) error {
 	fs := flag.NewFlagSet("cataloggen", flag.ContinueOnError)
+	kind := fs.String("kind", kwRead, "catalog kind to compile (read or write)")
 	outPath := fs.String("out", "catalog_google.json", "output JSON file path")
 	apiDir := fs.String("api-dir", "", "optional override path to google.golang.org/api module directory")
 	sdkVersion := fs.String("sdk-version", "", "optional override for google.golang.org/api module version")
 
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("parse flags: %w", err)
+	}
+
+	resolvedKind := strings.ToLower(strings.TrimSpace(*kind))
+	if resolvedKind != kwRead && resolvedKind != "write" {
+		return fmt.Errorf("%w: %q", errInvalidCatalogKind, *kind)
 	}
 
 	resolvedDir := strings.TrimSpace(*apiDir)
@@ -524,7 +532,17 @@ func run(args []string) error {
 		}
 	}
 
-	raw, err := generateCatalog(resolvedDir, resolvedVer)
+	var (
+		raw []byte
+		err error
+	)
+
+	if resolvedKind == "write" {
+		raw, err = generateWriteCatalog(resolvedDir, resolvedVer)
+	} else {
+		raw, err = generateCatalog(resolvedDir, resolvedVer)
+	}
+
 	if err != nil {
 		return err
 	}
@@ -552,12 +570,14 @@ func resolveSDKModule(ctx context.Context) (string, string, error) {
 	return strings.TrimSpace(lines[0]), strings.TrimSpace(lines[1]), nil
 }
 
-func generateCatalog(apiDir, sdkVersion string) ([]byte, error) {
-	discovered := make(map[string]struct {
-		spec   serviceSpec
-		doc    discoveryDoc
-		method discoveryMethod
-	})
+type discoveredMethodEntry struct {
+	spec   serviceSpec
+	doc    discoveryDoc
+	method discoveryMethod
+}
+
+func loadDiscoveryMethods(apiDir string) (map[string]discoveredMethodEntry, error) {
+	discovered := make(map[string]discoveredMethodEntry)
 
 	for _, spec := range coreServices {
 		fullPath := filepath.Join(apiDir, filepath.FromSlash(spec.RelPath))
@@ -574,12 +594,17 @@ func generateCatalog(apiDir, sdkVersion string) ([]byte, error) {
 
 		methods := collectMethods(doc.Methods, doc.Resources)
 		for _, m := range methods {
-			discovered[m.ID] = struct {
-				spec   serviceSpec
-				doc    discoveryDoc
-				method discoveryMethod
-			}{spec: spec, doc: doc, method: m}
+			discovered[m.ID] = discoveredMethodEntry{spec: spec, doc: doc, method: m}
 		}
+	}
+
+	return discovered, nil
+}
+
+func generateCatalog(apiDir, sdkVersion string) ([]byte, error) {
+	discovered, err := loadDiscoveryMethods(apiDir)
+	if err != nil {
+		return nil, err
 	}
 
 	opIDs := make([]string, 0, len(approvedOps))

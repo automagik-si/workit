@@ -19,6 +19,7 @@ var (
 type mcpClientConfig struct {
 	tokenURL      string
 	baseTransport http.RoundTripper
+	noRedirects   bool
 }
 
 // MCPClientOption configures NewHTTPClientFromRefreshTokenWithOptions.
@@ -112,6 +113,12 @@ func NewRefreshTokenSource(
 		tokenClient.Transport = cfg.baseTransport
 	}
 
+	if cfg.noRedirects {
+		tokenClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return ErrRedirectNotAllowed
+		}
+	}
+
 	tokenCtx := context.WithValue(ctx, oauth2.HTTPClient, tokenClient)
 
 	return oauthCfg.TokenSource(tokenCtx, &oauth2.Token{RefreshToken: refreshToken}), nil
@@ -130,6 +137,17 @@ func WithMCPBaseTransport(rt http.RoundTripper) MCPClientOption {
 		if rt != nil {
 			cfg.baseTransport = rt
 		}
+	}
+}
+
+// ErrRedirectNotAllowed indicates an HTTP redirect was blocked by policy.
+var ErrRedirectNotAllowed = errors.New("googleapi: redirects are not allowed")
+
+// WithMCPNoRedirects configures the refresh-token HTTP client to reject all
+// 3xx redirects (including same-host redirects). Intended for write dispatch.
+func WithMCPNoRedirects() MCPClientOption {
+	return func(cfg *mcpClientConfig) {
+		cfg.noRedirects = true
 	}
 }
 

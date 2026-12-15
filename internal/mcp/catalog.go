@@ -304,8 +304,20 @@ func tokenizeSearchQuery(query string) []string {
 }
 
 func scoreCatalogOp(op *catalogOp, normQuery string, tokens []string) int {
-	lowerID := strings.ToLower(op.ID)
-	lowerDesc := strings.ToLower(op.Description)
+	return scoreOpMetadata(op.ID, op.Service, op.Description, op.Aliases, op.Params, normQuery, tokens)
+}
+
+func scoreOpMetadata(
+	id string,
+	service string,
+	desc string,
+	aliases []string,
+	params []catalogParam,
+	normQuery string,
+	tokens []string,
+) int {
+	lowerID := strings.ToLower(id)
+	lowerDesc := strings.ToLower(desc)
 	score := 0
 
 	switch {
@@ -317,11 +329,11 @@ func scoreCatalogOp(op *catalogOp, normQuery string, tokens []string) int {
 		score += 180
 	}
 
-	if op.Service == normQuery {
+	if service == normQuery {
 		score += 200
 	}
 
-	for _, alias := range op.Aliases {
+	for _, alias := range aliases {
 		lowerAlias := strings.ToLower(alias)
 		if lowerAlias == normQuery {
 			score += 250
@@ -331,7 +343,7 @@ func scoreCatalogOp(op *catalogOp, normQuery string, tokens []string) int {
 	}
 
 	for _, tok := range tokens {
-		if op.Service == tok {
+		if service == tok {
 			score += 80
 		}
 
@@ -339,7 +351,7 @@ func scoreCatalogOp(op *catalogOp, normQuery string, tokens []string) int {
 			score += 60
 		}
 
-		for _, alias := range op.Aliases {
+		for _, alias := range aliases {
 			lowerAlias := strings.ToLower(alias)
 			if lowerAlias == tok {
 				score += 70
@@ -352,7 +364,7 @@ func scoreCatalogOp(op *catalogOp, normQuery string, tokens []string) int {
 			score += 20
 		}
 
-		for _, p := range op.Params {
+		for _, p := range params {
 			if strings.Contains(strings.ToLower(p.Name), tok) {
 				score += 10
 				break

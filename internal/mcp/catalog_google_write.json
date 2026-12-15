@@ -1,0 +1,795 @@
+{
+  "schema_version": "workit.google_write_catalog.v1",
+  "sdk_module": "google.golang.org/api",
+  "sdk_version": "v0.260.0",
+  "catalog_hash": "2723191005cdd6b1454c5936b0e5cb3bef7da849f9772a149d2709f288121919",
+  "operations": [
+    {
+      "id": "docs.documents.batchUpdate",
+      "service": "docs",
+      "version": "v1",
+      "description": "Applies 1 to 100 atomic replaceAllText or insertText requests to a Google Doc. Pass writeControl.requiredRevisionId from a prior docs.documents.get read when updating existing content to guard against concurrent edits.",
+      "origin": "https://docs.googleapis.com",
+      "root_url": "https://docs.googleapis.com/",
+      "service_path": "",
+      "path": "v1/documents/{documentId}:batchUpdate",
+      "http_method": "POST",
+      "params": [
+        {
+          "name": "documentId",
+          "location": "path",
+          "type": "string",
+          "required": true,
+          "description": "The ID of the Google Doc to update."
+        }
+      ],
+      "scopes": [
+        "https://www.googleapis.com/auth/documents",
+        "https://www.googleapis.com/auth/drive",
+        "https://www.googleapis.com/auth/drive.file"
+      ],
+      "request_ref": "BatchUpdateDocumentRequest",
+      "response_ref": "BatchUpdateDocumentResponse",
+      "body_validator": "docs_documents_batch_update",
+      "body_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "requests": {
+            "description": "1 to 100 ordered requests, each containing exactly one allowed variant: replaceAllText ({containsText:{text,matchCase}, replaceText}) or insertText ({text, location:{index>=1}}).",
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array"
+          },
+          "writeControl": {
+            "additionalProperties": false,
+            "properties": {
+              "requiredRevisionId": {
+                "description": "Non-empty revision ID from a prior docs.documents.get read.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "requiredRevisionId"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "requests"
+        ],
+        "type": "object"
+      },
+      "aliases": [
+        "batchUpdate",
+        "doc",
+        "docs",
+        "document",
+        "edit",
+        "insert",
+        "replace",
+        "update",
+        "write"
+      ],
+      "example": {
+        "args": {
+          "documentId": "DOC_ID"
+        },
+        "body": {
+          "requests": [
+            {
+              "replaceAllText": {
+                "containsText": {
+                  "matchCase": true,
+                  "text": "DRAFT"
+                },
+                "replaceText": "FINAL"
+              }
+            }
+          ],
+          "writeControl": {
+            "requiredRevisionId": "REVISION_ID"
+          }
+        },
+        "dry_run": true,
+        "op": "docs.documents.batchUpdate"
+      }
+    },
+    {
+      "id": "docs.documents.create",
+      "service": "docs",
+      "version": "v1",
+      "description": "Creates a new blank Google Doc. Request body accepts only a non-blank title; additional fields are rejected locally. Returns the created documentId and revisionId.",
+      "origin": "https://docs.googleapis.com",
+      "root_url": "https://docs.googleapis.com/",
+      "service_path": "",
+      "path": "v1/documents",
+      "http_method": "POST",
+      "params": [],
+      "scopes": [
+        "https://www.googleapis.com/auth/documents",
+        "https://www.googleapis.com/auth/drive",
+        "https://www.googleapis.com/auth/drive.file"
+      ],
+      "request_ref": "Document",
+      "response_ref": "Document",
+      "body_validator": "docs_documents_create",
+      "body_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "title": {
+            "description": "Non-blank Google Doc title.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "type": "object"
+      },
+      "aliases": [
+        "create",
+        "doc",
+        "docs",
+        "document",
+        "new",
+        "write"
+      ],
+      "example": {
+        "body": {
+          "title": "Q4 Launch Plan"
+        },
+        "dry_run": true,
+        "op": "docs.documents.create"
+      }
+    },
+    {
+      "id": "sheets.spreadsheets.batchUpdate",
+      "service": "sheets",
+      "version": "v4",
+      "description": "Applies 1 to 100 atomic addSheet requests to add new tabs to a Google Spreadsheet. Only addSheet({properties:{title}}) is permitted; returns spreadsheetId and created sheetId replies.",
+      "origin": "https://sheets.googleapis.com",
+      "root_url": "https://sheets.googleapis.com/",
+      "service_path": "",
+      "path": "v4/spreadsheets/{spreadsheetId}:batchUpdate",
+      "http_method": "POST",
+      "params": [
+        {
+          "name": "spreadsheetId",
+          "location": "path",
+          "type": "string",
+          "required": true,
+          "description": "The ID of the spreadsheet to update."
+        }
+      ],
+      "scopes": [
+        "https://www.googleapis.com/auth/drive",
+        "https://www.googleapis.com/auth/drive.file",
+        "https://www.googleapis.com/auth/spreadsheets"
+      ],
+      "request_ref": "BatchUpdateSpreadsheetRequest",
+      "response_ref": "BatchUpdateSpreadsheetResponse",
+      "body_validator": "sheets_spreadsheets_batch_update",
+      "body_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "requests": {
+            "description": "1 to 100 ordered requests, each containing exactly one allowed variant: addSheet ({properties:{title}}).",
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "requests"
+        ],
+        "type": "object"
+      },
+      "aliases": [
+        "addSheet",
+        "batchUpdate",
+        "sheet",
+        "sheets",
+        "spreadsheet",
+        "tab",
+        "write"
+      ],
+      "example": {
+        "args": {
+          "spreadsheetId": "SHEET_ID"
+        },
+        "body": {
+          "requests": [
+            {
+              "addSheet": {
+                "properties": {
+                  "title": "Q4 Summary"
+                }
+              }
+            }
+          ]
+        },
+        "dry_run": true,
+        "op": "sheets.spreadsheets.batchUpdate"
+      }
+    },
+    {
+      "id": "sheets.spreadsheets.create",
+      "service": "sheets",
+      "version": "v4",
+      "description": "Creates a new Google Spreadsheet. Request body accepts only properties.title; additional fields are rejected locally. Returns the created spreadsheetId.",
+      "origin": "https://sheets.googleapis.com",
+      "root_url": "https://sheets.googleapis.com/",
+      "service_path": "",
+      "path": "v4/spreadsheets",
+      "http_method": "POST",
+      "params": [],
+      "scopes": [
+        "https://www.googleapis.com/auth/drive",
+        "https://www.googleapis.com/auth/drive.file",
+        "https://www.googleapis.com/auth/spreadsheets"
+      ],
+      "request_ref": "Spreadsheet",
+      "response_ref": "Spreadsheet",
+      "body_validator": "sheets_spreadsheets_create",
+      "body_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "properties": {
+            "additionalProperties": false,
+            "properties": {
+              "title": {
+                "description": "Non-blank Google Spreadsheet title.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "title"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "properties"
+        ],
+        "type": "object"
+      },
+      "aliases": [
+        "create",
+        "new",
+        "sheet",
+        "sheets",
+        "spreadsheet",
+        "workbook",
+        "write"
+      ],
+      "example": {
+        "body": {
+          "properties": {
+            "title": "Q4 Budget"
+          }
+        },
+        "dry_run": true,
+        "op": "sheets.spreadsheets.create"
+      }
+    },
+    {
+      "id": "sheets.spreadsheets.values.append",
+      "service": "sheets",
+      "version": "v4",
+      "description": "Appends rows after the last row of a table found in the specified A1 range. Prefer valueInputOption=\"RAW\" for literal data; \"USER_ENTERED\" interprets formulas and formatting.",
+      "origin": "https://sheets.googleapis.com",
+      "root_url": "https://sheets.googleapis.com/",
+      "service_path": "",
+      "path": "v4/spreadsheets/{spreadsheetId}/values/{range}:append",
+      "http_method": "POST",
+      "params": [
+        {
+          "name": "insertDataOption",
+          "location": "query",
+          "type": "string",
+          "enum": [
+            "INSERT_ROWS",
+            "OVERWRITE"
+          ],
+          "description": "Optional insert mode: INSERT_ROWS inserts new rows for appended values; OVERWRITE writes over existing cells below the table."
+        },
+        {
+          "name": "range",
+          "location": "path",
+          "type": "string",
+          "required": true,
+          "description": "A1 notation range used to locate the table to append to (for example Sheet1!A1:B1 or 'Q4 Summary'!A1:B1)."
+        },
+        {
+          "name": "spreadsheetId",
+          "location": "path",
+          "type": "string",
+          "required": true,
+          "description": "The ID of the spreadsheet to update."
+        },
+        {
+          "name": "valueInputOption",
+          "location": "query",
+          "type": "string",
+          "required": true,
+          "enum": [
+            "RAW",
+            "USER_ENTERED"
+          ],
+          "description": "Required input interpretation: prefer RAW for literal data; USER_ENTERED interprets formulas and number/date formatting."
+        }
+      ],
+      "scopes": [
+        "https://www.googleapis.com/auth/drive",
+        "https://www.googleapis.com/auth/drive.file",
+        "https://www.googleapis.com/auth/spreadsheets"
+      ],
+      "request_ref": "ValueRange",
+      "response_ref": "AppendValuesResponse",
+      "body_validator": "sheets_spreadsheets_values",
+      "body_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "majorDimension": {
+            "enum": [
+              "ROWS",
+              "COLUMNS"
+            ],
+            "type": "string"
+          },
+          "values": {
+            "description": "Non-empty list of non-empty rows containing strings, finite numbers, or booleans.",
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "values"
+        ],
+        "type": "object"
+      },
+      "aliases": [
+        "append",
+        "cells",
+        "rows",
+        "sheet",
+        "sheets",
+        "spreadsheet",
+        "values",
+        "write"
+      ],
+      "example": {
+        "args": {
+          "insertDataOption": "INSERT_ROWS",
+          "range": "Sheet1!A1:B1",
+          "spreadsheetId": "SHEET_ID",
+          "valueInputOption": "RAW"
+        },
+        "body": {
+          "majorDimension": "ROWS",
+          "values": [
+            [
+              "Item",
+              42
+            ]
+          ]
+        },
+        "dry_run": true,
+        "op": "sheets.spreadsheets.values.append"
+      }
+    },
+    {
+      "id": "sheets.spreadsheets.values.update",
+      "service": "sheets",
+      "version": "v4",
+      "description": "Writes cell values to an explicit A1 range in a Google Spreadsheet. Prefer valueInputOption=\"RAW\" for literal data; \"USER_ENTERED\" interprets formulas and formatting.",
+      "origin": "https://sheets.googleapis.com",
+      "root_url": "https://sheets.googleapis.com/",
+      "service_path": "",
+      "path": "v4/spreadsheets/{spreadsheetId}/values/{range}",
+      "http_method": "PUT",
+      "params": [
+        {
+          "name": "range",
+          "location": "path",
+          "type": "string",
+          "required": true,
+          "description": "A1 notation range of cells to overwrite (for example Sheet1!A1:B2 or 'Q4 Summary'!A1:B2)."
+        },
+        {
+          "name": "spreadsheetId",
+          "location": "path",
+          "type": "string",
+          "required": true,
+          "description": "The ID of the spreadsheet to update."
+        },
+        {
+          "name": "valueInputOption",
+          "location": "query",
+          "type": "string",
+          "required": true,
+          "enum": [
+            "RAW",
+            "USER_ENTERED"
+          ],
+          "description": "Required input interpretation: prefer RAW for literal data; USER_ENTERED interprets formulas and number/date formatting."
+        }
+      ],
+      "scopes": [
+        "https://www.googleapis.com/auth/drive",
+        "https://www.googleapis.com/auth/drive.file",
+        "https://www.googleapis.com/auth/spreadsheets"
+      ],
+      "request_ref": "ValueRange",
+      "response_ref": "UpdateValuesResponse",
+      "body_validator": "sheets_spreadsheets_values",
+      "body_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "majorDimension": {
+            "enum": [
+              "ROWS",
+              "COLUMNS"
+            ],
+            "type": "string"
+          },
+          "values": {
+            "description": "Non-empty list of non-empty rows containing strings, finite numbers, or booleans.",
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "values"
+        ],
+        "type": "object"
+      },
+      "aliases": [
+        "cells",
+        "edit",
+        "range",
+        "sheet",
+        "sheets",
+        "spreadsheet",
+        "update",
+        "values",
+        "write"
+      ],
+      "example": {
+        "args": {
+          "range": "Sheet1!A1:B2",
+          "spreadsheetId": "SHEET_ID",
+          "valueInputOption": "RAW"
+        },
+        "body": {
+          "majorDimension": "ROWS",
+          "values": [
+            [
+              "Metric",
+              "Value"
+            ],
+            [
+              "Users",
+              120
+            ]
+          ]
+        },
+        "dry_run": true,
+        "op": "sheets.spreadsheets.values.update"
+      }
+    },
+    {
+      "id": "slides.presentations.batchUpdate",
+      "service": "slides",
+      "version": "v1",
+      "description": "Applies 1 to 100 atomic replaceAllText or insertText requests to a Google Slides presentation. Pass writeControl.requiredRevisionId from a prior slides.presentations.get read when updating existing content to guard against concurrent edits.",
+      "origin": "https://slides.googleapis.com",
+      "root_url": "https://slides.googleapis.com/",
+      "service_path": "",
+      "path": "v1/presentations/{presentationId}:batchUpdate",
+      "http_method": "POST",
+      "params": [
+        {
+          "name": "presentationId",
+          "location": "path",
+          "type": "string",
+          "required": true,
+          "description": "The ID of the Google Slides presentation to update."
+        }
+      ],
+      "scopes": [
+        "https://www.googleapis.com/auth/drive",
+        "https://www.googleapis.com/auth/drive.file",
+        "https://www.googleapis.com/auth/presentations"
+      ],
+      "request_ref": "BatchUpdatePresentationRequest",
+      "response_ref": "BatchUpdatePresentationResponse",
+      "body_validator": "slides_presentations_batch_update",
+      "body_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "requests": {
+            "description": "1 to 100 ordered requests, each containing exactly one allowed variant: replaceAllText ({containsText:{text,matchCase}, replaceText, optional pageObjectIds}) or insertText ({objectId, insertionIndex>=0, text}).",
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array"
+          },
+          "writeControl": {
+            "additionalProperties": false,
+            "properties": {
+              "requiredRevisionId": {
+                "description": "Non-empty revision ID from a prior slides.presentations.get read.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "requiredRevisionId"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "requests"
+        ],
+        "type": "object"
+      },
+      "aliases": [
+        "batchUpdate",
+        "deck",
+        "edit",
+        "insert",
+        "presentation",
+        "replace",
+        "slide",
+        "slides",
+        "update",
+        "write"
+      ],
+      "example": {
+        "args": {
+          "presentationId": "PRESENTATION_ID"
+        },
+        "body": {
+          "requests": [
+            {
+              "replaceAllText": {
+                "containsText": {
+                  "matchCase": true,
+                  "text": "Q3"
+                },
+                "pageObjectIds": [
+                  "slide01"
+                ],
+                "replaceText": "Q4"
+              }
+            }
+          ],
+          "writeControl": {
+            "requiredRevisionId": "REVISION_ID"
+          }
+        },
+        "dry_run": true,
+        "op": "slides.presentations.batchUpdate"
+      }
+    },
+    {
+      "id": "slides.presentations.create",
+      "service": "slides",
+      "version": "v1",
+      "description": "Creates a new blank Google Slides presentation. Request body accepts only a non-blank title; additional fields are rejected locally. Returns the created presentationId and revisionId.",
+      "origin": "https://slides.googleapis.com",
+      "root_url": "https://slides.googleapis.com/",
+      "service_path": "",
+      "path": "v1/presentations",
+      "http_method": "POST",
+      "params": [],
+      "scopes": [
+        "https://www.googleapis.com/auth/drive",
+        "https://www.googleapis.com/auth/drive.file",
+        "https://www.googleapis.com/auth/presentations"
+      ],
+      "request_ref": "Presentation",
+      "response_ref": "Presentation",
+      "body_validator": "slides_presentations_create",
+      "body_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "title": {
+            "description": "Non-blank Google Slides presentation title.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "type": "object"
+      },
+      "aliases": [
+        "create",
+        "deck",
+        "new",
+        "presentation",
+        "slide",
+        "slides",
+        "write"
+      ],
+      "example": {
+        "body": {
+          "title": "Q4 Board Deck"
+        },
+        "dry_run": true,
+        "op": "slides.presentations.create"
+      }
+    },
+    {
+      "id": "tasks.tasks.insert",
+      "service": "tasks",
+      "version": "v1",
+      "description": "Creates a new Google Task in the specified task list. Request body requires a non-blank title and optionally accepts notes, due (strict RFC 3339 timestamp), and status (needsAction or completed).",
+      "origin": "https://tasks.googleapis.com",
+      "root_url": "https://tasks.googleapis.com/",
+      "service_path": "",
+      "path": "tasks/v1/lists/{tasklist}/tasks",
+      "http_method": "POST",
+      "params": [
+        {
+          "name": "parent",
+          "location": "query",
+          "type": "string",
+          "description": "Optional parent task ID to create a subtask; omit for a top-level task."
+        },
+        {
+          "name": "previous",
+          "location": "query",
+          "type": "string",
+          "description": "Optional previous sibling task ID for ordering; omit to insert at the first position."
+        },
+        {
+          "name": "tasklist",
+          "location": "path",
+          "type": "string",
+          "required": true,
+          "description": "Task list identifier (for example \"@default\")."
+        }
+      ],
+      "scopes": [
+        "https://www.googleapis.com/auth/tasks"
+      ],
+      "request_ref": "Task",
+      "response_ref": "Task",
+      "body_validator": "tasks_tasks_insert",
+      "body_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "due": {
+            "description": "Optional due timestamp in RFC 3339 format (date retained by Google Tasks).",
+            "format": "date-time",
+            "type": "string"
+          },
+          "notes": {
+            "description": "Optional task notes string.",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "needsAction",
+              "completed"
+            ],
+            "type": "string"
+          },
+          "title": {
+            "description": "Non-blank task title.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "type": "object"
+      },
+      "aliases": [
+        "add",
+        "create",
+        "insert",
+        "task",
+        "tasks",
+        "todo",
+        "write"
+      ],
+      "example": {
+        "args": {
+          "tasklist": "@default"
+        },
+        "body": {
+          "due": "2026-12-20T00:00:00Z",
+          "notes": "Check final slides",
+          "status": "needsAction",
+          "title": "Review Q4 deck"
+        },
+        "dry_run": true,
+        "op": "tasks.tasks.insert"
+      }
+    },
+    {
+      "id": "tasks.tasks.patch",
+      "service": "tasks",
+      "version": "v1",
+      "description": "Updates one or more fields on an existing Google Task using patch semantics. Request body requires at least one of title, notes, due (strict RFC 3339 timestamp), or status (needsAction or completed).",
+      "origin": "https://tasks.googleapis.com",
+      "root_url": "https://tasks.googleapis.com/",
+      "service_path": "",
+      "path": "tasks/v1/lists/{tasklist}/tasks/{task}",
+      "http_method": "PATCH",
+      "params": [
+        {
+          "name": "task",
+          "location": "path",
+          "type": "string",
+          "required": true,
+          "description": "Task identifier to update."
+        },
+        {
+          "name": "tasklist",
+          "location": "path",
+          "type": "string",
+          "required": true,
+          "description": "Task list identifier (for example \"@default\")."
+        }
+      ],
+      "scopes": [
+        "https://www.googleapis.com/auth/tasks"
+      ],
+      "request_ref": "Task",
+      "response_ref": "Task",
+      "body_validator": "tasks_tasks_patch",
+      "body_schema": {
+        "additionalProperties": false,
+        "minProperties": 1,
+        "properties": {
+          "due": {
+            "description": "Optional due timestamp in RFC 3339 format (date retained by Google Tasks).",
+            "format": "date-time",
+            "type": "string"
+          },
+          "notes": {
+            "description": "Optional task notes string.",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "needsAction",
+              "completed"
+            ],
+            "type": "string"
+          },
+          "title": {
+            "description": "Non-blank task title.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "aliases": [
+        "complete",
+        "edit",
+        "patch",
+        "task",
+        "tasks",
+        "todo",
+        "update",
+        "write"
+      ],
+      "example": {
+        "args": {
+          "task": "TASK_ID",
+          "tasklist": "@default"
+        },
+        "body": {
+          "status": "completed"
+        },
+        "dry_run": true,
+        "op": "tasks.tasks.patch"
+      }
+    }
+  ]
+}

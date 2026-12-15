@@ -46,6 +46,11 @@ const (
 	paramTypeInteger              = "integer"
 	paramTypeNumber               = "number"
 	paramTypeBoolean              = "boolean"
+	catalogKindRead               = "read"
+	catalogKindWrite              = "write"
+	toolNameWorkitRead            = "workit_read"
+	toolNameWorkitApply           = "workit_apply"
+	toolNameWorkitDescribe        = "workit_describe"
 )
 
 var (
@@ -216,10 +221,11 @@ func (c *cursorCodec) sign(encodedPayload string) []byte {
 }
 
 type googleGrantStatus struct {
-	connected bool
-	account   string
-	scopes    []string
-	reason    string
+	connected       bool
+	account         string
+	scopes          []string
+	confirmedScopes []string
+	reason          string
 }
 
 func (r *toolRegistry) resolveGoogleGrantStatus(
@@ -241,9 +247,10 @@ func (r *toolRegistry) resolveGoogleGrantStatus(
 	}
 
 	return googleGrantStatus{
-		connected: true,
-		account:   cred.Account,
-		scopes:    cred.Scopes,
+		connected:       true,
+		account:         cred.Account,
+		scopes:          cred.Scopes,
+		confirmedScopes: cred.ConfirmedScopes,
 	}
 }
 
@@ -253,6 +260,18 @@ func evalOpGrant(op *catalogOp, status googleGrantStatus) (authorized bool, miss
 	}
 
 	if hasAnyGoogleScope(status.scopes, op.Scopes) {
+		return true, nil
+	}
+
+	return false, append([]string(nil), op.Scopes...)
+}
+
+func evalWriteOpGrant(op *writeOp, status googleGrantStatus) (authorized bool, missing []string) {
+	if !status.connected {
+		return false, append([]string(nil), op.Scopes...)
+	}
+
+	if hasConfirmedGoogleScope(status.confirmedScopes, op.Scopes) {
 		return true, nil
 	}
 
@@ -301,6 +320,7 @@ func (r *toolRegistry) toolWorkitDescribe(ctx context.Context, claims TokenClaim
 		Query   string `json:"query"`
 		Op      string `json:"op"`
 		Service string `json:"service"`
+		Kind    string `json:"kind"`
 		Limit   int    `json:"limit"`
 	}](rawArgs)
 	if err != nil {
@@ -311,72 +331,168 @@ func (r *toolRegistry) toolWorkitDescribe(ctx context.Context, claims TokenClaim
 		return nil, fmt.Errorf("%w: catalog unavailable", errUnknownOperation)
 	}
 
+	kind := strings.ToLower(strings.TrimSpace(args.Kind))
+	if kind != "" && kind != catalogKindRead && kind != catalogKindWrite {
+		return nil, fmt.Errorf("%w: kind must be \"read\" or \"write\"", errInvalidToolArgs)
+	}
+
+	canWriteCatalog := r.canAccessWriteCatalog(claims)
 	grant := r.resolveGoogleGrantStatus(ctx, claims.TenantKey(), args.Account)
 
 	if opID := strings.TrimSpace(args.Op); opID != "" {
-		op, ok := r.catalog.lookup(opID)
-		if !ok {
-			suggestions := r.catalog.closestOps(opID, 5)
-			return nil, fmt.Errorf("%w: %s (closest permitted ops: %s)", errUnknownOperation, opID, strings.Join(suggestions, ", "))
-		}
-
-		authorized, missing := evalOpGrant(op, grant)
-
-		paging := map[string]any{
-			"supported": op.isPaginated(),
-		}
-		if op.isPaginated() {
-			paging["page_token_param"] = op.PageTokenParam
-			if op.PageSizeParam != "" {
-				paging["page_size_param"] = op.PageSizeParam
-			}
-
-			paging["next_page_token_field"] = op.NextPageTokenField
-		}
-
-		resp := map[string]any{
-			"op":              op.ID,
-			"service":         op.Service,
-			"version":         op.Version,
-			"catalog_hash":    r.catalog.CatalogHash,
-			"description":     op.Description,
-			"http_method":     op.HTTPMethod,
-			"params":          op.Params,
-			"required_params": op.requiredParamNames(),
-			"scopes":          op.Scopes,
-			"paging":          paging,
-			"supports_fields": op.SupportsFields,
-			"example":         op.Example,
-			"authorized":      authorized,
-		}
-		if len(op.RequiredAnyOf) > 0 {
-			resp["required_any_of"] = op.RequiredAnyOf
-		}
-
-		if op.RequiresFields {
-			resp["requires_fields"] = true
-		}
-
-		if grant.connected {
-			resp["account"] = grant.account
-			if !authorized {
-				resp["missing_scopes"] = missing
-			}
-		} else {
-			resp["reason"] = grant.reason
-			resp["missing_scopes"] = missing
-		}
-
-		return resp, nil
+		return r.describeExactOp(opID, kind, canWriteCatalog, grant)
 	}
 
-	matches, total := r.catalog.search(args.Query, args.Service, args.Limit)
+	if kind == catalogKindWrite {
+		return r.describeWriteSearch(args.Query, args.Service, args.Limit, canWriteCatalog, grant), nil
+	}
+
+	return r.describeReadSearch(ctx, claims, args.Query, args.Service, args.Limit, grant), nil
+}
+
+func (r *toolRegistry) describeExactOp(
+	opID string,
+	kind string,
+	canWriteCatalog bool,
+	grant googleGrantStatus,
+) (any, error) {
+	if kind == "" || kind == catalogKindRead {
+		if op, ok := r.catalog.lookup(opID); ok {
+			return formatReadOpDetail(op, r.catalog.CatalogHash, grant), nil
+		}
+	}
+
+	if (kind == "" || kind == catalogKindWrite) && canWriteCatalog {
+		if wop, ok := r.writeCatalog.lookup(opID); ok {
+			return formatWriteOpDetail(wop, r.writeCatalog.CatalogHash, grant), nil
+		}
+	}
+
+	var suggestions []string
+
+	switch {
+	case kind == catalogKindWrite && canWriteCatalog:
+		suggestions = r.writeCatalog.closestOps(opID, defaultDescribeLimit)
+	case kind == "" && canWriteCatalog:
+		suggestions = r.catalog.closestOps(opID, defaultDescribeLimit)
+		if len(suggestions) < defaultDescribeLimit {
+			suggestions = append(suggestions, r.writeCatalog.closestOps(opID, defaultDescribeLimit-len(suggestions))...)
+		}
+	default:
+		suggestions = r.catalog.closestOps(opID, defaultDescribeLimit)
+	}
+
+	return nil, fmt.Errorf("%w: %s (closest permitted ops: %s)", errUnknownOperation, opID, strings.Join(suggestions, ", "))
+}
+
+func formatReadOpDetail(op *catalogOp, catalogHash string, grant googleGrantStatus) map[string]any {
+	authorized, missing := evalOpGrant(op, grant)
+
+	paging := map[string]any{
+		"supported": op.isPaginated(),
+	}
+	if op.isPaginated() {
+		paging["page_token_param"] = op.PageTokenParam
+		if op.PageSizeParam != "" {
+			paging["page_size_param"] = op.PageSizeParam
+		}
+
+		paging["next_page_token_field"] = op.NextPageTokenField
+	}
+
+	resp := map[string]any{
+		"kind":            catalogKindRead,
+		"tool":            toolNameWorkitRead,
+		"op":              op.ID,
+		"service":         op.Service,
+		"version":         op.Version,
+		"catalog_hash":    catalogHash,
+		"description":     op.Description,
+		"http_method":     op.HTTPMethod,
+		"params":          op.Params,
+		"required_params": op.requiredParamNames(),
+		"scopes":          op.Scopes,
+		"paging":          paging,
+		"supports_fields": op.SupportsFields,
+		"example":         op.Example,
+		"authorized":      authorized,
+	}
+	if len(op.RequiredAnyOf) > 0 {
+		resp["required_any_of"] = op.RequiredAnyOf
+	}
+
+	if op.RequiresFields {
+		resp["requires_fields"] = true
+	}
+
+	if grant.connected {
+		resp["account"] = grant.account
+		if !authorized {
+			resp["missing_scopes"] = missing
+		}
+	} else {
+		resp["reason"] = grant.reason
+		resp["missing_scopes"] = missing
+	}
+
+	return resp
+}
+
+func formatWriteOpDetail(op *writeOp, catalogHash string, grant googleGrantStatus) map[string]any {
+	authorized, missing := evalWriteOpGrant(op, grant)
+
+	resp := map[string]any{
+		"kind":            catalogKindWrite,
+		"tool":            toolNameWorkitApply,
+		"op":              op.ID,
+		"service":         op.Service,
+		"version":         op.Version,
+		"catalog_hash":    catalogHash,
+		"description":     op.Description,
+		"http_method":     op.HTTPMethod,
+		"url_template":    op.urlTemplate(),
+		"params":          op.Params,
+		"required_params": op.requiredParamNames(),
+		"request_ref":     op.RequestRef,
+		"response_ref":    op.ResponseRef,
+		"body_schema":     op.BodySchema,
+		"scopes":          op.Scopes,
+		"example":         op.Example,
+		"authorized":      authorized,
+	}
+
+	if grant.connected {
+		resp["account"] = grant.account
+		if !authorized {
+			resp["missing_scopes"] = missing
+			resp["remediation"] = writeScopeRemediationHint(op.Service)
+		}
+	} else {
+		resp["reason"] = grant.reason
+		resp["missing_scopes"] = missing
+		resp["remediation"] = writeScopeRemediationHint(op.Service)
+	}
+
+	return resp
+}
+
+func (r *toolRegistry) describeReadSearch(
+	ctx context.Context,
+	claims TokenClaims,
+	query string,
+	service string,
+	limit int,
+	grant googleGrantStatus,
+) map[string]any {
+	matches, total := r.catalog.search(query, service, limit)
 	items := make([]map[string]any, 0, len(matches))
 
 	for _, op := range matches {
 		authorized, missing := evalOpGrant(op, grant)
 
 		item := map[string]any{
+			"kind":            catalogKindRead,
+			"tool":            toolNameWorkitRead,
 			"op":              op.ID,
 			"service":         op.Service,
 			"description":     op.Description,
@@ -392,6 +508,7 @@ func (r *toolRegistry) toolWorkitDescribe(ctx context.Context, claims TokenClaim
 		if op.RequiresFields {
 			item["requires_fields"] = true
 		}
+
 		if !authorized {
 			item["missing_scopes"] = missing
 		}
@@ -400,21 +517,22 @@ func (r *toolRegistry) toolWorkitDescribe(ctx context.Context, claims TokenClaim
 	}
 
 	out := map[string]any{
+		"kind":          catalogKindRead,
 		"catalog_hash":  r.catalog.CatalogHash,
 		"services":      r.catalog.services,
 		"total_matches": total,
 		"operations":    items,
 	}
 
-	if strings.TrimSpace(args.Query) != "" {
-		if dedicated := r.suggestDedicatedTools(mcpProfileFromContext(ctx), claims, args.Query, args.Service); len(dedicated) > 0 {
+	if strings.TrimSpace(query) != "" {
+		if dedicated := r.suggestDedicatedTools(mcpProfileFromContext(ctx), claims, query, service); len(dedicated) > 0 {
 			out["dedicated_tools"] = dedicated
 		}
 	}
 
 	if len(items) == 0 {
 		out["catalog_coverage"] = workitDescribeCatalogCoverage
-		if !r.providerConfigured(ProviderM365) && queryMentionsM365(args.Query) {
+		if !r.providerConfigured(ProviderM365) && queryMentionsM365(query) {
 			out["note"] = m365NotConfiguredDescribeNote
 		}
 	}
@@ -425,7 +543,64 @@ func (r *toolRegistry) toolWorkitDescribe(ctx context.Context, claims TokenClaim
 		out["reason"] = grant.reason
 	}
 
-	return out, nil
+	return out
+}
+
+func (r *toolRegistry) describeWriteSearch(
+	query string,
+	service string,
+	limit int,
+	canWriteCatalog bool,
+	grant googleGrantStatus,
+) map[string]any {
+	if !canWriteCatalog {
+		return map[string]any{
+			"kind":          catalogKindWrite,
+			"total_matches": 0,
+			"operations":    []map[string]any{},
+		}
+	}
+
+	matches, total := r.writeCatalog.search(query, service, limit)
+	items := make([]map[string]any, 0, len(matches))
+
+	for _, op := range matches {
+		authorized, missing := evalWriteOpGrant(op, grant)
+
+		item := map[string]any{
+			"kind":            catalogKindWrite,
+			"tool":            toolNameWorkitApply,
+			"op":              op.ID,
+			"service":         op.Service,
+			"description":     op.Description,
+			"http_method":     op.HTTPMethod,
+			"url_template":    op.urlTemplate(),
+			"required_params": op.requiredParamNames(),
+			"authorized":      authorized,
+		}
+		if !authorized {
+			item["missing_scopes"] = missing
+			item["remediation"] = writeScopeRemediationHint(op.Service)
+		}
+
+		items = append(items, item)
+	}
+
+	out := map[string]any{
+		"kind":          catalogKindWrite,
+		"catalog_hash":  r.writeCatalog.CatalogHash,
+		"services":      r.writeCatalog.services,
+		"total_matches": total,
+		"operations":    items,
+	}
+
+	if grant.connected {
+		out["account"] = grant.account
+	} else {
+		out["reason"] = grant.reason
+	}
+
+	return out
 }
 
 type describedDedicatedTool struct {
@@ -480,7 +655,7 @@ func (r *toolRegistry) suggestDedicatedTools(
 	maxMatched := 0
 
 	for _, def := range r.defs {
-		if def.Name == "workit_describe" || def.Name == "workit_read" {
+		if def.Name == toolNameWorkitDescribe || def.Name == toolNameWorkitRead || def.Name == toolNameWorkitApply {
 			continue
 		}
 

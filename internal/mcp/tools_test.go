@@ -274,7 +274,7 @@ func TestTools_EndToEndGoogleAndM365AndScopeAndReadOnlyEnforcement(t *testing.T)
 	sessWrite := initializeTestSession(t, srvRW, tokAliceWrite)
 	sessBob := initializeTestSession(t, srvRW, tokBobWrite)
 
-	// Verify tools/list returns all 21 tools (15 legacy + workit_describe + workit_read + 4 artifact/docx tools)
+	// Verify tools/list is claims-aware: workit:read omits the 4 IsWrite tools (18), while workit:write sees all 22.
 	listReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`))
 	listReq.Header.Set("Authorization", "Bearer "+tokAliceRead)
 	listReq.Header.Set(headerMCPSessionID, sessRead)
@@ -288,8 +288,25 @@ func TestTools_EndToEndGoogleAndM365AndScopeAndReadOnlyEnforcement(t *testing.T)
 	}
 	_ = json.Unmarshal(listRec.Body.Bytes(), &listResp)
 
-	if len(listResp.Result.Tools) != 21 {
-		t.Fatalf("expected 21 tools, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 18 {
+		t.Fatalf("expected 18 tools for workit:read caller, got %d", len(listResp.Result.Tools))
+	}
+
+	writeListReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`))
+	writeListReq.Header.Set("Authorization", "Bearer "+tokAliceWrite)
+	writeListReq.Header.Set(headerMCPSessionID, sessWrite)
+	writeListRec := httptest.NewRecorder()
+	srvRW.Handler().ServeHTTP(writeListRec, writeListReq)
+
+	var writeListResp struct {
+		Result struct {
+			Tools []mcpToolDefinition `json:"tools"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal(writeListRec.Body.Bytes(), &writeListResp)
+
+	if len(writeListResp.Result.Tools) != 22 {
+		t.Fatalf("expected 22 tools for workit:write caller, got %d", len(writeListResp.Result.Tools))
 	}
 
 	// Execute all read tools with workit:read token
@@ -746,10 +763,10 @@ func TestTools_ProviderConfigurationGating(t *testing.T) {
 		tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
 		sess := initializeTestSession(t, srv, tok)
 
-		// 1. tools/list omits all 4 m365_* tools and keeps the 17 remaining tools.
+		// 1. tools/list omits all 4 m365_* tools and keeps the 18 remaining tools.
 		defs := listMCPTools(t, srv, tok, sess)
-		if len(defs) != 17 {
-			t.Fatalf("expected 17 tools without M365, got %d", len(defs))
+		if len(defs) != 18 {
+			t.Fatalf("expected 18 tools without M365, got %d", len(defs))
 		}
 
 		for _, m365Name := range m365Tools {
@@ -781,8 +798,8 @@ func TestTools_ProviderConfigurationGating(t *testing.T) {
 				t.Fatalf("decode %s: %v", path, err)
 			}
 
-			if len(card.Tools) != 17 {
-				t.Fatalf("%s tools count = %d, want 17", path, len(card.Tools))
+			if len(card.Tools) != 18 {
+				t.Fatalf("%s tools count = %d, want 18", path, len(card.Tools))
 			}
 
 			for _, tool := range card.Tools {
@@ -867,8 +884,8 @@ func TestTools_ProviderConfigurationGating(t *testing.T) {
 		sess := initializeTestSession(t, srv, tok)
 
 		defs := listMCPTools(t, srv, tok, sess)
-		if len(defs) != 21 {
-			t.Fatalf("expected 21 tools with both providers configured, got %d", len(defs))
+		if len(defs) != 22 {
+			t.Fatalf("expected 22 tools with both providers configured, got %d", len(defs))
 		}
 
 		for _, m365Name := range m365Tools {
@@ -898,8 +915,8 @@ func TestTools_ProviderConfigurationGating(t *testing.T) {
 				t.Fatalf("decode %s: %v", path, err)
 			}
 
-			if len(card.Tools) != 21 {
-				t.Fatalf("%s tools count = %d, want 21", path, len(card.Tools))
+			if len(card.Tools) != 22 {
+				t.Fatalf("%s tools count = %d, want 22", path, len(card.Tools))
 			}
 		}
 
@@ -1082,8 +1099,8 @@ func TestTools_AllParametersDescribedAndAnnotated(t *testing.T) {
 	}
 
 	defs := typedListResp.Result.Tools
-	if len(defs) != 21 || len(rawListResp.Result.Tools) != 21 {
-		t.Fatalf("expected 21 registered tools with Google + M365 enabled, got typed=%d raw=%d", len(defs), len(rawListResp.Result.Tools))
+	if len(defs) != 22 || len(rawListResp.Result.Tools) != 22 {
+		t.Fatalf("expected 22 registered tools with Google + M365 enabled, got typed=%d raw=%d", len(defs), len(rawListResp.Result.Tools))
 	}
 
 	type wantHint struct {
@@ -1098,6 +1115,7 @@ func TestTools_AllParametersDescribedAndAnnotated(t *testing.T) {
 		"workit_connect_provider":   {readOnly: false, destructive: false, idempotent: false, openWorld: true},
 		"workit_describe":           {readOnly: true, destructive: false, idempotent: true, openWorld: false},
 		"workit_read":               {readOnly: true, destructive: false, idempotent: true, openWorld: true},
+		"workit_apply":              {readOnly: false, destructive: true, idempotent: false, openWorld: true},
 		"drive_list":                {readOnly: true, destructive: false, idempotent: true, openWorld: true},
 		"drive_search":              {readOnly: true, destructive: false, idempotent: true, openWorld: true},
 		"drive_get":                 {readOnly: true, destructive: false, idempotent: true, openWorld: true},

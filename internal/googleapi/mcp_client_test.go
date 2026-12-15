@@ -110,3 +110,51 @@ func TestNewHTTPClientFromRefreshTokenWithOptions_RefreshesAndRetries(t *testing
 		t.Fatalf("expected 2 API calls (1 retry), got %d", apiCalls.Load())
 	}
 }
+
+func TestNewRefreshTokenSource_WithMCPNoRedirectsRejectsSameAndCrossHost(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		location string
+	}{
+		{name: "same host redirect", location: "/next-token"},
+		{name: "cross host redirect", location: "https://other.example.com/token"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var calls atomic.Int32
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Location", tc.location)
+				w.WriteHeader(http.StatusFound)
+			}))
+			defer srv.Close()
+
+			ts, err := NewRefreshTokenSource(
+				context.Background(),
+				"cid-1",
+				"val-1",
+				"ref-1",
+				[]string{"https://www.googleapis.com/auth/drive.file"},
+				WithMCPTokenURL(srv.URL+"/token"),
+				WithMCPNoRedirects(),
+			)
+			if err != nil {
+				t.Fatalf("NewRefreshTokenSource: %v", err)
+			}
+
+			if _, tokErr := ts.Token(); !errors.Is(tokErr, ErrRedirectNotAllowed) {
+				t.Fatalf("expected ErrRedirectNotAllowed, got %v", tokErr)
+			}
+
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("expected exactly 1 refresh attempt without following redirect, got %d", got)
+			}
+		})
+	}
+}
