@@ -573,19 +573,79 @@ func verifyFrozenVectorCase(t *testing.T, tc frozenVectorRecord) {
 		t.Fatalf("independent RFC 9180 + X-Wing recovered wrong guest DEK")
 	}
 
-	// Bidirectional interop: seal with independent RFC 9180 + X-Wing sender, open with Go stdlib crypto/hpke!
-	indFrame, err := independentSealFrame32(guestPubWant, dekWant, PurposeGuestUse, transcriptWant)
-	if err != nil {
-		t.Fatalf("independentSealFrame32: %v", err)
+	// Bidirectional fresh interoperability matrix: exercise BOTH directions
+	// (Go stdlib crypto/hpke sender -> independent RFC 9180 + X-Wing reader, and
+	// independent RFC 9180 + X-Wing sender -> Go stdlib crypto/hpke reader) for
+	// BOTH "owner-dek" and "guest-use" on every fixture (client & vault).
+	interopCases := []struct {
+		name         string
+		purpose      string
+		contextBytes []byte
+		pubBytes     []byte
+		seed         []byte
+		goSeal       func() ([]byte, error)
+		goOpen       func([]byte) ([]byte, error)
+	}{
+		{
+			name:         PurposeOwnerDEK,
+			purpose:      PurposeOwnerDEK,
+			contextBytes: wrapCtxWant,
+			pubBytes:     ownerPubWant,
+			seed:         ownerSeed,
+			goSeal: func() ([]byte, error) {
+				return SealKey32(ownerPub, dekWant, PurposeOwnerDEK, wrapCtxWant)
+			},
+			goOpen: func(frame []byte) ([]byte, error) {
+				return OpenKey32(ownerPriv, frame, PurposeOwnerDEK, wrapCtxWant)
+			},
+		},
+		{
+			name:         PurposeGuestUse,
+			purpose:      PurposeGuestUse,
+			contextBytes: transcriptWant,
+			pubBytes:     guestPubWant,
+			seed:         guestSeed,
+			goSeal: func() ([]byte, error) {
+				return SealGuestUse(guestPub, dekWant, transcriptWant)
+			},
+			goOpen: func(frame []byte) ([]byte, error) {
+				return OpenGuestUse(guestPriv, frame, transcriptWant)
+			},
+		},
 	}
 
-	roundTripDEK, err := OpenGuestUse(guestPriv, indFrame, transcriptWant)
-	if err != nil {
-		t.Fatalf("OpenGuestUse(independent sender frame): %v", err)
-	}
+	for _, ic := range interopCases {
+		t.Run("fresh_interop_"+ic.name, func(t *testing.T) {
+			// Direction 1: fresh Go sender -> independent RFC 9180 + X-Wing reader.
+			goFrame, sealErr := ic.goSeal()
+			if sealErr != nil {
+				t.Fatalf("Go seal (%s): %v", ic.name, sealErr)
+			}
 
-	if !bytes.Equal(roundTripDEK, dekWant) {
-		t.Fatalf("OpenGuestUse recovered wrong DEK from independent sender")
+			indOpenedDEK, openErr := independentOpenFrame32(ic.seed, goFrame, ic.purpose, ic.contextBytes)
+			if openErr != nil {
+				t.Fatalf("independentOpenFrame32(Go-sealed %s frame): %v", ic.name, openErr)
+			}
+
+			if !bytes.Equal(indOpenedDEK, dekWant) {
+				t.Fatalf("independent reader recovered wrong DEK from Go-sealed %s frame", ic.name)
+			}
+
+			// Direction 2: fresh independent RFC 9180 + X-Wing sender -> Go stdlib crypto/hpke reader.
+			indFrame, sealErr := independentSealFrame32(ic.pubBytes, dekWant, ic.purpose, ic.contextBytes)
+			if sealErr != nil {
+				t.Fatalf("independentSealFrame32(%s): %v", ic.name, sealErr)
+			}
+
+			goOpenedDEK, openErr := ic.goOpen(indFrame)
+			if openErr != nil {
+				t.Fatalf("Go open(independent-sealed %s frame): %v", ic.name, openErr)
+			}
+
+			if !bytes.Equal(goOpenedDEK, dekWant) {
+				t.Fatalf("Go reader recovered wrong DEK from independent-sealed %s frame", ic.name)
+			}
+		})
 	}
 }
 

@@ -12,8 +12,10 @@ import (
 )
 
 const (
-	minSealedDataBytes = GCMNonceSize + GCMTagSize
-	maxSealedDataBytes = GCMNonceSize + MaxGrantPlaintextBytes + GCMTagSize
+	minSealedDataBytes             = GCMNonceSize + GCMTagSize
+	maxSealedDataBytes             = GCMNonceSize + MaxGrantPlaintextBytes + GCMTagSize
+	providerPlaintextFixedOverhead = (uint32LenSize + len(domainProviderV1)) + uint32LenSize + uint32LenSize
+	sealedBlobFixedOverhead        = (uint32LenSize + len(domainSealedV1)) + uint32LenSize + (uint32LenSize + GCMNonceSize + GCMTagSize) + (uint32LenSize + Frame32Size)
 )
 
 // SealGrant seals refreshToken into a v1 hybrid PQ HPKE sealed grant blob
@@ -27,7 +29,7 @@ func SealGrant(ownerPub PublicKey, binding GrantBinding, refreshToken []byte) ([
 		return nil, nil, fmt.Errorf("%w: refresh token must not be empty", ErrInvalidEncoding)
 	}
 
-	bindingBytes, err := binding.MarshalBinary()
+	bLen, err := encodedGrantBindingSize(binding)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -35,6 +37,37 @@ func SealGrant(ownerPub PublicKey, binding GrantBinding, refreshToken []byte) ([
 	ownerDigest := ownerPub.Digest()
 	if subtle.ConstantTimeCompare(ownerDigest[:], binding.OwnerPublicKeyHash[:]) != 1 {
 		return nil, nil, fmt.Errorf("%w: owner public key digest does not match binding", ErrRecipientMismatch)
+	}
+
+	// Preflight exact encoded plaintext size: P = F("workit/provider/v1", B, refreshToken)
+	// => len(P) = 30 + len(B) + len(refreshToken) <= MaxGrantPlaintextBytes (32 KiB).
+	remainingPlaintext := MaxGrantPlaintextBytes - providerPlaintextFixedOverhead
+	if bLen < 0 || bLen > remainingPlaintext {
+		return nil, nil, fmt.Errorf("%w: plaintext exceeds %d bytes", ErrPlaintextTooLarge, MaxGrantPlaintextBytes)
+	}
+
+	remainingPlaintext -= bLen
+	if len(refreshToken) > remainingPlaintext {
+		return nil, nil, fmt.Errorf("%w: plaintext exceeds %d bytes", ErrPlaintextTooLarge, MaxGrantPlaintextBytes)
+	}
+
+	pLen := providerPlaintextFixedOverhead + bLen + len(refreshToken)
+
+	// Preflight exact sealed blob size: blob = F("workit/sealed/v1", B, D, W)
+	// => len(blob) = 1251 + len(B) + len(P) <= MaxSealedGrantBlobBytes (48 KiB).
+	remainingBlob := MaxSealedGrantBlobBytes - sealedBlobFixedOverhead
+	if bLen > remainingBlob {
+		return nil, nil, fmt.Errorf("%w: blob exceeds %d bytes", ErrBlobTooLarge, MaxSealedGrantBlobBytes)
+	}
+
+	remainingBlob -= bLen
+	if pLen > remainingBlob {
+		return nil, nil, fmt.Errorf("%w: blob exceeds %d bytes", ErrBlobTooLarge, MaxSealedGrantBlobBytes)
+	}
+
+	bindingBytes, err := binding.MarshalBinary()
+	if err != nil {
+		return nil, nil, err
 	}
 
 	plaintext, err := EncodeFields([]byte(domainProviderV1), bindingBytes, refreshToken)

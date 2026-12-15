@@ -163,10 +163,16 @@ type GrantBinding struct {
 // OperationProposal represents the canonical immutable operation or lease
 // proposal Q bound inside a guest offer transcript.
 type OperationProposal struct {
-	Action              string
-	ClientID            string
-	SID                 string
-	AllowedOps          []string
+	Action     string
+	ClientID   string
+	SID        string
+	AllowedOps []string
+	// ResourceConstraints carries optional canonical key/value constraints for Q.
+	// Package grantseal enforces only wire-format invariants (printable ASCII
+	// keys, valid non-empty UTF-8 values, strict lexicographical key sorting,
+	// and uniqueness). Callers MUST validate constraint names and values against
+	// their closed per-operation policy schema before constructing or accepting
+	// an actionable OperationProposal Q.
 	ResourceConstraints map[string]string
 	MaxCalls            uint64
 	Deadline            uint64
@@ -373,9 +379,103 @@ func (b GrantBinding) HasConfirmedScope(scope string) bool {
 	return found
 }
 
+// encodedGrantBindingSize validates binding and computes the exact canonical
+// byte length of B without allocating any intermediate buffers. It enforces
+// MaxGrantPlaintextBytes using checked remaining-capacity arithmetic safe on
+// both 32-bit and 64-bit platforms.
+func encodedGrantBindingSize(binding GrantBinding) (int, error) {
+	if err := binding.Validate(); err != nil {
+		return 0, err
+	}
+
+	fixedAndScalarLens := [14]int{
+		len(binding.Environment),
+		len(binding.ResourceURL),
+		len(binding.Issuer),
+		len(binding.Subject),
+		len(binding.Mode),
+		len(binding.VaultID),
+		uint64EncodedSize,
+		len(binding.GrantID),
+		uint64EncodedSize,
+		len(binding.Provider),
+		len(binding.Account),
+		DigestSize,
+		uint64EncodedSize,
+		uint64EncodedSize,
+	}
+
+	total := 0
+
+	for _, fieldLen := range fixedAndScalarLens {
+		next, ok := checkedAddFramedSize(total, fieldLen, MaxGrantPlaintextBytes)
+		if !ok {
+			return 0, fmt.Errorf("%w: binding exceeds %d bytes", ErrPlaintextTooLarge, MaxGrantPlaintextBytes)
+		}
+
+		total = next
+	}
+
+	if MaxGrantPlaintextBytes-total < uint32LenSize {
+		return 0, fmt.Errorf("%w: binding exceeds %d bytes", ErrPlaintextTooLarge, MaxGrantPlaintextBytes)
+	}
+
+	reqLen, ok := encodedStringListSize(binding.RequestedScopes, MaxGrantPlaintextBytes-total-uint32LenSize)
+	if !ok {
+		return 0, fmt.Errorf("%w: binding exceeds %d bytes", ErrPlaintextTooLarge, MaxGrantPlaintextBytes)
+	}
+
+	total += uint32LenSize + reqLen
+
+	if MaxGrantPlaintextBytes-total < uint32LenSize {
+		return 0, fmt.Errorf("%w: binding exceeds %d bytes", ErrPlaintextTooLarge, MaxGrantPlaintextBytes)
+	}
+
+	confLen, ok := encodedStringListSize(binding.ConfirmedScopes, MaxGrantPlaintextBytes-total-uint32LenSize)
+	if !ok {
+		return 0, fmt.Errorf("%w: binding exceeds %d bytes", ErrPlaintextTooLarge, MaxGrantPlaintextBytes)
+	}
+
+	total += uint32LenSize + confLen
+
+	return total, nil
+}
+
+func checkedAddFramedSize(total, fieldLen, limit int) (int, bool) {
+	if fieldLen < 0 || total < 0 || limit < total {
+		return 0, false
+	}
+
+	if limit-total < uint32LenSize {
+		return 0, false
+	}
+
+	remaining := limit - total - uint32LenSize
+	if fieldLen > remaining {
+		return 0, false
+	}
+
+	return total + uint32LenSize + fieldLen, true
+}
+
+func encodedStringListSize(items []string, limit int) (int, bool) {
+	total := 0
+
+	for _, item := range items {
+		next, ok := checkedAddFramedSize(total, len(item), limit)
+		if !ok {
+			return 0, false
+		}
+
+		total = next
+	}
+
+	return total, true
+}
+
 // MarshalBinary encodes GrantBinding into its canonical v1 binary form B.
 func (b GrantBinding) MarshalBinary() ([]byte, error) {
-	if err := b.Validate(); err != nil {
+	if _, err := encodedGrantBindingSize(b); err != nil {
 		return nil, err
 	}
 

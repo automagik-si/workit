@@ -6,6 +6,9 @@ import (
 	"crypto/cipher"
 	"crypto/sha256"
 	"errors"
+	"fmt"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -82,13 +85,27 @@ func TestGrantPlaintextAndBlobCaps(t *testing.T) {
 
 	binding := sampleGrantBinding(t, ownerPub, ModeClient)
 
+	if providerPlaintextFixedOverhead != 30 || sealedBlobFixedOverhead != 1251 {
+		t.Fatalf("unexpected v1 overhead constants: P=%d blob=%d, want 30 and 1251",
+			providerPlaintextFixedOverhead, sealedBlobFixedOverhead)
+	}
+
 	rawB, err := binding.MarshalBinary()
 	if err != nil {
 		t.Fatalf("MarshalBinary: %v", err)
 	}
 
+	gotBSize, err := encodedGrantBindingSize(binding)
+	if err != nil {
+		t.Fatalf("encodedGrantBindingSize: %v", err)
+	}
+
+	if gotBSize != len(rawB) {
+		t.Fatalf("encodedGrantBindingSize = %d, want %d", gotBSize, len(rawB))
+	}
+
 	// Compute exact overhead of P = F("workit/provider/v1", B, refreshToken).
-	overhead := (4 + len(domainProviderV1)) + (4 + len(rawB)) + 4
+	overhead := providerPlaintextFixedOverhead + len(rawB)
 	maxPayloadLen := MaxGrantPlaintextBytes - overhead
 
 	// Exact 32 KiB plaintext boundary MUST succeed.
@@ -100,6 +117,11 @@ func TestGrantPlaintextAndBlobCaps(t *testing.T) {
 	}
 
 	clear(dek)
+
+	wantBlobLen := sealedBlobFixedOverhead + len(rawB) + MaxGrantPlaintextBytes
+	if len(blob) != wantBlobLen {
+		t.Fatalf("exact 32 KiB blob len = %d, want %d", len(blob), wantBlobLen)
+	}
 
 	got, _, err := OpenGrant(ownerPriv, blob)
 	if err != nil {
@@ -114,6 +136,63 @@ func TestGrantPlaintextAndBlobCaps(t *testing.T) {
 	overPayload := bytes.Repeat([]byte("a"), maxPayloadLen+1)
 	if badBlob, badDEK, capErr := SealGrant(ownerPub, binding, overPayload); !errors.Is(capErr, ErrPlaintextTooLarge) || badBlob != nil || badDEK != nil {
 		t.Fatalf("32KiB+1 plaintext: blob=%v dek=%v err=%v, want nil/nil/ErrPlaintextTooLarge", badBlob, badDEK, capErr)
+	}
+
+	// Exact 48 KiB blob boundary with a large valid GrantBinding where len(P) <= 32 KiB
+	// yet 1251 + len(B) + len(P) reaches 49152 and 49153.
+	largeBinding := sampleGrantBinding(t, ownerPub, ModeVault)
+	largeBinding.RequestedScopes = makeSortedTestScopes(200, 96)
+
+	largeRawB, err := largeBinding.MarshalBinary()
+	if err != nil {
+		t.Fatalf("largeBinding.MarshalBinary: %v", err)
+	}
+
+	largeBSize, err := encodedGrantBindingSize(largeBinding)
+	if err != nil {
+		t.Fatalf("encodedGrantBindingSize(largeBinding): %v", err)
+	}
+
+	if largeBSize != len(largeRawB) {
+		t.Fatalf("encodedGrantBindingSize(largeBinding) = %d, want %d", largeBSize, len(largeRawB))
+	}
+
+	targetPLen := MaxSealedGrantBlobBytes - sealedBlobFixedOverhead - len(largeRawB)
+	if targetPLen+1 > MaxGrantPlaintextBytes {
+		t.Fatalf("test setup invalid: targetPLen+1 (%d) exceeds MaxGrantPlaintextBytes (%d)", targetPLen+1, MaxGrantPlaintextBytes)
+	}
+
+	maxBlobPayloadLen := targetPLen - providerPlaintextFixedOverhead - len(largeRawB)
+	if maxBlobPayloadLen <= 0 {
+		t.Fatalf("test setup invalid: maxBlobPayloadLen = %d", maxBlobPayloadLen)
+	}
+
+	exactBlobPayload := bytes.Repeat([]byte("b"), maxBlobPayloadLen)
+
+	exactBlob, exactBlobDEK, err := SealGrant(ownerPub, largeBinding, exactBlobPayload)
+	if err != nil {
+		t.Fatalf("exact 48 KiB blob failed: %v", err)
+	}
+
+	clear(exactBlobDEK)
+
+	if len(exactBlob) != MaxSealedGrantBlobBytes {
+		t.Fatalf("exact 48 KiB blob len = %d, want %d", len(exactBlob), MaxSealedGrantBlobBytes)
+	}
+
+	openedExactBlob, _, err := OpenGrant(ownerPriv, exactBlob)
+	if err != nil {
+		t.Fatalf("OpenGrant on exact 48 KiB blob failed: %v", err)
+	}
+
+	if !bytes.Equal(openedExactBlob, exactBlobPayload) {
+		t.Fatalf("exact 48 KiB blob payload mismatch")
+	}
+
+	// 48 KiB + 1 byte blob (with len(P) == targetPLen+1 <= 32768!) MUST fail with ErrBlobTooLarge.
+	overBlobPayload := bytes.Repeat([]byte("b"), maxBlobPayloadLen+1)
+	if badBlob, badDEK, capErr := SealGrant(ownerPub, largeBinding, overBlobPayload); !errors.Is(capErr, ErrBlobTooLarge) || badBlob != nil || badDEK != nil {
+		t.Fatalf("48KiB+1 blob: blob=%v dek=%v err=%v, want nil/nil/ErrBlobTooLarge", badBlob, badDEK, capErr)
 	}
 
 	// Blob > 48 KiB rejected before parsing on every read entry point.
@@ -287,5 +366,159 @@ func TestGrantNegativeSecurityCases(t *testing.T) {
 	// 10. Short DEK passed to OpenGrantWithDEK.
 	if pt, _, openErr := OpenGrantWithDEK(dek[:DEKSize-1], blob); !errors.Is(openErr, ErrInvalidKey) || pt != nil {
 		t.Fatalf("short DEK OpenGrantWithDEK: pt=%v err=%v", pt, openErr)
+	}
+}
+
+func makeSortedTestScopes(count, itemLen int) []string {
+	scopes := make([]string, count)
+	const prefix = "https://www.googleapis.com/auth/workit.scope."
+
+	padLen := max(itemLen-len(prefix)-5, 1)
+	pad := strings.Repeat("x", padLen)
+
+	for i := range count {
+		scopes[i] = fmt.Sprintf("%s%04d.%s", prefix, i, pad)
+	}
+
+	return scopes
+}
+
+func TestSealGrantPreflightAllocationOrder(t *testing.T) {
+	_, ownerPub, err := DeriveKeyPair(bytes.Repeat([]byte{0x65}, SeedSize))
+	if err != nil {
+		t.Fatalf("DeriveKeyPair: %v", err)
+	}
+
+	clientBinding := sampleGrantBinding(t, ownerPub, ModeClient)
+	vaultBinding := sampleGrantBinding(t, ownerPub, ModeVault)
+	vaultBinding.ConfirmedScopes = []string{"https://www.googleapis.com/auth/gmail.readonly"}
+
+	for _, b := range []GrantBinding{clientBinding, vaultBinding} {
+		raw, mErr := b.MarshalBinary()
+		if mErr != nil {
+			t.Fatalf("MarshalBinary(%s): %v", b.Mode, mErr)
+		}
+
+		sz, sErr := encodedGrantBindingSize(b)
+		if sErr != nil {
+			t.Fatalf("encodedGrantBindingSize(%s): %v", b.Mode, sErr)
+		}
+
+		if sz != len(raw) {
+			t.Fatalf("encodedGrantBindingSize(%s) = %d, want %d", b.Mode, sz, len(raw))
+		}
+	}
+
+	// Pre-allocate rejected inputs once outside the measured calls.
+	hugeToken := bytes.Repeat([]byte("a"), 1<<20)
+	smallToken := []byte("sample-provider-credential-preflight")
+
+	hugeScopeBinding := clientBinding
+	hugeScopeBinding.RequestedScopes = makeSortedTestScopes(600, 96) // > 50 KiB
+
+	largeBlobBinding := sampleGrantBinding(t, ownerPub, ModeVault)
+	largeBlobBinding.RequestedScopes = makeSortedTestScopes(200, 96)
+
+	largeBSize, err := encodedGrantBindingSize(largeBlobBinding)
+	if err != nil {
+		t.Fatalf("encodedGrantBindingSize(largeBlobBinding): %v", err)
+	}
+
+	targetPLen := MaxSealedGrantBlobBytes - sealedBlobFixedOverhead - largeBSize
+	overBlobPayload := bytes.Repeat([]byte("b"), targetPLen-providerPlaintextFixedOverhead-largeBSize+1)
+
+	const (
+		maxRejectBytes = 8 * 1024
+		measureRuns    = 10
+	)
+
+	cases := []struct {
+		name    string
+		wantErr error
+		call    func() error
+	}{
+		{
+			name:    "1MiB_refresh_token",
+			wantErr: ErrPlaintextTooLarge,
+			call: func() error {
+				badBlob, badDEK, sealErr := SealGrant(ownerPub, clientBinding, hugeToken)
+				if badBlob != nil || badDEK != nil {
+					t.Fatalf("expected nil blob and nil DEK on rejection")
+				}
+
+				return sealErr
+			},
+		},
+		{
+			name:    "over_50KiB_scope_list_seal",
+			wantErr: ErrPlaintextTooLarge,
+			call: func() error {
+				badBlob, badDEK, sealErr := SealGrant(ownerPub, hugeScopeBinding, smallToken)
+				if badBlob != nil || badDEK != nil {
+					t.Fatalf("expected nil blob and nil DEK on rejection")
+				}
+
+				return sealErr
+			},
+		},
+		{
+			name:    "over_50KiB_scope_list_marshal",
+			wantErr: ErrPlaintextTooLarge,
+			call: func() error {
+				raw, marshalErr := hugeScopeBinding.MarshalBinary()
+				if raw != nil {
+					t.Fatalf("expected nil binding bytes on rejection")
+				}
+
+				return marshalErr
+			},
+		},
+		{
+			name:    "over_48KiB_blob_with_valid_plaintext",
+			wantErr: ErrBlobTooLarge,
+			call: func() error {
+				badBlob, badDEK, sealErr := SealGrant(ownerPub, largeBlobBinding, overBlobPayload)
+				if badBlob != nil || badDEK != nil {
+					t.Fatalf("expected nil blob and nil DEK on rejection")
+				}
+
+				return sealErr
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if gotErr := tc.call(); !errors.Is(gotErr, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", gotErr, tc.wantErr)
+			}
+
+			allocs := testing.AllocsPerRun(measureRuns, func() {
+				if gotErr := tc.call(); !errors.Is(gotErr, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", gotErr, tc.wantErr)
+				}
+			})
+			if allocs > 32 {
+				t.Fatalf("rejection allocated %.1f objects/call, want <= 32", allocs)
+			}
+
+			runtime.GC()
+
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+
+			for range measureRuns {
+				if gotErr := tc.call(); !errors.Is(gotErr, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", gotErr, tc.wantErr)
+				}
+			}
+
+			runtime.ReadMemStats(&after)
+
+			bytesPerCall := (after.TotalAlloc - before.TotalAlloc) / measureRuns
+			if bytesPerCall >= maxRejectBytes {
+				t.Fatalf("rejection allocated %d bytes/call, want < %d bytes", bytesPerCall, maxRejectBytes)
+			}
+		})
 	}
 }
