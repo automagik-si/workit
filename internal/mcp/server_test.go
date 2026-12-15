@@ -23,14 +23,16 @@ func newTestServerWithDirectKeys(t *testing.T, readOnly bool, allowedOrigins ...
 	}
 
 	srv, err := NewServer(Config{
-		BaseURL:           "https://workit.automagik.si",
-		ResourceURL:       "https://workit.automagik.si",
-		UpstreamIssuer:    DefaultUpstreamIssuer,
-		MasterKey:         testMasterKey(t),
-		TokenStore:        store,
-		ReadOnly:          readOnly,
-		AllowedOrigins:    allowedOrigins,
-		HeartbeatInterval: 20 * time.Millisecond,
+		BaseURL:            "https://workit.automagik.si",
+		ResourceURL:        "https://workit.automagik.si",
+		UpstreamIssuer:     DefaultUpstreamIssuer,
+		GoogleClientID:     "test-google-cid",
+		GoogleClientSecret: "test-google-csec",
+		MasterKey:          testMasterKey(t),
+		TokenStore:         store,
+		ReadOnly:           readOnly,
+		AllowedOrigins:     allowedOrigins,
+		HeartbeatInterval:  20 * time.Millisecond,
 		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
 			StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
 		}),
@@ -442,4 +444,275 @@ func TestServer_MCPAuthOriginAndStreamableHTTPSessionIsolation(t *testing.T) {
 	if listCheck["result"] == nil {
 		t.Fatalf("missing initialize result")
 	}
+}
+
+func TestServer_MCPInitializeInstructions(t *testing.T) {
+	t.Parallel()
+
+	decodeInstructions := func(t *testing.T, srv *Server, token, profile string) string {
+		t.Helper()
+
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+
+		if profile != "" {
+			req.Header.Set(headerMCPProfile, profile)
+		}
+
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /mcp initialize = %d (%s)", rec.Code, rec.Body.String())
+		}
+
+		var resp struct {
+			Result struct {
+				ProtocolVersion string `json:"protocolVersion"`
+				Instructions    string `json:"instructions"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode initialize response: %v", err)
+		}
+
+		if resp.Result.ProtocolVersion != mcpProtocolVersion {
+			t.Fatalf("protocolVersion = %q, want %q", resp.Result.ProtocolVersion, mcpProtocolVersion)
+		}
+
+		return resp.Result.Instructions
+	}
+
+	newCustomInitServer := func(t *testing.T, readOnly, withGoogle, withM365 bool) (*Server, ed25519.PrivateKey) {
+		t.Helper()
+
+		pub, priv, _ := generateTestEdDSAKey(t, "test-k1")
+
+		store, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatalf("NewMemoryTokenStore: %v", err)
+		}
+
+		cfg := Config{
+			BaseURL:        DefaultResourceURL,
+			ResourceURL:    DefaultResourceURL,
+			UpstreamIssuer: DefaultUpstreamIssuer,
+			ReadOnly:       readOnly,
+			MasterKey:      testMasterKey(t),
+			TokenStore:     store,
+			UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+				StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+			}),
+		}
+
+		if withGoogle {
+			cfg.GoogleClientID = "test-google-cid"
+			cfg.GoogleClientSecret = "test-google-csec"
+		}
+
+		if withM365 {
+			cfg.M365ClientID = "m365-only-cid"
+		}
+
+		srv, err := NewServer(cfg)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+
+		t.Cleanup(func() { _ = srv.Close() })
+
+		return srv, priv
+	}
+
+	t.Run("read-write google enabled", func(t *testing.T) {
+		t.Parallel()
+
+		srv, priv := newTestServerWithDirectKeys(t, false)
+		tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+
+		got := decodeInstructions(t, srv, tok, "")
+
+		want := "Call workit_connection_status first to check linked accounts and available providers. " +
+			"If no account is linked, call workit_connect_provider and share the authorization link with the user. " +
+			"Use dedicated tools for simple requests, workit_read to batch up to 8 Google Workspace reads, and workit_describe to discover compiled operations. " +
+			"Ask the user before sending email, creating calendar events, or uploading files."
+		if got != want {
+			t.Fatalf("read-write instructions =\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("read-only google enabled with write scope", func(t *testing.T) {
+		t.Parallel()
+
+		srv, priv := newTestServerWithDirectKeys(t, true)
+		tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+
+		got := decodeInstructions(t, srv, tok, "")
+		for _, wantFragment := range []string{
+			"workit_connection_status",
+			"workit_connect_provider",
+			"workit_read",
+			"workit_describe",
+			"read-only mode",
+		} {
+			if !strings.Contains(got, wantFragment) {
+				t.Errorf("read-only instructions %q missing %q", got, wantFragment)
+			}
+		}
+
+		if strings.Contains(got, "Ask the user before sending email") {
+			t.Errorf("read-only instructions must omit write confirmation sentence: %q", got)
+		}
+	})
+
+	t.Run("google enabled with read-scoped token omits connect instruction", func(t *testing.T) {
+		t.Parallel()
+
+		for _, readOnly := range []bool{false, true} {
+			srv, priv := newTestServerWithDirectKeys(t, readOnly)
+			tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read")
+
+			got := decodeInstructions(t, srv, tok, "")
+			for _, wantFragment := range []string{
+				"workit_connection_status",
+				"workit:write",
+				"workit_read",
+				"workit_describe",
+			} {
+				if !strings.Contains(got, wantFragment) {
+					t.Errorf("readOnly=%v read-scoped instructions %q missing %q", readOnly, got, wantFragment)
+				}
+			}
+
+			for _, forbidden := range []string{
+				"workit_connect_provider",
+				"Ask the user before sending email",
+			} {
+				if strings.Contains(got, forbidden) {
+					t.Errorf("readOnly=%v read-scoped instructions %q must not contain %q", readOnly, got, forbidden)
+				}
+			}
+		}
+	})
+
+	t.Run("google core profile omits dedicated tools and write confirmation", func(t *testing.T) {
+		t.Parallel()
+
+		srv, priv := newTestServerWithDirectKeys(t, false)
+		tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+
+		got := decodeInstructions(t, srv, tok, mcpProfileCore)
+		if !strings.Contains(got, "workit_read") || !strings.Contains(got, "workit_describe") {
+			t.Fatalf("core instructions missing batch/describe guidance: %q", got)
+		}
+
+		for _, forbidden := range []string{
+			"dedicated tools",
+			"Ask the user before sending email",
+		} {
+			if strings.Contains(got, forbidden) {
+				t.Errorf("core profile instructions %q must not contain %q", got, forbidden)
+			}
+		}
+	})
+
+	t.Run("m365-only full profile", func(t *testing.T) {
+		t.Parallel()
+
+		srv, priv := newCustomInitServer(t, false, false, true)
+		tokWrite := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+		gotWrite := decodeInstructions(t, srv, tokWrite, "")
+
+		for _, wantFragment := range []string{
+			"workit_connection_status",
+			"workit_connect_provider",
+			"Microsoft 365 Outlook and Calendar",
+		} {
+			if !strings.Contains(gotWrite, wantFragment) {
+				t.Errorf("m365-only full instructions %q missing %q", gotWrite, wantFragment)
+			}
+		}
+
+		for _, forbidden := range []string{
+			"Google Workspace",
+			"workit_read",
+			"workit_describe",
+			"Ask the user before sending email",
+		} {
+			if strings.Contains(gotWrite, forbidden) {
+				t.Errorf("m365-only full instructions %q must not contain %q", gotWrite, forbidden)
+			}
+		}
+
+		tokRead := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read")
+
+		gotRead := decodeInstructions(t, srv, tokRead, "")
+		if strings.Contains(gotRead, "workit_connect_provider") || !strings.Contains(gotRead, "workit:write") {
+			t.Errorf("m365-only read-scoped instructions %q should explain workit:write without recommending connect", gotRead)
+		}
+	})
+
+	t.Run("m365-only core profile does not recommend hidden tools", func(t *testing.T) {
+		t.Parallel()
+
+		srv, priv := newCustomInitServer(t, false, false, true)
+		tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+
+		got := decodeInstructions(t, srv, tok, mcpProfileCore)
+		for _, wantFragment := range []string{
+			"workit_connection_status",
+			"workit_connect_provider",
+			"?profile=core",
+			"Microsoft 365 tools require the default/full profile",
+		} {
+			if !strings.Contains(got, wantFragment) {
+				t.Errorf("m365-only core instructions %q missing %q", got, wantFragment)
+			}
+		}
+
+		for _, forbidden := range []string{
+			"Outlook",
+			"Calendar",
+			"Google Workspace",
+			"workit_read",
+			"workit_describe",
+		} {
+			if strings.Contains(got, forbidden) {
+				t.Errorf("m365-only core instructions %q must not contain %q", got, forbidden)
+			}
+		}
+	})
+
+	t.Run("zero providers configured tells user operator must enable a provider", func(t *testing.T) {
+		t.Parallel()
+
+		srv, priv := newCustomInitServer(t, false, false, false)
+		tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+
+		for _, profile := range []string{"", mcpProfileCore} {
+			got := decodeInstructions(t, srv, tok, profile)
+			for _, wantFragment := range []string{
+				"No workspace providers are enabled on this server",
+				"server operator",
+			} {
+				if !strings.Contains(got, wantFragment) {
+					t.Errorf("zero-provider profile=%q instructions %q missing %q", profile, got, wantFragment)
+				}
+			}
+
+			for _, forbidden := range []string{
+				"workit_connect_provider",
+				"workit_read",
+				"workit_describe",
+				"Google Workspace",
+				"Microsoft 365",
+				"Outlook",
+				"Calendar",
+			} {
+				if strings.Contains(got, forbidden) {
+					t.Errorf("zero-provider profile=%q instructions %q must not contain %q", profile, got, forbidden)
+				}
+			}
+		}
+	})
 }

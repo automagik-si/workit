@@ -825,7 +825,20 @@ func (s *Server) cliAuthCommands() (loginCmd, deviceLoginCmd, connectCmd, connec
 	flags := extraFlags.String()
 	loginCmd = "wk auth id-login" + flags
 	deviceLoginCmd = "wk auth id-login --device-code" + flags
-	connectCmd = "wk auth connect google"
+
+	var connectProvider string
+
+	switch {
+	case s.providerConfigured(ProviderGoogle):
+		connectProvider = string(ProviderGoogle)
+	case s.providerConfigured(ProviderM365):
+		connectProvider = string(ProviderM365)
+	default:
+		return loginCmd, deviceLoginCmd, "", ""
+	}
+
+	baseConnect := "wk auth connect " + connectProvider
+	connectCmd = baseConnect
 
 	baseU, baseOK := parseCloudConnURL(baseClean)
 	resU, resOK := parseCloudConnURL(resClean)
@@ -836,11 +849,11 @@ func (s *Server) cliAuthCommands() (loginCmd, deviceLoginCmd, connectCmd, connec
 			sameQuery := baseU.ForceQuery == resU.ForceQuery && baseU.RawQuery == resU.RawQuery
 
 			if !samePath || !sameQuery || !strings.EqualFold(baseU.Host, resU.Host) {
-				connectCmd = "wk auth connect google --server " + baseClean
+				connectCmd = baseConnect + " --server " + baseClean
 				connectNote = fmt.Sprintf(" (`--server %s` targets the connection server base URL when it differs from the resource URI)", baseClean)
 			}
 		} else {
-			connectNote = " (`wk auth connect google` requires `BaseURL` and `ResourceURL` to share the same origin)"
+			connectNote = fmt.Sprintf(" (`%s` requires `BaseURL` and `ResourceURL` to share the same origin)", baseConnect)
 		}
 	}
 
@@ -853,19 +866,50 @@ func (s *Server) renderLLMsTxt() string {
 	upstreamIssuer := strings.TrimRight(s.cfg.UpstreamIssuer, "/")
 	endpoint := s.mcpEndpointURL()
 	loginCmd, deviceLoginCmd, connectCmd, connectNote := s.cliAuthCommands()
+	googleEnabled := s.providerConfigured(ProviderGoogle)
+	m365Enabled := s.providerConfigured(ProviderM365)
 
 	var b strings.Builder
 
 	b.WriteString("# Workit by Automagik\n\n")
-	b.WriteString("> Workit is an Apache-2.0 open-source Google Workspace & Microsoft 365 (read-only pilot) ")
-	b.WriteString("Streamable HTTP MCP server and native Go CLI (`wk`) built by Automagik (Namastex Labs), ")
-	b.WriteString("part of the `we unfold` Open Intelligence ecosystem.\n\n")
+
+	switch {
+	case googleEnabled && m365Enabled:
+		b.WriteString("> Workit is an Apache-2.0 open-source Google Workspace & Microsoft 365 (read-only pilot) ")
+		b.WriteString("Streamable HTTP MCP server and native Go CLI (`wk`) built by Automagik (Namastex Labs), ")
+		b.WriteString("part of the `we unfold` Open Intelligence ecosystem.\n\n")
+	case googleEnabled:
+		b.WriteString("> Workit is an Apache-2.0 open-source Google Workspace ")
+		b.WriteString("Streamable HTTP MCP server and native Go CLI (`wk`) built by Automagik (Namastex Labs), ")
+		b.WriteString("part of the `we unfold` Open Intelligence ecosystem ")
+		b.WriteString("(Microsoft 365 read-only pilot is not enabled on this server yet; available for self-hosted deployments with `WK_M365_CLIENT_ID`).\n\n")
+	case m365Enabled:
+		b.WriteString("> Workit is an Apache-2.0 open-source Microsoft 365 (read-only pilot) ")
+		b.WriteString("Streamable HTTP MCP server and native Go CLI (`wk`) built by Automagik (Namastex Labs), ")
+		b.WriteString("part of the `we unfold` Open Intelligence ecosystem ")
+		b.WriteString("(Google Workspace is not enabled on this server).\n\n")
+	default:
+		b.WriteString("> Workit is an Apache-2.0 open-source ")
+		b.WriteString("Streamable HTTP MCP server and native Go CLI (`wk`) built by Automagik (Namastex Labs), ")
+		b.WriteString("part of the `we unfold` Open Intelligence ecosystem ")
+		b.WriteString("(no hosted workspace provider is enabled on this server; staged DOCX tools remain available).\n\n")
+	}
 
 	b.WriteString("## Hosted Streamable HTTP MCP Server\n\n")
 	fmt.Fprintf(&b, "- **Endpoint**: `%s`\n", endpoint)
 	b.WriteString("- **Protocol**: MCP 2025-03-26+ (`streamable-http`)\n")
-	fmt.Fprintf(&b, "- **Authentication (Interactive Desktop / IDE Clients)**: OAuth 2.1 Authorization Code + mandatory `S256` PKCE, RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration (DCR), and Client ID Metadata Documents (CIMD) federated via Automagik ID / configured upstream issuer (`%s`) — zero Google Cloud project setup required.\n", upstreamIssuer)
-	fmt.Fprintf(&b, "- **Authentication (CLI & Headless Agents — RFC 8628 Device Flow)**: Sign in interactively with `%s` or headlessly without a local browser callback via `%s`. Login stores the Automagik ID session locally (returning session metadata; it does not print a raw bearer token), and `%s` starts browser provider consent%s. Direct `at+jwt` Bearer tokens issued by the configured upstream issuer (`%s`) and scoped to `resource=%s` also authenticate directly as `Authorization: Bearer <token>` on `POST %s`.\n", loginCmd, deviceLoginCmd, connectCmd, connectNote, upstreamIssuer, resourceURL, endpoint)
+
+	if googleEnabled {
+		fmt.Fprintf(&b, "- **Authentication (Interactive Desktop / IDE Clients)**: OAuth 2.1 Authorization Code + mandatory `S256` PKCE, RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration (DCR), and Client ID Metadata Documents (CIMD) federated via Automagik ID / configured upstream issuer (`%s`) — zero Google Cloud project setup required.\n", upstreamIssuer)
+	} else {
+		fmt.Fprintf(&b, "- **Authentication (Interactive Desktop / IDE Clients)**: OAuth 2.1 Authorization Code + mandatory `S256` PKCE, RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration (DCR), and Client ID Metadata Documents (CIMD) federated via Automagik ID / configured upstream issuer (`%s`).\n", upstreamIssuer)
+	}
+
+	if connectCmd != "" {
+		fmt.Fprintf(&b, "- **Authentication (CLI & Headless Agents — RFC 8628 Device Flow)**: Sign in interactively with `%s` or headlessly without a local browser callback via `%s`. Login stores the Automagik ID session locally (returning session metadata; it does not print a raw bearer token), and `%s` starts browser provider consent%s. Direct `at+jwt` Bearer tokens issued by the configured upstream issuer (`%s`) and scoped to `resource=%s` also authenticate directly as `Authorization: Bearer <token>` on `POST %s`.\n", loginCmd, deviceLoginCmd, connectCmd, connectNote, upstreamIssuer, resourceURL, endpoint)
+	} else {
+		fmt.Fprintf(&b, "- **Authentication (CLI & Headless Agents — RFC 8628 Device Flow)**: Sign in interactively with `%s` or headlessly without a local browser callback via `%s`. Login stores the Automagik ID session locally (returning session metadata; it does not print a raw bearer token); no hosted workspace provider is enabled on this server for account linking. Direct `at+jwt` Bearer tokens issued by the configured upstream issuer (`%s`) and scoped to `resource=%s` also authenticate directly as `Authorization: Bearer <token>` on `POST %s`.\n", loginCmd, deviceLoginCmd, upstreamIssuer, resourceURL, endpoint)
+	}
 	fmt.Fprintf(&b, "- **Protected Resource Metadata**: `%s`\n", s.protectedResourceMetadataURL())
 	fmt.Fprintf(&b, "- **Authorization Server Metadata**: `%s/.well-known/oauth-authorization-server`\n", baseURL)
 	fmt.Fprintf(&b, "- **MCP Server Card**: `%s/.well-known/mcp.json`\n\n", baseURL)
@@ -902,21 +946,64 @@ func (s *Server) renderLLMsTxt() string {
 
 	b.WriteString("## Headless Agent Self-Connect (RFC 8628 Device Flow)\n\n")
 	b.WriteString("Interactive desktop/IDE clients use OAuth 2.1 Authorization Code + PKCE (`S256`) + Dynamic Client Registration (`/.well-known/oauth-authorization-server`).\n\n")
-	b.WriteString("For CLI and headless / server agents, choose either interactive browser login or the RFC 8628 Device Authorization Grant (no local browser callback required), then link a workspace provider:\n\n```bash\n")
-	b.WriteString("# Choose one login method:\n")
-	fmt.Fprintf(&b, "%s               # interactive browser login\n", loginCmd)
-	b.WriteString("# or:\n")
-	fmt.Fprintf(&b, "%s # headless / server agents (RFC 8628)\n\n", deviceLoginCmd)
-	b.WriteString("# Then start browser provider consent to link Google Workspace:\n")
-	fmt.Fprintf(&b, "%s\n", connectCmd)
-	b.WriteString("```\n\n")
-	fmt.Fprintf(&b, "Login stores the Automagik ID session locally and returns session metadata (it does not print a raw bearer token), and `%s` opens or prints a browser consent URL%s. Direct `at+jwt` Bearer tokens issued by the configured upstream issuer (`%s`) and scoped to `resource=%s` also authenticate directly as `Authorization: Bearer <token>` on `POST %s`.\n\n", connectCmd, connectNote, upstreamIssuer, resourceURL, endpoint)
+
+	if connectCmd != "" {
+		connectProviderLabel := "Google Workspace"
+		if !googleEnabled {
+			connectProviderLabel = "Microsoft 365"
+		}
+
+		b.WriteString("For CLI and headless / server agents, choose either interactive browser login or the RFC 8628 Device Authorization Grant (no local browser callback required), then link a workspace provider:\n\n```bash\n")
+		b.WriteString("# Choose one login method:\n")
+		fmt.Fprintf(&b, "%s               # interactive browser login\n", loginCmd)
+		b.WriteString("# or:\n")
+		fmt.Fprintf(&b, "%s # headless / server agents (RFC 8628)\n\n", deviceLoginCmd)
+		fmt.Fprintf(&b, "# Then start browser provider consent to link %s:\n", connectProviderLabel)
+		fmt.Fprintf(&b, "%s\n", connectCmd)
+		b.WriteString("```\n\n")
+		fmt.Fprintf(&b, "Login stores the Automagik ID session locally and returns session metadata (it does not print a raw bearer token), and `%s` opens or prints a browser consent URL%s. Direct `at+jwt` Bearer tokens issued by the configured upstream issuer (`%s`) and scoped to `resource=%s` also authenticate directly as `Authorization: Bearer <token>` on `POST %s`.\n\n", connectCmd, connectNote, upstreamIssuer, resourceURL, endpoint)
+	} else {
+		b.WriteString("For CLI and headless / server agents, choose either interactive browser login or the RFC 8628 Device Authorization Grant (no local browser callback required):\n\n```bash\n")
+		b.WriteString("# Choose one login method:\n")
+		fmt.Fprintf(&b, "%s               # interactive browser login\n", loginCmd)
+		b.WriteString("# or:\n")
+		fmt.Fprintf(&b, "%s # headless / server agents (RFC 8628)\n", deviceLoginCmd)
+		b.WriteString("# No hosted workspace provider is enabled on this server.\n")
+		b.WriteString("```\n\n")
+		fmt.Fprintf(&b, "Login stores the Automagik ID session locally and returns session metadata (it does not print a raw bearer token). No hosted workspace provider is enabled on this server for account linking. Direct `at+jwt` Bearer tokens issued by the configured upstream issuer (`%s`) and scoped to `resource=%s` also authenticate directly as `Authorization: Bearer <token>` on `POST %s`.\n\n", upstreamIssuer, resourceURL, endpoint)
+	}
 
 	b.WriteString("## Capabilities (Hosted MCP vs Native CLI)\n\n")
-	b.WriteString("- **Hosted MCP — Read (51 compiled Google Workspace ops + Microsoft 365 (read-only pilot))**: `workit_describe` + `workit_read` across Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, People (including `slides.presentations.get` and `slides.presentations.pages.get`), plus legacy read tools (`drive_list`, `drive_search`, `drive_get`, `drive_read`, `gmail_search`, `gmail_get`, `calendar_list_events`, `workit_connection_status`, `workit_artifact_fetch`, `workit_docx_inspect`) and Microsoft 365 Outlook/Calendar read tools (`m365_outlook_search`, `m365_outlook_get`, `m365_calendar_events`, `m365_calendar_freebusy`).\n")
-	b.WriteString("- **Hosted MCP — Remote Workspace Writes (`workit:write`, non-read-only server)**: `gmail_send`, `calendar_create_event`, and `workit_artifact_upload` (creates a NEW Google Drive file; never overwrites). Slides, Docs, Sheets, and Tasks mutations are NOT yet exposed as hosted MCP write tools — use the native `wk` CLI for extended services and write operations.\n")
+
+	switch {
+	case googleEnabled && m365Enabled:
+		b.WriteString("- **Hosted MCP — Read (51 compiled Google Workspace ops + Microsoft 365 (read-only pilot))**: `workit_describe` + `workit_read` across Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, People (including `slides.presentations.get` and `slides.presentations.pages.get`), plus legacy read tools (`drive_list`, `drive_search`, `drive_get`, `drive_read`, `gmail_search`, `gmail_get`, `calendar_list_events`, `workit_connection_status`, `workit_artifact_fetch`, `workit_docx_inspect`) and Microsoft 365 Outlook/Calendar read tools (`m365_outlook_search`, `m365_outlook_get`, `m365_calendar_events`, `m365_calendar_freebusy`).\n")
+	case googleEnabled:
+		b.WriteString("- **Hosted MCP — Read (51 compiled Google Workspace ops)**: `workit_describe` + `workit_read` across Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, People (including `slides.presentations.get` and `slides.presentations.pages.get`), plus legacy read tools (`drive_list`, `drive_search`, `drive_get`, `drive_read`, `gmail_search`, `gmail_get`, `calendar_list_events`, `workit_connection_status`, `workit_artifact_fetch`, `workit_docx_inspect`). Microsoft 365 (read-only pilot) is not enabled on this server yet; it is available for self-hosted deployments configured with `WK_M365_CLIENT_ID`.\n")
+	case m365Enabled:
+		b.WriteString("- **Hosted MCP — Read (Microsoft 365 (read-only pilot))**: Microsoft 365 Outlook/Calendar read tools (`m365_outlook_search`, `m365_outlook_get`, `m365_calendar_events`, `m365_calendar_freebusy`), plus `workit_connection_status` and `workit_docx_inspect`. Google Workspace is not enabled on this server.\n")
+	default:
+		b.WriteString("- **Hosted MCP — Read (staged artifacts & status)**: `workit_connection_status` and `workit_docx_inspect`. No hosted workspace provider is enabled on this server.\n")
+	}
+
+	if googleEnabled {
+		b.WriteString("- **Hosted MCP — Remote Workspace Writes (`workit:write`, non-read-only server)**: `gmail_send`, `calendar_create_event`, and `workit_artifact_upload` (creates a NEW Google Drive file; never overwrites). Slides, Docs, Sheets, and Tasks mutations are NOT yet exposed as hosted MCP write tools — use the native `wk` CLI for extended services and write operations.\n")
+	} else {
+		b.WriteString("- **Hosted MCP — Remote Workspace Writes**: None enabled on this server.\n")
+	}
+
 	b.WriteString("- **Hosted MCP — Staged Artifact Editing (`workit:read`)**: `workit_docx_track_replace` (creates a derived staged DOCX artifact with tracked changes without mutating remote files).\n")
-	b.WriteString("- **Hosted MCP — Account Linking (`workit:write`)**: `workit_connect_provider` (starts an OAuth connection flow for Google Workspace or Microsoft 365).\n")
+
+	switch {
+	case googleEnabled && m365Enabled:
+		b.WriteString("- **Hosted MCP — Account Linking (`workit:write`)**: `workit_connect_provider` (starts an OAuth connection flow for Google Workspace or Microsoft 365).\n")
+	case googleEnabled:
+		b.WriteString("- **Hosted MCP — Account Linking (`workit:write`)**: `workit_connect_provider` (starts an OAuth connection flow for Google Workspace; Microsoft 365 is not enabled on this server yet and is available for self-hosted deployments with `WK_M365_CLIENT_ID`).\n")
+	case m365Enabled:
+		b.WriteString("- **Hosted MCP — Account Linking (`workit:write`)**: `workit_connect_provider` (starts an OAuth connection flow for Microsoft 365; Google Workspace is not enabled on this server).\n")
+	default:
+		b.WriteString("- **Hosted MCP — Account Linking**: No hosted workspace provider is enabled on this server; contact the server operator to configure a provider.\n")
+	}
 	b.WriteString("- **Native CLI (`wk`) — Extended Workspace & Local Tools (18+ services + offline OOXML DOCX editing)**: includes read/write support for `wk slides` (`create`, `create-from-markdown`, `list-slides`, `read-slide`, `add-slide`, `replace-slide`, `update-notes`, `delete-slide`, `export`), `wk docs`, `wk sheets`, `wk drive`, `wk gmail`, `wk calendar`, `wk tasks`, `wk contacts`, and extended services (Chat, Classroom, Forms, Apps Script, Keep, Drive Sync, Templates; plus read-only Groups and Time), alongside offline `wk docx` (local OOXML DOCX read, find/replace, paragraph insertion, tracked changes, comments, tables, Markdown rewrite, and PDF conversion via LibreOffice with zero network or Google account required).\n\n")
 
 	b.WriteString("## CLI Install & Quick Start\n\n```bash\n")
@@ -924,15 +1011,31 @@ func (s *Server) renderLLMsTxt() string {
 	b.WriteString("# Choose one login method (stores Automagik ID session locally):\n")
 	fmt.Fprintf(&b, "%s               # interactive browser login\n", loginCmd)
 	fmt.Fprintf(&b, "# or: %s # headless / server agents (RFC 8628)\n", deviceLoginCmd)
-	fmt.Fprintf(&b, "%s # starts browser provider consent\n", connectCmd)
+
+	if connectCmd != "" {
+		fmt.Fprintf(&b, "%s # starts browser provider consent\n", connectCmd)
+	} else {
+		b.WriteString("# No hosted workspace provider is enabled on this server.\n")
+	}
 	b.WriteString("```\n\n")
 
 	b.WriteString("## Self-Hosting\n\n")
 	fmt.Fprintf(&b, "Run your own `wk mcp serve` instance with the multi-arch `scratch` OCI image `%s` (`linux/amd64`, `linux/arm64`), running unprivileged (`10001:10001`) with a read-only root filesystem and AES-256-GCM encrypted SQLite token state.\n\n", workitOCIImage)
 
 	b.WriteString("## FAQ\n\n")
-	b.WriteString("- **Do I need a Google Cloud project?** No. Hosted Workit handles OAuth 2.1 via Automagik ID with zero GCP setup. Local BYO OAuth credentials remain optional in the CLI.\n")
-	fmt.Fprintf(&b, "- **How do headless agents authenticate without a local browser callback?** Run `%s` (RFC 8628 Device Flow) to store an Automagik ID session locally, then link Google via `%s` (use `--no-browser` on headless hosts to print the provider consent URL). For direct MCP HTTP requests, `at+jwt` Bearer tokens issued by the configured upstream issuer (`%s`) and scoped to `resource=%s` authenticate directly via `Authorization: Bearer <token>`.\n", deviceLoginCmd, connectCmd, upstreamIssuer, resourceURL)
+
+	if googleEnabled {
+		b.WriteString("- **Do I need a Google Cloud project?** No. Hosted Workit handles OAuth 2.1 via Automagik ID with zero GCP setup. Local BYO OAuth credentials remain optional in the CLI.\n")
+	}
+
+	switch {
+	case googleEnabled:
+		fmt.Fprintf(&b, "- **How do headless agents authenticate without a local browser callback?** Run `%s` (RFC 8628 Device Flow) to store an Automagik ID session locally, then link Google via `%s` (use `--no-browser` on headless hosts to print the provider consent URL). For direct MCP HTTP requests, `at+jwt` Bearer tokens issued by the configured upstream issuer (`%s`) and scoped to `resource=%s` authenticate directly via `Authorization: Bearer <token>`.\n", deviceLoginCmd, connectCmd, upstreamIssuer, resourceURL)
+	case m365Enabled:
+		fmt.Fprintf(&b, "- **How do headless agents authenticate without a local browser callback?** Run `%s` (RFC 8628 Device Flow) to store an Automagik ID session locally, then link Microsoft 365 via `%s` (use `--no-browser` on headless hosts to print the provider consent URL). For direct MCP HTTP requests, `at+jwt` Bearer tokens issued by the configured upstream issuer (`%s`) and scoped to `resource=%s` authenticate directly via `Authorization: Bearer <token>`.\n", deviceLoginCmd, connectCmd, upstreamIssuer, resourceURL)
+	default:
+		fmt.Fprintf(&b, "- **How do headless agents authenticate without a local browser callback?** Run `%s` (RFC 8628 Device Flow) to store an Automagik ID session locally (no hosted workspace provider is enabled on this server for account linking). For direct MCP HTTP requests, `at+jwt` Bearer tokens issued by the configured upstream issuer (`%s`) and scoped to `resource=%s` authenticate directly via `Authorization: Bearer <token>`.\n", deviceLoginCmd, upstreamIssuer, resourceURL)
+	}
 	b.WriteString("- **How is multi-tenant data isolated?** Provider refresh tokens are encrypted at rest with AES-256-GCM bound to each authenticated `(issuer, subject)` tenant and never shared across tenants.\n")
 	b.WriteString("- **What license is Workit under?** Apache License 2.0 (`LICENSE` and `NOTICE` in the repository).\n")
 	b.WriteString("- **Does Workit work offline for DOCX files?** Yes. `wk docx` edits local OOXML files including tracked changes without any cloud account.\n\n")
@@ -1025,6 +1128,22 @@ func (s *Server) publicTools() []mcpPublicTool {
 	return out
 }
 
+func (s *Server) serverCardDescription() string {
+	googleEnabled := s.providerConfigured(ProviderGoogle)
+	m365Enabled := s.providerConfigured(ProviderM365)
+
+	switch {
+	case googleEnabled && m365Enabled:
+		return workitDescription
+	case googleEnabled:
+		return "Hosted Streamable HTTP MCP server (OAuth 2.1, zero GCP setup) and native Go CLI for Google Workspace and offline DOCX editing (Microsoft 365 read-only pilot available for self-hosted deployments with WK_M365_CLIENT_ID)."
+	case m365Enabled:
+		return "Hosted Streamable HTTP MCP server (OAuth 2.1) for Microsoft 365 (read-only pilot) and staged DOCX editing, plus native Go CLI."
+	default:
+		return "Hosted Streamable HTTP MCP server (OAuth 2.1) for staged DOCX editing (no hosted workspace provider is enabled on this server), plus native Go CLI."
+	}
+}
+
 func (s *Server) handleMCPServerCard(w http.ResponseWriter, r *http.Request) {
 	if !requireReadOnlyMethod(w, r) {
 		return
@@ -1035,7 +1154,7 @@ func (s *Server) handleMCPServerCard(w http.ResponseWriter, r *http.Request) {
 	card := mcpServerCard{
 		Name:            serverCardName,
 		Title:           serverCardTitle,
-		Description:     workitDescription,
+		Description:     s.serverCardDescription(),
 		Version:         s.serverVersion(),
 		ProtocolVersion: mcpProtocolVersion,
 		Endpoint:        s.mcpEndpointURL(),

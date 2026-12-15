@@ -85,6 +85,17 @@ func newProviderFactory(cfg providerFactoryConfig) *providerFactory {
 	}
 }
 
+func (f *providerFactory) providerConfigured(provider Provider) bool {
+	switch provider {
+	case ProviderGoogle:
+		return f.googleClientID != "" && f.googleClientSecret != ""
+	case ProviderM365:
+		return f.m365ClientID != ""
+	default:
+		return false
+	}
+}
+
 func (f *providerFactory) resolveCredential(
 	ctx context.Context,
 	tenant TenantKey,
@@ -148,8 +159,8 @@ func (f *providerFactory) snapshotGoogleCredential(
 	account string,
 	captureGen func(account string) uint64,
 ) (StoredCredential, uint64, error) {
-	if f.googleClientID == "" || f.googleClientSecret == "" {
-		return StoredCredential{}, 0, errProviderNotConfigured
+	if !f.providerConfigured(ProviderGoogle) {
+		return StoredCredential{}, 0, providerNotConfiguredErr(ProviderGoogle)
 	}
 
 	targetAccount := strings.TrimSpace(account)
@@ -193,8 +204,8 @@ func (f *providerFactory) googleHTTPClientFromCredential(
 	ctx context.Context,
 	cred StoredCredential,
 ) (*http.Client, error) {
-	if f.googleClientID == "" || f.googleClientSecret == "" {
-		return nil, errProviderNotConfigured
+	if !f.providerConfigured(ProviderGoogle) {
+		return nil, providerNotConfiguredErr(ProviderGoogle)
 	}
 
 	opts := []googleapi.MCPClientOption{
@@ -224,8 +235,8 @@ func (f *providerFactory) googleHTTPClient(
 	tenant TenantKey,
 	account string,
 ) (*http.Client, StoredCredential, error) {
-	if f.googleClientID == "" || f.googleClientSecret == "" {
-		return nil, StoredCredential{}, errProviderNotConfigured
+	if !f.providerConfigured(ProviderGoogle) {
+		return nil, StoredCredential{}, providerNotConfiguredErr(ProviderGoogle)
 	}
 
 	cred, err := f.resolveCredential(ctx, tenant, ProviderGoogle, account)
@@ -249,8 +260,8 @@ func (f *providerFactory) googleReadHTTPClient(
 	cred StoredCredential,
 	checkRedirect func(*http.Request, []*http.Request) error,
 ) (*http.Client, error) {
-	if f.googleClientID == "" || f.googleClientSecret == "" {
-		return nil, errProviderNotConfigured
+	if !f.providerConfigured(ProviderGoogle) {
+		return nil, providerNotConfiguredErr(ProviderGoogle)
 	}
 
 	opts := []googleapi.MCPClientOption{
@@ -301,8 +312,8 @@ func (f *providerFactory) driveServiceFromCredential(ctx context.Context, cred S
 }
 
 func (f *providerFactory) driveService(ctx context.Context, tenant TenantKey, account string) (*drive.Service, StoredCredential, error) {
-	if f.googleClientID == "" || f.googleClientSecret == "" {
-		return nil, StoredCredential{}, errProviderNotConfigured
+	if !f.providerConfigured(ProviderGoogle) {
+		return nil, StoredCredential{}, providerNotConfiguredErr(ProviderGoogle)
 	}
 
 	cred, err := f.resolveCredential(ctx, tenant, ProviderGoogle, account)
@@ -363,8 +374,8 @@ func (f *providerFactory) gmailServiceWithLimit(
 	account string,
 	maxResponseBytes int,
 ) (*gmail.Service, StoredCredential, error) {
-	if f.googleClientID == "" || f.googleClientSecret == "" {
-		return nil, StoredCredential{}, errProviderNotConfigured
+	if !f.providerConfigured(ProviderGoogle) {
+		return nil, StoredCredential{}, providerNotConfiguredErr(ProviderGoogle)
 	}
 
 	cred, err := f.resolveCredential(ctx, tenant, ProviderGoogle, account)
@@ -451,8 +462,8 @@ func (f *providerFactory) calendarService(ctx context.Context, tenant TenantKey,
 }
 
 func (f *providerFactory) m365Client(ctx context.Context, tenant TenantKey, account string) (*msgraph.Client, StoredCredential, error) {
-	if f.m365ClientID == "" {
-		return nil, StoredCredential{}, errProviderNotConfigured
+	if !f.providerConfigured(ProviderM365) {
+		return nil, StoredCredential{}, providerNotConfiguredErr(ProviderM365)
 	}
 
 	cred, err := f.resolveCredential(ctx, tenant, ProviderM365, account)
@@ -476,8 +487,8 @@ type m365ConnectionSource func() (*oauth2.Token, error)
 func (s m365ConnectionSource) Token() (*oauth2.Token, error) { return s() }
 
 func (f *providerFactory) refreshM365(ctx context.Context, tenant TenantKey, account string) (StoredCredential, *oauth2.Token, error) {
-	if f.m365ClientID == "" {
-		return StoredCredential{}, nil, errProviderNotConfigured
+	if !f.providerConfigured(ProviderM365) {
+		return StoredCredential{}, nil, providerNotConfiguredErr(ProviderM365)
 	}
 
 	lock := f.credentialLock(tenant, ProviderM365, account)

@@ -44,6 +44,7 @@ type mcpToolDefinition struct {
 	Requires    string         `json:"-"`
 	IsWrite     bool           `json:"-"`
 	Core        bool           `json:"-"`
+	Provider    Provider       `json:"-"`
 }
 
 type mcpToolContent struct {
@@ -99,19 +100,37 @@ func newToolRegistry(
 		nowFn:       nowFn,
 	}
 
+	googleEnabled := reg.providerConfigured(ProviderGoogle)
+	m365Enabled := reg.providerConfigured(ProviderM365)
+
+	connectProviderSchema := map[string]any{"type": "string"}
+	configuredProviders := make([]string, 0, 2)
+
+	if googleEnabled {
+		configuredProviders = append(configuredProviders, string(ProviderGoogle))
+	}
+
+	if m365Enabled {
+		configuredProviders = append(configuredProviders, string(ProviderM365))
+	}
+
+	if len(configuredProviders) > 0 {
+		connectProviderSchema["enum"] = configuredProviders
+	}
+
 	reg.defs = []mcpToolDefinition{
 		{
 			Name:        "workit_connection_status",
-			Description: "List connected Google Workspace and Microsoft 365 accounts for the authenticated user (redacted).",
+			Description: connectionStatusToolDescription(googleEnabled, m365Enabled),
 			InputSchema: emptyObjectSchema(),
 			Requires:    scopeRead,
 			Core:        true,
 		},
 		{
 			Name:        "workit_connect_provider",
-			Description: "Start a per-user OAuth connection flow for Google Workspace or Microsoft 365. Requires workit:write.",
+			Description: connectProviderToolDescription(googleEnabled, m365Enabled),
 			InputSchema: objectSchema(map[string]any{
-				"provider": map[string]any{"type": "string", "enum": []string{"google", "m365"}},
+				"provider": connectProviderSchema,
 				"services": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"readonly": map[string]any{"type": "boolean"},
 			}, "provider"),
@@ -131,6 +150,7 @@ func newToolRegistry(
 			}),
 			Requires: scopeRead,
 			Core:     true,
+			Provider: ProviderGoogle,
 		},
 		{
 			Name:        "workit_read",
@@ -153,6 +173,7 @@ func newToolRegistry(
 			}, "calls"),
 			Requires: scopeRead,
 			Core:     true,
+			Provider: ProviderGoogle,
 		},
 		{
 			Name:        "drive_list",
@@ -164,6 +185,7 @@ func newToolRegistry(
 				"page_token": map[string]any{"type": "string"},
 			}),
 			Requires: scopeRead,
+			Provider: ProviderGoogle,
 		},
 		{
 			Name:        "drive_search",
@@ -174,6 +196,7 @@ func newToolRegistry(
 				"page_size": map[string]any{"type": "integer"},
 			}, "query"),
 			Requires: scopeRead,
+			Provider: ProviderGoogle,
 		},
 		{
 			Name:        "drive_get",
@@ -183,6 +206,7 @@ func newToolRegistry(
 				"file_id": map[string]any{"type": "string"},
 			}, "file_id"),
 			Requires: scopeRead,
+			Provider: ProviderGoogle,
 		},
 		{
 			Name:        "drive_read",
@@ -193,6 +217,7 @@ func newToolRegistry(
 				"mime_type": map[string]any{"type": "string"},
 			}, "file_id"),
 			Requires: scopeRead,
+			Provider: ProviderGoogle,
 		},
 		{
 			Name:        "gmail_search",
@@ -203,6 +228,7 @@ func newToolRegistry(
 				"max_results": map[string]any{"type": "integer"},
 			}),
 			Requires: scopeRead,
+			Provider: ProviderGoogle,
 		},
 		{
 			Name:        "gmail_get",
@@ -213,6 +239,7 @@ func newToolRegistry(
 				"format":     map[string]any{"type": "string"},
 			}, "message_id"),
 			Requires: scopeRead,
+			Provider: ProviderGoogle,
 		},
 		{
 			Name:        "calendar_list_events",
@@ -225,6 +252,7 @@ func newToolRegistry(
 				"max_results": map[string]any{"type": "integer"},
 			}),
 			Requires: scopeRead,
+			Provider: ProviderGoogle,
 		},
 		{
 			Name:        "m365_outlook_search",
@@ -235,6 +263,7 @@ func newToolRegistry(
 				"top":     map[string]any{"type": "integer"},
 			}),
 			Requires: scopeRead,
+			Provider: ProviderM365,
 		},
 		{
 			Name:        "m365_outlook_get",
@@ -244,6 +273,7 @@ func newToolRegistry(
 				"message_id": map[string]any{"type": "string"},
 			}, "message_id"),
 			Requires: scopeRead,
+			Provider: ProviderM365,
 		},
 		{
 			Name:        "m365_calendar_events",
@@ -255,6 +285,7 @@ func newToolRegistry(
 				"top":     map[string]any{"type": "integer"},
 			}),
 			Requires: scopeRead,
+			Provider: ProviderM365,
 		},
 		{
 			Name:        "m365_calendar_freebusy",
@@ -266,6 +297,7 @@ func newToolRegistry(
 				"to":      map[string]any{"type": "string"},
 			}, "users", "from", "to"),
 			Requires: scopeRead,
+			Provider: ProviderM365,
 		},
 		{
 			Name:        "gmail_send",
@@ -282,6 +314,7 @@ func newToolRegistry(
 			}, "to", "subject", "body"),
 			Requires: scopeWrite,
 			IsWrite:  true,
+			Provider: ProviderGoogle,
 		},
 		{
 			Name:        "calendar_create_event",
@@ -298,6 +331,7 @@ func newToolRegistry(
 			}, "summary", "start", "end"),
 			Requires: scopeWrite,
 			IsWrite:  true,
+			Provider: ProviderGoogle,
 		},
 	}
 
@@ -324,10 +358,44 @@ func newToolRegistry(
 	return reg, nil
 }
 
+func connectionStatusToolDescription(googleEnabled, m365Enabled bool) string {
+	switch {
+	case googleEnabled && m365Enabled:
+		return "List connected Google Workspace and Microsoft 365 accounts and provider availability for the authenticated user (redacted)."
+	case googleEnabled:
+		return "List connected Google Workspace accounts and provider availability for the authenticated user (redacted)."
+	case m365Enabled:
+		return "List connected Microsoft 365 accounts and provider availability for the authenticated user (redacted)."
+	default:
+		return "List connected workspace accounts and provider availability for the authenticated user (redacted)."
+	}
+}
+
+func connectProviderToolDescription(googleEnabled, m365Enabled bool) string {
+	switch {
+	case googleEnabled && m365Enabled:
+		return "Start a per-user OAuth connection flow for Google Workspace or Microsoft 365. Requires workit:write."
+	case googleEnabled:
+		return "Start a per-user OAuth connection flow for Google Workspace. Requires workit:write."
+	case m365Enabled:
+		return "Start a per-user OAuth connection flow for Microsoft 365. Requires workit:write."
+	default:
+		return "Start a per-user OAuth connection flow for a configured workspace provider. Requires workit:write."
+	}
+}
+
+func (r *toolRegistry) providerConfigured(provider Provider) bool {
+	return r.connections != nil && r.connections.providerConfigured(provider)
+}
+
 func (r *toolRegistry) list(profile string) []mcpToolDefinition {
 	out := make([]mcpToolDefinition, 0, len(r.defs))
 	for _, def := range r.defs {
 		if profile == mcpProfileCore && !def.Core {
+			continue
+		}
+
+		if def.Provider != "" && !r.providerConfigured(def.Provider) {
 			continue
 		}
 
@@ -370,6 +438,13 @@ func (r *toolRegistry) call(
 		}
 	} else if !claims.HasScope(scopeRead) && !claims.HasScope(scopeWrite) {
 		return mcpToolResult{}, -32003, fmt.Errorf("%w: %s requires %s", errInsufficientScope, name, scopeRead)
+	}
+
+	if def.Provider != "" && !r.providerConfigured(def.Provider) {
+		return mcpToolResult{
+			Content: []mcpToolContent{{Type: "text", Text: providerNotConfiguredErr(def.Provider).Error()}},
+			IsError: true,
+		}, 0, nil
 	}
 
 	handler, ok := r.handlers[name]
@@ -430,6 +505,7 @@ func (r *toolRegistry) toolConnectionStatus(ctx context.Context, claims TokenCla
 	return map[string]any{
 		"tenant":      claims.TenantKey(),
 		"connections": list,
+		"providers":   r.connections.providerAvailability(),
 	}, nil
 }
 

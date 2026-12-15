@@ -607,3 +607,403 @@ func TestToolGmailSend_SharedMIMEUnicodeThreadingAndInjectionGuards(t *testing.T
 		t.Fatalf("expected rejected requests not to invoke Gmail send API, got %d total sends", len(sentPayloads))
 	}
 }
+
+func listMCPTools(t *testing.T, srv *Server, token, sessionID string) []mcpToolDefinition {
+	t.Helper()
+
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set(headerMCPSessionID, sessionID)
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("tools/list HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		Result struct {
+			Tools []mcpToolDefinition `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode tools/list: %v", err)
+	}
+
+	return resp.Result.Tools
+}
+
+func TestTools_ProviderConfigurationGating(t *testing.T) {
+	t.Parallel()
+
+	const (
+		wantM365DisabledMsg   = "Microsoft 365 is not enabled on this Workit server. Reconnecting will not help; contact the server operator."
+		wantGoogleDisabledMsg = "Google Workspace is not enabled on this Workit server. Reconnecting will not help; contact the server operator."
+	)
+
+	m365Tools := []string{
+		"m365_outlook_search",
+		"m365_outlook_get",
+		"m365_calendar_events",
+		"m365_calendar_freebusy",
+	}
+
+	makeConfiguredServer := func(t *testing.T, googleClientID, googleClientSecret, m365ClientID string) (*Server, ed25519.PrivateKey) {
+		t.Helper()
+
+		pub, priv, _ := generateTestEdDSAKey(t, "test-k1")
+
+		store, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatalf("NewMemoryTokenStore: %v", err)
+		}
+
+		srv, err := NewServer(Config{
+			BaseURL:            DefaultResourceURL,
+			ResourceURL:        DefaultResourceURL,
+			UpstreamIssuer:     DefaultUpstreamIssuer,
+			GoogleClientID:     googleClientID,
+			GoogleClientSecret: googleClientSecret,
+			M365ClientID:       m365ClientID,
+			MasterKey:          testMasterKey(t),
+			TokenStore:         store,
+			UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+				StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+
+		t.Cleanup(func() { _ = srv.Close() })
+
+		return srv, priv
+	}
+
+	findTool := func(defs []mcpToolDefinition, name string) (mcpToolDefinition, bool) {
+		for _, def := range defs {
+			if def.Name == name {
+				return def, true
+			}
+		}
+
+		return mcpToolDefinition{}, false
+	}
+
+	extractProviderEnum := func(t *testing.T, connectTool mcpToolDefinition) ([]string, bool) {
+		t.Helper()
+
+		props, ok := connectTool.InputSchema["properties"].(map[string]any)
+		if !ok {
+			t.Fatalf("workit_connect_provider missing properties: %+v", connectTool.InputSchema)
+		}
+
+		providerProp, ok := props["provider"].(map[string]any)
+		if !ok {
+			t.Fatalf("workit_connect_provider missing provider property: %+v", props)
+		}
+
+		rawEnum, hasEnum := providerProp["enum"]
+		if !hasEnum {
+			return nil, false
+		}
+
+		items, ok := rawEnum.([]any)
+		if !ok {
+			t.Fatalf("unexpected provider enum type: %T (%+v)", rawEnum, rawEnum)
+		}
+
+		out := make([]string, 0, len(items))
+		for _, item := range items {
+			str, ok := item.(string)
+			if !ok {
+				t.Fatalf("unexpected provider enum entry: %T (%+v)", item, item)
+			}
+
+			out = append(out, str)
+		}
+
+		return out, true
+	}
+
+	t.Run("google configured and m365 unconfigured", func(t *testing.T) {
+		t.Parallel()
+
+		srv, priv := makeConfiguredServer(t, "google-cid", "google-csec", "")
+		tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+		sess := initializeTestSession(t, srv, tok)
+
+		// 1. tools/list omits all 4 m365_* tools and keeps the 17 remaining tools.
+		defs := listMCPTools(t, srv, tok, sess)
+		if len(defs) != 17 {
+			t.Fatalf("expected 17 tools without M365, got %d", len(defs))
+		}
+
+		for _, m365Name := range m365Tools {
+			if _, found := findTool(defs, m365Name); found {
+				t.Errorf("tools/list must omit %q when M365ClientID is empty", m365Name)
+			}
+		}
+
+		// 2. workit_connect_provider enum omits "m365" and keeps only ["google"].
+		connectDef, ok := findTool(defs, "workit_connect_provider")
+		if !ok {
+			t.Fatal("workit_connect_provider missing from tools/list")
+		}
+
+		enumVals, hasEnum := extractProviderEnum(t, connectDef)
+		if !hasEnum || len(enumVals) != 1 || enumVals[0] != "google" {
+			t.Fatalf("workit_connect_provider enum = %v (hasEnum=%v), want [google]", enumVals, hasEnum)
+		}
+
+		// 3. Server cards omit all 4 m365_* tools.
+		for _, path := range []string{"/.well-known/mcp.json", "/.well-known/mcp/server-card.json"} {
+			rec := tokenBrokerRequest(srv, http.MethodGet, path, "")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s = %d, want 200", path, rec.Code)
+			}
+
+			var card mcpServerCard
+			if err := json.Unmarshal(rec.Body.Bytes(), &card); err != nil {
+				t.Fatalf("decode %s: %v", path, err)
+			}
+
+			if len(card.Tools) != 17 {
+				t.Fatalf("%s tools count = %d, want 17", path, len(card.Tools))
+			}
+
+			for _, tool := range card.Tools {
+				if strings.HasPrefix(tool.Name, "m365_") {
+					t.Errorf("%s advertised unconfigured M365 tool %q", path, tool.Name)
+				}
+			}
+		}
+
+		// 4. workit_connection_status reports providers map accurately alongside connections.
+		statusResp := callMCPTool(t, srv, tok, sess, "workit_connection_status", map[string]any{})
+		if statusResp.Error != nil {
+			t.Fatalf("workit_connection_status JSON-RPC error: %+v", statusResp.Error)
+		}
+
+		statusRaw, _ := json.Marshal(statusResp.Result)
+
+		var statusEnvelope struct {
+			StructuredContent struct {
+				Connections []any             `json:"connections"`
+				Providers   map[string]string `json:"providers"`
+			} `json:"structuredContent"`
+		}
+		if err := json.Unmarshal(statusRaw, &statusEnvelope); err != nil {
+			t.Fatalf("decode workit_connection_status: %v", err)
+		}
+
+		if statusEnvelope.StructuredContent.Providers["google"] != providerStatusAvailable ||
+			statusEnvelope.StructuredContent.Providers["m365"] != providerStatusUnavailable {
+			t.Fatalf("unexpected providers availability: %+v", statusEnvelope.StructuredContent.Providers)
+		}
+
+		// 5. Direct call to m365_outlook_search and workit_connect_provider(m365) return actionable error.
+		for _, tc := range []struct {
+			name string
+			args map[string]any
+		}{
+			{"m365_outlook_search", map[string]any{"query": "hello"}},
+			{"m365_outlook_get", map[string]any{"message_id": "m1"}},
+			{"m365_calendar_events", map[string]any{}},
+			{"m365_calendar_freebusy", map[string]any{"users": []string{"a@b.com"}, "from": "2026-12-09T00:00:00Z", "to": "2026-12-10T00:00:00Z"}},
+			{"workit_connect_provider", map[string]any{"provider": "m365"}},
+		} {
+			resp := callMCPTool(t, srv, tok, sess, tc.name, tc.args)
+			if resp.Error != nil {
+				t.Fatalf("%s returned JSON-RPC error instead of MCP tool error: %+v", tc.name, resp.Error)
+			}
+
+			raw, _ := json.Marshal(resp.Result)
+
+			var res mcpToolResult
+			if err := json.Unmarshal(raw, &res); err != nil {
+				t.Fatalf("decode %s result: %v", tc.name, err)
+			}
+
+			if !res.IsError || len(res.Content) == 0 || res.Content[0].Text != wantM365DisabledMsg {
+				t.Fatalf("%s result = %+v, want isError=true text=%q", tc.name, res, wantM365DisabledMsg)
+			}
+		}
+
+		// 6. POST /connections/m365/start returns 503 with the actionable error description.
+		startReq := httptest.NewRequest(http.MethodPost, "/connections/m365/start", strings.NewReader(`{}`))
+		startReq.Header.Set("Authorization", "Bearer "+tok)
+
+		startRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(startRec, startReq)
+
+		if startRec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("POST /connections/m365/start = %d, want 503 (%s)", startRec.Code, startRec.Body.String())
+		}
+
+		if !strings.Contains(startRec.Body.String(), wantM365DisabledMsg) {
+			t.Fatalf("POST /connections/m365/start body = %q, want %q", startRec.Body.String(), wantM365DisabledMsg)
+		}
+	})
+
+	t.Run("google and m365 both configured", func(t *testing.T) {
+		t.Parallel()
+
+		srv, priv := makeConfiguredServer(t, "google-cid", "google-csec", "m365-cid")
+		tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+		sess := initializeTestSession(t, srv, tok)
+
+		defs := listMCPTools(t, srv, tok, sess)
+		if len(defs) != 21 {
+			t.Fatalf("expected 21 tools with both providers configured, got %d", len(defs))
+		}
+
+		for _, m365Name := range m365Tools {
+			if _, found := findTool(defs, m365Name); !found {
+				t.Errorf("tools/list missing %q when M365ClientID is configured", m365Name)
+			}
+		}
+
+		connectDef, ok := findTool(defs, "workit_connect_provider")
+		if !ok {
+			t.Fatal("workit_connect_provider missing from tools/list")
+		}
+
+		enumVals, hasEnum := extractProviderEnum(t, connectDef)
+		if !hasEnum || len(enumVals) != 2 || enumVals[0] != "google" || enumVals[1] != "m365" {
+			t.Fatalf("workit_connect_provider enum = %v (hasEnum=%v), want [google m365]", enumVals, hasEnum)
+		}
+
+		for _, path := range []string{"/.well-known/mcp.json", "/.well-known/mcp/server-card.json"} {
+			rec := tokenBrokerRequest(srv, http.MethodGet, path, "")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s = %d, want 200", path, rec.Code)
+			}
+
+			var card mcpServerCard
+			if err := json.Unmarshal(rec.Body.Bytes(), &card); err != nil {
+				t.Fatalf("decode %s: %v", path, err)
+			}
+
+			if len(card.Tools) != 21 {
+				t.Fatalf("%s tools count = %d, want 21", path, len(card.Tools))
+			}
+		}
+
+		statusResp := callMCPTool(t, srv, tok, sess, "workit_connection_status", map[string]any{})
+		if statusResp.Error != nil {
+			t.Fatalf("workit_connection_status JSON-RPC error: %+v", statusResp.Error)
+		}
+
+		statusRaw, _ := json.Marshal(statusResp.Result)
+
+		var statusEnvelope struct {
+			StructuredContent struct {
+				Providers map[string]string `json:"providers"`
+			} `json:"structuredContent"`
+		}
+		if err := json.Unmarshal(statusRaw, &statusEnvelope); err != nil {
+			t.Fatalf("decode workit_connection_status: %v", err)
+		}
+
+		if statusEnvelope.StructuredContent.Providers["google"] != providerStatusAvailable ||
+			statusEnvelope.StructuredContent.Providers["m365"] != providerStatusAvailable {
+			t.Fatalf("unexpected providers availability: %+v", statusEnvelope.StructuredContent.Providers)
+		}
+	})
+
+	t.Run("google unconfigured and m365 configured", func(t *testing.T) {
+		t.Parallel()
+
+		srv, priv := makeConfiguredServer(t, "", "", "m365-cid")
+		tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+		sess := initializeTestSession(t, srv, tok)
+
+		defs := listMCPTools(t, srv, tok, sess)
+		// 2 connection tools + 4 m365 tools + 2 local docx tools = 8 tools
+		if len(defs) != 8 {
+			t.Fatalf("expected 8 tools on M365-only server, got %d: %+v", len(defs), defs)
+		}
+
+		for _, googleTool := range []string{"workit_describe", "workit_read", "drive_list", "gmail_search", "workit_artifact_fetch", "workit_artifact_upload"} {
+			if _, found := findTool(defs, googleTool); found {
+				t.Errorf("tools/list must omit Google tool %q when Google credentials are unconfigured", googleTool)
+			}
+		}
+
+		connectDef, ok := findTool(defs, "workit_connect_provider")
+		if !ok {
+			t.Fatal("workit_connect_provider missing from tools/list")
+		}
+
+		enumVals, hasEnum := extractProviderEnum(t, connectDef)
+		if !hasEnum || len(enumVals) != 1 || enumVals[0] != "m365" {
+			t.Fatalf("workit_connect_provider enum = %v (hasEnum=%v), want [m365]", enumVals, hasEnum)
+		}
+
+		for _, tc := range []struct {
+			name string
+			args map[string]any
+		}{
+			{"drive_list", map[string]any{}},
+			{"workit_connect_provider", map[string]any{"provider": "google"}},
+		} {
+			resp := callMCPTool(t, srv, tok, sess, tc.name, tc.args)
+			if resp.Error != nil {
+				t.Fatalf("%s returned JSON-RPC error: %+v", tc.name, resp.Error)
+			}
+
+			raw, _ := json.Marshal(resp.Result)
+
+			var res mcpToolResult
+			if err := json.Unmarshal(raw, &res); err != nil {
+				t.Fatalf("decode %s result: %v", tc.name, err)
+			}
+
+			if !res.IsError || len(res.Content) == 0 || res.Content[0].Text != wantGoogleDisabledMsg {
+				t.Fatalf("%s result = %+v, want isError=true text=%q", tc.name, res, wantGoogleDisabledMsg)
+			}
+		}
+	})
+
+	t.Run("neither provider configured omits enum", func(t *testing.T) {
+		t.Parallel()
+
+		srv, priv := makeConfiguredServer(t, "", "", "")
+		tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+		sess := initializeTestSession(t, srv, tok)
+
+		defs := listMCPTools(t, srv, tok, sess)
+
+		connectDef, ok := findTool(defs, "workit_connect_provider")
+		if !ok {
+			t.Fatal("workit_connect_provider missing from tools/list")
+		}
+
+		if enumVals, hasEnum := extractProviderEnum(t, connectDef); hasEnum {
+			t.Fatalf("expected provider enum to be omitted when no providers are configured, got %v", enumVals)
+		}
+
+		statusResp := callMCPTool(t, srv, tok, sess, "workit_connection_status", map[string]any{})
+		if statusResp.Error != nil {
+			t.Fatalf("workit_connection_status JSON-RPC error: %+v", statusResp.Error)
+		}
+
+		statusRaw, _ := json.Marshal(statusResp.Result)
+
+		var statusEnvelope struct {
+			StructuredContent struct {
+				Providers map[string]string `json:"providers"`
+			} `json:"structuredContent"`
+		}
+		if err := json.Unmarshal(statusRaw, &statusEnvelope); err != nil {
+			t.Fatalf("decode workit_connection_status: %v", err)
+		}
+
+		if statusEnvelope.StructuredContent.Providers["google"] != providerStatusUnavailable ||
+			statusEnvelope.StructuredContent.Providers["m365"] != providerStatusUnavailable {
+			t.Fatalf("unexpected providers availability: %+v", statusEnvelope.StructuredContent.Providers)
+		}
+	})
+}

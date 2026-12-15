@@ -2199,3 +2199,196 @@ func TestGEO_ConnectCommandsMatchCloudConn(t *testing.T) {
 		})
 	}
 }
+
+func TestGEO_UnconfiguredM365OmittedFromDiscoveryAndServerCard(t *testing.T) {
+	t.Parallel()
+
+	m365Tools := []string{
+		"m365_outlook_search",
+		"m365_outlook_get",
+		"m365_calendar_events",
+		"m365_calendar_freebusy",
+	}
+	googleHostedTools := []string{
+		"drive_list",
+		"drive_search",
+		"drive_get",
+		"drive_read",
+		"gmail_search",
+		"gmail_get",
+		"gmail_send",
+		"calendar_list_events",
+		"calendar_create_event",
+		"workit_artifact_fetch",
+		"workit_artifact_upload",
+		"workit_read",
+		"workit_describe",
+	}
+
+	cases := []struct {
+		name               string
+		googleID           string
+		googleSecret       string
+		m365ID             string
+		wantCardTools      int
+		wantCardDesc       []string
+		forbidCardDesc     []string
+		forbidCardTools    []string
+		wantProse          []string
+		forbidProse        []string
+		forbidAllFullTools []string
+	}{
+		{
+			name:            "google only omits m365",
+			googleID:        "google-cid",
+			googleSecret:    "google-csec",
+			wantCardTools:   17,
+			wantCardDesc:    []string{"Google Workspace", "WK_M365_CLIENT_ID"},
+			forbidCardTools: m365Tools,
+			wantProse: []string{
+				"Microsoft 365",
+				"not enabled on this server yet",
+				"WK_M365_CLIENT_ID",
+				"wk auth connect google",
+			},
+			forbidProse:        append(append([]string(nil), m365Tools...), "wk auth connect m365"),
+			forbidAllFullTools: m365Tools,
+		},
+		{
+			name:            "m365 only omits google",
+			m365ID:          "m365-cid",
+			wantCardTools:   8,
+			wantCardDesc:    []string{"Microsoft 365"},
+			forbidCardDesc:  []string{"Google Workspace", "GCP"},
+			forbidCardTools: googleHostedTools,
+			wantProse: []string{
+				"Microsoft 365 (read-only pilot)",
+				"m365_outlook_search",
+				"wk auth connect m365",
+				"Google Workspace is not enabled on this server",
+			},
+			forbidProse:        append(append([]string(nil), googleHostedTools...), "wk auth connect google"),
+			forbidAllFullTools: googleHostedTools,
+		},
+		{
+			name:            "neither provider enabled omits google and m365",
+			wantCardTools:   4,
+			wantCardDesc:    []string{"no hosted workspace provider is enabled on this server"},
+			forbidCardDesc:  []string{"Google Workspace", "Microsoft 365", "GCP"},
+			forbidCardTools: append(append([]string(nil), googleHostedTools...), m365Tools...),
+			wantProse: []string{
+				"no hosted workspace provider is enabled on this server",
+				"workit_connection_status",
+				"workit_docx_inspect",
+			},
+			forbidProse: append(
+				append(append([]string(nil), googleHostedTools...), m365Tools...),
+				"wk auth connect google",
+				"wk auth connect m365",
+				"wk auth connect",
+			),
+			forbidAllFullTools: append(append([]string(nil), googleHostedTools...), m365Tools...),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			store, err := NewMemoryTokenStore(nil)
+			if err != nil {
+				t.Fatalf("NewMemoryTokenStore: %v", err)
+			}
+
+			srv, err := NewServer(Config{
+				BaseURL:            DefaultResourceURL,
+				ResourceURL:        DefaultResourceURL,
+				UpstreamIssuer:     DefaultUpstreamIssuer,
+				GoogleClientID:     tc.googleID,
+				GoogleClientSecret: tc.googleSecret,
+				M365ClientID:       tc.m365ID,
+				MasterKey:          testMasterKey(t),
+				TokenStore:         store,
+			})
+			if err != nil {
+				t.Fatalf("NewServer: %v", err)
+			}
+
+			t.Cleanup(func() { _ = srv.Close() })
+
+			// 1. Both server card endpoints filter tools and match description to configured providers.
+			for _, path := range []string{"/.well-known/mcp.json", "/.well-known/mcp/server-card.json"} {
+				rec := tokenBrokerRequest(srv, http.MethodGet, path, "")
+				if rec.Code != http.StatusOK {
+					t.Fatalf("GET %s = %d, want 200", path, rec.Code)
+				}
+
+				body := rec.Body.String()
+				for _, toolName := range tc.forbidCardTools {
+					if strings.Contains(body, toolName) {
+						t.Errorf("%s must not advertise unconfigured tool %q", path, toolName)
+					}
+				}
+
+				var card mcpServerCard
+				if err := json.Unmarshal(rec.Body.Bytes(), &card); err != nil {
+					t.Fatalf("decode %s: %v", path, err)
+				}
+
+				if len(card.Tools) != tc.wantCardTools {
+					t.Fatalf("%s tools count = %d, want %d", path, len(card.Tools), tc.wantCardTools)
+				}
+
+				for _, want := range tc.wantCardDesc {
+					if !strings.Contains(card.Description, want) {
+						t.Errorf("%s description %q missing %q", path, card.Description, want)
+					}
+				}
+
+				for _, forbidden := range tc.forbidCardDesc {
+					if strings.Contains(card.Description, forbidden) {
+						t.Errorf("%s description %q must not contain %q", path, card.Description, forbidden)
+					}
+				}
+			}
+
+			// 2. /llms.txt and /llms-full.txt prose before ## Registered MCP Tools omits disabled providers.
+			for _, path := range []string{"/llms.txt", "/llms-full.txt"} {
+				rec := tokenBrokerRequest(srv, http.MethodGet, path, "")
+				if rec.Code != http.StatusOK {
+					t.Fatalf("GET %s = %d, want 200", path, rec.Code)
+				}
+
+				body := rec.Body.String()
+
+				prose := body
+				if path == "/llms-full.txt" {
+					before, _, found := strings.Cut(body, "\n## Registered MCP Tools\n")
+					if !found {
+						t.Fatalf("%s missing Registered MCP Tools section", path)
+					}
+
+					prose = before
+				}
+
+				for _, want := range tc.wantProse {
+					if !strings.Contains(prose, want) {
+						t.Errorf("%s prose missing %q", path, want)
+					}
+				}
+
+				for _, forbidden := range tc.forbidProse {
+					if strings.Contains(prose, forbidden) {
+						t.Errorf("%s prose must not contain %q", path, forbidden)
+					}
+				}
+
+				for _, toolName := range tc.forbidAllFullTools {
+					if strings.Contains(body, toolName) {
+						t.Errorf("%s must not list unconfigured tool %q", path, toolName)
+					}
+				}
+			}
+		})
+	}
+}

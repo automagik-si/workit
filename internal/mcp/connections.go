@@ -23,18 +23,20 @@ import (
 )
 
 const (
-	defaultConnStateTTL      = 10 * time.Minute
-	defaultGoogleAuthURL     = "https://accounts.google.com/o/oauth2/v2/auth"
-	defaultGoogleTokenURL    = "https://oauth2.googleapis.com/token" //nolint:gosec // Public OAuth2 endpoint URL.
-	defaultGoogleUserinfoURL = "https://www.googleapis.com/oauth2/v2/userinfo"
-	defaultM365AuthBaseURL   = "https://login.microsoftonline.com"
-	defaultM365GraphMeURL    = "https://graph.microsoft.com/v1.0/me"
-	defaultM365TenantID      = "organizations"
-	googleDriveFileScope     = "https://www.googleapis.com/auth/drive.file"
-	connStateAADPrefix       = "mcp-conn-state-v1:"
-	connTicketAADPrefix      = "mcp-conn-ticket-v1:"
-	connBindCookieName       = "workit_conn_bind"
-	connCSRFCookieName       = "workit_conn_csrf"
+	defaultConnStateTTL       = 10 * time.Minute
+	defaultGoogleAuthURL      = "https://accounts.google.com/o/oauth2/v2/auth"
+	defaultGoogleTokenURL     = "https://oauth2.googleapis.com/token" //nolint:gosec // Public OAuth2 endpoint URL.
+	defaultGoogleUserinfoURL  = "https://www.googleapis.com/oauth2/v2/userinfo"
+	defaultM365AuthBaseURL    = "https://login.microsoftonline.com"
+	defaultM365GraphMeURL     = "https://graph.microsoft.com/v1.0/me"
+	defaultM365TenantID       = "organizations"
+	googleDriveFileScope      = "https://www.googleapis.com/auth/drive.file"
+	connStateAADPrefix        = "mcp-conn-state-v1:"
+	connTicketAADPrefix       = "mcp-conn-ticket-v1:"
+	connBindCookieName        = "workit_conn_bind"
+	connCSRFCookieName        = "workit_conn_csrf"
+	providerStatusAvailable   = "available"
+	providerStatusUnavailable = "unavailable_on_this_server"
 )
 
 var (
@@ -45,6 +47,32 @@ var (
 	errConnMissingAccountEmail   = errors.New("mcp: unable to resolve account email from provider")
 	errM365ReadOnlyRequired      = errors.New("mcp: m365 connections only support read-only pilot scopes")
 )
+
+type providerNotConfiguredError struct {
+	provider Provider
+}
+
+func (e *providerNotConfiguredError) Error() string {
+	switch e.provider {
+	case ProviderGoogle:
+		return "Google Workspace is not enabled on this Workit server. Reconnecting will not help; contact the server operator."
+	case ProviderM365:
+		return "Microsoft 365 is not enabled on this Workit server. Reconnecting will not help; contact the server operator."
+	default:
+		return fmt.Sprintf(
+			"%s is not enabled on this Workit server. Reconnecting will not help; contact the server operator.",
+			providerDisplayName(e.provider),
+		)
+	}
+}
+
+func (e *providerNotConfiguredError) Unwrap() error {
+	return errProviderNotConfigured
+}
+
+func providerNotConfiguredErr(provider Provider) error {
+	return &providerNotConfiguredError{provider: provider}
+}
 
 type connectionManagerConfig struct {
 	BaseURL            string
@@ -187,6 +215,32 @@ func newConnectionManager(cfg connectionManagerConfig) (*connectionManager, erro
 	}, nil
 }
 
+func (m *connectionManager) providerConfigured(provider Provider) bool {
+	switch provider {
+	case ProviderGoogle:
+		return m.googleClientID != "" && m.googleClientSecret != ""
+	case ProviderM365:
+		return m.m365ClientID != ""
+	default:
+		return false
+	}
+}
+
+func (m *connectionManager) providerAvailability() map[string]string {
+	status := func(provider Provider) string {
+		if m.providerConfigured(provider) {
+			return providerStatusAvailable
+		}
+
+		return providerStatusUnavailable
+	}
+
+	return map[string]string{
+		string(ProviderGoogle): status(ProviderGoogle),
+		string(ProviderM365):   status(ProviderM365),
+	}
+}
+
 func (m *connectionManager) listConnections(ctx context.Context, tenant TenantKey) ([]redactedConnection, error) {
 	creds, err := m.store.List(ctx, tenant)
 	if err != nil {
@@ -230,8 +284,8 @@ func (m *connectionManager) startConnection(
 
 	switch provider {
 	case ProviderGoogle:
-		if m.googleClientID == "" || m.googleClientSecret == "" {
-			return startConnectionResponse{}, errProviderNotConfigured
+		if !m.providerConfigured(ProviderGoogle) {
+			return startConnectionResponse{}, providerNotConfiguredErr(ProviderGoogle)
 		}
 
 		scopes, err = resolveGoogleConnectionScopes(req.Services, req.Readonly)
@@ -239,8 +293,8 @@ func (m *connectionManager) startConnection(
 			return startConnectionResponse{}, err
 		}
 	case ProviderM365:
-		if m.m365ClientID == "" {
-			return startConnectionResponse{}, errProviderNotConfigured
+		if !m.providerConfigured(ProviderM365) {
+			return startConnectionResponse{}, providerNotConfiguredErr(ProviderM365)
 		}
 
 		if req.Readonly != nil && !*req.Readonly {
@@ -804,7 +858,7 @@ func (m *connectionManager) handleConnectionToken(
 	case errors.Is(err, errWriteGrant):
 		writeOAuthError(w, http.StatusForbidden, "insufficient_scope", errWriteGrant.Error())
 	case errors.Is(err, errProviderNotConfigured):
-		writeOAuthError(w, http.StatusServiceUnavailable, errCodeServerError, "provider is not configured")
+		writeOAuthError(w, http.StatusServiceUnavailable, errCodeServerError, providerNotConfiguredErr(provider).Error())
 	default:
 		writeOAuthError(w, http.StatusBadGateway, errCodeServerError, "unable to mint a provider access token")
 	}
@@ -822,8 +876,8 @@ func (m *connectionManager) connectionToken(
 	if provider == ProviderM365 {
 		cred, tok, err = m.providers.refreshM365(ctx, tenant, cred.Account)
 	} else {
-		if m.googleClientID == "" || m.googleClientSecret == "" {
-			return connectionTokenResponse{}, errProviderNotConfigured
+		if !m.providerConfigured(ProviderGoogle) {
+			return connectionTokenResponse{}, providerNotConfiguredErr(ProviderGoogle)
 		}
 
 		if !allowWrite && !googleReadOnlyGrant(cred.Scopes) {
@@ -1025,8 +1079,8 @@ func (m *connectionManager) exchangeGoogleCode(
 	code string,
 	verifier string,
 ) (email string, refreshToken string, err error) {
-	if m.googleClientID == "" || m.googleClientSecret == "" {
-		return "", "", errProviderNotConfigured
+	if !m.providerConfigured(ProviderGoogle) {
+		return "", "", providerNotConfiguredErr(ProviderGoogle)
 	}
 
 	form := url.Values{}
@@ -1133,8 +1187,8 @@ func (m *connectionManager) exchangeM365Code(
 	code string,
 	verifier string,
 ) (email string, refreshToken string, err error) {
-	if m.m365ClientID == "" {
-		return "", "", errProviderNotConfigured
+	if !m.providerConfigured(ProviderM365) {
+		return "", "", providerNotConfiguredErr(ProviderM365)
 	}
 
 	tokenURL := m.m365AuthBaseURL + "/" + url.PathEscape(m.m365TenantID) + "/oauth2/v2.0/token"

@@ -93,6 +93,7 @@ func (r *toolRegistry) registerArtifactTools(artifacts *artifactStore) {
 				"export_docx":      map[string]any{"type": paramTypeBoolean},
 			}, "source"),
 			Requires: scopeRead,
+			Provider: ProviderGoogle,
 		},
 		mcpToolDefinition{
 			Name:        "workit_docx_inspect",
@@ -134,6 +135,7 @@ func (r *toolRegistry) registerArtifactTools(artifacts *artifactStore) {
 			}, "artifact_id"),
 			Requires: scopeWrite,
 			IsWrite:  true,
+			Provider: ProviderGoogle,
 		},
 	)
 
