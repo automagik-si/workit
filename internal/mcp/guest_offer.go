@@ -66,6 +66,7 @@ var (
 	errClientCustodyDisabled     = errors.New("mcp: client custody is disabled")
 	errInvalidGuestIdentity      = errors.New("mcp: dedicated guest signer key and id are required when client custody is enabled")
 	errGuestKeySharesBrokerKey   = errors.New("mcp: guest signer key must be separate from broker signing key")
+	errGuestKeySharesMasterKey   = errors.New("mcp: guest signer key must be separate from master key")
 	errInvalidBootID             = errors.New("mcp: boot_id must be 16 bytes")
 	errInvalidEnvironment        = errors.New("mcp: invalid custody environment label")
 	errInvalidCallerBinding      = errors.New("mcp: authenticated caller binding (client_id and sid/jti) is required")
@@ -102,21 +103,23 @@ var allowedM365ReadTools = map[string]struct{}{
 }
 
 type guestCustodyConfig struct {
-	Environment      string
-	ResourceURL      string
-	SignerKey        ed25519.PrivateKey
-	SignerID         []byte
-	TrustSet         map[string]ed25519.PublicKey
-	BrokerSigningKey ed25519.PrivateKey
-	BootID           []byte
-	Grants           GrantStore
-	Connections      *connectionManager
-	Providers        *providerFactory
-	Artifacts        *artifactStore
-	Catalog          *googleReadCatalog
-	HTTPClient       *http.Client
-	ExchangeTimeout  time.Duration
-	Now              func() time.Time
+	Environment         string
+	ResourceURL         string
+	SignerKey           ed25519.PrivateKey
+	SignerID            []byte
+	TrustSet            map[string]ed25519.PublicKey
+	BrokerSigningKey    ed25519.PrivateKey
+	ConfiguredBrokerKey ed25519.PrivateKey
+	MasterKey           []byte
+	BootID              []byte
+	Grants              GrantStore
+	Connections         *connectionManager
+	Providers           *providerFactory
+	Artifacts           *artifactStore
+	Catalog             *googleReadCatalog
+	HTTPClient          *http.Client
+	ExchangeTimeout     time.Duration
+	Now                 func() time.Time
 }
 
 type callerPrincipalBinding struct {
@@ -283,6 +286,8 @@ type guestCustodyEngine struct {
 	nowFn           func() time.Time
 
 	mu            sync.Mutex
+	closed        bool
+	sweepTimer    *time.Timer
 	claims        map[string]*pendingClaimEntry
 	offers        map[string]*ephemeralOffer
 	handles       map[string]*executionHandle
@@ -294,17 +299,16 @@ func newGuestCustodyEngine(cfg guestCustodyConfig) (*guestCustodyEngine, error) 
 		return nil, errMissingGrantStore
 	}
 
-	if len(cfg.SignerKey) != ed25519.PrivateKeySize {
-		return nil, fmt.Errorf("%w: signer key must be %d bytes", errInvalidGuestIdentity, ed25519.PrivateKeySize)
-	}
-
-	if len(cfg.SignerID) == 0 || len(cfg.SignerID) > grantseal.MaxSignerIDBytes {
-		return nil, fmt.Errorf("%w: signer_id length must be in [1,%d]", errInvalidGuestIdentity, grantseal.MaxSignerIDBytes)
-	}
-
-	if len(cfg.BrokerSigningKey) == ed25519.PrivateKeySize &&
-		subtle.ConstantTimeCompare(cfg.SignerKey, cfg.BrokerSigningKey) == 1 {
-		return nil, errGuestKeySharesBrokerKey
+	signerKeyCopy, trustSet, err := validateGuestSignerIdentity(
+		cfg.SignerKey,
+		cfg.SignerID,
+		cfg.TrustSet,
+		[]ed25519.PrivateKey{cfg.BrokerSigningKey, cfg.ConfiguredBrokerKey},
+		cfg.MasterKey,
+		true,
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	env := strings.TrimSpace(cfg.Environment)
@@ -329,30 +333,6 @@ func newGuestCustodyEngine(cfg guestCustodyConfig) (*guestCustodyEngine, error) 
 
 		bootID = bytes.Clone(cfg.BootID)
 	}
-
-	signerKeyCopy := make(ed25519.PrivateKey, ed25519.PrivateKeySize)
-	copy(signerKeyCopy, cfg.SignerKey)
-
-	signerPub, ok := signerKeyCopy.Public().(ed25519.PublicKey)
-	if !ok || len(signerPub) != ed25519.PublicKeySize {
-		return nil, errInvalidGuestIdentity
-	}
-
-	trustSet := make(map[string]ed25519.PublicKey, len(cfg.TrustSet)+1)
-	for id, pub := range cfg.TrustSet {
-		if len(id) == 0 || len(id) > grantseal.MaxSignerIDBytes || len(pub) != ed25519.PublicKeySize {
-			return nil, fmt.Errorf("%w: invalid trust set entry", errInvalidGuestIdentity)
-		}
-
-		trustSet[id] = bytes.Clone(pub)
-	}
-
-	signerIDKey := string(cfg.SignerID)
-	if existing, exists := trustSet[signerIDKey]; exists && subtle.ConstantTimeCompare(existing, signerPub) != 1 {
-		return nil, fmt.Errorf("%w: trust set key mismatch for active signer_id", errInvalidGuestIdentity)
-	}
-
-	trustSet[signerIDKey] = bytes.Clone(signerPub)
 
 	hc := cfg.HTTPClient
 	if hc == nil {
@@ -396,6 +376,147 @@ func newGuestCustodyEngine(cfg guestCustodyConfig) (*guestCustodyEngine, error) 
 	}, nil
 }
 
+func validateGuestSignerIdentity(
+	signerKey ed25519.PrivateKey,
+	signerID []byte,
+	cfgTrustSet map[string]ed25519.PublicKey,
+	brokerKeys []ed25519.PrivateKey,
+	masterKey []byte,
+	requireID bool,
+) (ed25519.PrivateKey, map[string]ed25519.PublicKey, error) {
+	if len(signerKey) != ed25519.PrivateKeySize {
+		return nil, nil, fmt.Errorf("%w: signer key must be %d bytes", errInvalidGuestIdentity, ed25519.PrivateKeySize)
+	}
+
+	seed := signerKey[:ed25519.SeedSize]
+	if isAllZeroBytes(seed) {
+		return nil, nil, fmt.Errorf("%w: signer key seed must not be all zeros", errInvalidGuestIdentity)
+	}
+
+	derived := ed25519.NewKeyFromSeed(seed)
+	defer clear(derived)
+
+	if subtle.ConstantTimeCompare(signerKey[ed25519.SeedSize:], derived[ed25519.SeedSize:]) != 1 {
+		return nil, nil, fmt.Errorf("%w: signer 64-byte Ed25519 private key is internally inconsistent", errInvalidGuestIdentity)
+	}
+
+	if requireID || len(signerID) > 0 {
+		if len(signerID) == 0 || len(signerID) > grantseal.MaxSignerIDBytes {
+			return nil, nil, fmt.Errorf("%w: signer_id length must be in [1,%d]", errInvalidGuestIdentity, grantseal.MaxSignerIDBytes)
+		}
+	}
+
+	signerPub := signerKey[ed25519.SeedSize:]
+
+	for _, bk := range brokerKeys {
+		if len(bk) == 0 {
+			continue
+		}
+
+		if guestSignerCollidesWithBrokerKey(signerKey, seed, signerPub, bk) {
+			return nil, nil, errGuestKeySharesBrokerKey
+		}
+	}
+
+	if len(masterKey) > 0 && guestSignerCollidesWithMasterKey(seed, masterKey) {
+		return nil, nil, errGuestKeySharesMasterKey
+	}
+
+	signerKeyCopy := make(ed25519.PrivateKey, ed25519.PrivateKeySize)
+	copy(signerKeyCopy, signerKey)
+
+	pubCopy, ok := signerKeyCopy.Public().(ed25519.PublicKey)
+	if !ok || len(pubCopy) != ed25519.PublicKeySize {
+		clear(signerKeyCopy)
+		return nil, nil, errInvalidGuestIdentity
+	}
+
+	trustSet := make(map[string]ed25519.PublicKey, len(cfgTrustSet)+1)
+	for id, pub := range cfgTrustSet {
+		if len(id) == 0 || len(id) > grantseal.MaxSignerIDBytes || len(pub) != ed25519.PublicKeySize || isAllZeroBytes(pub) {
+			clear(signerKeyCopy)
+			return nil, nil, fmt.Errorf("%w: invalid trust set entry", errInvalidGuestIdentity)
+		}
+
+		trustSet[id] = bytes.Clone(pub)
+	}
+
+	if len(signerID) > 0 {
+		signerIDKey := string(signerID)
+		if existing, exists := trustSet[signerIDKey]; exists && subtle.ConstantTimeCompare(existing, pubCopy) != 1 {
+			clear(signerKeyCopy)
+			return nil, nil, fmt.Errorf("%w: trust set key mismatch for active signer_id", errInvalidGuestIdentity)
+		}
+
+		trustSet[signerIDKey] = bytes.Clone(pubCopy)
+	}
+
+	return signerKeyCopy, trustSet, nil
+}
+
+func isAllZeroBytes(b []byte) bool {
+	var acc byte
+	for _, v := range b {
+		acc |= v
+	}
+
+	return acc == 0
+}
+
+func guestSignerCollidesWithBrokerKey(signerKey, seed, pub []byte, brokerKey ed25519.PrivateKey) bool {
+	if len(brokerKey) == ed25519.PrivateKeySize {
+		if subtle.ConstantTimeCompare(signerKey, brokerKey) == 1 ||
+			subtle.ConstantTimeCompare(seed, brokerKey[:ed25519.SeedSize]) == 1 ||
+			subtle.ConstantTimeCompare(pub, brokerKey[ed25519.SeedSize:]) == 1 {
+			return true
+		}
+
+		brokerSeedDigest := sha256.Sum256(brokerKey[:ed25519.SeedSize])
+		if subtle.ConstantTimeCompare(seed, brokerSeedDigest[:]) == 1 {
+			return true
+		}
+	}
+
+	if len(brokerKey) == ed25519.SeedSize && subtle.ConstantTimeCompare(seed, brokerKey) == 1 {
+		return true
+	}
+
+	brokerFullDigest := sha256.Sum256(brokerKey)
+
+	return subtle.ConstantTimeCompare(seed, brokerFullDigest[:]) == 1
+}
+
+func guestSignerCollidesWithMasterKey(seed, masterKey []byte) bool {
+	if len(masterKey) == ed25519.SeedSize && subtle.ConstantTimeCompare(seed, masterKey) == 1 {
+		return true
+	}
+
+	masterDigest := sha256.Sum256(masterKey)
+	if subtle.ConstantTimeCompare(seed, masterDigest[:]) == 1 {
+		return true
+	}
+
+	for _, label := range []string{
+		"workit-mcp:broker-ed25519",
+		"workit-mcp:oauth-state",
+		"workit-mcp:tokenstore",
+	} {
+		sub, err := deriveSubkey(masterKey, label)
+		if err != nil {
+			continue
+		}
+
+		collides := len(sub) == ed25519.SeedSize && subtle.ConstantTimeCompare(seed, sub) == 1
+		clear(sub)
+
+		if collides {
+			return true
+		}
+	}
+
+	return false
+}
+
 func validateCustodyEnvLabel(env string) error {
 	if env == "" {
 		return errInvalidEnvironment
@@ -419,6 +540,12 @@ func (e *guestCustodyEngine) Close() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	e.closed = true
+	if e.sweepTimer != nil {
+		e.sweepTimer.Stop()
+		e.sweepTimer = nil
+	}
+
 	for k, entry := range e.claims {
 		entry.wipe()
 		delete(e.claims, k)
@@ -435,6 +562,95 @@ func (e *guestCustodyEngine) Close() {
 	}
 
 	clear(e.grantAccounts)
+}
+
+func (e *guestCustodyEngine) Sweep(now time.Time) {
+	if e == nil {
+		return
+	}
+
+	if now.IsZero() {
+		now = e.nowFn()
+	}
+
+	nowUTC := now.UTC()
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.closed {
+		return
+	}
+
+	e.pruneLocked(nowUTC)
+	e.scheduleSweepLocked(nowUTC)
+}
+
+func (e *guestCustodyEngine) onSweepTimer() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.closed {
+		return
+	}
+
+	now := e.nowFn().UTC()
+	e.pruneLocked(now)
+	e.scheduleSweepLocked(now)
+}
+
+func (e *guestCustodyEngine) scheduleSweepLocked(now time.Time) {
+	if e.closed {
+		return
+	}
+
+	var (
+		earliest time.Time
+		hasEntry bool
+	)
+
+	consider := func(deadline time.Time) {
+		if deadline.IsZero() {
+			return
+		}
+
+		if !hasEntry || deadline.Before(earliest) {
+			earliest = deadline
+			hasEntry = true
+		}
+	}
+
+	for _, entry := range e.claims {
+		consider(entry.expiresAt)
+
+		if entry.withheld != nil {
+			consider(entry.withheld.expiresAt)
+		}
+	}
+
+	for _, offer := range e.offers {
+		consider(offer.offerExpiry)
+	}
+
+	for _, handle := range e.handles {
+		consider(handle.expiresAt)
+	}
+
+	if e.sweepTimer != nil {
+		e.sweepTimer.Stop()
+		e.sweepTimer = nil
+	}
+
+	if !hasEntry {
+		return
+	}
+
+	delay := earliest.Sub(now) + time.Millisecond
+	if delay <= 0 {
+		delay = time.Millisecond
+	}
+
+	e.sweepTimer = time.AfterFunc(delay, e.onSweepTimer)
 }
 
 func (e *guestCustodyEngine) pruneLocked(now time.Time) {
@@ -656,6 +872,7 @@ func (e *guestCustodyEngine) startClientGrant(
 		isReplacement:   false,
 		sealed:          false,
 	}
+	e.scheduleSweepLocked(now)
 	e.mu.Unlock()
 
 	return clientCustodyStartOutput{
@@ -713,6 +930,18 @@ func (s *clientCustodyGrantSink) HandleSealedCallback(ctx context.Context, resul
 	}
 
 	expiresAt := now.Add(defaultGrantMaxLifetime)
+
+	if !result.RefreshTokenExpiresAt.IsZero() {
+		providerExpiry := result.RefreshTokenExpiresAt.UTC()
+		if !providerExpiry.After(now) {
+			return errGrantExpired
+		}
+
+		if providerExpiry.Before(expiresAt) {
+			expiresAt = providerExpiry
+		}
+	}
+
 	binding := grantseal.GrantBinding{
 		Environment:        e.environment,
 		ResourceURL:        e.resourceURL,
@@ -757,6 +986,10 @@ func (s *clientCustodyGrantSink) HandleSealedCallback(ctx context.Context, resul
 	}
 
 	pendingUntil := now.Add(defaultSealedPendingTTL)
+	if expiresAt.Before(pendingUntil) {
+		pendingUntil = expiresAt
+	}
+
 	pendingUntilSec := pendingUntil.Unix()
 
 	ownerDigest := ownerPub.Digest()
@@ -806,6 +1039,8 @@ func (s *clientCustodyGrantSink) HandleSealedCallback(ctx context.Context, resul
 			account:  normAccount,
 		}
 	}
+
+	e.scheduleSweepLocked(now)
 
 	return nil
 }
@@ -967,9 +1202,8 @@ func (e *guestCustodyEngine) ackClientGrant(
 	normTenant := claims.TenantKey().normalized()
 	grantHex := hex.EncodeToString(in.GrantID)
 
-	grantLock := e.connections.sealedGrantLock(in.GrantID)
-	grantLock.Lock()
-	defer grantLock.Unlock()
+	unlockGrant := e.connections.lockSealedGrant(in.GrantID)
+	defer unlockGrant()
 
 	head, err := e.grants.GetGrant(ctx, normTenant, in.GrantID)
 	if err != nil {
@@ -1029,7 +1263,7 @@ func (e *guestCustodyEngine) ackClientGrant(
 	}
 
 	if hasSecret {
-		if verifyErr := e.verifyClaimSecretForAck(normTenant, grantHex, in, head.Generation); verifyErr != nil {
+		if verifyErr := e.verifyClaimSecretForAck(normTenant, grantHex, in, head); verifyErr != nil {
 			return clientCustodyAckOutput{}, verifyErr
 		}
 	} else {
@@ -1052,6 +1286,8 @@ func (e *guestCustodyEngine) ackClientGrant(
 		entry.wipe()
 		delete(e.claims, grantHex)
 	}
+
+	e.scheduleSweepLocked(e.nowFn().UTC())
 	e.mu.Unlock()
 
 	out := clientCustodyAckOutput{
@@ -1077,7 +1313,7 @@ func (e *guestCustodyEngine) verifyClaimSecretForAck(
 	tenant TenantKey,
 	grantHex string,
 	in clientCustodyAckInput,
-	headGeneration int64,
+	head GrantHead,
 ) error {
 	gotHash := sha256.Sum256(in.ClaimSecret)
 	now := e.nowFn().UTC()
@@ -1089,7 +1325,16 @@ func (e *guestCustodyEngine) verifyClaimSecretForAck(
 
 	entry, ok := e.claims[grantHex]
 	if !ok || entry.tenant != tenant {
-		if headGeneration > 1 {
+		nowSec := now.Unix()
+		if head.ExpiresAt < nowSec {
+			return errGrantExpired
+		}
+
+		if head.PendingUntil == nil || *head.PendingUntil < nowSec {
+			return errGrantPendingExpired
+		}
+
+		if head.Generation >= 1 {
 			return errRecoveryOfferRequired
 		}
 
@@ -1140,12 +1385,23 @@ func (e *guestCustodyEngine) verifyAndConsumeRecoveryOffer(claims TokenClaims, i
 	}
 	defer clear(dek)
 
-	refreshBytes, _, err := grantseal.OpenGrantWithDEK(dek, offer.blob)
+	refreshBytes, innerBinding, err := grantseal.OpenGrantWithDEK(dek, offer.blob)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errCustodyOfferInvalid, err)
 	}
+	defer clear(refreshBytes)
 
-	clear(refreshBytes)
+	if innerBinding.Environment != e.environment ||
+		innerBinding.ResourceURL != e.resourceURL ||
+		innerBinding.Issuer != offer.tenant.Issuer ||
+		innerBinding.Subject != offer.tenant.Subject ||
+		innerBinding.Mode != grantseal.ModeClient ||
+		!bytes.Equal(innerBinding.GrantID, offer.grantID) ||
+		int64(innerBinding.Generation) != offer.generation || //nolint:gosec // Validated positive generation.
+		innerBinding.Provider != string(offer.provider) ||
+		innerBinding.Account != offer.account {
+		return errGrantVersionConflict
+	}
 
 	return nil
 }
@@ -1238,7 +1494,7 @@ func (e *guestCustodyEngine) createOffer(
 		return clientCustodyOfferOutput{}, errGrantVersionConflict
 	}
 
-	if head.ExpiresAt < now.Unix() {
+	if head.ExpiresAt <= now.Unix() {
 		return clientCustodyOfferOutput{}, errGrantExpired
 	}
 
@@ -1280,6 +1536,11 @@ func (e *guestCustodyEngine) createOffer(
 	grantExpiry := time.Unix(head.ExpiresAt, 0).UTC()
 	if grantExpiry.Before(offerExpiry) {
 		offerExpiry = grantExpiry
+	}
+
+	bindingExpiry := time.Unix(int64(binding.ExpiresAt), 0).UTC() //nolint:gosec // Validated positive timestamp.
+	if bindingExpiry.Before(offerExpiry) {
+		offerExpiry = bindingExpiry
 	}
 
 	if isRecovery && head.PendingUntil != nil {
@@ -1370,6 +1631,7 @@ func (e *guestCustodyEngine) createOffer(
 		}
 	}
 
+	e.scheduleSweepLocked(now)
 	e.mu.Unlock()
 
 	return clientCustodyOfferOutput{
@@ -1431,15 +1693,15 @@ func (e *guestCustodyEngine) validateClosedProposal(
 
 		switch head.State {
 		case GrantStatePending:
-			if head.Generation <= 1 || head.PendingUntil == nil || *head.PendingUntil < nowSec {
-				return false, fmt.Errorf("%w: recovery ack offer requires an unexpired pending replacement head or matching current head", errGrantCASConflict)
+			if head.Generation < 1 || head.PendingUntil == nil || *head.PendingUntil < nowSec {
+				return false, fmt.Errorf("%w: recovery ack offer requires an unexpired pending head or matching current head", errGrantCASConflict)
 			}
 		case GrantStateCurrent:
 			if head.Generation < 1 {
 				return false, fmt.Errorf("%w: recovery ack offer requires a valid committed head", errGrantCASConflict)
 			}
 		default:
-			return false, fmt.Errorf("%w: recovery ack offer requires an unexpired pending replacement head or matching current head", errGrantCASConflict)
+			return false, fmt.Errorf("%w: recovery ack offer requires an unexpired pending head or matching current head", errGrantCASConflict)
 		}
 
 		if len(q.AllowedOps) != 1 || q.AllowedOps[0] != custodyOpAck {
@@ -1607,6 +1869,7 @@ func (e *guestCustodyEngine) popOffer(offerID string) (*ephemeralOffer, bool) {
 	}
 
 	delete(e.offers, trimmed)
+	e.scheduleSweepLocked(e.nowFn().UTC())
 
 	return offer, true
 }
@@ -1683,9 +1946,8 @@ func (e *guestCustodyEngine) useOffer(
 	acctLock.Lock()
 	defer acctLock.Unlock()
 
-	grantLock := e.connections.sealedGrantLock(offer.grantID)
-	grantLock.Lock()
-	defer grantLock.Unlock()
+	unlockGrant := e.connections.lockSealedGrant(offer.grantID)
+	defer unlockGrant()
 
 	head, err := e.grants.GetGrant(ctx, offer.tenant, offer.grantID)
 	if err != nil {
@@ -1797,7 +2059,37 @@ func (e *guestCustodyEngine) stageReplacementAfterExchange(
 	nextBinding.Generation = nextGen
 	nextBinding.ConfirmedScopes = canonicalSortedUniqueScopes(nextConfirmed)
 	nextBinding.IssuedAt = uint64(now.Unix()) //nolint:gosec // Validated positive UTC timestamp.
-	// ExpiresAt remains unchanged on rotation per RFC v3 §2B-2.
+
+	// Preserve the absolute expires_at deadline across rotations (never extending),
+	// clamping earlier only if the provider reports an even shorter refresh expiry.
+	grantExpiry := time.Unix(exchangingHead.ExpiresAt, 0).UTC()
+	if innerExpiry := time.Unix(int64(innerBinding.ExpiresAt), 0).UTC(); innerExpiry.Before(grantExpiry) { //nolint:gosec // Validated positive UTC timestamp.
+		grantExpiry = innerExpiry
+	}
+
+	if !exchangeRes.RefreshExpiry.IsZero() {
+		if !exchangeRes.RefreshExpiry.After(now) {
+			if lockErr := e.lockGrantAfterFailure(ctx, exchangingExpected); lockErr != nil {
+				return clientCustodyUseOutput{}, fmt.Errorf("%w (%w)", errGrantExpired, lockErr)
+			}
+
+			return clientCustodyUseOutput{}, errGrantExpired
+		}
+
+		if exchangeRes.RefreshExpiry.Before(grantExpiry) {
+			grantExpiry = exchangeRes.RefreshExpiry.UTC()
+		}
+	}
+
+	if !grantExpiry.After(now) {
+		if lockErr := e.lockGrantAfterFailure(ctx, exchangingExpected); lockErr != nil {
+			return clientCustodyUseOutput{}, fmt.Errorf("%w (%w)", errGrantExpired, lockErr)
+		}
+
+		return clientCustodyUseOutput{}, errGrantExpired
+	}
+
+	nextBinding.ExpiresAt = uint64(grantExpiry.Unix()) //nolint:gosec // Validated positive UTC timestamp.
 
 	refreshBytes := []byte(effectiveRefresh)
 	defer clear(refreshBytes)
@@ -1838,8 +2130,6 @@ func (e *guestCustodyEngine) stageReplacementAfterExchange(
 	}
 
 	pendingUntil := now.Add(defaultSealedPendingTTL)
-
-	grantExpiry := time.Unix(exchangingHead.ExpiresAt, 0).UTC()
 	if grantExpiry.Before(pendingUntil) {
 		pendingUntil = grantExpiry
 	}
@@ -1905,6 +2195,7 @@ func (e *guestCustodyEngine) stageReplacementAfterExchange(
 		bindingHash: nextBindingDigest,
 		withheld:    withheld,
 	}
+	e.scheduleSweepLocked(now)
 	e.mu.Unlock()
 
 	// Withhold Workit-Grant until the client persists generation+1 durably and ACKs.
@@ -2015,6 +2306,7 @@ func (e *guestCustodyEngine) releaseWithheldExecutionHandle(
 	}
 
 	e.handles[handleKey] = withheld
+	e.scheduleSweepLocked(now)
 	e.mu.Unlock()
 
 	return rawHandle, handleExpiry, true
@@ -2079,6 +2371,7 @@ func (e *guestCustodyEngine) mintExecutionHandle(
 		accessToken:         accessToken,
 		expiresAt:           handleExpiry,
 	}
+	e.scheduleSweepLocked(now)
 	e.mu.Unlock()
 
 	return clientCustodyUseOutput{
@@ -2092,6 +2385,7 @@ type providerRefreshResult struct {
 	AccessToken       string
 	RefreshToken      string
 	AccessExpiry      time.Time
+	RefreshExpiry     time.Time
 	HasReturnedScopes bool
 	ConfirmedScopes   []string
 }
@@ -2157,11 +2451,12 @@ func (e *guestCustodyEngine) exchangeGoogleRefresh(
 	}
 
 	var raw struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		TokenType    string `json:"token_type"`
-		ExpiresIn    int    `json:"expires_in"`
-		Scope        string `json:"scope"`
+		AccessToken           string `json:"access_token"`
+		RefreshToken          string `json:"refresh_token"`
+		TokenType             string `json:"token_type"`
+		ExpiresIn             int    `json:"expires_in"`
+		RefreshTokenExpiresIn *int64 `json:"refresh_token_expires_in"`
+		Scope                 string `json:"scope"`
 	}
 
 	if err := json.Unmarshal(body, &raw); err != nil {
@@ -2173,15 +2468,23 @@ func (e *guestCustodyEngine) exchangeGoogleRefresh(
 		return providerRefreshResult{}, errInvalidAccessToken
 	}
 
+	now := e.nowFn().UTC()
+
 	var accessExpiry time.Time
 	if raw.ExpiresIn > 0 {
-		accessExpiry = e.nowFn().UTC().Add(time.Duration(raw.ExpiresIn) * time.Second)
+		accessExpiry = now.Add(time.Duration(raw.ExpiresIn) * time.Second)
+	}
+
+	refreshExpiry, expErr := parseProviderRefreshExpiry(now, raw.RefreshTokenExpiresIn)
+	if expErr != nil {
+		return providerRefreshResult{}, expErr
 	}
 
 	res := providerRefreshResult{
-		AccessToken:  accessToken,
-		RefreshToken: strings.TrimSpace(raw.RefreshToken),
-		AccessExpiry: accessExpiry,
+		AccessToken:   accessToken,
+		RefreshToken:  strings.TrimSpace(raw.RefreshToken),
+		AccessExpiry:  accessExpiry,
+		RefreshExpiry: refreshExpiry,
 	}
 
 	returnedFields := strings.Fields(raw.Scope)
@@ -2217,10 +2520,24 @@ func (e *guestCustodyEngine) exchangeM365Refresh(
 		return providerRefreshResult{}, errInvalidAccessToken
 	}
 
+	var refreshExpiry time.Time
+
+	if rawRefreshSec, hasRefreshSec, parseErr := parseExtraInt64(tok.Extra("refresh_token_expires_in")); parseErr != nil {
+		return providerRefreshResult{}, parseErr
+	} else if hasRefreshSec {
+		exp, expErr := parseProviderRefreshExpiry(e.nowFn().UTC(), &rawRefreshSec)
+		if expErr != nil {
+			return providerRefreshResult{}, expErr
+		}
+
+		refreshExpiry = exp
+	}
+
 	res := providerRefreshResult{
-		AccessToken:  accessToken,
-		RefreshToken: strings.TrimSpace(tok.RefreshToken),
-		AccessExpiry: tok.Expiry.UTC(),
+		AccessToken:   accessToken,
+		RefreshToken:  strings.TrimSpace(tok.RefreshToken),
+		AccessExpiry:  tok.Expiry.UTC(),
+		RefreshExpiry: refreshExpiry,
 	}
 
 	if rawScope, _ := tok.Extra("scope").(string); strings.TrimSpace(rawScope) != "" {
@@ -2276,15 +2593,15 @@ func (e *guestCustodyEngine) deleteClientGrant(
 		defer acctLock.Unlock()
 	}
 
-	// Cancel pending browser OAuth begin/callback transactions (acquires sealedGrantLock internally).
+	// Cancel pending browser OAuth begin/callback transactions (acquires per-grant lock internally).
 	e.connections.cancelSealedGrant(normTenant, grantID)
 
-	grantLock := e.connections.sealedGrantLock(grantID)
-	grantLock.Lock()
-	defer grantLock.Unlock()
+	unlockGrant := e.connections.lockSealedGrant(grantID)
+	defer unlockGrant()
 
 	e.mu.Lock()
 	ramMeta, hadRAM := e.evictGrantRAMLocked(normTenant, grantID)
+	e.scheduleSweepLocked(e.nowFn().UTC())
 	e.mu.Unlock()
 
 	if hadRAM && !hasKnownMeta {
@@ -2348,6 +2665,8 @@ func (e *guestCustodyEngine) consumeExecutionHandle(
 	if ok {
 		delete(e.handles, key)
 	}
+
+	e.scheduleSweepLocked(now)
 	e.mu.Unlock()
 
 	if !ok {
@@ -2532,6 +2851,30 @@ func cloneStringMap(in map[string]string) map[string]string {
 	}
 
 	return out
+}
+
+func parseExtraInt64(raw any) (int64, bool, error) {
+	if raw == nil {
+		return 0, false, nil
+	}
+
+	switch v := raw.(type) {
+	case float64:
+		return int64(v), true, nil
+	case int64:
+		return v, true, nil
+	case int:
+		return int64(v), true, nil
+	case json.Number:
+		n, err := v.Int64()
+		if err != nil {
+			return 0, false, fmt.Errorf("parse refresh_token_expires_in: %w", err)
+		}
+
+		return n, true, nil
+	default:
+		return 0, false, fmt.Errorf("%w: unexpected refresh_token_expires_in type %T", errGrantExpired, raw)
+	}
 }
 
 func cloneOperationProposal(q grantseal.OperationProposal) grantseal.OperationProposal {

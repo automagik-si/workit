@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -877,10 +878,38 @@ func parseGuestSignerPrivateKey(raw string) (ed25519.PrivateKey, error) {
 func ed25519PrivateKeyFromBytes(decoded []byte) (ed25519.PrivateKey, error) {
 	switch len(decoded) {
 	case ed25519.SeedSize:
+		if isAllZeroSeed(decoded) {
+			return nil, errors.New("guest signer key seed must not be all zeros")
+		}
+
 		return ed25519.NewKeyFromSeed(decoded), nil
 	case ed25519.PrivateKeySize:
-		return ed25519.PrivateKey(decoded), nil
+		seed := decoded[:ed25519.SeedSize]
+		if isAllZeroSeed(seed) {
+			return nil, errors.New("guest signer key seed must not be all zeros")
+		}
+
+		derived := ed25519.NewKeyFromSeed(seed)
+		defer clear(derived)
+
+		if subtle.ConstantTimeCompare(decoded[ed25519.SeedSize:], derived[ed25519.SeedSize:]) != 1 {
+			return nil, errors.New("guest signer 64-byte Ed25519 private key is internally inconsistent")
+		}
+
+		priv := make(ed25519.PrivateKey, ed25519.PrivateKeySize)
+		copy(priv, decoded)
+
+		return priv, nil
 	default:
 		return nil, fmt.Errorf("guest signer key must be 32-byte seed or 64-byte Ed25519 private key (got %d bytes)", len(decoded))
 	}
+}
+
+func isAllZeroSeed(b []byte) bool {
+	var acc byte
+	for _, v := range b {
+		acc |= v
+	}
+
+	return acc == 0
 }

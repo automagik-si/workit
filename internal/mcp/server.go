@@ -304,21 +304,23 @@ func NewServer(cfg Config) (*Server, error) {
 	var custodyEngine *guestCustodyEngine
 	if cfg.EnableClientCustody {
 		custodyEngine, err = newGuestCustodyEngine(guestCustodyConfig{
-			Environment:      cfg.Environment,
-			ResourceURL:      cfg.ResourceURL,
-			SignerKey:        cfg.GuestSignerKey,
-			SignerID:         cfg.GuestSignerID,
-			TrustSet:         cfg.GuestTrustSet,
-			BrokerSigningKey: as.signingKey,
-			BootID:           cfg.BootID,
-			Grants:           grantStore,
-			Connections:      conns,
-			Providers:        providers,
-			Artifacts:        artifacts,
-			Catalog:          tools.catalog,
-			HTTPClient:       cfg.HTTPClient,
-			ExchangeTimeout:  cfg.CustodyExchangeTimeout,
-			Now:              cfg.Now,
+			Environment:         cfg.Environment,
+			ResourceURL:         cfg.ResourceURL,
+			SignerKey:           cfg.GuestSignerKey,
+			SignerID:            cfg.GuestSignerID,
+			TrustSet:            cfg.GuestTrustSet,
+			BrokerSigningKey:    as.signingKey,
+			ConfiguredBrokerKey: cfg.BrokerSigningKey,
+			MasterKey:           cfg.MasterKey,
+			BootID:              cfg.BootID,
+			Grants:              grantStore,
+			Connections:         conns,
+			Providers:           providers,
+			Artifacts:           artifacts,
+			Catalog:             tools.catalog,
+			HTTPClient:          cfg.HTTPClient,
+			ExchangeTimeout:     cfg.CustodyExchangeTimeout,
+			Now:                 cfg.Now,
 		})
 		if err != nil {
 			_ = artifacts.Close()
@@ -328,6 +330,21 @@ func NewServer(cfg Config) (*Server, error) {
 		if providers.grantUse == nil {
 			providers.grantUse = custodyEngine
 		}
+	} else if len(cfg.GuestSignerKey) > 0 {
+		validatedKey, _, valErr := validateGuestSignerIdentity(
+			cfg.GuestSignerKey,
+			cfg.GuestSignerID,
+			cfg.GuestTrustSet,
+			[]ed25519.PrivateKey{as.signingKey, cfg.BrokerSigningKey},
+			cfg.MasterKey,
+			false,
+		)
+		if valErr != nil {
+			_ = artifacts.Close()
+			return nil, valErr
+		}
+
+		clear(validatedKey)
 	}
 
 	allowedOrigin := make(map[string]struct{}, len(cfg.AllowedOrigins))
@@ -543,16 +560,16 @@ func (s *Server) Shutdown(ctx context.Context) error {
 // Close releases background workers and ephemeral artifact storage.
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
-		if s.custody != nil {
-			s.custody.Close()
-		}
-
 		if s.grantPurgeStop != nil {
 			close(s.grantPurgeStop)
 		}
 
 		if s.grantPurgeDone != nil {
 			<-s.grantPurgeDone
+		}
+
+		if s.custody != nil {
+			s.custody.Close()
 		}
 	})
 
@@ -617,6 +634,10 @@ func (s *Server) sweepExpiredGrants(grants GrantStore) {
 	now := s.nowFn().UTC()
 	_, _ = grants.PurgeExpiredPendingGrants(sweepCtx, now)
 	_, _ = grants.PurgeExpiredGrants(sweepCtx, now)
+
+	if s.custody != nil {
+		s.custody.Sweep(now)
+	}
 }
 
 func (s *Server) providerConfigured(provider Provider) bool {

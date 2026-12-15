@@ -99,6 +99,11 @@ type disconnectWatermark struct {
 	seq uint64
 }
 
+type refCountedMutex struct {
+	mu   sync.Mutex
+	refs int
+}
+
 type connectionManager struct {
 	baseURL            string
 	masterKey          []byte
@@ -122,10 +127,12 @@ type connectionManager struct {
 	usedNonces        map[string]time.Time
 	sealedBeginTxs    map[string]SealedPendingTx
 	sealedCallbackTxs map[string]SealedPendingTx
-	sealedGrantLocks  map[string]*sync.Mutex
 	canceledGrants    map[string]time.Time
 	disconnectSeq     uint64
 	disconnectedAt    map[memoryCredKey]disconnectWatermark
+
+	sealedGrantLocksMu sync.Mutex
+	sealedGrantLocks   map[string]*refCountedMutex
 }
 
 type connectionStartTicket struct {
@@ -268,7 +275,7 @@ func newConnectionManager(cfg connectionManagerConfig) (*connectionManager, erro
 		usedNonces:         make(map[string]time.Time),
 		sealedBeginTxs:     make(map[string]SealedPendingTx),
 		sealedCallbackTxs:  make(map[string]SealedPendingTx),
-		sealedGrantLocks:   make(map[string]*sync.Mutex),
+		sealedGrantLocks:   make(map[string]*refCountedMutex),
 		canceledGrants:     make(map[string]time.Time),
 		disconnectedAt:     make(map[memoryCredKey]disconnectWatermark),
 	}, nil
@@ -475,23 +482,40 @@ func (m *connectionManager) startSealedConnection(req SealedStartRequest) (Seale
 	}, nil
 }
 
-func (m *connectionManager) sealedGrantLock(grantID []byte) *sync.Mutex {
+func (m *connectionManager) lockSealedGrant(grantID []byte) func() {
 	grantHex := hex.EncodeToString(grantID)
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
+	m.sealedGrantLocksMu.Lock()
 	if m.sealedGrantLocks == nil {
-		m.sealedGrantLocks = make(map[string]*sync.Mutex)
+		m.sealedGrantLocks = make(map[string]*refCountedMutex)
 	}
 
-	lock, ok := m.sealedGrantLocks[grantHex]
+	entry, ok := m.sealedGrantLocks[grantHex]
 	if !ok {
-		lock = &sync.Mutex{}
-		m.sealedGrantLocks[grantHex] = lock
+		entry = &refCountedMutex{}
+		m.sealedGrantLocks[grantHex] = entry
 	}
 
-	return lock
+	entry.refs++
+	m.sealedGrantLocksMu.Unlock()
+
+	entry.mu.Lock()
+
+	var once sync.Once
+
+	return func() {
+		once.Do(func() {
+			entry.mu.Unlock()
+
+			m.sealedGrantLocksMu.Lock()
+
+			entry.refs--
+			if entry.refs == 0 && m.sealedGrantLocks[grantHex] == entry {
+				delete(m.sealedGrantLocks, grantHex)
+			}
+			m.sealedGrantLocksMu.Unlock()
+		})
+	}
 }
 
 func (m *connectionManager) cancelSealedGrant(tenant TenantKey, grantID []byte) {
@@ -499,9 +523,8 @@ func (m *connectionManager) cancelSealedGrant(tenant TenantKey, grantID []byte) 
 		return
 	}
 
-	grantLock := m.sealedGrantLock(grantID)
-	grantLock.Lock()
-	defer grantLock.Unlock()
+	unlockGrant := m.lockSealedGrant(grantID)
+	defer unlockGrant()
 
 	normTenant := tenant.normalized()
 	grantHex := hex.EncodeToString(grantID)
@@ -1370,7 +1393,7 @@ func (m *connectionManager) handleSealedCallback(
 		SameSite: http.SameSiteLaxMode,
 	})
 
-	accountEmail, refreshToken, confirmedScopes, err := m.exchangeSealedProviderCode(
+	codeRes, err := m.exchangeSealedProviderCode(
 		r.Context(),
 		provider,
 		code,
@@ -1382,13 +1405,12 @@ func (m *connectionManager) handleSealedCallback(
 		return
 	}
 
-	normAccount := normalizeAccount(accountEmail)
+	normAccount := normalizeAccount(codeRes.email)
 
 	lock := m.providers.credentialLock(tx.Tenant, provider, normAccount)
 	lock.Lock()
 
-	grantLock := m.sealedGrantLock(tx.GrantID)
-	grantLock.Lock()
+	unlockGrant := m.lockSealedGrant(tx.GrantID)
 
 	var deliveryErr error
 
@@ -1403,18 +1425,19 @@ func (m *connectionManager) handleSealedCallback(
 			deliveryErr = errCustodyModeConflict
 		default:
 			deliveryErr = tx.Sink.HandleSealedCallback(r.Context(), SealedCallbackResult{
-				Transaction:     cloneSealedPendingTx(tx),
-				Provider:        provider,
-				Account:         normAccount,
-				RefreshToken:    refreshToken,
-				RequestedScopes: cloneStringSlice(tx.RequestedScopes),
-				ConfirmedScopes: cloneStringSlice(confirmedScopes),
-				CompletedAt:     m.nowFn().UTC(),
+				Transaction:           cloneSealedPendingTx(tx),
+				Provider:              provider,
+				Account:               normAccount,
+				RefreshToken:          codeRes.refreshToken,
+				RefreshTokenExpiresAt: codeRes.refreshTokenExpiresAt,
+				RequestedScopes:       cloneStringSlice(tx.RequestedScopes),
+				ConfirmedScopes:       cloneStringSlice(codeRes.confirmedScopes),
+				CompletedAt:           m.nowFn().UTC(),
 			})
 		}
 	}
 
-	grantLock.Unlock()
+	unlockGrant()
 	lock.Unlock()
 
 	if deliveryErr != nil {
@@ -1919,9 +1942,35 @@ func (m *connectionManager) consumeSealedCallbackTx(
 }
 
 type googleCodeExchangeResult struct {
-	Email        string
-	RefreshToken string
-	Scopes       []string
+	Email                 string
+	RefreshToken          string
+	RefreshTokenExpiresAt time.Time
+	Scopes                []string
+}
+
+type sealedProviderCodeResult struct {
+	email                 string
+	refreshToken          string
+	refreshTokenExpiresAt time.Time
+	confirmedScopes       []string
+}
+
+func parseProviderRefreshExpiry(now time.Time, rawSec *int64) (time.Time, error) {
+	if rawSec == nil {
+		return time.Time{}, nil
+	}
+
+	secs := *rawSec
+	if secs <= 0 {
+		return time.Time{}, fmt.Errorf("%w: provider refresh_token_expires_in must be positive", errGrantExpired)
+	}
+
+	const maxGrantLifetimeSec = int64(defaultGrantMaxLifetime / time.Second)
+	if secs > maxGrantLifetimeSec {
+		secs = maxGrantLifetimeSec
+	}
+
+	return now.UTC().Add(time.Duration(secs) * time.Second), nil
 }
 
 func intersectConfirmedScopes(requested, returned []string) []string {
@@ -1965,24 +2014,34 @@ func (m *connectionManager) exchangeSealedProviderCode(
 	code string,
 	pkceVerifier string,
 	requestedScopes []string,
-) (string, string, []string, error) {
+) (sealedProviderCodeResult, error) {
 	switch provider {
 	case ProviderGoogle:
 		res, err := m.exchangeGoogleCodeWithUserinfo(ctx, code, pkceVerifier, true)
 		if err != nil {
-			return "", "", nil, err
+			return sealedProviderCodeResult{}, err
 		}
 
-		return res.Email, res.RefreshToken, intersectConfirmedScopes(requestedScopes, res.Scopes), nil
+		return sealedProviderCodeResult{
+			email:                 res.Email,
+			refreshToken:          res.RefreshToken,
+			refreshTokenExpiresAt: res.RefreshTokenExpiresAt,
+			confirmedScopes:       intersectConfirmedScopes(requestedScopes, res.Scopes),
+		}, nil
 	case ProviderM365:
-		accountEmail, refreshToken, confirmedScopes, err := m.exchangeM365CodeWithScopes(ctx, code, pkceVerifier)
+		accountEmail, refreshToken, confirmedScopes, refreshExpiresAt, err := m.exchangeM365CodeWithScopes(ctx, code, pkceVerifier)
 		if err != nil {
-			return "", "", nil, err
+			return sealedProviderCodeResult{}, err
 		}
 
-		return accountEmail, refreshToken, confirmedScopes, nil
+		return sealedProviderCodeResult{
+			email:                 accountEmail,
+			refreshToken:          refreshToken,
+			refreshTokenExpiresAt: refreshExpiresAt,
+			confirmedScopes:       confirmedScopes,
+		}, nil
 	default:
-		return "", "", nil, fmt.Errorf("%w: %q", ErrInvalidProvider, string(provider))
+		return sealedProviderCodeResult{}, fmt.Errorf("%w: %q", ErrInvalidProvider, string(provider))
 	}
 }
 
@@ -2037,10 +2096,11 @@ func (m *connectionManager) exchangeGoogleCodeWithUserinfo(
 	}
 
 	var tokResp struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		IDToken      string `json:"id_token"`
-		Scope        string `json:"scope"`
+		AccessToken           string `json:"access_token"`
+		RefreshToken          string `json:"refresh_token"`
+		IDToken               string `json:"id_token"`
+		Scope                 string `json:"scope"`
+		RefreshTokenExpiresIn *int64 `json:"refresh_token_expires_in"`
 	}
 
 	if unmarshalErr := json.Unmarshal(body, &tokResp); unmarshalErr != nil {
@@ -2051,14 +2111,20 @@ func (m *connectionManager) exchangeGoogleCodeWithUserinfo(
 		return googleCodeExchangeResult{}, errConnMissingRefreshToken
 	}
 
+	refreshExpiresAt, expErr := parseProviderRefreshExpiry(m.nowFn().UTC(), tokResp.RefreshTokenExpiresIn)
+	if expErr != nil {
+		return googleCodeExchangeResult{}, fmt.Errorf("%w: %w", errConnExchangeFailed, expErr)
+	}
+
 	returnedScopes := strings.Fields(tokResp.Scope)
 
 	if !requireAuthenticatedUserinfo && strings.TrimSpace(tokResp.IDToken) != "" {
 		if idEmail, idErr := unverifiedEmailFromIDToken(tokResp.IDToken); idErr == nil && idEmail != "" {
 			return googleCodeExchangeResult{
-				Email:        idEmail,
-				RefreshToken: tokResp.RefreshToken,
-				Scopes:       returnedScopes,
+				Email:                 idEmail,
+				RefreshToken:          tokResp.RefreshToken,
+				RefreshTokenExpiresAt: refreshExpiresAt,
+				Scopes:                returnedScopes,
 			}, nil
 		}
 	}
@@ -2073,9 +2139,10 @@ func (m *connectionManager) exchangeGoogleCodeWithUserinfo(
 	}
 
 	return googleCodeExchangeResult{
-		Email:        email,
-		RefreshToken: tokResp.RefreshToken,
-		Scopes:       returnedScopes,
+		Email:                 email,
+		RefreshToken:          tokResp.RefreshToken,
+		RefreshTokenExpiresAt: refreshExpiresAt,
+		Scopes:                returnedScopes,
 	}, nil
 }
 
@@ -2119,7 +2186,7 @@ func (m *connectionManager) exchangeM365Code(
 	code string,
 	verifier string,
 ) (email string, refreshToken string, err error) {
-	email, refreshToken, _, err = m.exchangeM365CodeWithScopes(ctx, code, verifier)
+	email, refreshToken, _, _, err = m.exchangeM365CodeWithScopes(ctx, code, verifier)
 	return email, refreshToken, err
 }
 
@@ -2127,9 +2194,9 @@ func (m *connectionManager) exchangeM365CodeWithScopes(
 	ctx context.Context,
 	code string,
 	verifier string,
-) (email string, refreshToken string, confirmedScopes []string, err error) {
+) (email string, refreshToken string, confirmedScopes []string, refreshExpiresAt time.Time, err error) {
 	if !m.providerConfigured(ProviderM365) {
-		return "", "", nil, providerNotConfiguredErr(ProviderM365)
+		return "", "", nil, time.Time{}, providerNotConfiguredErr(ProviderM365)
 	}
 
 	tokenURL := m.m365AuthBaseURL + "/" + url.PathEscape(m.m365TenantID) + "/oauth2/v2.0/token"
@@ -2143,7 +2210,7 @@ func (m *connectionManager) exchangeM365CodeWithScopes(
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", "", nil, fmt.Errorf("%w: %w", errConnExchangeFailed, err)
+		return "", "", nil, time.Time{}, fmt.Errorf("%w: %w", errConnExchangeFailed, err)
 	}
 
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -2151,38 +2218,44 @@ func (m *connectionManager) exchangeM365CodeWithScopes(
 
 	resp, err := m.httpClient.Do(req)
 	if err != nil {
-		return "", "", nil, fmt.Errorf("%w: %w", errConnExchangeFailed, err)
+		return "", "", nil, time.Time{}, fmt.Errorf("%w: %w", errConnExchangeFailed, err)
 	}
 
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := readLimitedBody(resp.Body)
 	if err != nil {
-		return "", "", nil, fmt.Errorf("%w: %w", errConnExchangeFailed, err)
+		return "", "", nil, time.Time{}, fmt.Errorf("%w: %w", errConnExchangeFailed, err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return "", "", nil, fmt.Errorf("%w: status %d", errConnExchangeFailed, resp.StatusCode)
+		return "", "", nil, time.Time{}, fmt.Errorf("%w: status %d", errConnExchangeFailed, resp.StatusCode)
 	}
 
 	var tokResp struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		Scope        string `json:"scope"`
+		AccessToken           string `json:"access_token"`
+		RefreshToken          string `json:"refresh_token"`
+		Scope                 string `json:"scope"`
+		RefreshTokenExpiresIn *int64 `json:"refresh_token_expires_in"`
 	}
 
 	if unmarshalErr := json.Unmarshal(body, &tokResp); unmarshalErr != nil {
-		return "", "", nil, fmt.Errorf("%w: decode response: %w", errConnExchangeFailed, unmarshalErr)
+		return "", "", nil, time.Time{}, fmt.Errorf("%w: decode response: %w", errConnExchangeFailed, unmarshalErr)
 	}
 
 	if strings.TrimSpace(tokResp.RefreshToken) == "" {
-		return "", "", nil, errConnMissingRefreshToken
+		return "", "", nil, time.Time{}, errConnMissingRefreshToken
+	}
+
+	refreshExpiresAt, expErr := parseProviderRefreshExpiry(m.nowFn().UTC(), tokResp.RefreshTokenExpiresIn)
+	if expErr != nil {
+		return "", "", nil, time.Time{}, fmt.Errorf("%w: %w", errConnExchangeFailed, expErr)
 	}
 
 	if rawScope := strings.TrimSpace(tokResp.Scope); rawScope != "" {
 		guarded, guardErr := m365GrantScopes(strings.Fields(rawScope))
 		if guardErr != nil {
-			return "", "", nil, guardErr
+			return "", "", nil, time.Time{}, guardErr
 		}
 
 		confirmedScopes = canonicalSortedUniqueScopes(guarded)
@@ -2190,10 +2263,10 @@ func (m *connectionManager) exchangeM365CodeWithScopes(
 
 	email, err = m.fetchM365ProfileEmail(ctx, tokResp.AccessToken)
 	if err != nil {
-		return "", "", nil, err
+		return "", "", nil, time.Time{}, err
 	}
 
-	return email, tokResp.RefreshToken, confirmedScopes, nil
+	return email, tokResp.RefreshToken, confirmedScopes, refreshExpiresAt, nil
 }
 
 func (m *connectionManager) fetchM365ProfileEmail(ctx context.Context, accessToken string) (string, error) {

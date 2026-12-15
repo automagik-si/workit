@@ -350,25 +350,30 @@ func (a *Adapter) Enroll(ctx context.Context, req EnrollRequest) (EnrollResult, 
 	defer func() { _ = lock.Unlock() }()
 
 	rec.PendingAck = true
-	if err := a.store.SaveRecordLocked(lock, rec); err != nil {
-		return EnrollResult{}, err
+	if saveErr := a.store.SaveRecordLocked(lock, rec); saveErr != nil {
+		return EnrollResult{}, saveErr
 	}
 
 	seedCommitted = true
 
-	if _, err := a.api.AckClientCustody(ctx, AckRequest{
+	ackResp, err := a.api.AckClientCustody(ctx, AckRequest{
 		GrantID:     rec.GrantID,
 		Generation:  rec.Generation,
 		BlobHash:    rec.BlobHash,
 		BindingHash: rec.BindingHash,
 		ClaimSecret: started.ClaimSecret,
-	}); err != nil {
+	})
+	if err != nil {
 		return EnrollResult{}, fmt.Errorf("acknowledge initial sealed grant: %w", err)
 	}
 
+	if verifyErr := verifyAckCommitted(rec, ackResp); verifyErr != nil {
+		return EnrollResult{}, verifyErr
+	}
+
 	rec.PendingAck = false
-	if err := a.store.SaveRecordLocked(lock, rec); err != nil {
-		return EnrollResult{}, err
+	if saveErr := a.store.SaveRecordLocked(lock, rec); saveErr != nil {
+		return EnrollResult{}, saveErr
 	}
 
 	return EnrollResult{
@@ -599,8 +604,9 @@ func (a *Adapter) ExecuteRead(ctx context.Context, req ReadRequest) (ReadResult,
 	return ReadResult{}, ErrReplacementLoop
 }
 
-// RecoverPendingAck completes a pending replacement ACK after a local save and
-// server restart by proving possession of the staged generation via a fresh guest offer.
+// RecoverPendingAck completes a pending initial or replacement ACK after an
+// undelivered ACK or server restart by proving possession of the saved generation
+// via a fresh guest offer.
 func (a *Adapter) RecoverPendingAck(ctx context.Context, grantID []byte, clientID string) (GrantRecord, error) {
 	if err := a.store.VerifyStorageReady(); err != nil {
 		return GrantRecord{}, err
@@ -693,6 +699,10 @@ func (a *Adapter) verifyAndCommitReplacementLocked(
 		return GrantRecord{}, "", fmt.Errorf("acknowledge replacement sealed grant: %w", ackErr)
 	}
 
+	if err := verifyAckCommitted(nextRec, ackResp); err != nil {
+		return GrantRecord{}, "", err
+	}
+
 	nextRec.PendingAck = false
 	if err := a.store.SaveRecordLocked(lock, nextRec); err != nil {
 		return GrantRecord{}, "", err
@@ -736,15 +746,20 @@ func (a *Adapter) finishRecoveryAckLocked(
 		return GrantRecord{}, err
 	}
 
-	if _, err := a.api.AckClientCustody(ctx, AckRequest{
+	ackResp, err := a.api.AckClientCustody(ctx, AckRequest{
 		GrantID:     rec.GrantID,
 		Generation:  rec.Generation,
 		BlobHash:    rec.BlobHash,
 		BindingHash: rec.BindingHash,
 		OfferID:     offerResp.OfferID,
 		GuestFrame:  guestFrame,
-	}); err != nil {
+	})
+	if err != nil {
 		return GrantRecord{}, fmt.Errorf("submit recovery ack: %w", err)
+	}
+
+	if err := verifyAckCommitted(rec, ackResp); err != nil {
+		return GrantRecord{}, err
 	}
 
 	rec.PendingAck = false
@@ -753,6 +768,20 @@ func (a *Adapter) finishRecoveryAckLocked(
 	}
 
 	return rec, nil
+}
+
+func verifyAckCommitted(rec GrantRecord, ackResp AckResponse) error {
+	if ackResp.State != "current" || ackResp.Generation != rec.Generation || !bytes.Equal(ackResp.GrantID, rec.GrantID) {
+		return fmt.Errorf(
+			"%w: ack did not confirm current commit (state=%q gen=%d want_gen=%d)",
+			ErrVerificationFailed,
+			ackResp.State,
+			ackResp.Generation,
+			rec.Generation,
+		)
+	}
+
+	return nil
 }
 
 func (a *Adapter) requestAndVerifyOffer(

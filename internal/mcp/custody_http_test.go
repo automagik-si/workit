@@ -67,32 +67,194 @@ func TestCustodyEndpointsDisabledByDefaultAndIdentitySeparation(t *testing.T) {
 	}
 
 	// Missing GuestSignerKey/GuestSignerID when EnableClientCustody=true MUST fail startup cleanly.
-	if _, err := NewServer(Config{
+	if _, srvErr := NewServer(Config{
 		BaseURL:             "https://workit.example.test",
 		ResourceURL:         "https://workit.example.test",
 		UpstreamIssuer:      "https://id.example.test",
 		MasterKey:           masterKey,
 		TokenStore:          st,
 		EnableClientCustody: true,
-	}); err == nil {
+	}); srvErr == nil {
 		t.Fatal("expected NewServer to fail when EnableClientCustody=true without GuestSignerKey")
 	}
 
-	// Reusing BrokerSigningKey as GuestSignerKey MUST fail startup cleanly.
-	sharedKey := ed25519.NewKeyFromSeed(testFixedBytes(0x32, ed25519.SeedSize))
-	if _, err := NewServer(Config{
+	validGuestPriv, validGuestPub, validGuestID := newTestGuestIdentity(0x34)
+	validBrokerKey := ed25519.NewKeyFromSeed(testFixedBytes(0x35, ed25519.SeedSize))
+
+	// Missing GuestSignerID with valid key MUST fail.
+	if _, srvErr := NewServer(Config{
 		BaseURL:             "https://workit.example.test",
 		ResourceURL:         "https://workit.example.test",
 		UpstreamIssuer:      "https://id.example.test",
 		MasterKey:           masterKey,
 		TokenStore:          st,
 		EnableClientCustody: true,
-		BrokerSigningKey:    sharedKey,
-		GuestSignerKey:      sharedKey,
-		GuestSignerID:       []byte("guest-k1"),
-	}); err == nil {
-		t.Fatal("expected NewServer to reject GuestSignerKey == BrokerSigningKey")
+		BrokerSigningKey:    validBrokerKey,
+		GuestSignerKey:      validGuestPriv,
+	}); srvErr == nil {
+		t.Fatal("expected NewServer to reject missing GuestSignerID")
 	}
+
+	// Wrong key length (32-byte seed instead of 64-byte Ed25519 private key) MUST fail.
+	if _, srvErr := NewServer(Config{
+		BaseURL:             "https://workit.example.test",
+		ResourceURL:         "https://workit.example.test",
+		UpstreamIssuer:      "https://id.example.test",
+		MasterKey:           masterKey,
+		TokenStore:          st,
+		EnableClientCustody: true,
+		BrokerSigningKey:    validBrokerKey,
+		GuestSignerKey:      ed25519.PrivateKey(testFixedBytes(0x36, ed25519.SeedSize)),
+		GuestSignerID:       validGuestID,
+	}); srvErr == nil {
+		t.Fatal("expected NewServer to reject 32-byte GuestSignerKey")
+	}
+
+	// All-zero seed MUST fail.
+	zeroSeedPriv := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+	if _, srvErr := NewServer(Config{
+		BaseURL:             "https://workit.example.test",
+		ResourceURL:         "https://workit.example.test",
+		UpstreamIssuer:      "https://id.example.test",
+		MasterKey:           masterKey,
+		TokenStore:          st,
+		EnableClientCustody: true,
+		BrokerSigningKey:    validBrokerKey,
+		GuestSignerKey:      zeroSeedPriv,
+		GuestSignerID:       validGuestID,
+	}); srvErr == nil {
+		t.Fatal("expected NewServer to reject all-zero GuestSignerKey seed")
+	}
+
+	// Internally inconsistent 64-byte Ed25519 private key (public half mutated) MUST fail.
+	inconsistentPriv := bytes.Clone(validGuestPriv)
+	inconsistentPriv[ed25519.SeedSize] ^= 0x01
+
+	if _, srvErr := NewServer(Config{
+		BaseURL:             "https://workit.example.test",
+		ResourceURL:         "https://workit.example.test",
+		UpstreamIssuer:      "https://id.example.test",
+		MasterKey:           masterKey,
+		TokenStore:          st,
+		EnableClientCustody: true,
+		BrokerSigningKey:    validBrokerKey,
+		GuestSignerKey:      ed25519.PrivateKey(inconsistentPriv),
+		GuestSignerID:       validGuestID,
+	}); srvErr == nil {
+		t.Fatal("expected NewServer to reject internally inconsistent 64-byte GuestSignerKey")
+	}
+
+	// Reusing BrokerSigningKey (exact match or SHA-256 derived seed) as GuestSignerKey MUST fail.
+	sharedKey := ed25519.NewKeyFromSeed(testFixedBytes(0x32, ed25519.SeedSize))
+	brokerDigest := sha256.Sum256(sharedKey)
+	brokerDigestPriv := ed25519.NewKeyFromSeed(brokerDigest[:])
+
+	for _, tc := range []struct {
+		name string
+		key  ed25519.PrivateKey
+	}{
+		{name: "exact_broker_key", key: sharedKey},
+		{name: "sha256_broker_key", key: brokerDigestPriv},
+	} {
+		if _, srvErr := NewServer(Config{
+			BaseURL:             "https://workit.example.test",
+			ResourceURL:         "https://workit.example.test",
+			UpstreamIssuer:      "https://id.example.test",
+			MasterKey:           masterKey,
+			TokenStore:          st,
+			EnableClientCustody: true,
+			BrokerSigningKey:    sharedKey,
+			GuestSignerKey:      tc.key,
+			GuestSignerID:       []byte("guest-k1"),
+		}); srvErr == nil {
+			t.Fatalf("expected NewServer to reject GuestSignerKey collision with BrokerSigningKey (%s)", tc.name)
+		}
+	}
+
+	// Collision with MasterKey (raw seed, SHA-256 digest, or derived subkey) MUST fail
+	// even when BrokerSigningKey is explicitly configured to a distinct key.
+	masterSeedPriv := ed25519.NewKeyFromSeed(masterKey)
+	masterDigest := sha256.Sum256(masterKey)
+	masterDigestPriv := ed25519.NewKeyFromSeed(masterDigest[:])
+
+	derivedBrokerSeed, err := deriveSubkey(masterKey, "workit-mcp:broker-ed25519")
+	if err != nil {
+		t.Fatalf("deriveSubkey: %v", err)
+	}
+
+	derivedBrokerPriv := ed25519.NewKeyFromSeed(derivedBrokerSeed)
+
+	for _, tc := range []struct {
+		name string
+		key  ed25519.PrivateKey
+	}{
+		{name: "master_key_seed", key: masterSeedPriv},
+		{name: "sha256_master_key", key: masterDigestPriv},
+		{name: "derived_master_subkey", key: derivedBrokerPriv},
+	} {
+		if _, srvErr := NewServer(Config{
+			BaseURL:             "https://workit.example.test",
+			ResourceURL:         "https://workit.example.test",
+			UpstreamIssuer:      "https://id.example.test",
+			MasterKey:           masterKey,
+			TokenStore:          st,
+			EnableClientCustody: true,
+			BrokerSigningKey:    validBrokerKey,
+			GuestSignerKey:      tc.key,
+			GuestSignerID:       validGuestID,
+		}); srvErr == nil {
+			t.Fatalf("expected NewServer to reject GuestSignerKey collision with MasterKey (%s)", tc.name)
+		}
+	}
+
+	// Mismatched trust set entry for active GuestSignerID MUST fail.
+	otherPub := ed25519.NewKeyFromSeed(testFixedBytes(0x37, ed25519.SeedSize)).Public().(ed25519.PublicKey)
+	if _, srvErr := NewServer(Config{
+		BaseURL:             "https://workit.example.test",
+		ResourceURL:         "https://workit.example.test",
+		UpstreamIssuer:      "https://id.example.test",
+		MasterKey:           masterKey,
+		TokenStore:          st,
+		EnableClientCustody: true,
+		BrokerSigningKey:    validBrokerKey,
+		GuestSignerKey:      validGuestPriv,
+		GuestSignerID:       validGuestID,
+		GuestTrustSet:       map[string]ed25519.PublicKey{string(validGuestID): otherPub},
+	}); srvErr == nil {
+		t.Fatal("expected NewServer to reject GuestTrustSet mismatch for active GuestSignerID")
+	}
+
+	// Non-empty bad GuestSignerKey MUST also fail validation even when EnableClientCustody=false.
+	if _, srvErr := NewServer(Config{
+		BaseURL:             "https://workit.example.test",
+		ResourceURL:         "https://workit.example.test",
+		UpstreamIssuer:      "https://id.example.test",
+		MasterKey:           masterKey,
+		TokenStore:          st,
+		EnableClientCustody: false,
+		BrokerSigningKey:    validBrokerKey,
+		GuestSignerKey:      masterSeedPriv,
+	}); srvErr == nil {
+		t.Fatal("expected NewServer to reject GuestSignerKey colliding with MasterKey even when custody disabled")
+	}
+
+	// Valid distinct identity (distinct MasterKey, BrokerSigningKey, GuestSignerKey + matching TrustSet) MUST succeed.
+	srvValid, err := NewServer(Config{
+		BaseURL:             "https://workit.example.test",
+		ResourceURL:         "https://workit.example.test",
+		UpstreamIssuer:      "https://id.example.test",
+		MasterKey:           masterKey,
+		TokenStore:          st,
+		EnableClientCustody: true,
+		BrokerSigningKey:    validBrokerKey,
+		GuestSignerKey:      validGuestPriv,
+		GuestSignerID:       validGuestID,
+		GuestTrustSet:       map[string]ed25519.PublicKey{string(validGuestID): validGuestPub},
+	})
+	if err != nil {
+		t.Fatalf("NewServer(valid distinct guest identity): %v", err)
+	}
+	defer func() { _ = srvValid.Close() }()
 }
 
 func TestCustodyHTTPStrictJSONBase64AndAuthGuards(t *testing.T) {

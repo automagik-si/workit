@@ -667,6 +667,11 @@ func TestParseGuestSignerPrivateKeyEncodings(t *testing.T) {
 		})
 	}
 
+	zeroSeed := make([]byte, ed25519.SeedSize)
+	zeroPriv := ed25519.NewKeyFromSeed(zeroSeed)
+	badPubPriv := bytes.Clone(expectedPriv)
+	badPubPriv[ed25519.SeedSize] ^= 0x01
+
 	invalidCases := []struct {
 		name string
 		raw  string
@@ -678,6 +683,9 @@ func TestParseGuestSignerPrivateKeyEncodings(t *testing.T) {
 		{name: "wrong_len_64_non_hex", raw: strings.Repeat("z", 64)},
 		{name: "wrong_len_b64_24b", raw: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x22}, 24))},
 		{name: "wrong_len_b64_48b", raw: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x22}, 48))},
+		{name: "all_zero_seed_32b", raw: base64.RawURLEncoding.EncodeToString(zeroSeed)},
+		{name: "all_zero_priv_64b", raw: base64.RawURLEncoding.EncodeToString(zeroPriv)},
+		{name: "inconsistent_priv_64b", raw: base64.RawURLEncoding.EncodeToString(badPubPriv)},
 	}
 
 	for _, tc := range invalidCases {

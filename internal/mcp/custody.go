@@ -240,13 +240,14 @@ type SealedPendingTx struct {
 // SealedCallbackResult delivers a provider OAuth exchange output to a GrantSink.
 // Implementations must never write RefreshToken to ProviderTokenStore.
 type SealedCallbackResult struct {
-	Transaction     SealedPendingTx
-	Provider        Provider
-	Account         string
-	RefreshToken    string
-	RequestedScopes []string
-	ConfirmedScopes []string
-	CompletedAt     time.Time
+	Transaction           SealedPendingTx
+	Provider              Provider
+	Account               string
+	RefreshToken          string
+	RefreshTokenExpiresAt time.Time
+	RequestedScopes       []string
+	ConfirmedScopes       []string
+	CompletedAt           time.Time
 }
 
 // GrantSink receives provider callback exchange results for sealed custody flows.
