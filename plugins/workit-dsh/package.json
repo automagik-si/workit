@@ -1,0 +1,72 @@
+{
+  "name": "@automagik/workit-dsh",
+  "version": "0.1.0",
+  "description": "Live Office document preview, tracked-change diffs, dry-run write approvals, and rich Gmail, Calendar, Drive, and Microsoft 365 cards for Workit MCP.",
+  "type": "module",
+  "main": "index.js",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/automagik-si/workit.git",
+    "directory": "plugins/workit-dsh"
+  },
+  "homepage": "https://workit.automagik.si",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "engines": {
+    "dsh": ">=0.3.0-rc.2 <0.4.0-0",
+    "node": ">=24.9"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/schemastery": "*"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "external": [
+        "@automagik/bots-dsh/client"
+      ]
+    }
+  },
+  "automagik": {
+    "market": {
+      "title": {
+        "en": "Workit Workspace & Office"
+      },
+      "description": {
+        "en": "Live Office document preview, tracked-change diffs, dry-run write approvals, and rich Gmail, Calendar, Drive, and Microsoft 365 cards for Workit MCP."
+      },
+      "category": "automagik",
+      "keywords": [
+        "workit",
+        "google-workspace",
+        "microsoft-365",
+        "gmail",
+        "calendar",
+        "drive",
+        "docx",
+        "xlsx",
+        "pptx",
+        "mcp"
+      ]
+    }
+  },
+  "scripts": {
+    "build:client": "node scripts/build-client.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

@@ -69,6 +69,11 @@ Both share the same Automagik ID identity (`https://id.automagik.si`) and encryp
 
 Connect any MCP 2025-03-26+ client to **`https://workit.automagik.si/mcp`**. The server implements OAuth 2.1 with RFC 9728 Protected Resource Metadata and federates sign-in to [Automagik ID](https://id.automagik.si) — no Google Cloud project or static API keys required.
 
+### Automagik (Built-in Connector & Visual Plugin)
+
+- **Built-in connector:** Open **Settings > Apps** in [Automagik](https://automagik.si) and enable **Workit** (`https://workit.automagik.si/mcp`, OAuth 2.1 via Automagik ID).
+- **Visual DSH 0.3 plugin (`@automagik/workit-dsh`):** Included in [`plugins/workit-dsh/`](plugins/workit-dsh/) for live `.docx`/`.xlsx`/`.pptx` sidebar document preview, tracked-change diff cards, dry-run write approvals, and rich Gmail, Calendar, Drive, and Microsoft 365 cards.
+
 ### Claude Code
 
 ```bash
