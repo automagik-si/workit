@@ -9,8 +9,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/automagik-si/workit/internal/googleauth"
 )
@@ -797,4 +800,157 @@ func assertBrowserHandoff(t *testing.T, body, buttonText, wantScheme string) *ur
 	assertBrowserBody(t, body, `<a class="button primary" href="`+escaped+`">`+buttonText+`</a>`)
 
 	return target
+}
+
+func TestBrowserPrivacyPolicyDisclosures(t *testing.T) {
+	t.Parallel()
+
+	// Guard against silent drift between code constants and /privacy copy.
+	if defaultAuthCodeTTL != 2*time.Minute ||
+		defaultUpstreamStateTTL != 10*time.Minute ||
+		defaultArtifactTTL != 30*time.Minute ||
+		defaultBrokerTokenTTL != 300*time.Second ||
+		defaultClockSkew != 30*time.Second ||
+		defaultRefreshTokenTTL != 30*24*time.Hour ||
+		maxPersistedOAuthClients != 10_000 {
+		t.Fatal("MCP retention/TTL constants drifted from /privacy policy disclosures")
+	}
+
+	srv := newGEOTestServer(t, "https://workit.automagik.si", "https://workit.automagik.si")
+	rec := tokenBrokerRequest(srv, http.MethodGet, "/privacy", "")
+	assertBrowserPage(t, rec, http.StatusOK, false)
+
+	body := rec.Body.String()
+	assertBrowserBody(t, body,
+		`<title>Privacy Policy for `+DefaultAppName+`</title>`,
+		`Operated by `+DefaultOperatorName,
+		`href="mailto:`+DefaultSupportEmail+`"`,
+		`https://developers.google.com/terms/api-services-user-data-policy`,
+		`Google API Services User Data Policy`,
+		`Limited Use`,
+		`processed by that client's AI provider under its own terms and privacy policy`,
+		`mcp_tokens.db`,
+		`AES-256-GCM`,
+		`mcp_oauth_clients`,
+		`10,000 entries`,
+		`2 minutes`,
+		`10 minutes`,
+		`30-day`,
+		`5 minutes`,
+		`300 seconds`,
+		`30 seconds`,
+		`330 seconds`,
+		`30 minutes`,
+		`workit_artifact_fetch`,
+		`workit_docx_*`,
+		`DELETE /connections/{provider}/{account}`,
+		`wk auth connections disconnect`,
+		`DELETE /oauth/sessions`,
+		`wk auth sessions revoke`,
+		`workit:write`,
+		`https://automagik.si/privacy/`,
+		`class="document-nav"`,
+	)
+
+	for _, forbidden := range []string{"<script", "<style", " style="} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("/privacy contains forbidden markup %q", forbidden)
+		}
+	}
+
+	assertNoSecretLeakage(t, "/privacy", body)
+}
+
+func TestBrowserPrivacyPolicyCustomOperator(t *testing.T) {
+	t.Parallel()
+
+	store, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(Config{
+		BaseURL:              "https://workit.selfhost.example",
+		ResourceURL:          "https://workit.selfhost.example",
+		AppName:              "Acme Workspace",
+		OperatorName:         "Acme Security Team",
+		SupportEmail:         "privacy@acme.example",
+		UpstreamClientSecret: testSentinelUpstreamSecret,
+		MasterKey:            testMasterKey(t),
+		TokenStore:           store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := tokenBrokerRequest(srv, http.MethodGet, "/privacy", "")
+	assertBrowserPage(t, rec, http.StatusOK, false)
+
+	body := rec.Body.String()
+	assertBrowserBody(t, body,
+		`<title>Privacy Policy for Acme Workspace</title>`,
+		`Operated by Acme Security Team`,
+		`href="mailto:privacy@acme.example"`,
+		`Contact <a href="mailto:privacy@acme.example">privacy@acme.example</a>`,
+	)
+
+	for _, forbidden := range []string{"<script", "<style", " style="} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("custom /privacy contains forbidden markup %q", forbidden)
+		}
+	}
+
+	assertNoSecretLeakage(t, "/privacy", body)
+}
+
+func TestRepoSecurityPolicyFile(t *testing.T) {
+	t.Parallel()
+
+	repoRoot := filepath.Join("..", "..")
+
+	raw, err := os.ReadFile(filepath.Join(repoRoot, "SECURITY.md"))
+	if err != nil {
+		t.Fatalf("read SECURITY.md: %v", err)
+	}
+
+	content := string(raw)
+	for _, want := range []string{
+		"security@automagik.dev",
+		"https://github.com/automagik-si/workit/security/advisories/new",
+		"Rules of Engagement",
+		"https://workit.automagik.si",
+		"https://id.automagik.si",
+		"EdDSA",
+		"at+jwt",
+		"RS256",
+		"AES-256-GCM",
+		"HMAC-SHA-256",
+		"direct_token_required",
+		"DELETE /oauth/sessions",
+		"POST /connections/{provider}/token",
+		"default-src 'none'",
+		"Current Trust Boundary",
+		"go test -race -shuffle=on -run '^TestSecurityMutation' ./internal/mcp",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("SECURITY.md missing %q", want)
+		}
+	}
+
+	for _, forbidden := range []string{
+		"/home/",
+		"/Users/",
+		"/var/tmp/",
+		".ts.net",
+		".internal",
+		".local",
+		"BEGIN PRIVATE KEY",
+		"BEGIN RSA PRIVATE KEY",
+	} {
+		if strings.Contains(content, forbidden) {
+			t.Errorf("SECURITY.md contains forbidden private/secret string %q", forbidden)
+		}
+	}
+
+	assertNoSecretLeakage(t, "SECURITY.md", content)
 }

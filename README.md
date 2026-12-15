@@ -452,10 +452,12 @@ Full details: [docs/configuration.md](docs/configuration.md) and [docs/headless-
 - Cloud provider refresh tokens are encrypted at rest per `(issuer, subject)` tenant using AES-256-GCM; the CLI receives short-lived access tokens only.
 - Local CLI tokens are stored via [99designs/keyring](https://github.com/99designs/keyring) (OS keychain or encrypted file backend).
 - OAuth scopes are least-privilege and per-service; use `--read-only` to enforce read-only execution at runtime.
+- Revoke all active MCP OAuth refresh sessions across clients at any time with `wk auth sessions revoke` (`DELETE /oauth/sessions`, requiring a direct Automagik ID token with `workit:write`; previously issued 5-minute broker access tokens expire within up to 330 seconds including clock skew), or disconnect a workspace account via `wk auth connections disconnect <provider> <account>` (`DELETE /connections/{provider}/{account}`).
+- Run the built-in Blue-Team security mutation suite locally: `go test -race -shuffle=on -run '^TestSecurityMutation' ./internal/mcp`.
 - Never commit OAuth client credential JSON files or secret files to version control.
-- Legal policies: [Automagik Privacy Policy](https://automagik.si/privacy/) &middot; [Automagik Terms of Service](https://automagik.si/terms/).
+- Security & legal policies: [Security Policy](SECURITY.md) &middot; [Workit Privacy Policy](https://workit.automagik.si/privacy) &middot; [Automagik Privacy Policy](https://automagik.si/privacy/) &middot; [Automagik Terms of Service](https://automagik.si/terms/).
 
-Full details: [docs/auth.md](docs/auth.md) and [docs/google-oauth-verification.md](docs/google-oauth-verification.md).
+Full details: [SECURITY.md](SECURITY.md), [docs/auth.md](docs/auth.md), and [docs/google-oauth-verification.md](docs/google-oauth-verification.md).
 
 ---
 
@@ -482,6 +484,7 @@ Yes. Workit is licensed under the **Apache License 2.0** (see [LICENSE](LICENSE)
 | Machine-Readable LLM Reference | [workit.automagik.si/llms.txt](https://workit.automagik.si/llms.txt) &middot; [llms-full.txt](https://workit.automagik.si/llms-full.txt) |
 | MCP Server Card | [workit.automagik.si/.well-known/mcp.json](https://workit.automagik.si/.well-known/mcp.json) |
 | Installation Guide | [INSTALL.md](INSTALL.md) |
+| Security Policy | [SECURITY.md](SECURITY.md) |
 | Authentication & Secrets | [docs/auth.md](docs/auth.md) |
 | Automagik ID & MCP Contract | [docs/apps-id-contract.md](docs/apps-id-contract.md) |
 | OAuth Clients (BYO GCP) | [docs/auth-clients.md](docs/auth-clients.md) |
