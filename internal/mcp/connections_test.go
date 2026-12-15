@@ -692,10 +692,7 @@ func TestConnectionsTokenBrokerAuthorizationAndIsolation(t *testing.T) {
 
 	seed(tenant, "Workspace+Primary@example.test", readScope, "fixture-google-read")
 
-	brokerBearer, err := srv.oauthAS.signAccessToken("test-client", tenant.Subject, tenant.Issuer, "fam-test-1", []string{scopeRead, scopeWrite})
-	if err != nil {
-		t.Fatal(err)
-	}
+	brokerBearer := issueTestLiveBrokerToken(t, srv, "test-client", tenant, []string{scopeRead, scopeWrite})
 
 	brokerRec := request(http.MethodPost, implicit, brokerBearer, http.StatusForbidden)
 	if !strings.Contains(brokerRec.Body.String(), `"insufficient_scope"`) {
@@ -1039,10 +1036,7 @@ func TestConnectionsToken_BrokerTokenExecutionOnlyIsolation(t *testing.T) {
 		t.Fatal(putErr)
 	}
 
-	brokerToken, err := srv.oauthAS.signAccessToken("mcp-host-client", tenant.Subject, tenant.Issuer, "fam-test-2", []string{scopeRead, scopeWrite})
-	if err != nil {
-		t.Fatalf("sign broker access token: %v", err)
-	}
+	brokerToken := issueTestLiveBrokerToken(t, srv, "mcp-host-client", tenant, []string{scopeRead, scopeWrite})
 
 	directToken := mintTestDirectToken(t, priv, tenant.Subject, DefaultResourceURL, "workit:read workit:write")
 
@@ -1695,10 +1689,7 @@ func TestConnections_GoogleConfirmedGrantsCallbackFlows(t *testing.T) {
 			// 8. Broker token export & read-only behavior unchanged when ConfirmedScopes is populated.
 			setReply(tokenReply{Scope: scopeDriveRO + " " + scopePresRO})
 
-			brokerTok, err := srv.oauthAS.signAccessToken("mcp-client", tenant.Subject, tenant.Issuer, "fam-grants", []string{scopeRead, scopeWrite})
-			if err != nil {
-				t.Fatalf("signAccessToken: %v", err)
-			}
+			brokerTok := issueTestLiveBrokerToken(t, srv, "mcp-client", tenant, []string{scopeRead, scopeWrite})
 
 			brokerRec := tokenBrokerRequest(srv, http.MethodPost, "/connections/google/"+url.PathEscape("partial@example.test")+"/token", brokerTok)
 			if brokerRec.Code != http.StatusForbidden {

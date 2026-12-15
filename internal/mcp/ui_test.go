@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -639,10 +640,14 @@ func TestBrowserLandingHeroLoginURL(t *testing.T) {
 	t.Run("rendered home page uses custom issuer without leaking secrets", func(t *testing.T) {
 		t.Parallel()
 
-		store, err := NewMemoryTokenStore(nil)
+		masterKey := testMasterKey(t)
+
+		store, err := NewSQLiteTokenStore(context.Background(), filepath.Join(t.TempDir(), "ui_tokens.db"), masterKey)
 		if err != nil {
 			t.Fatal(err)
 		}
+
+		t.Cleanup(func() { _ = store.Close() })
 
 		srv, err := NewServer(Config{
 			BaseURL:              "https://workit.selfhost.example",
@@ -650,12 +655,14 @@ func TestBrowserLandingHeroLoginURL(t *testing.T) {
 			UpstreamIssuer:       "https://id.selfhost.example/api/auth",
 			UpstreamClientID:     "workit-mcp",
 			UpstreamClientSecret: testSentinelUpstreamSecret,
-			MasterKey:            testMasterKey(t),
+			MasterKey:            masterKey,
 			TokenStore:           store,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
+
+		t.Cleanup(func() { _ = srv.Close() })
 
 		rec := tokenBrokerRequest(srv, http.MethodGet, "/", "")
 		assertBrowserPage(t, rec, http.StatusOK, false)
@@ -848,6 +855,7 @@ func TestBrowserPrivacyPolicyDisclosures(t *testing.T) {
 		`300 seconds`,
 		`30 seconds`,
 		`330 seconds`,
+		`verified against the live session family on each new request`,
 		`30-minute access lifetime`,
 		`new opens stop at expiry or immediately on account disconnect/invalidation`,
 		`physical file removal on disk is asynchronous`,
@@ -862,6 +870,8 @@ func TestBrowserPrivacyPolicyDisclosures(t *testing.T) {
 		`DELETE /oauth/sessions`,
 		`wk auth sessions revoke`,
 		`workit:write`,
+		`Once revocation commits, `+DefaultAppName+` rejects new requests using those broker sessions. Work already accepted may finish.`,
+		`does not revoke direct Automagik ID tokens or upstream Google or Microsoft grants`,
 		`Operational copies such as infrastructure logs or backups`,
 		`https://automagik.si/privacy/`,
 		`class="document-nav"`,
@@ -876,6 +886,7 @@ func TestBrowserPrivacyPolicyDisclosures(t *testing.T) {
 		"metadata encrypted",
 		"retained for up to 30 minutes",
 		"until you disconnect or revoke it",
+		"expire within 5 minutes",
 	} {
 		if strings.Contains(body, forbidden) {
 			t.Errorf("/privacy contains forbidden or stale text %q", forbidden)

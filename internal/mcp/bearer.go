@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
@@ -16,14 +17,17 @@ import (
 )
 
 const (
-	defaultJWKSCacheTTL   = 5 * time.Minute
-	defaultJWKSHTTPTime   = 10 * time.Second
-	defaultClockSkew      = 30 * time.Second
-	maxJWKSResponseBytes  = 1 << 20
-	maxBearerTokenBytes   = 16 << 10
-	scopeRead             = "workit:read"
-	scopeWrite            = "workit:write"
-	defaultUpstreamIssuer = "https://id.automagik.si/api/auth"
+	defaultJWKSCacheTTL       = 5 * time.Minute
+	defaultJWKSHTTPTime       = 10 * time.Second
+	defaultClockSkew          = 30 * time.Second
+	maxJWKSResponseBytes      = 1 << 20
+	maxBearerTokenBytes       = 16 << 10
+	brokerSessionIDBytes      = 16
+	brokerSessionIDEncodedLen = 22
+	scopeRead                 = "workit:read"
+	scopeWrite                = "workit:write"
+	jwtTypeAccessToken        = "at+jwt"
+	defaultUpstreamIssuer     = "https://id.automagik.si/api/auth"
 )
 
 var (
@@ -36,8 +40,12 @@ var (
 	// ErrTokenExpired indicates the token is expired or missing a positive exp claim.
 	ErrTokenExpired = errors.New("mcp: token expired or missing exp")
 	// ErrUnknownKeyID indicates no matching Ed25519 JWK was found for the token kid.
-	ErrUnknownKeyID    = errors.New("mcp: unknown signing key id")
-	errJWKSFetchFailed = errors.New("mcp: failed to fetch jwks")
+	ErrUnknownKeyID             = errors.New("mcp: unknown signing key id")
+	errJWKSFetchFailed          = errors.New("mcp: failed to fetch jwks")
+	errBrokerSessionUnavailable = errors.New("mcp: broker session validation unavailable")
+	errEqualTokenIssuers        = errors.New("mcp: broker and upstream issuers must differ")
+	errInvalidBrokerSessionID   = errors.New("mcp: broker session id must be canonical 16-byte base64url")
+	errMissingBrokerClientID    = errors.New("mcp: broker client_id is required")
 )
 
 // TokenClaims holds verified identity and authorization attributes from a bearer token.
@@ -103,8 +111,24 @@ type VerifyOptions struct {
 	ExpectedAudience       string
 	ExpectedUpstreamIssuer string
 	RequireUpstreamIssuer  bool
+	RequireBrokerClaims    bool
 	AllowedTypes           []string
 	Now                    func() time.Time
+}
+
+// isCanonicalBrokerSessionID reports whether sid is exactly 22 unpadded
+// base64url characters decoding strictly to 16 bytes and re-encoding identically.
+func isCanonicalBrokerSessionID(sid string) bool {
+	if len(sid) != brokerSessionIDEncodedLen {
+		return false
+	}
+
+	decoded, err := base64.RawURLEncoding.Strict().DecodeString(sid)
+	if err != nil || len(decoded) != brokerSessionIDBytes {
+		return false
+	}
+
+	return base64.RawURLEncoding.EncodeToString(decoded) == sid
 }
 
 // EdDSAJWKSValidator verifies EdDSA (Ed25519) JWTs against a remote JWKS URL and/or static keys.
@@ -189,6 +213,10 @@ func (v *EdDSAJWKSValidator) Verify(ctx context.Context, token string, opts Veri
 		return TokenClaims{}, fmt.Errorf("%w: decode header: %w", ErrInvalidToken, err)
 	}
 
+	if _, hdrObjErr := decodeJWTJSONObjectStrict(headerBytes); hdrObjErr != nil {
+		return TokenClaims{}, fmt.Errorf("%w: parse header: %w", ErrInvalidToken, hdrObjErr)
+	}
+
 	var hdr jwtHeader
 	if unmarshalErr := json.Unmarshal(headerBytes, &hdr); unmarshalErr != nil {
 		return TokenClaims{}, fmt.Errorf("%w: parse header: %w", ErrInvalidToken, unmarshalErr)
@@ -222,18 +250,72 @@ func (v *EdDSAJWKSValidator) Verify(ctx context.Context, token string, opts Veri
 		return TokenClaims{}, fmt.Errorf("%w: decode payload: %w", ErrInvalidToken, err)
 	}
 
-	var rawClaims map[string]any
-	if err := json.Unmarshal(payloadBytes, &rawClaims); err != nil {
+	rawClaims, err := decodeJWTJSONObjectStrict(payloadBytes)
+	if err != nil {
 		return TokenClaims{}, fmt.Errorf("%w: parse payload: %w", ErrInvalidToken, err)
 	}
 
 	return validateClaims(rawClaims, opts, v.nowFn)
 }
 
+func decodeJWTJSONObjectStrict(data []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidToken, err)
+	}
+
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, ErrInvalidToken
+	}
+
+	out := make(map[string]any)
+
+	for dec.More() {
+		keyTok, keyErr := dec.Token()
+		if keyErr != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidToken, keyErr)
+		}
+
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, ErrInvalidToken
+		}
+
+		if _, exists := out[key]; exists {
+			return nil, fmt.Errorf("%w: duplicate jwt claim %q", ErrInvalidToken, key)
+		}
+
+		var val any
+		if valErr := dec.Decode(&val); valErr != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidToken, valErr)
+		}
+
+		out[key] = val
+	}
+
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidToken, err)
+	}
+
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+		return nil, ErrInvalidToken
+	}
+
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return nil, ErrInvalidToken
+	}
+
+	return out, nil
+}
+
 func isAllowedJWTType(typ string, allowed []string) bool {
 	trimmed := strings.TrimSpace(typ)
 	if len(allowed) == 0 {
-		return strings.EqualFold(trimmed, "at+jwt") ||
+		return strings.EqualFold(trimmed, jwtTypeAccessToken) ||
 			strings.EqualFold(trimmed, "application/at+jwt")
 	}
 
@@ -294,6 +376,13 @@ func validateClaims(raw map[string]any, opts VerifyOptions, defaultNow func() ti
 		}
 	}
 
+	if rawIAT, exists := raw["iat"]; exists && rawIAT != nil {
+		iatUnix, hasIAT := numericClaim(raw, "iat")
+		if !hasIAT || iatUnix <= 0 {
+			return TokenClaims{}, ErrInvalidToken
+		}
+	}
+
 	aud := parseAudienceClaim(raw["aud"])
 	if opts.ExpectedAudience != "" && !containsString(aud, opts.ExpectedAudience) {
 		return TokenClaims{}, ErrInvalidAudience
@@ -310,6 +399,51 @@ func validateClaims(raw map[string]any, opts VerifyOptions, defaultNow func() ti
 		}
 	}
 
+	clientID := stringClaim(raw, "client_id")
+	sessionID := stringClaim(raw, "sid")
+
+	if opts.RequireBrokerClaims {
+		rawIss, okIss := rawStringClaim(raw, "iss")
+		if !okIss || rawIss != iss {
+			return TokenClaims{}, ErrInvalidIssuer
+		}
+
+		rawUpIss, okUpIss := rawStringClaim(raw, "upstream_iss")
+		if !okUpIss || rawUpIss != upstreamIss {
+			return TokenClaims{}, ErrInvalidIssuer
+		}
+
+		rawSub, okSub := rawStringClaim(raw, "sub")
+		if !okSub || rawSub != sub {
+			return TokenClaims{}, ErrInvalidToken
+		}
+
+		// Verify raw sid BEFORE trimming so padded or non-canonical values are rejected.
+		rawSID, okSID := rawStringClaim(raw, "sid")
+		if !okSID || !isCanonicalBrokerSessionID(rawSID) {
+			return TokenClaims{}, ErrInvalidToken
+		}
+
+		rawClientID, okClient := rawStringClaim(raw, "client_id")
+		if !okClient || rawClientID == "" || rawClientID != strings.TrimSpace(rawClientID) {
+			return TokenClaims{}, ErrInvalidToken
+		}
+
+		// Broker tokens use only the RFC 8693/9068 "scope" string claim; reject ambiguous "scp".
+		if _, hasSCP := raw["scp"]; hasSCP {
+			return TokenClaims{}, ErrInvalidToken
+		}
+
+		if rawScope, hasScope := raw["scope"]; hasScope && rawScope != nil {
+			if _, okScope := rawScope.(string); !okScope {
+				return TokenClaims{}, ErrInvalidToken
+			}
+		}
+
+		sessionID = rawSID
+		clientID = rawClientID
+	}
+
 	scopes := parseScopeClaim(raw)
 
 	return TokenClaims{
@@ -318,12 +452,26 @@ func validateClaims(raw map[string]any, opts VerifyOptions, defaultNow func() ti
 		Subject:        sub,
 		Audience:       aud,
 		Scopes:         scopes,
-		ClientID:       stringClaim(raw, "client_id"),
-		SessionID:      stringClaim(raw, "sid"),
+		ClientID:       clientID,
+		SessionID:      sessionID,
 		JTI:            stringClaim(raw, "jti"),
 		ExpiresAt:      expTime,
 		RawClaims:      raw,
 	}, nil
+}
+
+func rawStringClaim(raw map[string]any, key string) (string, bool) {
+	val, ok := raw[key]
+	if !ok || val == nil {
+		return "", false
+	}
+
+	str, ok := val.(string)
+	if !ok {
+		return "", false
+	}
+
+	return str, true
 }
 
 func stringClaim(raw map[string]any, key string) string {
@@ -578,39 +726,107 @@ func parseEdDSAJWKS(data []byte) (map[string]ed25519.PublicKey, error) {
 // and direct upstream id.automagik.si EdDSA at+jwt tokens, producing identical
 // TenantKey{Issuer: upstreamIssuer, Subject: sub} isolation keys.
 type DualBearerValidator struct {
-	BrokerIssuer    string
-	UpstreamIssuer  string
-	ResourceURL     string
-	BrokerValidator *EdDSAJWKSValidator
-	DirectValidator BearerValidator
-	UpstreamJWKS    *EdDSAJWKSValidator
+	BrokerIssuer        string
+	UpstreamIssuer      string
+	ResourceURL         string
+	BrokerValidator     *EdDSAJWKSValidator
+	DirectValidator     BearerValidator
+	UpstreamJWKS        *EdDSAJWKSValidator
+	brokerFamilyChecker func(ctx context.Context, claims TokenClaims) (bool, error)
+}
+
+// NewDualBearerValidator validates configuration and constructs a DualBearerValidator.
+// It rejects equal broker and upstream issuers at construction time.
+func NewDualBearerValidator(cfg DualBearerValidator) (*DualBearerValidator, error) {
+	cfg.BrokerIssuer = strings.TrimRight(strings.TrimSpace(cfg.BrokerIssuer), "/")
+	cfg.UpstreamIssuer = strings.TrimRight(strings.TrimSpace(cfg.UpstreamIssuer), "/")
+	cfg.ResourceURL = strings.TrimRight(strings.TrimSpace(cfg.ResourceURL), "/")
+
+	if cfg.BrokerIssuer != "" && cfg.UpstreamIssuer != "" && cfg.BrokerIssuer == cfg.UpstreamIssuer {
+		return nil, errEqualTokenIssuers
+	}
+
+	out := cfg
+
+	return &out, nil
 }
 
 // ValidateBearer validates a bearer token against either the Workit broker or the upstream IdP.
 func (d *DualBearerValidator) ValidateBearer(ctx context.Context, token string) (TokenClaims, error) {
+	brokerIssuer := strings.TrimRight(strings.TrimSpace(d.BrokerIssuer), "/")
+	upstreamIssuer := strings.TrimRight(strings.TrimSpace(d.UpstreamIssuer), "/")
+	resourceURL := strings.TrimRight(strings.TrimSpace(d.ResourceURL), "/")
+
+	if brokerIssuer != "" && upstreamIssuer != "" && brokerIssuer == upstreamIssuer {
+		return TokenClaims{}, errEqualTokenIssuers
+	}
+
 	iss, err := unverifiedIssuer(token)
 	if err != nil {
 		return TokenClaims{}, err
 	}
 
-	if d.BrokerIssuer != "" && iss == d.BrokerIssuer && d.BrokerValidator != nil {
-		return d.BrokerValidator.Verify(ctx, token, VerifyOptions{
-			ExpectedIssuer:         d.BrokerIssuer,
-			ExpectedAudience:       d.ResourceURL,
-			ExpectedUpstreamIssuer: d.UpstreamIssuer,
-			RequireUpstreamIssuer:  true,
-			AllowedTypes:           []string{"at+jwt", "application/at+jwt"},
-		})
+	if brokerIssuer != "" && iss == brokerIssuer {
+		return d.validateBroker(ctx, token, brokerIssuer, upstreamIssuer, resourceURL)
 	}
 
-	if d.UpstreamIssuer != "" && iss == d.UpstreamIssuer {
-		return d.validateDirect(ctx, token)
+	if upstreamIssuer != "" && iss == upstreamIssuer {
+		return d.validateDirect(ctx, token, upstreamIssuer, resourceURL)
 	}
 
 	return TokenClaims{}, ErrInvalidIssuer
 }
 
-func (d *DualBearerValidator) validateDirect(ctx context.Context, token string) (TokenClaims, error) {
+func (d *DualBearerValidator) validateBroker(
+	ctx context.Context,
+	token string,
+	brokerIssuer string,
+	upstreamIssuer string,
+	resourceURL string,
+) (TokenClaims, error) {
+	if d.BrokerValidator == nil {
+		return TokenClaims{}, fmt.Errorf("%w: broker signature validator not configured", errBrokerSessionUnavailable)
+	}
+
+	// Run all cryptographic and claim checks before touching the authoritative session store.
+	claims, err := d.BrokerValidator.Verify(ctx, token, VerifyOptions{
+		ExpectedIssuer:         brokerIssuer,
+		ExpectedAudience:       resourceURL,
+		ExpectedUpstreamIssuer: upstreamIssuer,
+		RequireUpstreamIssuer:  true,
+		RequireBrokerClaims:    true,
+		AllowedTypes:           []string{jwtTypeAccessToken, "application/at+jwt"},
+	})
+	if err != nil {
+		return TokenClaims{}, err
+	}
+
+	if d.brokerFamilyChecker == nil {
+		return TokenClaims{}, fmt.Errorf("%w: broker family checker not configured", errBrokerSessionUnavailable)
+	}
+
+	live, checkErr := d.brokerFamilyChecker(ctx, claims)
+	if checkErr != nil {
+		if errors.Is(checkErr, errBrokerSessionUnavailable) {
+			return TokenClaims{}, checkErr
+		}
+
+		return TokenClaims{}, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, checkErr)
+	}
+
+	if !live {
+		return TokenClaims{}, ErrInvalidToken
+	}
+
+	return claims, nil
+}
+
+func (d *DualBearerValidator) validateDirect(
+	ctx context.Context,
+	token string,
+	upstreamIssuer string,
+	resourceURL string,
+) (TokenClaims, error) {
 	var claims TokenClaims
 	var err error
 
@@ -619,9 +835,9 @@ func (d *DualBearerValidator) validateDirect(ctx context.Context, token string) 
 		claims, err = d.DirectValidator.ValidateBearer(ctx, token)
 	case d.UpstreamJWKS != nil:
 		claims, err = d.UpstreamJWKS.Verify(ctx, token, VerifyOptions{
-			ExpectedIssuer:   d.UpstreamIssuer,
-			ExpectedAudience: d.ResourceURL,
-			AllowedTypes:     []string{"at+jwt", "application/at+jwt"},
+			ExpectedIssuer:   upstreamIssuer,
+			ExpectedAudience: resourceURL,
+			AllowedTypes:     []string{jwtTypeAccessToken, "application/at+jwt"},
 		})
 	default:
 		return TokenClaims{}, ErrInvalidIssuer
@@ -629,6 +845,10 @@ func (d *DualBearerValidator) validateDirect(ctx context.Context, token string) 
 
 	if err != nil {
 		return TokenClaims{}, fmt.Errorf("validate direct bearer: %w", err)
+	}
+
+	if strings.TrimRight(strings.TrimSpace(claims.Issuer), "/") != upstreamIssuer {
+		return TokenClaims{}, ErrInvalidIssuer
 	}
 
 	// Only Workit broker tokens can assert an upstream issuer. Direct tokens
@@ -654,15 +874,12 @@ func unverifiedIssuer(token string) (string, error) {
 		return "", ErrInvalidToken
 	}
 
-	var payload struct {
-		Iss string `json:"iss"`
-	}
-
-	if err := json.Unmarshal(payloadBytes, &payload); err != nil {
+	raw, err := decodeJWTJSONObjectStrict(payloadBytes)
+	if err != nil {
 		return "", ErrInvalidToken
 	}
 
-	iss := strings.TrimSpace(payload.Iss)
+	iss := stringClaim(raw, "iss")
 	if iss == "" {
 		return "", ErrInvalidIssuer
 	}

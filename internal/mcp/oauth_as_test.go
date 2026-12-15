@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -337,10 +338,14 @@ func TestOAuthAS_EndToEndBrokerFlowAndRFC0032Rotation(t *testing.T) {
 	}))
 	defer upstreamSrv.Close()
 
-	store, err := NewMemoryTokenStore(nil)
+	masterKey := testMasterKey(t)
+
+	store, err := NewSQLiteTokenStore(context.Background(), filepath.Join(t.TempDir(), "full_flow.db"), masterKey)
 	if err != nil {
-		t.Fatalf("NewMemoryTokenStore: %v", err)
+		t.Fatalf("NewSQLiteTokenStore: %v", err)
 	}
+
+	t.Cleanup(func() { _ = store.Close() })
 
 	cimdClient := &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -371,13 +376,15 @@ func TestOAuthAS_EndToEndBrokerFlowAndRFC0032Rotation(t *testing.T) {
 		UpstreamJWKSURL:      upstreamSrv.URL + "/jwks",
 		UpstreamClientID:     "workit-mcp",
 		UpstreamClientSecret: "workit-mcp-secret",
-		MasterKey:            testMasterKey(t),
+		MasterKey:            masterKey,
 		TokenStore:           store,
 		CIMDClient:           cimdClient,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
+
+	t.Cleanup(func() { _ = srv.Close() })
 
 	// Step 1: GET /oauth/authorize renders HTML consent interstitial (never redirects directly upstream!)
 	clientVerifier, clientChallenge, _ := newPKCEPair()
@@ -733,6 +740,7 @@ func TestOAuthAS_ExchangeUpstreamCodePublicClientAccurateContentLength(t *testin
 		UpstreamTokenURL: upstreamSrv.URL + "/oauth2/token",
 		UpstreamClientID: "workit-public",
 		MasterKey:        testMasterKey(t),
+		StateStore:       newMemoryOAuthStateStore(),
 		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
 			StaticKeys: map[string]ed25519.PublicKey{"up-pub-k1": upstreamPub},
 		}),
@@ -787,7 +795,20 @@ func TestOAuthAS_DeterministicSubkeysRestartContinuity(t *testing.T) {
 		t.Fatalf("expected deterministic JWKS across restarts: %s != %s", jwks1.Body.String(), jwks2.Body.String())
 	}
 
-	tok, err := srv1.oauthAS.signAccessToken("mcp-c1", "alice", DefaultUpstreamIssuer, "fam-test-1", []string{scopeRead})
+	famID := mustCanonicalTestFamilyID(t, 1)
+
+	now := time.Now().UTC()
+	if createErr := store.createOAuthRefreshToken(context.Background(), famID, "rt-restart-1", refreshTokenRecord{
+		ClientID:       "mcp-c1",
+		Subject:        "alice",
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		Scopes:         []string{scopeRead},
+		ExpiresAt:      now.Add(time.Hour),
+	}, now); createErr != nil {
+		t.Fatalf("createOAuthRefreshToken: %v", createErr)
+	}
+
+	tok, err := srv1.oauthAS.signAccessToken("mcp-c1", "alice", DefaultUpstreamIssuer, famID, []string{scopeRead})
 	if err != nil {
 		t.Fatalf("signAccessToken: %v", err)
 	}
@@ -1212,11 +1233,14 @@ func TestOAuthAS_DynamicLoopbackPortAndExactTokenBinding(t *testing.T) {
 	t.Parallel()
 
 	upstreamSrv, setAuthQuery := newTestUpstreamIDP(t, "tenant-loopback")
+	masterKey := testMasterKey(t)
 
-	store, err := NewMemoryTokenStore(nil)
+	store, err := NewSQLiteTokenStore(context.Background(), filepath.Join(t.TempDir(), "loopback.db"), masterKey)
 	if err != nil {
-		t.Fatalf("NewMemoryTokenStore: %v", err)
+		t.Fatalf("NewSQLiteTokenStore: %v", err)
 	}
+
+	t.Cleanup(func() { _ = store.Close() })
 
 	srv, err := NewServer(Config{
 		BaseURL:              "https://workit.automagik.si",
@@ -1227,12 +1251,14 @@ func TestOAuthAS_DynamicLoopbackPortAndExactTokenBinding(t *testing.T) {
 		UpstreamJWKSURL:      upstreamSrv.URL + "/jwks",
 		UpstreamClientID:     "workit-mcp",
 		UpstreamClientSecret: "workit-mcp-secret",
-		MasterKey:            testMasterKey(t),
+		MasterKey:            masterKey,
 		TokenStore:           store,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
+
+	t.Cleanup(func() { _ = srv.Close() })
 
 	clientID, _ := registerTestDCRClient(t, srv, []string{"http://localhost:11111/callback"}, "none")
 
@@ -1364,11 +1390,14 @@ func TestOAuthAS_ExactMatchCompatibilityForLeadingZeroPort(t *testing.T) {
 	t.Parallel()
 
 	upstreamSrv, _ := newTestUpstreamIDP(t, "tenant-exact-compat")
+	masterKey := testMasterKey(t)
 
-	store, err := NewMemoryTokenStore(nil)
+	store, err := NewSQLiteTokenStore(context.Background(), filepath.Join(t.TempDir(), "exact_compat.db"), masterKey)
 	if err != nil {
-		t.Fatalf("NewMemoryTokenStore: %v", err)
+		t.Fatalf("NewSQLiteTokenStore: %v", err)
 	}
+
+	t.Cleanup(func() { _ = store.Close() })
 
 	srv, err := NewServer(Config{
 		BaseURL:              "https://workit.automagik.si",
@@ -1379,12 +1408,14 @@ func TestOAuthAS_ExactMatchCompatibilityForLeadingZeroPort(t *testing.T) {
 		UpstreamJWKSURL:      upstreamSrv.URL + "/jwks",
 		UpstreamClientID:     "workit-mcp",
 		UpstreamClientSecret: "workit-mcp-secret",
-		MasterKey:            testMasterKey(t),
+		MasterKey:            masterKey,
 		TokenStore:           store,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
+
+	t.Cleanup(func() { _ = srv.Close() })
 
 	// POST /oauth/register with leading-zero port returns 201.
 	clientID, _ := registerTestDCRClient(t, srv, []string{"http://localhost:08080/callback"}, "none")
@@ -2034,5 +2065,204 @@ func TestSQLiteOAuthStateStore_EncryptionAADEvictionPruningAndConcurrency(t *tes
 
 	if famRevoked != 1 {
 		t.Fatalf("expected fam-a to be revoked after concurrent refresh token replay, got %d", famRevoked)
+	}
+}
+
+func TestOAuthAS_SignAccessTokenAndServerWiringGuards(t *testing.T) {
+	t.Parallel()
+
+	masterKey := testMasterKey(t)
+
+	// 1. newOAuthAS rejects nil StateStore (no silent memory fallback).
+	if _, err := newOAuthAS(oauthASConfig{
+		BaseURL:        DefaultResourceURL,
+		ResourceURL:    DefaultResourceURL,
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		MasterKey:      masterKey,
+	}); !errors.Is(err, errMissingOAuthStateStore) {
+		t.Fatalf("newOAuthAS without StateStore = %v, want errMissingOAuthStateStore", err)
+	}
+
+	as, err := newOAuthAS(oauthASConfig{
+		BaseURL:        DefaultResourceURL,
+		ResourceURL:    DefaultResourceURL,
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		MasterKey:      masterKey,
+		StateStore:     newMemoryOAuthStateStore(),
+	})
+	if err != nil {
+		t.Fatalf("newOAuthAS: %v", err)
+	}
+
+	validSID := mustCanonicalTestFamilyID(t, 55)
+
+	// 2. signAccessToken rejects missing/non-canonical familyID and empty/padded clientID.
+	for _, tc := range []struct {
+		name     string
+		clientID string
+		famID    string
+		wantErr  error
+	}{
+		{name: "empty_family", clientID: "c1", famID: "", wantErr: errInvalidBrokerSessionID},
+		{name: "short_family", clientID: "c1", famID: "fam-short", wantErr: errInvalidBrokerSessionID},
+		{name: "padded_family", clientID: "c1", famID: " " + validSID, wantErr: errInvalidBrokerSessionID},
+		{name: "empty_client", clientID: "", famID: validSID, wantErr: errMissingBrokerClientID},
+		{name: "whitespace_client", clientID: " c1 ", famID: validSID, wantErr: errMissingBrokerClientID},
+	} {
+		if _, signErr := as.signAccessToken(tc.clientID, "alice", DefaultUpstreamIssuer, tc.famID, []string{scopeRead}); !errors.Is(signErr, tc.wantErr) {
+			t.Fatalf("%s: signAccessToken = %v, want %v", tc.name, signErr, tc.wantErr)
+		}
+	}
+
+	// 3. NewServer rejects equal BaseURL and UpstreamIssuer.
+	memStore, err := NewMemoryTokenStore(masterKey)
+	if err != nil {
+		t.Fatalf("NewMemoryTokenStore: %v", err)
+	}
+
+	if _, srvErr := NewServer(Config{
+		BaseURL:        DefaultResourceURL,
+		UpstreamIssuer: DefaultResourceURL,
+		MasterKey:      masterKey,
+		TokenStore:     memStore,
+	}); !errors.Is(srvErr, errEqualTokenIssuers) {
+		t.Fatalf("NewServer equal issuers = %v, want errEqualTokenIssuers", srvErr)
+	}
+
+	// 4. NewServer rejects TokenStore without oauthStateStore.
+	type bareTokenStore struct{ ProviderTokenStore }
+
+	if _, srvErr := NewServer(Config{
+		BaseURL:        DefaultResourceURL,
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		MasterKey:      masterKey,
+		TokenStore:     bareTokenStore{ProviderTokenStore: memStore},
+	}); !errors.Is(srvErr, errMissingOAuthStateStore) {
+		t.Fatalf("NewServer bare TokenStore = %v, want errMissingOAuthStateStore", srvErr)
+	}
+
+	ctx := context.Background()
+
+	sqliteMemStore, err := NewSQLiteTokenStore(ctx, ":memory:", masterKey)
+	if err != nil {
+		t.Fatalf("NewSQLiteTokenStore(:memory:): %v", err)
+	}
+
+	t.Cleanup(func() { _ = sqliteMemStore.Close() })
+
+	sqliteURIMemStore, err := NewSQLiteTokenStore(ctx, "file::memory:?cache=shared", masterKey)
+	if err != nil {
+		t.Fatalf("NewSQLiteTokenStore(file::memory:): %v", err)
+	}
+
+	t.Cleanup(func() { _ = sqliteURIMemStore.Close() })
+
+	sqliteModeMemStore, err := NewSQLiteTokenStore(ctx, "file:hosted-guard-ephemeral?mode=memory", masterKey)
+	if err != nil {
+		t.Fatalf("NewSQLiteTokenStore(mode=memory): %v", err)
+	}
+
+	t.Cleanup(func() { _ = sqliteModeMemStore.Close() })
+
+	sqliteDiskStore, err := NewSQLiteTokenStore(ctx, filepath.Join(t.TempDir(), "hosted_guard.db"), masterKey)
+	if err != nil {
+		t.Fatalf("NewSQLiteTokenStore(disk): %v", err)
+	}
+
+	t.Cleanup(func() { _ = sqliteDiskStore.Close() })
+
+	// 5. NewServer rejects non-persistent TokenStores (MemoryTokenStore and ephemeral SQLite DSNs)
+	// in hosted mode — both when RequireEphemeralArtifacts=true AND when UpstreamClientID!="" alone.
+	ephemeralStores := []struct {
+		name  string
+		store ProviderTokenStore
+	}{
+		{"memory_store", memStore},
+		{"sqlite_memory_dsn", sqliteMemStore},
+		{"sqlite_uri_memory_dsn", sqliteURIMemStore},
+		{"sqlite_mode_memory_dsn", sqliteModeMemStore},
+	}
+
+	for _, st := range ephemeralStores {
+		if _, srvErr := NewServer(Config{
+			BaseURL:                   DefaultResourceURL,
+			UpstreamIssuer:            DefaultUpstreamIssuer,
+			MasterKey:                 masterKey,
+			TokenStore:                st.store,
+			RequireEphemeralArtifacts: true,
+		}); !errors.Is(srvErr, errPersistentTokenStoreRequired) {
+			t.Fatalf("NewServer RequireEphemeralArtifacts with %s = %v, want errPersistentTokenStoreRequired", st.name, srvErr)
+		}
+
+		if _, srvErr := NewServer(Config{
+			BaseURL:          DefaultResourceURL,
+			UpstreamIssuer:   DefaultUpstreamIssuer,
+			UpstreamClientID: "workit-mcp",
+			MasterKey:        masterKey,
+			TokenStore:       st.store,
+		}); !errors.Is(srvErr, errPersistentTokenStoreRequired) {
+			t.Fatalf("NewServer UpstreamClientID with %s = %v, want errPersistentTokenStoreRequired", st.name, srvErr)
+		}
+	}
+
+	// 6. NewServer rejects custom BearerValidator in hosted mode (both UpstreamClientID and RequireEphemeralArtifacts).
+	dummyValidator := bearerValidatorFunc(func(_ context.Context, _ string) (TokenClaims, error) {
+		return TokenClaims{}, ErrInvalidToken
+	})
+	if _, srvErr := NewServer(Config{
+		BaseURL:          DefaultResourceURL,
+		UpstreamIssuer:   DefaultUpstreamIssuer,
+		UpstreamClientID: "workit-mcp",
+		MasterKey:        masterKey,
+		TokenStore:       sqliteDiskStore,
+		BearerValidator:  dummyValidator,
+	}); !errors.Is(srvErr, errCustomValidatorDisallowed) {
+		t.Fatalf("NewServer hosted UpstreamClientID custom validator = %v, want errCustomValidatorDisallowed", srvErr)
+	}
+
+	if _, srvErr := NewServer(Config{
+		BaseURL:                   DefaultResourceURL,
+		UpstreamIssuer:            DefaultUpstreamIssuer,
+		MasterKey:                 masterKey,
+		TokenStore:                sqliteDiskStore,
+		RequireEphemeralArtifacts: true,
+		BearerValidator:           dummyValidator,
+	}); !errors.Is(srvErr, errCustomValidatorDisallowed) {
+		t.Fatalf("NewServer hosted RequireEphemeralArtifacts custom validator = %v, want errCustomValidatorDisallowed", srvErr)
+	}
+
+	// 7. Hosted mode with a file-backed SQLiteTokenStore SUCCEEDS.
+	hostedSrv, err := NewServer(Config{
+		BaseURL:          DefaultResourceURL,
+		UpstreamIssuer:   DefaultUpstreamIssuer,
+		UpstreamClientID: "workit-mcp",
+		MasterKey:        masterKey,
+		TokenStore:       sqliteDiskStore,
+	})
+	if err != nil {
+		t.Fatalf("NewServer hosted with file-backed SQLiteTokenStore = %v, want nil", err)
+	}
+
+	_ = hostedSrv.Close()
+
+	// 8. Non-hosted embedder/test configurations still allow MemoryTokenStore and :memory: SQLite.
+	for _, st := range []struct {
+		name  string
+		store ProviderTokenStore
+	}{
+		{"memory_store", memStore},
+		{"sqlite_memory_dsn", sqliteMemStore},
+	} {
+		embedSrv, srvErr := NewServer(Config{
+			BaseURL:        DefaultResourceURL,
+			UpstreamIssuer: DefaultUpstreamIssuer,
+			MasterKey:      masterKey,
+			TokenStore:     st.store,
+		})
+		if srvErr != nil {
+			t.Fatalf("NewServer non-hosted embedder with %s = %v, want nil", st.name, srvErr)
+		}
+
+		_ = embedSrv.Close()
 	}
 }
