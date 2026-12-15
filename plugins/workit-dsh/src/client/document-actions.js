@@ -1,4 +1,4 @@
-import { getDocMeta, resolveUnambiguousDocMeta } from './doc-meta-store.js'
+import { getDocMeta, resolveVerifiedAbsoluteDocMeta } from './doc-meta-store.js'
 import { isPlainObject } from './payload.js'
 import { firstValidGoogleDocsUrl, GOOGLE_DOCS_ALLOWED_HOSTS } from './safe-url.js'
 import { h, SafeExternalLink, styles } from './ui.js'
@@ -21,8 +21,8 @@ export function createDocumentActionsComponent() {
 
       const hasSessionId = typeof safeProps.sessionId === 'string' && safeProps.sessionId.trim().length > 0
       const storedMeta = hasSessionId
-        ? getDocMeta(safeProps.sessionId, doc.relPath)
-        : resolveUnambiguousDocMeta(doc.relPath)
+        ? getDocMeta(safeProps.sessionId, doc.relPath, safeProps.absolutePath)
+        : resolveVerifiedAbsoluteDocMeta(safeProps.absolutePath)
 
       const googleUrl = firstValidGoogleDocsUrl([
         explicitMeta && explicitMeta.googleUrl,

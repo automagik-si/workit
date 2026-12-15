@@ -3,11 +3,13 @@ import {
   asObject,
   expandWorkitToolNames,
   firstString,
+  formatSafeError,
   formatShortDate,
   isPlainObject,
   normalizeToolName,
   parseToolPayload,
   readArgField,
+  sanitizeErrorCode,
   truncateText,
 } from '../payload.js'
 import { firstValidHttpsUrl } from '../safe-url.js'
@@ -28,7 +30,9 @@ function extractTimeValue(val) {
     return formatShortDate(val)
   }
   if (isPlainObject(val)) {
-    return formatShortDate(firstString(val.dateTime, val.date_time, val.date))
+    const dt = firstString(val.dateTime, val.date_time, val.date)
+    const tz = firstString(val.timeZone, val.time_zone)
+    return formatShortDate(dt, tz)
   }
   return ''
 }
@@ -90,11 +94,14 @@ function normalizeSchedules(rawSchedules) {
       continue
     }
     const scheduleId = firstString(schedule.schedule_id, schedule.scheduleId)
-    const schedError = firstString(schedule.error)
-    if (schedError) {
+    const hasSchedError =
+      (typeof schedule.error === 'string' && schedule.error.trim().length > 0) ||
+      isPlainObject(schedule.error)
+    if (hasSchedError) {
+      const schedErrorCode = isPlainObject(schedule.error) ? sanitizeErrorCode(schedule.error.code) : ''
       scheduleErrors.push({
         scheduleId: scheduleId || 'Schedule',
-        error: truncateText(schedError, 140),
+        errorCode: schedErrorCode,
       })
     }
     const items = asArray(schedule.schedule_items || schedule.scheduleItems)
@@ -145,7 +152,7 @@ export function createCalendarCard() {
         const toolName = normalizeToolName(
           firstString(safeProps.tool, safeProps.call && safeProps.call.name, 'calendar_list_events'),
         )
-        const { data, list, args, isError, errorMessage } = parseToolPayload(safeProps.content, safeProps.argValue, {
+        const { data, list, args, isError, errorCode } = parseToolPayload(safeProps.content, safeProps.argValue, {
           arg: safeProps.arg,
           call: safeProps.call,
           argKeys: CALENDAR_ARG_KEYS,
@@ -200,7 +207,7 @@ export function createCalendarCard() {
             badgeTone,
             subtitle: subtitle || undefined,
           },
-          isError ? h(ErrorBanner, { message: errorMessage || 'Unable to load calendar events.' }) : null,
+          isError ? h(ErrorBanner, { message: formatSafeError('Unable to load calendar events.', errorCode) }) : null,
           scheduleErrors.length > 0
             ? h(
                 'div',
@@ -208,7 +215,7 @@ export function createCalendarCard() {
                 scheduleErrors.map((item, idx) =>
                   h(ErrorBanner, {
                     key: `sched-err-${idx}`,
-                    message: `${item.scheduleId}: ${item.error}`,
+                    message: formatSafeError(`${item.scheduleId}: Availability lookup failed.`, item.errorCode),
                   }),
                 ),
               )

@@ -3,10 +3,12 @@ import {
   asObject,
   expandWorkitToolNames,
   firstString,
+  formatSafeError,
   isPlainObject,
   normalizeToolName,
   parseToolPayload,
   readArgField,
+  sanitizeErrorCode,
   truncateText,
 } from '../payload.js'
 import { firstValidHttpsUrl } from '../safe-url.js'
@@ -22,6 +24,43 @@ export const CONNECTION_TOOLS = expandWorkitToolNames(CONNECTION_BARE_TOOLS)
 const CONNECTION_ARG_KEYS = ['provider', 'account', 'check', 'readonly']
 
 const GOOGLE_SCOPE_PREFIX_RE = /^https:\/\/www\.googleapis\.com\/auth\//i
+
+const DOCTOR_SERVICE_KEYS = [
+  'gmail',
+  'drive',
+  'calendar',
+  'outlook',
+  'onedrive',
+  'tasks',
+  'docs',
+  'sheets',
+  'slides',
+  'contacts',
+  'people',
+]
+
+const HEALTHY_STATUSES = new Set(['ok', 'connected', 'healthy'])
+const WARNING_STATUSES = new Set([
+  'missing_scope',
+  'not_connected',
+  'unconfigured',
+  'ambiguous_account',
+  'locked',
+  'degraded',
+])
+const DANGER_STATUSES = new Set([
+  'auth_error',
+  'expired',
+  'unavailable',
+  'rate_limited',
+  'error',
+  'failed',
+])
+
+const SERVER_WRITE_RESTRICTION_VALUES = new Set([
+  'disabled_readonly_server',
+  'missing_write_scope',
+])
 
 const KNOWN_WRITE_SCOPES = new Set([
   // Google Workspace write scopes
@@ -125,19 +164,19 @@ function inferReadWriteBadge(conn, topLevelObj) {
   if (!isPlainObject(conn)) {
     return null
   }
-  const serverWrites = firstString(topLevelObj && topLevelObj.writes).toLowerCase()
+  const topWrites = firstString(topLevelObj && topLevelObj.writes).toLowerCase()
+  const connWrites = firstString(conn.writes).toLowerCase()
   const serverReadOnly =
-    serverWrites === 'disabled_readonly' ||
-    serverWrites === 'missing_scope' ||
+    SERVER_WRITE_RESTRICTION_VALUES.has(topWrites) ||
+    SERVER_WRITE_RESTRICTION_VALUES.has(connWrites) ||
     (topLevelObj && (topLevelObj.readonly === true || topLevelObj.read_only === true))
 
+  // Server write restrictions and explicit read-only flags always take precedence over provider scopes.
   if (serverReadOnly || conn.readonly === true || conn.read_only === true) {
     return { label: 'Read-Only', tone: 'neutral' }
   }
-  if (conn.readonly === false || conn.read_only === false) {
-    return { label: 'Read-Write', tone: 'info' }
-  }
 
+  // Never infer a positive Read-Write grant solely from readonly: false; require explicit write scopes.
   const scopes = asArray(conn.confirmed_scopes || conn.scopes)
     .filter((s) => typeof s === 'string')
     .map(normalizeScopeName)
@@ -174,10 +213,67 @@ function inferReadWriteBadge(conn, topLevelObj) {
 
 function toneForHealth(status) {
   const s = (status || '').toLowerCase()
-  if (s === 'ok' || s === 'connected' || s === 'healthy') return 'success'
-  if (s === 'missing_scope' || s === 'not_connected' || s === 'ambiguous_account' || s === 'locked') return 'warning'
-  if (s === 'auth_error' || s === 'unavailable' || s === 'rate_limited' || s === 'error') return 'danger'
+  if (HEALTHY_STATUSES.has(s)) return 'success'
+  if (WARNING_STATUSES.has(s)) return 'warning'
+  if (DANGER_STATUSES.has(s)) return 'danger'
   return 'neutral'
+}
+
+function sanitizeHealthStatus(raw) {
+  const code = sanitizeErrorCode(raw)
+  return code ? code.toLowerCase() : ''
+}
+
+function aggregateServiceStatuses(services) {
+  if (services.length === 0) {
+    return 'unknown'
+  }
+  const statuses = services.map((s) => s.status)
+  if (statuses.every((s) => HEALTHY_STATUSES.has(s))) {
+    return 'ok'
+  }
+  const unique = new Set(statuses)
+  if (unique.size === 1) {
+    return statuses[0]
+  }
+  const firstDanger = statuses.find((s) => DANGER_STATUSES.has(s))
+  if (firstDanger) {
+    return firstDanger
+  }
+  const firstWarning = statuses.find((s) => WARNING_STATUSES.has(s))
+  if (firstWarning) {
+    return firstWarning
+  }
+  const firstUnknown = statuses.find((s) => !HEALTHY_STATUSES.has(s))
+  return firstUnknown || 'unknown'
+}
+
+function parseDoctorProviderCheck(providerKey, val) {
+  if (typeof val === 'string' && val.trim()) {
+    const status = sanitizeHealthStatus(val) || 'unknown'
+    return { provider: providerKey, status, detail: '', services: [] }
+  }
+  if (!isPlainObject(val)) {
+    return null
+  }
+  const services = []
+  for (const svcKey of DOCTOR_SERVICE_KEYS) {
+    if (typeof val[svcKey] === 'string' && val[svcKey].trim()) {
+      services.push({
+        service: svcKey,
+        status: sanitizeHealthStatus(val[svcKey]) || 'unknown',
+      })
+    }
+  }
+  let status = ''
+  if (services.length > 0) {
+    status = aggregateServiceStatuses(services)
+  } else {
+    const explicit = firstString(val.status, val.overall, val.health)
+    status = explicit ? sanitizeHealthStatus(explicit) || 'unknown' : 'unknown'
+  }
+  const detail = firstString(val.account)
+  return { provider: providerKey, status, detail, services }
 }
 
 export function phraseConnectionTool(arg) {
@@ -203,7 +299,7 @@ export function createConnectionCard() {
         const toolName = normalizeToolName(
           firstString(safeProps.tool, safeProps.call && safeProps.call.name, 'workit_connection_status'),
         )
-        const { data, args, isError, errorMessage } = parseToolPayload(safeProps.content, safeProps.argValue, {
+        const { data, args, isError, errorCode } = parseToolPayload(safeProps.content, safeProps.argValue, {
           arg: safeProps.arg,
           call: safeProps.call,
           argKeys: CONNECTION_ARG_KEYS,
@@ -223,13 +319,14 @@ export function createConnectionCard() {
         ])
         const doctorChecks = []
         for (const providerKey of ['google', 'm365']) {
-          const val = obj[providerKey] || (isPlainObject(obj.checks) ? obj.checks[providerKey] : null)
-          if (typeof val === 'string' && val.trim()) {
-            doctorChecks.push({ provider: providerKey, status: val.trim(), detail: '' })
-          } else if (isPlainObject(val)) {
-            const status = firstString(val.status, val.overall, val.health, 'ok')
-            const detail = firstString(val.account, val.writes, val.message)
-            doctorChecks.push({ provider: providerKey, status, detail })
+          const val = obj[providerKey] !== undefined
+            ? obj[providerKey]
+            : isPlainObject(obj.checks)
+              ? obj.checks[providerKey]
+              : null
+          const parsed = parseDoctorProviderCheck(providerKey, val)
+          if (parsed) {
+            doctorChecks.push(parsed)
           }
         }
 
@@ -246,13 +343,26 @@ export function createConnectionCard() {
         } else if (authorizeUrl) {
           badge = 'Action Required'
           badgeTone = 'warning'
+        } else if (doctorChecks.length > 0) {
+          const hasDanger = doctorChecks.some((c) => DANGER_STATUSES.has(c.status))
+          const hasWarning = doctorChecks.some((c) => WARNING_STATUSES.has(c.status))
+          const allOk = doctorChecks.every((c) => HEALTHY_STATUSES.has(c.status))
+          if (hasDanger) {
+            badge = 'Attention'
+            badgeTone = 'danger'
+          } else if (hasWarning) {
+            badge = 'Attention'
+            badgeTone = 'warning'
+          } else if (allOk) {
+            badge = connections.length > 0 ? `${connections.length} connected` : 'Healthy'
+            badgeTone = 'success'
+          } else {
+            badge = 'Unknown'
+            badgeTone = 'neutral'
+          }
         } else if (connections.length > 0) {
           badge = `${connections.length} connected`
           badgeTone = 'success'
-        } else if (doctorChecks.length > 0) {
-          const allOk = doctorChecks.every((c) => c.status.toLowerCase() === 'ok')
-          badge = allOk ? 'Healthy' : 'Attention'
-          badgeTone = allOk ? 'success' : 'warning'
         }
 
         const hasDisplayContent =
@@ -270,7 +380,7 @@ export function createConnectionCard() {
             badgeTone,
             subtitle: firstString(obj.provider, args.provider) || undefined,
           },
-          isError ? h(ErrorBanner, { message: errorMessage || 'Connection request failed.' }) : null,
+          isError ? h(ErrorBanner, { message: formatSafeError('Connection request failed.', errorCode) }) : null,
           connections.length > 0
             ? h(
                 'div',
@@ -311,14 +421,25 @@ export function createConnectionCard() {
                 doctorChecks.map((check) =>
                   h(
                     'div',
-                    { key: check.provider, style: styles.rowTop },
-                    h('span', { style: styles.title }, check.provider === 'm365' ? 'Microsoft 365' : 'Google Workspace'),
+                    { key: check.provider, style: styles.row },
                     h(
                       'div',
-                      { style: styles.titleGroup },
-                      check.detail ? h('span', { style: styles.muted }, truncateText(check.detail, 60)) : null,
-                      h(Badge, { label: check.status, tone: toneForHealth(check.status) }),
+                      { style: styles.rowTop },
+                      h('span', { style: styles.title }, check.provider === 'm365' ? 'Microsoft 365' : 'Google Workspace'),
+                      h(
+                        'div',
+                        { style: styles.titleGroup },
+                        check.detail ? h('span', { style: styles.muted }, truncateText(check.detail, 60)) : null,
+                        h(Badge, { label: check.status, tone: toneForHealth(check.status) }),
+                      ),
                     ),
+                    check.services.length > 0
+                      ? h(
+                          'div',
+                          { style: styles.muted },
+                          check.services.map((svc) => `${svc.service}: ${svc.status}`).join(' · '),
+                        )
+                      : null,
                   ),
                 ),
               )

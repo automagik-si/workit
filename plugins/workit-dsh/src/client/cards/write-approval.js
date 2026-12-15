@@ -4,10 +4,13 @@ import {
   expandWorkitToolNames,
   extractSafePreviewEntries,
   firstString,
+  formatSafeError,
   isPlainObject,
+  isSensitiveKey,
   normalizeToolName,
   parseToolPayload,
   readArgField,
+  sanitizeScopeToken,
   truncateText,
 } from '../payload.js'
 import { ActionButton, Card, ErrorBanner, h, styles, WarningBanner } from '../ui.js'
@@ -20,9 +23,12 @@ export const WRITE_APPROVAL_BARE_TOOLS = [
 
 export const WRITE_APPROVAL_TOOLS = expandWorkitToolNames(WRITE_APPROVAL_BARE_TOOLS)
 
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
+
 const WRITE_ARG_KEYS = [
   'op',
   'dry_run',
+  'args',
   'params',
   'body',
   'account',
@@ -37,6 +43,125 @@ const WRITE_ARG_KEYS = [
   'end',
   'attendees',
 ]
+
+function normalizeSessionId(rawSessionId) {
+  if (typeof rawSessionId !== 'string' || CONTROL_CHAR_RE.test(rawSessionId)) {
+    return ''
+  }
+  return rawSessionId.trim()
+}
+
+function isRosterEntryWritable(entry) {
+  if (!isPlainObject(entry)) {
+    return true
+  }
+  if (entry.writable === false || entry.canSend === false || entry.can_send === false) {
+    return false
+  }
+  if (entry.readOnly === true || entry.readonly === true || entry.read_only === true || entry.disabled === true) {
+    return false
+  }
+  const status = firstString(entry.status, entry.state).toLowerCase()
+  if (
+    status === 'archived' ||
+    status === 'closed' ||
+    status === 'ended' ||
+    status === 'readonly' ||
+    status === 'read_only' ||
+    status === 'deleted'
+  ) {
+    return false
+  }
+  const mode = firstString(entry.mode, entry.role).toLowerCase()
+  if (mode === 'readonly' || mode === 'read_only' || mode === 'observer' || mode === 'viewer') {
+    return false
+  }
+  return true
+}
+
+function isRosterWritable(roster, sessionId) {
+  if (roster === undefined || roster === null) {
+    return true
+  }
+  if (typeof roster === 'boolean') {
+    return roster
+  }
+  if (Array.isArray(roster)) {
+    const matched = roster.find(
+      (item) =>
+        isPlainObject(item) &&
+        (item.sessionId === sessionId || item.session_id === sessionId || item.id === sessionId),
+    )
+    if (matched) {
+      return isRosterEntryWritable(matched)
+    }
+    const hasSessionEntries = roster.some(
+      (item) =>
+        isPlainObject(item) &&
+        (typeof item.sessionId === 'string' || typeof item.session_id === 'string' || typeof item.id === 'string'),
+    )
+    return !hasSessionEntries
+  }
+  if (isPlainObject(roster)) {
+    if (!isRosterEntryWritable(roster)) {
+      return false
+    }
+    if (Array.isArray(roster.sessions)) {
+      return isRosterWritable(roster.sessions, sessionId)
+    }
+    if (Array.isArray(roster.members)) {
+      return isRosterWritable(roster.members, sessionId)
+    }
+  }
+  return true
+}
+
+function sanitizeForDigest(value, depth = 0) {
+  if (depth > 4 || value === undefined || value === null) {
+    return null
+  }
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return value
+  }
+  if (Array.isArray(value)) {
+    return value.slice(0, 24).map((item) => sanitizeForDigest(item, depth + 1))
+  }
+  if (isPlainObject(value)) {
+    const out = {}
+    const keys = Object.keys(value).sort().slice(0, 24)
+    for (const key of keys) {
+      if (isSensitiveKey(key)) {
+        continue
+      }
+      out[key] = sanitizeForDigest(value[key], depth + 1)
+    }
+    return out
+  }
+  return null
+}
+
+function fnv1aHex(input) {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0')
+}
+
+function computePreviewFingerprint(opId, obj, args, callId) {
+  const payload = {
+    callId: callId || '',
+    op: opId || '',
+    method: firstString(obj.http_method),
+    url: firstString(obj.url_template),
+    bodyBytes: Number.isFinite(Number(obj.body_bytes)) ? Number(obj.body_bytes) : null,
+    params: sanitizeForDigest(obj.params),
+    args: sanitizeForDigest(isPlainObject(args.args) ? args.args : args.params),
+    body: sanitizeForDigest(isPlainObject(obj.body) ? obj.body : args.body),
+  }
+  return fnv1aHex(JSON.stringify(payload))
+}
 
 function resolveWriteOutcome(toolName, data, args, done, isError) {
   const outcome = firstString(data.outcome).toLowerCase()
@@ -53,10 +178,28 @@ function resolveWriteOutcome(toolName, data, args, done, isError) {
         needsReconcile: true,
       }
     }
+    if (!done) {
+      return {
+        key: 'running',
+        label: 'Running',
+        tone: 'info',
+        isDryRun: false,
+        needsReconcile: false,
+      }
+    }
+    if (toolName === 'workit_apply' && data.dry_run !== true && args.dry_run !== true) {
+      return {
+        key: 'executed',
+        label: 'Executed',
+        tone: 'success',
+        isDryRun: false,
+        needsReconcile: false,
+      }
+    }
     return {
-      key: 'executed',
-      label: 'Executed',
-      tone: 'success',
+      key: 'unverified',
+      label: 'Unverified',
+      tone: 'neutral',
       isDryRun: false,
       needsReconcile: false,
     }
@@ -79,8 +222,7 @@ function resolveWriteOutcome(toolName, data, args, done, isError) {
     hasStructuredError ||
     outcome === 'rejected' ||
     outcome === 'failed' ||
-    outcome === 'error' ||
-    (outcome === 'not_sent' && hasStructuredError)
+    outcome === 'error'
   ) {
     return {
       key: 'failed',
@@ -102,16 +244,30 @@ function resolveWriteOutcome(toolName, data, args, done, isError) {
     }
   }
 
-  // Precedence 5: affirmative success requires done && !isError && non-error outcome.
+  if (!done) {
+    return {
+      key: 'running',
+      label: 'Running',
+      tone: 'info',
+      isDryRun: false,
+      needsReconcile: false,
+    }
+  }
+
+  // Precedence 5: affirmative tool-specific success evidence (done && !isError).
+  if (toolName === 'gmail_send' && (Boolean(firstString(data.message_id, data.id)) || data.sent === true)) {
+    return {
+      key: 'executed',
+      label: 'Executed',
+      tone: 'success',
+      isDryRun: false,
+      needsReconcile: false,
+    }
+  }
   if (
-    done &&
-    !isError &&
-    outcome !== 'failed' &&
-    outcome !== 'error' &&
-    outcome !== 'rejected' &&
-    outcome !== 'not_sent' &&
-    outcome !== 'unknown' &&
-    outcome !== 'uncertain'
+    toolName === 'calendar_create_event' &&
+    (Boolean(firstString(isPlainObject(data.event) ? data.event.id : '', data.event_id, data.id)) ||
+      data.created === true)
   ) {
     return {
       key: 'executed',
@@ -123,9 +279,9 @@ function resolveWriteOutcome(toolName, data, args, done, isError) {
   }
 
   return {
-    key: 'running',
-    label: 'Running',
-    tone: 'info',
+    key: 'unverified',
+    label: 'Unverified',
+    tone: 'neutral',
     isDryRun: false,
     needsReconcile: false,
   }
@@ -133,19 +289,32 @@ function resolveWriteOutcome(toolName, data, args, done, isError) {
 
 function buildTargetSummary(toolName, data, args) {
   const targetParts = []
-  const params = isPlainObject(data.params) ? data.params : isPlainObject(args.params) ? args.params : {}
+  const responseParams = isPlainObject(data.params) ? data.params : {}
+  const inputArgs = isPlainObject(args.args)
+    ? args.args
+    : isPlainObject(args.params)
+      ? args.params
+      : {}
 
   const to = firstString(args.to, data.to)
   const subject = firstString(args.subject, data.subject)
   const calendarId = firstString(args.calendar_id, data.calendar_id)
   const summary = firstString(args.summary, data.summary, data.event && data.event.summary)
   const targetId = firstString(
-    params.documentId,
-    params.spreadsheetId,
-    params.presentationId,
-    params.tasklist,
-    params.fileId,
-    params.eventId,
+    responseParams.documentId,
+    inputArgs.documentId,
+    responseParams.spreadsheetId,
+    inputArgs.spreadsheetId,
+    responseParams.presentationId,
+    inputArgs.presentationId,
+    responseParams.tasklist,
+    inputArgs.tasklist,
+    responseParams.task,
+    inputArgs.task,
+    responseParams.fileId,
+    inputArgs.fileId,
+    responseParams.eventId,
+    inputArgs.eventId,
     data.message_id,
     data.event && data.event.id,
   )
@@ -165,30 +334,70 @@ function buildTargetSummary(toolName, data, args) {
   return targetParts
 }
 
-function buildConfirmExecuteMessage(opId, targets) {
-  const targetText = targets.length > 0 ? ` (${targets.join(', ')})` : ''
-  return `Confirm executing workit_apply for ${opId}${targetText} with dry_run: false.`
+function buildConfirmExecuteMessage(opId, targets, previewId) {
+  const summaryParts = [...targets]
+  if (previewId) {
+    summaryParts.push(`preview #${previewId}`)
+  }
+  const detailText = summaryParts.length > 0 ? ` (${summaryParts.join(', ')})` : ''
+  return `Confirm executing workit_apply for ${opId}${detailText} with dry_run: false.`
 }
 
-function resolvePendingApprovalId(safeProps) {
-  return firstString(
-    safeProps.approvalId,
-    isPlainObject(safeProps.approval) ? safeProps.approval.id : '',
-    isPlainObject(safeProps.call) ? safeProps.call.approvalId : '',
-    isPlainObject(safeProps.call) && isPlainObject(safeProps.call.approval)
-      ? safeProps.call.approval.id
-      : '',
-  )
+function resolveAnswerableApproval(safeProps, sessionId, callId) {
+  if (!sessionId || !callId) {
+    return ''
+  }
+  const candidates = [
+    safeProps.approval,
+    safeProps.pendingApproval,
+    isPlainObject(safeProps.call) ? safeProps.call.approval : null,
+  ]
+  for (const candidate of candidates) {
+    if (!isPlainObject(candidate)) {
+      continue
+    }
+    const id = firstString(candidate.id, candidate.approvalId, candidate.requestId)
+    if (!id) {
+      continue
+    }
+    if (candidate.answerable === false || candidate.resolved === true || candidate.answered === true) {
+      continue
+    }
+    const status = firstString(candidate.status, candidate.state).toLowerCase()
+    const isPendingOrAnswerable =
+      candidate.answerable === true || candidate.pending === true || status === 'pending'
+    if (!isPendingOrAnswerable) {
+      continue
+    }
+    const apprCallId = firstString(
+      candidate.callId,
+      candidate.call_id,
+      candidate.toolCallId,
+      candidate.tool_call_id,
+    )
+    const apprSessionId = normalizeSessionId(
+      firstString(candidate.sessionId, candidate.session_id),
+    )
+    if (apprCallId === callId && apprSessionId === sessionId) {
+      return id
+    }
+  }
+  return ''
 }
 
 export function phraseWriteTool(arg) {
   try {
     const op = firstString(readArgField(arg, 'op'))
     const rawDryRun = readArgField(arg, 'dry_run')
-    const dryRun = rawDryRun === true || rawDryRun === 'true'
+    const isDryRun = rawDryRun === true || rawDryRun === 'true'
+    const isLiveRun = rawDryRun === false || rawDryRun === 'false'
     if (op) {
       return {
-        label: dryRun ? `Previewing ${op} (dry run)` : `Executing ${op}`,
+        label: isDryRun
+          ? `Previewing ${op} (dry run)`
+          : isLiveRun
+            ? `Executing ${op}`
+            : `Running ${op}`,
         state: 'running',
       }
     }
@@ -205,7 +414,11 @@ export function phraseWriteTool(arg) {
       }
     }
     return {
-      label: dryRun ? 'Previewing write operation' : 'Executing write operation',
+      label: isDryRun
+        ? 'Previewing write operation'
+        : isLiveRun
+          ? 'Executing write operation'
+          : 'Running write operation',
       state: 'running',
     }
   } catch {
@@ -221,10 +434,15 @@ export function createWriteApprovalCard() {
       try {
         const safeProps = isPlainObject(props) ? props : {}
         const done = Boolean(safeProps.done)
+        const sessionId = normalizeSessionId(safeProps.sessionId)
+        const callId = firstString(
+          isPlainObject(safeProps.call) ? safeProps.call.callId : '',
+          isPlainObject(safeProps.call) ? safeProps.call.id : '',
+        )
         const toolName = normalizeToolName(
           firstString(safeProps.tool, safeProps.call && safeProps.call.name, 'workit_apply'),
         )
-        const { data, args, isError, errorMessage } = parseToolPayload(safeProps.content, safeProps.argValue, {
+        const { data, args, isError, errorCode } = parseToolPayload(safeProps.content, safeProps.argValue, {
           arg: safeProps.arg,
           call: safeProps.call,
           argKeys: WRITE_ARG_KEYS,
@@ -241,6 +459,8 @@ export function createWriteApprovalCard() {
           payloadSource = args.body
         } else if (isPlainObject(obj.params)) {
           payloadSource = obj.params
+        } else if (isPlainObject(args.args)) {
+          payloadSource = args.args
         } else if (isPlainObject(args.params)) {
           payloadSource = args.params
         } else if (toolName === 'gmail_send') {
@@ -260,16 +480,10 @@ export function createWriteApprovalCard() {
           }
         }
         const previewEntries = extractSafePreviewEntries(payloadSource, 6)
-        const scopes = asArray(obj.required_scopes).filter((s) => typeof s === 'string' && s.trim())
-        const guidance = firstString(
-          obj.guidance,
-          obj.hint,
-          isPlainObject(obj.error) ? obj.error.message : '',
-          isPlainObject(obj.error) ? obj.error.hint : '',
-        )
+        const scopes = asArray(obj.required_scopes).map(sanitizeScopeToken).filter(Boolean)
 
         const actions = isPlainObject(safeProps.actions) ? safeProps.actions : null
-        const pendingApprovalId = !done ? resolvePendingApprovalId(safeProps) : ''
+        const pendingApprovalId = !done ? resolveAnswerableApproval(safeProps, sessionId, callId) : ''
         const canAnswerApproval = Boolean(
           pendingApprovalId && actions && typeof actions.answerApproval === 'function',
         )
@@ -277,10 +491,14 @@ export function createWriteApprovalCard() {
           toolName === 'workit_apply' &&
           done &&
           outcome.key === 'dry_run' &&
+          obj.dry_run === true &&
           !isError &&
+          sessionId &&
+          isRosterWritable(safeProps.roster, sessionId) &&
           actions &&
           typeof actions.send === 'function',
         )
+        const previewId = canConfirmDryRun ? computePreviewFingerprint(opId, obj, args, callId) : ''
 
         const titleByTool = {
           workit_apply: `Write Operation: ${opId}`,
@@ -289,11 +507,15 @@ export function createWriteApprovalCard() {
         }
 
         const reconcileMessage = outcome.key === 'applied_verify'
-          ? guidance ||
-            'Mutation succeeded upstream, but the response could not be read safely. Reconcile via workit_read before considering another write; do not blindly retry.'
+          ? formatSafeError(
+              'Mutation succeeded upstream, but the response could not be read safely. Reconcile via workit_read before considering another write; do not blindly retry.',
+              errorCode,
+            )
           : outcome.key === 'uncertain'
-            ? guidance ||
-              'Outcome is uncertain. Reconcile state via workit_read before considering another write; do not blindly retry.'
+            ? formatSafeError(
+                'Outcome is uncertain. Reconcile state via workit_read before considering another write; do not blindly retry.',
+                errorCode,
+              )
             : ''
 
         return h(
@@ -308,7 +530,7 @@ export function createWriteApprovalCard() {
           outcome.needsReconcile
             ? h(WarningBanner, { message: reconcileMessage })
             : outcome.key === 'failed'
-              ? h(ErrorBanner, { message: errorMessage || 'Write operation failed.' })
+              ? h(ErrorBanner, { message: formatSafeError('Write operation failed.', errorCode) })
               : null,
           targets.length > 0
             ? h('div', { style: styles.muted }, targets.join(' · '))
@@ -335,24 +557,24 @@ export function createWriteApprovalCard() {
                 'div',
                 { style: styles.actionsRow },
                 h(ActionButton, {
-                  label: 'Approve',
+                  label: 'Allow',
                   primary: true,
                   testId: 'approve-write',
                   onClick: () => {
                     try {
-                      actions.answerApproval(pendingApprovalId, 'allow')
+                      Promise.resolve(actions.answerApproval(pendingApprovalId, 'allow')).catch(() => {})
                     } catch {
                       // Best-effort host action invocation.
                     }
                   },
                 }),
                 h(ActionButton, {
-                  label: 'Deny',
+                  label: 'Reject',
                   danger: true,
-                  testId: 'deny-write',
+                  testId: 'reject-write',
                   onClick: () => {
                     try {
-                      actions.answerApproval(pendingApprovalId, 'deny')
+                      Promise.resolve(actions.answerApproval(pendingApprovalId, 'reject')).catch(() => {})
                     } catch {
                       // Best-effort host action invocation.
                     }
@@ -369,7 +591,9 @@ export function createWriteApprovalCard() {
                     testId: 'confirm-execute-write',
                     onClick: () => {
                       try {
-                        actions.send(buildConfirmExecuteMessage(opId, targets))
+                        Promise.resolve(
+                          actions.send(sessionId, buildConfirmExecuteMessage(opId, targets, previewId)),
+                        ).catch(() => {})
                       } catch {
                         // Best-effort host action invocation.
                       }

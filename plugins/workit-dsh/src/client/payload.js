@@ -87,11 +87,87 @@ export function formatBytes(bytes) {
   return `${(num / (1024 * 1024)).toFixed(1)} MB`
 }
 
-export function formatShortDate(raw) {
+const SAFE_ERROR_CODE_RE = /^[a-zA-Z0-9_.-]{1,48}$/
+const SAFE_SCOPE_TOKEN_RE = /^[a-zA-Z0-9_.:/-]{1,160}$/
+const ISO_DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/
+const ISO_DATETIME_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/i
+const UTC_ZONES = new Set(['utc', 'etc/utc', 'gmt', 'etc/gmt', 'z'])
+
+export function sanitizeErrorCode(raw) {
+  if (typeof raw !== 'string') {
+    return ''
+  }
+  const trimmed = raw.trim()
+  if (!SAFE_ERROR_CODE_RE.test(trimmed)) {
+    return ''
+  }
+  return trimmed
+}
+
+export function formatSafeError(defaultMessage, errorCode = '') {
+  const code = sanitizeErrorCode(errorCode)
+  if (code) {
+    return `${defaultMessage} (${code})`
+  }
+  return defaultMessage
+}
+
+export function sanitizeScopeToken(raw) {
+  if (typeof raw !== 'string') {
+    return ''
+  }
+  const trimmed = raw.trim()
+  if (!SAFE_SCOPE_TOKEN_RE.test(trimmed)) {
+    return ''
+  }
+  return trimmed
+}
+
+export function formatShortDate(raw, timeZone = '') {
   if (typeof raw !== 'string' || !raw.trim()) {
     return ''
   }
   const trimmed = raw.trim()
+  const tz = typeof timeZone === 'string' ? timeZone.replace(/\s+/g, ' ').trim() : ''
+
+  const dateOnly = ISO_DATE_ONLY_RE.exec(trimmed)
+  if (dateOnly) {
+    return `${dateOnly[1]}-${dateOnly[2]}-${dateOnly[3]}`
+  }
+
+  const isoMatch = ISO_DATETIME_RE.exec(trimmed)
+  if (isoMatch) {
+    const [, yyyy, mm, dd, hh, min, , offset] = isoMatch
+    if (offset) {
+      const normOffset =
+        offset.length === 5 && (offset[0] === '+' || offset[0] === '-')
+          ? `${offset.slice(0, 3)}:${offset.slice(3)}`
+          : offset
+      const parseTarget = offset === normOffset ? trimmed : `${trimmed.slice(0, -offset.length)}${normOffset}`
+      const ms = Date.parse(parseTarget)
+      if (Number.isFinite(ms)) {
+        const d = new Date(ms)
+        const uY = d.getUTCFullYear()
+        const uM = String(d.getUTCMonth() + 1).padStart(2, '0')
+        const uD = String(d.getUTCDate()).padStart(2, '0')
+        const uH = String(d.getUTCHours()).padStart(2, '0')
+        const uMin = String(d.getUTCMinutes()).padStart(2, '0')
+        return `${uY}-${uM}-${uD} ${uH}:${uMin} UTC`
+      }
+      return `${yyyy}-${mm}-${dd} ${hh}:${min}`
+    }
+
+    if (tz) {
+      if (UTC_ZONES.has(tz.toLowerCase())) {
+        return `${yyyy}-${mm}-${dd} ${hh}:${min} UTC`
+      }
+      return `${yyyy}-${mm}-${dd} ${hh}:${min} ${truncateText(tz, 32)}`
+    }
+
+    return `${yyyy}-${mm}-${dd} ${hh}:${min}`
+  }
+
   const ms = Date.parse(trimmed)
   if (!Number.isFinite(ms)) {
     return truncateText(trimmed, 32)
@@ -376,34 +452,26 @@ export function parseToolPayload(content, argValue = null, options = {}) {
     parseFailed = true
   }
 
-  let errorMessage = ''
+  let errorCode = ''
   if (data) {
     if (typeof data.error === 'string' && data.error.trim()) {
       isError = true
-      const errStr = data.error.trim()
-      if (!errStr.startsWith('{') && !errStr.startsWith('[')) {
-        errorMessage = truncateText(errStr, 200)
-      }
     } else if (isPlainObject(data.error)) {
       isError = true
-      const rawErrMsg = firstString(data.error.message, data.error.code, data.error.hint)
-      if (rawErrMsg && !rawErrMsg.trim().startsWith('{') && !rawErrMsg.trim().startsWith('[')) {
-        errorMessage = truncateText(rawErrMsg, 200)
-      }
-    } else if (data.outcome === 'rejected' || data.outcome === 'failed') {
+      errorCode = sanitizeErrorCode(data.error.code)
+    } else if (data.outcome === 'rejected' || data.outcome === 'failed' || data.outcome === 'error') {
       isError = true
-      const rawMsg = firstString(data.message, data.reason)
-      if (rawMsg && !rawMsg.trim().startsWith('{') && !rawMsg.trim().startsWith('[')) {
-        errorMessage = truncateText(rawMsg, 200)
-      }
     }
   }
+
+  const errorMessage = errorCode ? formatSafeError('Operation failed.', errorCode) : ''
 
   return {
     data,
     list,
     args,
     isError,
+    errorCode,
     errorMessage,
     parseFailed,
   }

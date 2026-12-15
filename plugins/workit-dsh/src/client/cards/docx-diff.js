@@ -6,6 +6,7 @@ import {
   expandWorkitToolNames,
   firstString,
   formatBytes,
+  formatSafeError,
   isPlainObject,
   normalizeToolName,
   parseToolPayload,
@@ -103,6 +104,26 @@ function normalizeDiffItems(data, args) {
     }
   }
 
+  if (items.length === 0 && data && Array.isArray(data.changed_spans)) {
+    for (const entry of data.changed_spans) {
+      if (!isPlainObject(entry)) {
+        continue
+      }
+      const text = typeof entry.text === 'string' ? entry.text : ''
+      if (!text) {
+        continue
+      }
+      const kind = entry.type === 'del' || entry.type === 'deletion' ? 'del' : 'ins'
+      items.push({
+        kind,
+        oldText: kind === 'del' ? text : '',
+        newText: kind === 'ins' ? text : '',
+        author: firstString(entry.author),
+        count: null,
+      })
+    }
+  }
+
   if (items.length === 0 && data && isPlainObject(data.existing_tracked_changes)) {
     const trackedItems = asArray(data.existing_tracked_changes.items)
     for (const entry of trackedItems) {
@@ -176,6 +197,24 @@ export function phraseDocxTool(arg) {
   }
 }
 
+function extractAppliedEditCount(rawEditsApplied) {
+  if (typeof rawEditsApplied === 'number' && Number.isFinite(rawEditsApplied) && rawEditsApplied >= 0) {
+    return rawEditsApplied
+  }
+  if (Array.isArray(rawEditsApplied) && rawEditsApplied.length > 0) {
+    let sum = 0
+    let hasCounts = false
+    for (const item of rawEditsApplied) {
+      if (isPlainObject(item) && typeof item.count === 'number' && Number.isFinite(item.count) && item.count >= 0) {
+        sum += item.count
+        hasCounts = true
+      }
+    }
+    return hasCounts ? sum : rawEditsApplied.length
+  }
+  return null
+}
+
 function DocxDiffCard({ omni, cardProps }) {
   let state = null
   try {
@@ -183,7 +222,7 @@ function DocxDiffCard({ omni, cardProps }) {
     const toolName = normalizeToolName(
       firstString(safeProps.tool, safeProps.call && safeProps.call.name, 'workit_docx_track_replace'),
     )
-    const { data, args, isError, errorMessage } = parseToolPayload(safeProps.content, safeProps.argValue, {
+    const { data, args, isError, errorCode } = parseToolPayload(safeProps.content, safeProps.argValue, {
       arg: safeProps.arg,
       call: safeProps.call,
       argKeys: DOCX_ARG_KEYS,
@@ -209,7 +248,8 @@ function DocxDiffCard({ omni, cardProps }) {
     const fileId = firstString(obj.file_id, obj.source_id, args.file_id)
     const account = firstString(obj.account, args.account)
     const author = firstString(obj.author, args.author)
-    const changedSpans = Number.isFinite(Number(obj.changed_spans)) ? Number(obj.changed_spans) : null
+    const editsAppliedCount = extractAppliedEditCount(obj.edits_applied)
+    const changedSpansPreviewCount = Array.isArray(obj.changed_spans) ? obj.changed_spans.length : null
     const trackedSummary = isPlainObject(obj.existing_tracked_changes) ? obj.existing_tracked_changes : null
     const googleDocsLink = firstValidGoogleDocsUrl([
       obj.google_docs_url,
@@ -218,6 +258,7 @@ function DocxDiffCard({ omni, cardProps }) {
     ])
     const sizeLabel = formatBytes(obj.output_size_bytes || obj.size_bytes || obj.size)
     const sessionId = typeof safeProps.sessionId === 'string' ? safeProps.sessionId : ''
+    const workspaceRoot = firstString(safeProps.workspaceRoot, safeProps.workspaceDir)
     const callId = firstString(
       safeProps.call && safeProps.call.callId,
       safeProps.call && safeProps.call.id,
@@ -236,18 +277,20 @@ function DocxDiffCard({ omni, cardProps }) {
       obj,
       args,
       isError,
-      errorMessage,
+      errorCode,
       relPath,
       filename,
       artifactId,
       fileId,
       account,
       author,
-      changedSpans,
+      editsAppliedCount,
+      changedSpansPreviewCount,
       trackedSummary,
       googleDocsLink,
       sizeLabel,
       sessionId,
+      workspaceRoot,
       autoOpenKey,
     }
   } catch {
@@ -257,6 +300,7 @@ function DocxDiffCard({ omni, cardProps }) {
   const effDone = Boolean(state && state.done)
   const effError = Boolean(state && state.isError)
   const effSessionId = state ? state.sessionId : ''
+  const effWorkspaceRoot = state ? state.workspaceRoot : ''
   const effRelPath = state ? state.relPath : null
   const effFilename = state ? state.filename : ''
   const effArtifactId = state ? state.artifactId : ''
@@ -265,35 +309,35 @@ function DocxDiffCard({ omni, cardProps }) {
   const effAccount = state ? state.account : ''
   const effAutoOpenKey = state ? state.autoOpenKey : ''
 
-  if (typeof React.useEffect === 'function') {
-    React.useEffect(() => {
-      if (!effDone || effError || !effSessionId || !effRelPath) {
-        return
-      }
-      recordDocMeta(effSessionId, effRelPath, {
-        filename: effFilename || effRelPath.split('/').pop(),
-        artifactId: effArtifactId,
-        fileId: effFileId,
-        googleUrl: effGoogleUrl || undefined,
-        account: effAccount,
-      })
-      if (effAutoOpenKey) {
-        trackAutoOpen(omni, effAutoOpenKey, effSessionId, effRelPath)
-      }
-    }, [
-      effDone,
-      effError,
-      effSessionId,
-      effRelPath,
-      effFilename,
-      effArtifactId,
-      effFileId,
-      effGoogleUrl,
-      effAccount,
-      effAutoOpenKey,
-      omni,
-    ])
-  }
+  React.useEffect(() => {
+    if (!effDone || effError || !effSessionId || !effRelPath) {
+      return
+    }
+    recordDocMeta(effSessionId, effRelPath, {
+      filename: effFilename || effRelPath.split('/').pop(),
+      artifactId: effArtifactId,
+      fileId: effFileId,
+      googleUrl: effGoogleUrl || undefined,
+      account: effAccount,
+      workspaceRoot: effWorkspaceRoot || undefined,
+    })
+    if (effAutoOpenKey) {
+      trackAutoOpen(omni, effAutoOpenKey, effSessionId, effRelPath)
+    }
+  }, [
+    effDone,
+    effError,
+    effSessionId,
+    effWorkspaceRoot,
+    effRelPath,
+    effFilename,
+    effArtifactId,
+    effFileId,
+    effGoogleUrl,
+    effAccount,
+    effAutoOpenKey,
+    omni,
+  ])
 
   if (!state) {
     return null
@@ -305,12 +349,13 @@ function DocxDiffCard({ omni, cardProps }) {
     obj,
     args,
     isError,
-    errorMessage,
+    errorCode,
     relPath,
     filename,
     artifactId,
     author,
-    changedSpans,
+    editsAppliedCount,
+    changedSpansPreviewCount,
     trackedSummary,
     googleDocsLink,
     sizeLabel,
@@ -320,11 +365,14 @@ function DocxDiffCard({ omni, cardProps }) {
   const diffs = normalizeDiffItems(obj, args)
   const warnings = asArray(obj.validation_warnings || obj.warnings).filter((w) => typeof w === 'string' && w.trim())
 
+  const uploadSucceeded = Boolean(done && !isError && firstString(obj.file_id, obj.id))
+  const fetchSucceeded = Boolean(done && !isError && firstString(obj.artifact_id))
+
   const titleByTool = {
     workit_docx_track_replace: 'Tracked Changes',
     workit_docx_inspect: 'DOCX Inspection',
-    workit_artifact_fetch: 'Document Staged',
-    workit_artifact_upload: 'Uploaded to Drive',
+    workit_artifact_fetch: fetchSucceeded ? 'Document Staged' : 'Artifact Fetch',
+    workit_artifact_upload: uploadSucceeded ? 'Uploaded to Drive' : 'Drive Upload',
   }
   const title = filename
     ? `${titleByTool[toolName] || 'Workit Document'}: ${filename}`
@@ -335,8 +383,20 @@ function DocxDiffCard({ omni, cardProps }) {
   if (isError) {
     badge = 'Failed'
     badgeTone = 'danger'
-  } else if (toolName === 'workit_docx_track_replace' && changedSpans !== null) {
-    badge = `${changedSpans} change${changedSpans === 1 ? '' : 's'}`
+  } else if (!done) {
+    badge = 'Running'
+    badgeTone = 'info'
+  } else if (toolName === 'workit_artifact_upload' && !uploadSucceeded) {
+    badge = 'Unverified'
+    badgeTone = 'neutral'
+  } else if (toolName === 'workit_artifact_fetch' && !fetchSucceeded) {
+    badge = 'Unverified'
+    badgeTone = 'neutral'
+  } else if (toolName === 'workit_docx_track_replace' && editsAppliedCount !== null) {
+    badge = `${editsAppliedCount} edit${editsAppliedCount === 1 ? '' : 's'} applied`
+    badgeTone = 'info'
+  } else if (toolName === 'workit_docx_track_replace' && changedSpansPreviewCount !== null) {
+    badge = `${changedSpansPreviewCount} preview span${changedSpansPreviewCount === 1 ? '' : 's'}`
     badgeTone = 'info'
   } else if (trackedSummary && Number.isFinite(Number(trackedSummary.total))) {
     const total = Number(trackedSummary.total)
@@ -347,6 +407,9 @@ function DocxDiffCard({ omni, cardProps }) {
   const metaParts = []
   if (author) metaParts.push(`Author: ${author}`)
   if (artifactId) metaParts.push(`Artifact: ${truncateText(artifactId, 28)}`)
+  if (changedSpansPreviewCount !== null) {
+    metaParts.push(`Preview spans: ${changedSpansPreviewCount}`)
+  }
   if (sizeLabel) metaParts.push(sizeLabel)
   if (Number.isFinite(Number(obj.paragraphs_count))) {
     metaParts.push(`${Number(obj.paragraphs_count)} paragraphs`)
@@ -369,7 +432,7 @@ function DocxDiffCard({ omni, cardProps }) {
       badgeTone,
       subtitle: relPath || undefined,
     },
-    isError ? h(ErrorBanner, { message: errorMessage || 'Document operation failed.' }) : null,
+    isError ? h(ErrorBanner, { message: formatSafeError('Document operation failed.', errorCode) }) : null,
     metaParts.length > 0
       ? h('div', { style: styles.muted }, metaParts.join(' · '))
       : null,

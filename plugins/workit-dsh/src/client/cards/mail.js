@@ -3,11 +3,13 @@ import {
   asObject,
   expandWorkitToolNames,
   firstString,
+  formatSafeError,
   formatShortDate,
   isPlainObject,
   normalizeToolName,
   parseToolPayload,
   readArgField,
+  sanitizeErrorCode,
   truncateText,
 } from '../payload.js'
 import { Badge, Card, ErrorBanner, h, styles } from '../ui.js'
@@ -77,7 +79,8 @@ function normalizeMessage(raw) {
     : Array.isArray(raw.messages)
       ? raw.messages.length
       : null
-  const metadataError = firstString(raw.metadata_error)
+  const metadataErrorCode = sanitizeErrorCode(firstString(raw.metadata_error))
+  const hasMetadataError = Boolean(firstString(raw.metadata_error))
   const truncated = raw.truncated === true || raw.complete === false
 
   return {
@@ -88,7 +91,8 @@ function normalizeMessage(raw) {
     snippet,
     unread,
     messageCount,
-    metadataError,
+    hasMetadataError,
+    metadataErrorCode,
     truncated,
   }
 }
@@ -116,7 +120,7 @@ export function createMailCard() {
         const toolName = normalizeToolName(
           firstString(safeProps.tool, safeProps.call && safeProps.call.name, 'gmail_search'),
         )
-        const { data, list, args, isError, errorMessage } = parseToolPayload(safeProps.content, safeProps.argValue, {
+        const { data, list, args, isError, errorCode } = parseToolPayload(safeProps.content, safeProps.argValue, {
           arg: safeProps.arg,
           call: safeProps.call,
           argKeys: MAIL_ARG_KEYS,
@@ -163,7 +167,7 @@ export function createMailCard() {
             badgeTone: isError ? 'danger' : 'info',
             subtitle: account || undefined,
           },
-          isError ? h(ErrorBanner, { message: errorMessage || 'Unable to load mail.' }) : null,
+          isError ? h(ErrorBanner, { message: formatSafeError('Unable to load mail.', errorCode) }) : null,
           items.length > 0
             ? h(
                 'div',
@@ -189,8 +193,8 @@ export function createMailCard() {
                     ),
                     item.sender ? h('div', { style: styles.muted }, item.sender) : null,
                     item.snippet ? h('div', { style: styles.muted }, item.snippet) : null,
-                    item.metadataError
-                      ? h('div', { style: styles.muted }, `Metadata: ${truncateText(item.metadataError, 60)}`)
+                    item.hasMetadataError
+                      ? h('div', { style: styles.muted }, formatSafeError('Metadata unavailable.', item.metadataErrorCode))
                       : null,
                   ),
                 ),

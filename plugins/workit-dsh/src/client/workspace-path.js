@@ -170,6 +170,74 @@ export function extractWorkitDocFromAbsolutePath(absolutePath) {
 }
 
 /**
+ * Normalizes a verified absolute path pointing to a `.workit/docs/<file>` document.
+ * Requires a true POSIX (`/`) or Windows drive (`X:/`) absolute path, no control
+ * characters, no traversal, no `.meta`, and a single unambiguous `.workit/docs/` marker.
+ *
+ * @param {unknown} rawAbsolutePath
+ * @returns {string | null}
+ */
+export function normalizeVerifiedAbsolutePath(rawAbsolutePath) {
+  const doc = extractWorkitDocFromAbsolutePath(rawAbsolutePath)
+  if (!doc) {
+    return null
+  }
+  const trimmed = rawAbsolutePath.trim()
+  const isPosixAbs = trimmed.startsWith('/')
+  const isWinAbs = /^[A-Za-z]:[/\\]/.test(trimmed)
+  if (!isPosixAbs && !isWinAbs) {
+    return null
+  }
+  const normalized = trimmed.replace(/\\/g, '/')
+  const parts = normalized.split('/')
+  const cleaned = []
+  for (let i = 0; i < parts.length; i += 1) {
+    const seg = parts[i]
+    if (!seg || seg === '.') {
+      continue
+    }
+    if (seg === '..') {
+      return null
+    }
+    cleaned.push(seg)
+  }
+  if (cleaned.length < 3) {
+    return null
+  }
+  if (isWinAbs) {
+    cleaned[0] = cleaned[0].toUpperCase()
+    return cleaned.join('/')
+  }
+  return `/${cleaned.join('/')}`
+}
+
+/**
+ * Joins a host-supplied absolute `workspaceRoot` with a validated relative
+ * `.workit/docs/...` path into a canonical verified absolute path.
+ *
+ * @param {unknown} rawWorkspaceRoot
+ * @param {unknown} rawRelPath
+ * @returns {string | null}
+ */
+export function buildVerifiedAbsolutePath(rawWorkspaceRoot, rawRelPath) {
+  if (typeof rawWorkspaceRoot !== 'string' || CONTROL_CHAR_RE.test(rawWorkspaceRoot)) {
+    return null
+  }
+  const root = rawWorkspaceRoot.trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  if (!root) {
+    return null
+  }
+  if (!root.startsWith('/') && !/^[A-Za-z]:/.test(root)) {
+    return null
+  }
+  const relPath = normalizeWorkitRelPath(rawRelPath)
+  if (!relPath) {
+    return null
+  }
+  return normalizeVerifiedAbsolutePath(`${root}/${relPath}`)
+}
+
+/**
  * Returns true if the filename/path has an extension supported by DSH native preview.
  *
  * @param {unknown} relPath

@@ -4,11 +4,14 @@ import {
   expandWorkitToolNames,
   firstString,
   formatBytes,
+  formatSafeError,
   formatShortDate,
   isPlainObject,
   normalizeToolName,
   parseToolPayload,
   readArgField,
+  sanitizeErrorCode,
+  sanitizeScopeToken,
   truncateText,
 } from '../payload.js'
 import { firstValidHttpsUrl } from '../safe-url.js'
@@ -21,6 +24,7 @@ export const FILES_AND_READ_BARE_TOOLS = [
   'drive_get',
   'drive_read',
   'workit_read',
+  'workit_describe',
 ]
 
 export const FILES_AND_READ_TOOLS = expandWorkitToolNames(FILES_AND_READ_BARE_TOOLS)
@@ -32,6 +36,9 @@ const FILES_ARG_KEYS = [
   'file_id',
   'mime_type',
   'op',
+  'service',
+  'kind',
+  'limit',
   'calls',
   'workspace_path',
   'mirror_path',
@@ -128,15 +135,13 @@ function normalizeReadCallResult(raw, idx) {
   const errObj = isPlainObject(raw.error) ? raw.error : null
   const errStr = typeof raw.error === 'string' && raw.error.trim() ? raw.error.trim() : ''
   const hasError = Boolean(errObj || errStr)
-  const errorCode = errObj ? firstString(errObj.code) : ''
+  const errorCode = errObj ? sanitizeErrorCode(errObj.code) : ''
   const errorStatus = errObj && Number.isFinite(Number(errObj.status)) ? Number(errObj.status) : null
-  const errorHint = errObj ? firstString(errObj.hint) : ''
   const missingScopes = errObj
-    ? asArray(errObj.missing_scopes).filter((s) => typeof s === 'string' && s.trim())
+    ? asArray(errObj.missing_scopes).map(sanitizeScopeToken).filter(Boolean)
     : []
   const truncated = raw.truncated === true || (!hasError && raw.complete === false)
   const hasNextCursor = Boolean(firstString(raw.next_cursor))
-  const hint = firstString(raw.hint)
   const dataSummary = !hasError ? summarizeReadDataCount(raw.data) : ''
 
   return {
@@ -146,12 +151,9 @@ function normalizeReadCallResult(raw, idx) {
     hasError,
     errorCode,
     errorStatus,
-    errorHint,
-    errorText: errStr ? truncateText(errStr, 120) : '',
     missingScopes,
     truncated,
     hasNextCursor,
-    hint,
     dataSummary,
   }
 }
@@ -172,6 +174,11 @@ export function phraseFilesTool(arg) {
     if (q) {
       return { label: `Searching files for "${truncateText(q, 40)}"`, state: 'running' }
     }
+    const service = firstString(readArgField(arg, 'service'))
+    const kind = firstString(readArgField(arg, 'kind'))
+    if (service || kind) {
+      return { label: `Inspecting ${truncateText(service || kind, 32)} operations`, state: 'running' }
+    }
     return { label: 'Browsing workspace files', state: 'running' }
   } catch {
     return { label: 'Reading workspace data', state: 'running' }
@@ -189,7 +196,7 @@ export function createFilesCard(omni) {
         const toolName = normalizeToolName(
           firstString(safeProps.tool, safeProps.call && safeProps.call.name, 'drive_list'),
         )
-        const { data, list, args, isError, errorMessage } = parseToolPayload(safeProps.content, safeProps.argValue, {
+        const { data, list, args, isError, errorCode } = parseToolPayload(safeProps.content, safeProps.argValue, {
           arg: safeProps.arg,
           call: safeProps.call,
           argKeys: FILES_ARG_KEYS,
@@ -197,6 +204,127 @@ export function createFilesCard(omni) {
         const obj = asObject(data)
         const account = firstString(obj.account, args.account)
         const topMirrorPath = extractMirrorPathFromPayload(obj, args)
+
+        // Workit catalog operation inspection/search (`workit_describe`).
+        if (toolName === 'workit_describe') {
+          const exactOp = firstString(obj.op)
+          const rawOps = asArray(obj.operations).filter(isPlainObject).slice(0, 10)
+          const totalMatches = Number.isFinite(Number(obj.total_matches)) ? Number(obj.total_matches) : rawOps.length
+          const kind = firstString(obj.kind, args.kind)
+          const service = firstString(obj.service, args.service)
+          const requiredParams = asArray(obj.required_params).map(sanitizeErrorCode).filter(Boolean)
+          const scopes = asArray(obj.scopes).map(sanitizeScopeToken).filter(Boolean)
+          const missingScopes = asArray(obj.missing_scopes).map(sanitizeScopeToken).filter(Boolean)
+          const title = exactOp
+            ? `Workit Describe: ${exactOp}`
+            : 'Workit Catalog Operations'
+
+          let badge = done ? '0 ops' : 'Running'
+          let badgeTone = done ? 'neutral' : 'info'
+          if (isError) {
+            badge = 'Failed'
+            badgeTone = 'danger'
+          } else if (!done) {
+            badge = 'Running'
+            badgeTone = 'info'
+          } else if (exactOp) {
+            if (obj.authorized === true) {
+              badge = 'Authorized'
+              badgeTone = 'success'
+            } else if (obj.authorized === false) {
+              badge = 'Scope Needed'
+              badgeTone = 'warning'
+            } else {
+              badge = 'Schema'
+              badgeTone = 'info'
+            }
+          } else if (rawOps.length > 0) {
+            badge = `${rawOps.length} op${rawOps.length === 1 ? '' : 's'}`
+            badgeTone = 'info'
+          }
+
+          const subtitle = [account, service || kind].filter(Boolean).join(' · ')
+
+          return h(
+            Card,
+            {
+              testId: 'workit-describe',
+              title,
+              badge,
+              badgeTone,
+              subtitle: subtitle || undefined,
+            },
+            isError ? h(ErrorBanner, { message: formatSafeError('Unable to describe catalog operations.', errorCode) }) : null,
+            exactOp
+              ? h(
+                  'div',
+                  { style: styles.rowList },
+                  firstString(obj.description)
+                    ? h('div', { style: styles.muted }, truncateText(firstString(obj.description), 200))
+                    : null,
+                  h(
+                    'div',
+                    { style: styles.muted },
+                    [
+                      kind ? `Kind: ${kind}` : '',
+                      firstString(obj.http_method) ? firstString(obj.http_method) : '',
+                      firstString(obj.tool) ? `Tool: ${firstString(obj.tool)}` : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · '),
+                  ),
+                  requiredParams.length > 0
+                    ? h('div', { style: styles.muted }, `Required params: ${requiredParams.join(', ')}`)
+                    : null,
+                  missingScopes.length > 0
+                    ? h('div', { style: styles.muted }, `Missing scopes: ${truncateText(missingScopes.join(', '), 160)}`)
+                    : scopes.length > 0
+                      ? h('div', { style: styles.muted }, `Scopes: ${truncateText(scopes.join(', '), 160)}`)
+                      : null,
+                )
+              : rawOps.length > 0
+                ? h(
+                    'div',
+                    { style: styles.rowList },
+                    rawOps.map((item, idx) => {
+                      const itemOp = firstString(item.op) || `op-${idx + 1}`
+                      const itemKind = firstString(item.kind)
+                      const itemDesc = truncateText(firstString(item.description), 120)
+                      const itemReq = asArray(item.required_params).map(sanitizeErrorCode).filter(Boolean)
+                      const authBadge = item.authorized === true
+                        ? { label: 'Authorized', tone: 'success' }
+                        : item.authorized === false
+                          ? { label: 'Scope Needed', tone: 'warning' }
+                          : null
+                      return h(
+                        'div',
+                        { key: itemOp, style: styles.row },
+                        h(
+                          'div',
+                          { style: styles.rowTop },
+                          h('code', { style: styles.code }, itemOp),
+                          h(
+                            'div',
+                            { style: styles.titleGroup },
+                            itemKind ? h(Badge, { label: itemKind, tone: 'neutral' }) : null,
+                            authBadge ? h(Badge, { label: authBadge.label, tone: authBadge.tone }) : null,
+                          ),
+                        ),
+                        itemDesc ? h('div', { style: styles.muted }, itemDesc) : null,
+                        itemReq.length > 0
+                          ? h('div', { style: styles.muted }, `Required: ${itemReq.join(', ')}`)
+                          : null,
+                      )
+                    }),
+                  )
+                : !isError
+                  ? h('div', { style: styles.muted }, done ? 'No matching operations found.' : 'Inspecting workspace catalog…')
+                  : null,
+            !exactOp && totalMatches > rawOps.length
+              ? h('div', { style: styles.muted }, `Showing ${rawOps.length} of ${totalMatches} matching operations`)
+              : null,
+          )
+        }
 
         // Workit catalog read (`workit_read`) with real `results[]` envelope.
         if (toolName === 'workit_read' || Array.isArray(obj.results)) {
@@ -241,7 +369,7 @@ export function createFilesCard(omni) {
               badgeTone,
               subtitle: account || undefined,
             },
-            isError ? h(ErrorBanner, { message: errorMessage || 'Read operation failed.' }) : null,
+            isError ? h(ErrorBanner, { message: formatSafeError('Read operation failed.', errorCode) }) : null,
             results.length > 0
               ? h(
                   'div',
@@ -251,15 +379,13 @@ export function createFilesCard(omni) {
                     if (res.hasError) {
                       if (res.errorCode) detailParts.push(res.errorCode)
                       if (res.errorStatus) detailParts.push(`HTTP ${res.errorStatus}`)
-                      if (res.errorHint) detailParts.push(truncateText(res.errorHint, 120))
-                      else if (res.errorText) detailParts.push(res.errorText)
+                      if (detailParts.length === 0) detailParts.push('Operation failed')
                       if (res.missingScopes.length > 0) {
                         detailParts.push(`Missing scopes: ${truncateText(res.missingScopes.join(', '), 100)}`)
                       }
                     } else {
                       if (res.dataSummary) detailParts.push(res.dataSummary)
                       if (res.hasNextCursor) detailParts.push('More pages available')
-                      if (res.hint) detailParts.push(truncateText(res.hint, 120))
                     }
                     const opBadge = res.hasError
                       ? { label: 'Failed', tone: 'danger' }
@@ -337,7 +463,7 @@ export function createFilesCard(omni) {
             badgeTone,
             subtitle: account || undefined,
           },
-          isError ? h(ErrorBanner, { message: errorMessage || 'Unable to load files.' }) : null,
+          isError ? h(ErrorBanner, { message: formatSafeError('Unable to load files.', errorCode) }) : null,
           files.length > 0
             ? h(
                 'div',
