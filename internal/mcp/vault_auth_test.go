@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -592,15 +593,24 @@ type mockPlaneAIDServer struct {
 	accessScopes      string
 	returnRefreshTok  string
 	emitIDToken       bool
+	overrideAccessIss string
+	overrideAccessSub string
+	overrideAccessAud any
+	overrideIDIss     string
 	overrideIDNonce   string
 	overrideIDSub     string
+	overrideIDAud     any
+	overrideIDKid     string
 	overrideIDTTL     *time.Duration
+	extraJWKSKids     []string
 	passkeys          map[string]*mockPlaneAPasskey // sub + "|" + credID -> passkey
 	userHandles       map[string]*string            // sub -> optional userHandleB64Url (nil by default per Better Auth)
 	counterCalls      int
 	forceCounter409   bool
 	forceLookupStatus int
+	onJWKS            func()
 	onLookup          func()
+	onCounter         func()
 	mutateProof       func(hdr map[string]string, payload *idPasskeyProofPayload, outer *idPasskeyLookupResponse)
 }
 
@@ -677,16 +687,40 @@ func (m *mockPlaneAIDServer) registerPasskey(sub string, credID []byte, coseKey 
 }
 
 func (m *mockPlaneAIDServer) handleJWKS(w http.ResponseWriter, r *http.Request) {
-	writeJSONResponse(w, http.StatusOK, jwksDocument{
-		Keys: []jwkEntry{{
+	m.mu.Lock()
+	hook := m.onJWKS
+	m.mu.Unlock()
+
+	if hook != nil {
+		hook()
+	}
+
+	m.mu.Lock()
+	extraKids := cloneStringSlice(m.extraJWKSKids)
+	m.mu.Unlock()
+
+	keys := make([]jwkEntry, 0, 1+len(extraKids))
+	keys = append(keys, jwkEntry{
+		Kty: "OKP",
+		Crv: "Ed25519",
+		Kid: m.kid,
+		Use: "sig",
+		Alg: "EdDSA",
+		X:   base64.RawURLEncoding.EncodeToString(m.pub),
+	})
+
+	for _, kid := range extraKids {
+		keys = append(keys, jwkEntry{
 			Kty: "OKP",
 			Crv: "Ed25519",
-			Kid: m.kid,
+			Kid: kid,
 			Use: "sig",
 			Alg: "EdDSA",
 			X:   base64.RawURLEncoding.EncodeToString(m.pub),
-		}},
-	})
+		})
+	}
+
+	writeJSONResponse(w, http.StatusOK, jwksDocument{Keys: keys})
 }
 
 func (m *mockPlaneAIDServer) handleToken(w http.ResponseWriter, r *http.Request) {
@@ -717,8 +751,14 @@ func (m *mockPlaneAIDServer) handleToken(w http.ResponseWriter, r *http.Request)
 	scopes := m.accessScopes
 	refreshTok := m.returnRefreshTok
 	emitID := m.emitIDToken
+	overrideAccessIss := m.overrideAccessIss
+	overrideAccessSub := m.overrideAccessSub
+	overrideAccessAud := m.overrideAccessAud
+	overrideIDIss := m.overrideIDIss
 	overrideNonce := m.overrideIDNonce
 	overrideSub := m.overrideIDSub
+	overrideIDAud := m.overrideIDAud
+	overrideIDKid := m.overrideIDKid
 	overrideIDTTL := m.overrideIDTTL
 	m.mu.Unlock()
 
@@ -726,9 +766,39 @@ func (m *mockPlaneAIDServer) handleToken(w http.ResponseWriter, r *http.Request)
 		nonce = overrideNonce
 	}
 
+	accessIss := m.issuer
+	if overrideAccessIss != "" {
+		accessIss = overrideAccessIss
+	}
+
+	accessSub := sub
+	if overrideAccessSub != "" {
+		accessSub = overrideAccessSub
+	}
+
+	var accessAud any = m.resourceURL
+	if overrideAccessAud != nil {
+		accessAud = overrideAccessAud
+	}
+
+	idIss := m.issuer
+	if overrideIDIss != "" {
+		idIss = overrideIDIss
+	}
+
 	idSub := sub
 	if overrideSub != "" {
 		idSub = overrideSub
+	}
+
+	var idAud any = m.clientID
+	if overrideIDAud != nil {
+		idAud = overrideIDAud
+	}
+
+	idKid := m.kid
+	if overrideIDKid != "" {
+		idKid = overrideIDKid
 	}
 
 	idTTL := accessTTL
@@ -741,9 +811,9 @@ func (m *mockPlaneAIDServer) handleToken(w http.ResponseWriter, r *http.Request)
 		"typ": "at+jwt",
 		"kid": m.kid,
 	}, map[string]any{
-		"iss":   m.issuer,
-		"sub":   sub,
-		"aud":   m.resourceURL,
+		"iss":   accessIss,
+		"sub":   accessSub,
+		"aud":   accessAud,
 		"scope": scopes,
 		"iat":   now.Unix(),
 		"exp":   now.Add(accessTTL).Unix(),
@@ -765,11 +835,11 @@ func (m *mockPlaneAIDServer) handleToken(w http.ResponseWriter, r *http.Request)
 		idJWT, idErr := signEdDSAJWT(m.priv, map[string]string{
 			"alg": "EdDSA",
 			"typ": "JWT",
-			"kid": m.kid,
+			"kid": idKid,
 		}, map[string]any{
-			"iss":   m.issuer,
+			"iss":   idIss,
 			"sub":   idSub,
-			"aud":   m.clientID,
+			"aud":   idAud,
 			"nonce": nonce,
 			"iat":   now.Unix(),
 			"exp":   now.Add(idTTL).Unix(),
@@ -904,6 +974,14 @@ func (m *mockPlaneAIDServer) handleCounter(w http.ResponseWriter, r *http.Reques
 	if err := readStrictCustodyJSON(w, r, &req); err != nil {
 		writeJSONResponse(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 		return
+	}
+
+	m.mu.Lock()
+	counterHook := m.onCounter
+	m.mu.Unlock()
+
+	if counterHook != nil {
+		counterHook()
 	}
 
 	m.mu.Lock()
@@ -1198,7 +1276,58 @@ func TestVaultAuthLogoutAndCallbackGuards(t *testing.T) {
 		t.Fatalf("exact-deadline id_token callback = %d, want 502", cbExpIDRec.Code)
 	}
 
+	srv.vaultAuth.mu.Lock()
+	expIDSessCount := len(srv.vaultAuth.sessions)
+	srv.vaultAuth.mu.Unlock()
+
+	if expIDSessCount != 0 {
+		t.Fatalf("exact-deadline id_token must create 0 sessions, got %d", expIDSessCount)
+	}
+
+	// access_token exact-deadline expiration (exp == now) while id_token is still strictly unexpired MUST be rejected!
+	validIDTTL := 15 * time.Minute
+
 	planeA.mu.Lock()
+	planeA.accessTTL = 0
+	planeA.overrideIDTTL = &validIDTTL
+	planeA.mu.Unlock()
+
+	startRecExpAT := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(startRecExpAT, httptest.NewRequestWithContext(ctx, http.MethodGet, "/vault/auth/start", nil))
+	locExpAT, _ := url.Parse(startRecExpAT.Header().Get("Location"))
+
+	var loginCookieExpAT *http.Cookie
+
+	for _, c := range startRecExpAT.Result().Cookies() {
+		if c.Name == srv.vaultAuth.loginCookieName {
+			loginCookieExpAT = c
+		}
+	}
+
+	cbExpATReq := httptest.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf(
+		"/vault/auth/callback?state=%s&code=%s&iss=%s",
+		url.QueryEscape(locExpAT.Query().Get("state")),
+		url.QueryEscape("code:user-exp-at|"+locExpAT.Query().Get("nonce")),
+		url.QueryEscape(planeA.issuer),
+	), nil)
+	cbExpATReq.AddCookie(loginCookieExpAT)
+	cbExpATRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(cbExpATRec, cbExpATReq)
+
+	if cbExpATRec.Code != http.StatusBadGateway {
+		t.Fatalf("exact-deadline access_token callback = %d, want 502", cbExpATRec.Code)
+	}
+
+	srv.vaultAuth.mu.Lock()
+	expATSessCount := len(srv.vaultAuth.sessions)
+	srv.vaultAuth.mu.Unlock()
+
+	if expATSessCount != 0 {
+		t.Fatalf("exact-deadline access_token must create 0 sessions, got %d", expATSessCount)
+	}
+
+	planeA.mu.Lock()
+	planeA.accessTTL = 15 * time.Minute
 	planeA.overrideIDTTL = nil
 	planeA.mu.Unlock()
 
@@ -1642,5 +1771,475 @@ func TestVaultAuthStrictlyExclusiveDeadlines(t *testing.T) {
 
 	if _, pErr := srv.vaultAuth.consumePermit(tenant, sessCookie.Value, permitResp.PermitID, "vault_unlock", 0, 0, nil); !errors.Is(pErr, errVaultPermitNotFound) {
 		t.Fatalf("consumePermit at exact deadline err = %v, want errVaultPermitNotFound", pErr)
+	}
+}
+
+type blockingVaultBodyReader struct {
+	data    []byte
+	offset  int
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (r *blockingVaultBodyReader) Read(p []byte) (int, error) {
+	r.once.Do(func() {
+		close(r.entered)
+		<-r.release
+	})
+
+	if r.offset >= len(r.data) {
+		return 0, io.EOF
+	}
+
+	n := copy(p, r.data[r.offset:])
+	r.offset += n
+
+	return n, nil
+}
+
+func TestVaultAuthClockAdvanceDuringInsertionLockAndIDVerify(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	masterKey := bytes.Repeat([]byte{0x69}, masterKeyLen)
+	resourceURL := "https://workit.automagik.si"
+	baseNow := time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC)
+
+	var clockMu sync.Mutex
+	curNow := baseNow
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+
+		return curNow
+	}
+	setNow := func(ts time.Time) {
+		clockMu.Lock()
+		curNow = ts
+		clockMu.Unlock()
+	}
+
+	planeA := newMockPlaneAIDServer(t, resourceURL, nowFn)
+
+	dbPath := filepath.Join(t.TempDir(), "vault-clock-lock.db")
+
+	store, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = store.Close() })
+
+	srv, err := NewServer(Config{
+		BaseURL:                   resourceURL,
+		ResourceURL:               resourceURL,
+		UpstreamIssuer:            planeA.issuer,
+		UpstreamAuthURL:           planeA.issuer + "/oauth2/authorize",
+		UpstreamTokenURL:          planeA.issuer + "/oauth2/token",
+		UpstreamJWKSURL:           planeA.issuer + "/jwks",
+		UpstreamClientID:          planeA.clientID,
+		UpstreamClientSecret:      planeA.clientAuth,
+		UpstreamPasskeyLookupURL:  planeA.httpServer.URL + "/api/id/passkeys/v1/lookup",
+		UpstreamPasskeyCounterURL: planeA.httpServer.URL + "/api/id/passkeys/v1/counter",
+		MasterKey:                 masterKey,
+		TokenStore:                store,
+		EnableBrowserVault:        true,
+		HTTPClient:                planeA.httpServer.Client(),
+		Now:                       nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// 1. Advance clock past session deadline during the wait right before insertChallenge acquires m.mu.
+	sessCookie, csrfToken := loginTestVaultBrowserSession(ctx, t, srv, planeA, "user-clock-ch", "/vault")
+
+	bodyReader := &blockingVaultBodyReader{
+		data:    []byte(`{"action":"vault_unlock"}`),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+
+	chRec := httptest.NewRecorder()
+	chDone := make(chan struct{})
+
+	go func() {
+		defer close(chDone)
+
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/challenge", bodyReader)
+		req.Header.Set("Origin", resourceURL)
+		req.Header.Set(vaultCSRFHeader, csrfToken)
+		req.AddCookie(sessCookie)
+		srv.Handler().ServeHTTP(chRec, req)
+	}()
+
+	<-bodyReader.entered
+
+	// Hold m.mu while releasing body read so insertChallenge waits on m.mu, then advance clock to exact session deadline!
+	srv.vaultAuth.mu.Lock()
+	close(bodyReader.release)
+	setNow(baseNow.Add(vaultMaxSessionTTL))
+	srv.vaultAuth.mu.Unlock()
+
+	<-chDone
+
+	if chRec.Code != http.StatusUnauthorized {
+		t.Fatalf("POST /vault/v1/challenge across deadline = %d, body = %s, want 401", chRec.Code, chRec.Body.String())
+	}
+
+	srv.vaultAuth.mu.Lock()
+	chCount := len(srv.vaultAuth.challenges)
+	srv.vaultAuth.mu.Unlock()
+
+	if chCount != 0 {
+		t.Fatalf("expired challenge wait must publish 0 challenges, got %d", chCount)
+	}
+
+	// 2. Advance clock past session deadline during the wait right before insertPermit acquires m.mu.
+	setNow(baseNow)
+	sub := "user-clock-permit"
+
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	credRaw := bytes.Repeat([]byte{0x74}, 20)
+	credID := planeA.registerPasskeyWithDeviceType(sub, credRaw, encodeTestCOSEEd25519(edPub), 1, true, "singleDevice", false)
+	sessCookie, csrfToken = loginTestVaultBrowserSession(ctx, t, srv, planeA, sub, "/vault")
+
+	chReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/challenge", strings.NewReader(`{"action":"vault_unlock"}`))
+	chReq.Header.Set("Origin", resourceURL)
+	chReq.Header.Set(vaultCSRFHeader, csrfToken)
+	chReq.AddCookie(sessCookie)
+	chRec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(chRec2, chReq)
+
+	if chRec2.Code != http.StatusOK {
+		t.Fatalf("POST /vault/v1/challenge = %d, body = %s", chRec2.Code, chRec2.Body.String())
+	}
+
+	var chResp vaultChallengeHTTPResponse
+	if unmErr := json.Unmarshal(chRec2.Body.Bytes(), &chResp); unmErr != nil {
+		t.Fatal(unmErr)
+	}
+
+	chBytes, err := decodeCanonicalBase64URL(chResp.Challenge, vaultChallengeBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cd := buildTestClientDataJSON("webauthn.get", chBytes, resourceURL, nil)
+	ad := buildTestAuthData(defaultVaultRPID, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 2, nil)
+	sig := signTestAssertion(t, edPriv, vaultCOSEAlgEdDSA, ad, cd)
+
+	verifyBodyBytes, _ := json.Marshal(vaultVerifyHTTPRequest{
+		ChallengeID:       chResp.ChallengeID,
+		RawID:             credID,
+		ClientDataJSON:    encodeCanonicalBase64URL(cd),
+		AuthenticatorData: encodeCanonicalBase64URL(ad),
+		Signature:         encodeCanonicalBase64URL(sig),
+	})
+
+	counterEntered := make(chan struct{})
+	counterRelease := make(chan struct{})
+
+	planeA.mu.Lock()
+	planeA.onCounter = func() {
+		close(counterEntered)
+		<-counterRelease
+	}
+	planeA.mu.Unlock()
+
+	verifyRec := httptest.NewRecorder()
+	verifyDone := make(chan struct{})
+
+	go func() {
+		defer close(verifyDone)
+
+		vReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/verify", bytes.NewReader(verifyBodyBytes))
+		vReq.Header.Set("Origin", resourceURL)
+		vReq.Header.Set(vaultCSRFHeader, csrfToken)
+		vReq.AddCookie(sessCookie)
+		srv.Handler().ServeHTTP(verifyRec, vReq)
+	}()
+
+	<-counterEntered
+
+	// Hold m.mu while releasing /counter so insertPermit blocks on m.mu, then advance clock past session deadline!
+	srv.vaultAuth.mu.Lock()
+	close(counterRelease)
+	setNow(baseNow.Add(vaultMaxSessionTTL))
+	srv.vaultAuth.mu.Unlock()
+
+	<-verifyDone
+
+	planeA.mu.Lock()
+	planeA.onCounter = nil
+	planeA.mu.Unlock()
+
+	if verifyRec.Code != http.StatusUnauthorized {
+		t.Fatalf("POST /vault/v1/verify across deadline = %d, body = %s, want 401", verifyRec.Code, verifyRec.Body.String())
+	}
+
+	srv.vaultAuth.mu.Lock()
+	permitCount := len(srv.vaultAuth.permits)
+	srv.vaultAuth.mu.Unlock()
+
+	if permitCount != 0 {
+		t.Fatalf("expired permit wait must publish 0 permits, got %d", permitCount)
+	}
+
+	// 3. Advance clock during /vault/auth/callback id_token JWKS verification past id_token.exp (within clock skew) -> 502 and 0 sessions!
+	setNow(baseNow)
+
+	shortIDTTL := 5 * time.Second
+
+	planeA.mu.Lock()
+	planeA.accessTTL = 15 * time.Minute
+	planeA.overrideIDTTL = &shortIDTTL
+	planeA.overrideIDKid = "id-key-refresh-1"
+	planeA.extraJWKSKids = nil
+	planeA.onJWKS = func() {
+		planeA.mu.Lock()
+		planeA.extraJWKSKids = []string{"id-key-refresh-1"}
+		planeA.mu.Unlock()
+		// Advance clock to exact id_token expiry during id_token JWKS lookup (still inside 30s defaultClockSkew!).
+		setNow(baseNow.Add(shortIDTTL))
+	}
+	planeA.mu.Unlock()
+
+	startRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(startRec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/vault/auth/start", nil))
+	loc, _ := url.Parse(startRec.Header().Get("Location"))
+
+	var loginCookie *http.Cookie
+
+	for _, c := range startRec.Result().Cookies() {
+		if c.Name == srv.vaultAuth.loginCookieName {
+			loginCookie = c
+		}
+	}
+
+	cbReq := httptest.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf(
+		"/vault/auth/callback?state=%s&code=%s&iss=%s",
+		url.QueryEscape(loc.Query().Get("state")),
+		url.QueryEscape("code:user-clock-idverify|"+loc.Query().Get("nonce")),
+		url.QueryEscape(planeA.issuer),
+	), nil)
+	cbReq.AddCookie(loginCookie)
+	cbRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(cbRec, cbReq)
+
+	if cbRec.Code != http.StatusBadGateway {
+		t.Fatalf("callback with id_token expiring during JWKS verify = %d, body = %s, want 502", cbRec.Code, cbRec.Body.String())
+	}
+
+	srv.vaultAuth.mu.Lock()
+	sessCountAfterID := len(srv.vaultAuth.sessions)
+	srv.vaultAuth.mu.Unlock()
+
+	if sessCountAfterID != 0 {
+		t.Fatalf("callback with id_token expiring during verify must create 0 sessions, got %d", sessCountAfterID)
+	}
+
+	// 4. Advance clock during /vault/auth/callback id_token JWKS verification past access_token.exp -> 502 and 0 sessions!
+	setNow(baseNow)
+
+	longIDTTL := 15 * time.Minute
+
+	planeA.mu.Lock()
+	planeA.accessTTL = 5 * time.Second
+	planeA.overrideIDTTL = &longIDTTL
+	planeA.overrideIDKid = "id-key-refresh-2"
+	planeA.onJWKS = func() {
+		planeA.mu.Lock()
+		planeA.extraJWKSKids = []string{"id-key-refresh-1", "id-key-refresh-2"}
+		planeA.mu.Unlock()
+		setNow(baseNow.Add(5 * time.Second))
+	}
+	planeA.mu.Unlock()
+
+	startRecAT := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(startRecAT, httptest.NewRequestWithContext(ctx, http.MethodGet, "/vault/auth/start", nil))
+	locAT, _ := url.Parse(startRecAT.Header().Get("Location"))
+
+	var loginCookieAT *http.Cookie
+
+	for _, c := range startRecAT.Result().Cookies() {
+		if c.Name == srv.vaultAuth.loginCookieName {
+			loginCookieAT = c
+		}
+	}
+
+	cbReqAT := httptest.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf(
+		"/vault/auth/callback?state=%s&code=%s&iss=%s",
+		url.QueryEscape(locAT.Query().Get("state")),
+		url.QueryEscape("code:user-clock-atverify|"+locAT.Query().Get("nonce")),
+		url.QueryEscape(planeA.issuer),
+	), nil)
+	cbReqAT.AddCookie(loginCookieAT)
+	cbRecAT := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(cbRecAT, cbReqAT)
+
+	if cbRecAT.Code != http.StatusBadGateway {
+		t.Fatalf("callback with access_token expiring during id_token verify = %d, body = %s, want 502", cbRecAT.Code, cbRecAT.Body.String())
+	}
+
+	srv.vaultAuth.mu.Lock()
+	sessCountAfterAT := len(srv.vaultAuth.sessions)
+	srv.vaultAuth.mu.Unlock()
+
+	if sessCountAfterAT != 0 {
+		t.Fatalf("callback with access_token expiring during verify must create 0 sessions, got %d", sessCountAfterAT)
+	}
+}
+
+func TestVaultAuthCallbackExactRawClaims(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	masterKey := bytes.Repeat([]byte{0x6a}, masterKeyLen)
+	resourceURL := "https://workit.automagik.si"
+	now := time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	cases := []struct {
+		name  string
+		setup func(planeA *mockPlaneAIDServer)
+	}{
+		{
+			name: "id_token_iss_whitespace",
+			setup: func(planeA *mockPlaneAIDServer) {
+				planeA.overrideIDIss = " " + planeA.issuer + " "
+			},
+		},
+		{
+			name: "access_token_iss_whitespace",
+			setup: func(planeA *mockPlaneAIDServer) {
+				planeA.overrideAccessIss = " " + planeA.issuer + " "
+			},
+		},
+		{
+			name: "id_token_sub_whitespace",
+			setup: func(planeA *mockPlaneAIDServer) {
+				planeA.overrideIDSub = " user-raw-claim "
+			},
+		},
+		{
+			name: "both_sub_whitespace",
+			setup: func(planeA *mockPlaneAIDServer) {
+				planeA.overrideAccessSub = " user-raw-claim "
+				planeA.overrideIDSub = " user-raw-claim "
+			},
+		},
+		{
+			name: "id_token_sub_mismatch",
+			setup: func(planeA *mockPlaneAIDServer) {
+				planeA.overrideIDSub = "other-user-sub"
+			},
+		},
+		{
+			name: "id_token_aud_whitespace_string",
+			setup: func(planeA *mockPlaneAIDServer) {
+				planeA.overrideIDAud = " " + planeA.clientID + " "
+			},
+		},
+		{
+			name: "id_token_aud_whitespace_array",
+			setup: func(planeA *mockPlaneAIDServer) {
+				planeA.overrideIDAud = []string{" " + planeA.clientID + " "}
+			},
+		},
+		{
+			name: "id_token_aud_mismatch",
+			setup: func(planeA *mockPlaneAIDServer) {
+				planeA.overrideIDAud = "other-client-id"
+			},
+		},
+		{
+			name: "access_token_aud_whitespace",
+			setup: func(planeA *mockPlaneAIDServer) {
+				planeA.overrideAccessAud = " " + resourceURL + " "
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			planeA := newMockPlaneAIDServer(t, resourceURL, nowFn)
+			tc.setup(planeA)
+
+			dbPath := filepath.Join(t.TempDir(), "vault-raw-claims.db")
+
+			store, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			t.Cleanup(func() { _ = store.Close() })
+
+			srv, err := NewServer(Config{
+				BaseURL:                   resourceURL,
+				ResourceURL:               resourceURL,
+				UpstreamIssuer:            planeA.issuer,
+				UpstreamAuthURL:           planeA.issuer + "/oauth2/authorize",
+				UpstreamTokenURL:          planeA.issuer + "/oauth2/token",
+				UpstreamJWKSURL:           planeA.issuer + "/jwks",
+				UpstreamClientID:          planeA.clientID,
+				UpstreamClientSecret:      planeA.clientAuth,
+				UpstreamPasskeyLookupURL:  planeA.httpServer.URL + "/api/id/passkeys/v1/lookup",
+				UpstreamPasskeyCounterURL: planeA.httpServer.URL + "/api/id/passkeys/v1/counter",
+				MasterKey:                 masterKey,
+				TokenStore:                store,
+				EnableBrowserVault:        true,
+				HTTPClient:                planeA.httpServer.Client(),
+				Now:                       nowFn,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			t.Cleanup(func() { _ = srv.Close() })
+
+			startRec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(startRec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/vault/auth/start", nil))
+			loc, _ := url.Parse(startRec.Header().Get("Location"))
+
+			var loginCookie *http.Cookie
+
+			for _, c := range startRec.Result().Cookies() {
+				if c.Name == srv.vaultAuth.loginCookieName {
+					loginCookie = c
+				}
+			}
+
+			cbReq := httptest.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf(
+				"/vault/auth/callback?state=%s&code=%s&iss=%s",
+				url.QueryEscape(loc.Query().Get("state")),
+				url.QueryEscape("code:user-raw-claim|"+loc.Query().Get("nonce")),
+				url.QueryEscape(planeA.issuer),
+			), nil)
+			cbReq.AddCookie(loginCookie)
+			cbRec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(cbRec, cbReq)
+
+			if cbRec.Code != http.StatusBadGateway {
+				t.Fatalf("%s callback = %d, body = %s, want 502", tc.name, cbRec.Code, cbRec.Body.String())
+			}
+
+			srv.vaultAuth.mu.Lock()
+			sessCount := len(srv.vaultAuth.sessions)
+			srv.vaultAuth.mu.Unlock()
+
+			if sessCount != 0 {
+				t.Fatalf("%s must create 0 sessions, got %d", tc.name, sessCount)
+			}
+		})
 	}
 }

@@ -754,7 +754,7 @@ func (m *vaultAuthManager) handleAuthCallback(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	issParam := strings.TrimSpace(q.Get("iss"))
+	issParam := q.Get("iss")
 	if issParam == "" || issParam != m.upstreamIssuer {
 		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid or missing RFC 9207 iss parameter")
 		return
@@ -915,12 +915,18 @@ func (m *vaultAuthManager) exchangeVaultAuthCode(
 		return TokenClaims{}, "", fmt.Errorf("%w: verify direct access_token: %w", errUpstreamExchange, err)
 	}
 
-	if accessClaims.IsBrokerIssued() || accessClaims.Issuer != m.upstreamIssuer || accessClaims.TenantKey().Validate() != nil {
+	rawAccessIss, okAccessIss := rawStringClaim(accessClaims.RawClaims, "iss")
+	rawAccessSub, okAccessSub := rawStringClaim(accessClaims.RawClaims, "sub")
+
+	if accessClaims.IsBrokerIssued() ||
+		!okAccessIss || rawAccessIss != m.upstreamIssuer ||
+		!okAccessSub || rawAccessSub == "" || rawAccessSub != strings.TrimSpace(rawAccessSub) ||
+		!rawAudienceMatchesExact(accessClaims.RawClaims["aud"], m.resourceURL) ||
+		accessClaims.TenantKey().Validate() != nil {
 		return TokenClaims{}, "", fmt.Errorf("%w: direct human identity required", errUpstreamExchange)
 	}
 
-	now := m.now()
-	if !now.Before(accessClaims.ExpiresAt.UTC()) {
+	if !m.now().Before(accessClaims.ExpiresAt.UTC()) {
 		return TokenClaims{}, "", fmt.Errorf("%w: upstream access_token expired", errUpstreamExchange)
 	}
 
@@ -939,15 +945,17 @@ func (m *vaultAuthManager) exchangeVaultAuthCode(
 		return TokenClaims{}, "", fmt.Errorf("%w: verify id_token: %w", errUpstreamExchange, idErr)
 	}
 
-	if idClaims.Issuer != m.upstreamIssuer {
+	rawIDIss, okIDIss := rawStringClaim(idClaims.RawClaims, "iss")
+	if !okIDIss || rawIDIss != m.upstreamIssuer {
 		return TokenClaims{}, "", fmt.Errorf("%w: id_token issuer mismatch", errUpstreamExchange)
 	}
 
-	if !now.Before(idClaims.ExpiresAt.UTC()) {
-		return TokenClaims{}, "", fmt.Errorf("%w: id_token expired", errUpstreamExchange)
+	if !rawAudienceMatchesExact(idClaims.RawClaims["aud"], m.upstreamClientID) {
+		return TokenClaims{}, "", fmt.Errorf("%w: id_token audience mismatch", errUpstreamExchange)
 	}
 
-	if idClaims.Subject != accessClaims.Subject {
+	rawIDSub, okIDSub := rawStringClaim(idClaims.RawClaims, "sub")
+	if !okIDSub || rawIDSub == "" || rawIDSub != strings.TrimSpace(rawIDSub) || rawIDSub != rawAccessSub {
 		return TokenClaims{}, "", fmt.Errorf("%w: id_token subject mismatch", errUpstreamExchange)
 	}
 
@@ -956,7 +964,49 @@ func (m *vaultAuthManager) exchangeVaultAuthCode(
 		return TokenClaims{}, "", fmt.Errorf("%w: id_token nonce mismatch", errUpstreamExchange)
 	}
 
+	// Refresh clock AFTER signature/JWKS verification before enforcing strict exclusive exp checks on both tokens.
+	now := m.now()
+	if !now.Before(accessClaims.ExpiresAt.UTC()) {
+		return TokenClaims{}, "", fmt.Errorf("%w: upstream access_token expired", errUpstreamExchange)
+	}
+
+	if !now.Before(idClaims.ExpiresAt.UTC()) {
+		return TokenClaims{}, "", fmt.Errorf("%w: id_token expired", errUpstreamExchange)
+	}
+
 	return accessClaims, accessToken, nil
+}
+
+func rawAudienceMatchesExact(rawAud any, expected string) bool {
+	if expected == "" {
+		return false
+	}
+
+	switch v := rawAud.(type) {
+	case string:
+		return v == expected
+	case []any:
+		if len(v) == 0 {
+			return false
+		}
+
+		matched := false
+
+		for _, item := range v {
+			s, ok := item.(string)
+			if !ok || s == "" {
+				return false
+			}
+
+			if s == expected {
+				matched = true
+			}
+		}
+
+		return matched
+	default:
+		return false
+	}
 }
 
 func (m *vaultAuthManager) loadActiveSession(r *http.Request) (vaultSession, bool) {
@@ -970,10 +1020,10 @@ func (m *vaultAuthManager) loadActiveSession(r *http.Request) (vaultSession, boo
 		return vaultSession{}, false
 	}
 
-	now := m.now()
-
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	now := m.now()
 
 	if m.closed {
 		return vaultSession{}, false
@@ -1273,8 +1323,6 @@ func (m *vaultAuthManager) handleChallenge(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	now := m.now()
-
 	challengeID := encodeCanonicalBase64URL(challengeIDBytes)
 	// Base64url-encode the challenge BEFORE publishing ch under m.mu so concurrent
 	// logout/expiry/Close zeroization never races with response encoding.
@@ -1293,7 +1341,7 @@ func (m *vaultAuthManager) handleChallenge(w http.ResponseWriter, r *http.Reques
 		CredentialID:   credentialID,
 	}
 
-	expiresAt, insErr := m.insertChallenge(ch, sess, now)
+	expiresAt, insErr := m.insertChallenge(ch, sess)
 	if insErr != nil {
 		ch.wipe()
 
@@ -1345,9 +1393,11 @@ func (m *vaultAuthManager) boundedLiveSessionDeadlineLocked(
 	return expiresAt, nil
 }
 
-func (m *vaultAuthManager) insertChallenge(ch *vaultChallenge, sess vaultSession, now time.Time) (time.Time, error) {
+func (m *vaultAuthManager) insertChallenge(ch *vaultChallenge, sess vaultSession) (time.Time, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	now := m.now()
 
 	expiresAt, err := m.boundedLiveSessionDeadlineLocked(sess, now, vaultChallengeTTL)
 	if err != nil {
@@ -1365,9 +1415,11 @@ func (m *vaultAuthManager) insertChallenge(ch *vaultChallenge, sess vaultSession
 	return expiresAt, nil
 }
 
-func (m *vaultAuthManager) consumeChallenge(challengeID string, sess vaultSession, now time.Time) (*vaultChallenge, bool) {
+func (m *vaultAuthManager) consumeChallenge(challengeID string, sess vaultSession) (*vaultChallenge, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	now := m.now()
 
 	if m.closed {
 		return nil, false
@@ -1468,10 +1520,8 @@ func (m *vaultAuthManager) handleVerify(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	now := m.now()
-
 	// Consume the challenge atomically BEFORE any external Plane A I/O.
-	ch, found := m.consumeChallenge(req.ChallengeID, sess, now)
+	ch, found := m.consumeChallenge(req.ChallengeID, sess)
 	if !found {
 		writeOAuthError(w, http.StatusGone, errCodeVaultChallengeGone, "challenge missing, already used, or expired")
 		return
@@ -1548,8 +1598,6 @@ func (m *vaultAuthManager) handleVerify(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	now = m.now()
-
 	permitID := encodeCanonicalBase64URL(permitIDBytes)
 	actionName := ch.Action
 	permit := &vaultPermit{
@@ -1563,7 +1611,7 @@ func (m *vaultAuthManager) handleVerify(w http.ResponseWriter, r *http.Request) 
 		ProposalDigest: cloneBytes(ch.ProposalDigest),
 	}
 
-	permitExp, insErr := m.insertPermit(permit, sess, now)
+	permitExp, insErr := m.insertPermit(permit, sess)
 	if insErr != nil {
 		permit.wipe()
 
@@ -1584,9 +1632,11 @@ func (m *vaultAuthManager) handleVerify(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-func (m *vaultAuthManager) insertPermit(p *vaultPermit, sess vaultSession, now time.Time) (time.Time, error) {
+func (m *vaultAuthManager) insertPermit(p *vaultPermit, sess vaultSession) (time.Time, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	now := m.now()
 
 	permitExp, err := m.boundedLiveSessionDeadlineLocked(sess, now, vaultPermitTTL)
 	if err != nil {
@@ -1614,11 +1664,12 @@ func (m *vaultAuthManager) consumePermit(
 	revision int64,
 	proposalDigest []byte,
 ) ([]byte, error) {
-	now := m.now()
 	normTenant := tenant.normalized()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	now := m.now()
 
 	if m.closed {
 		return nil, errVaultAuthClosed

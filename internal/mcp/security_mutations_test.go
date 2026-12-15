@@ -11013,7 +11013,7 @@ func TestSecurityMutation_25_VaultStoreAuthCSPandWebAuthnVerify(t *testing.T) {
 				t.Fatalf("%s client head: %v", fx.name, cliHeadErr)
 			}
 
-			if putCliErr := fx.vaults.PutVaultGrant(ctx, expectedFromHead(alice, cHead), VaultGrantBody{
+			if putCliErr := fx.vaults.PutVaultGrant(ctx, vaultGrantExpectedFromHead(alice, cHead), VaultGrantBody{
 				GrantID:    cGrantID,
 				VaultID:    created.VaultID,
 				Generation: 1,
@@ -11049,7 +11049,7 @@ func TestSecurityMutation_25_VaultStoreAuthCSPandWebAuthnVerify(t *testing.T) {
 				t.Fatalf("%s vault head: %v", fx.name, vHeadErr)
 			}
 
-			if putVErr := fx.vaults.PutVaultGrant(ctx, expectedFromHead(alice, vHead), VaultGrantBody{
+			if putVErr := fx.vaults.PutVaultGrant(ctx, vaultGrantExpectedFromHead(alice, vHead), VaultGrantBody{
 				GrantID:    vGrantID,
 				VaultID:    created.VaultID,
 				Generation: 1,
