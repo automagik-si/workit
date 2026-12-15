@@ -74,6 +74,22 @@ func TestGoogleWriteCatalog_IntegrityAndPolicy(t *testing.T) {
 		if !writepolicy.IsKnownBodyValidator(op.BodyValidator) {
 			t.Fatalf("write operation %q has unknown body validator %q", op.ID, op.BodyValidator)
 		}
+
+		if strings.TrimSpace(op.Description) == "" || strings.HasSuffix(op.Description, "...") {
+			t.Fatalf("write operation %q must have complete policy description, got %q", op.ID, op.Description)
+		}
+	}
+
+	// Ensure Slides/Docs create descriptions match the closed title-only subset.
+	if slidesCreate, ok := writeCat.lookup("slides.presentations.create"); !ok ||
+		strings.Contains(slidesCreate.Description, "are ignored") ||
+		strings.Contains(slidesCreate.Description, "If a `presentationId` is provided") {
+		t.Fatalf("slides.presentations.create description drifted from closed subset: %+v", slidesCreate)
+	}
+
+	if docsCreate, ok := writeCat.lookup("docs.documents.create"); !ok ||
+		strings.Contains(docsCreate.Description, "are ignored") {
+		t.Fatalf("docs.documents.create description drifted from closed subset: %+v", docsCreate)
 	}
 
 	// Slides batchUpdate must explicitly reject drive.readonly, spreadsheets, and spreadsheets.readonly.

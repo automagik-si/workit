@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -68,6 +69,7 @@ var (
 	errApplyInvalidBody       = errors.New("mcp: invalid write body")
 	errApplyInvalidParam      = errors.New("mcp: invalid write parameter")
 	errApplyInvalidResponse   = errors.New("mcp: invalid write response")
+	strictRFC3339Regexp       = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)$`)
 )
 
 var allowedGoogleErrorStatuses = map[string]struct{}{
@@ -253,6 +255,13 @@ func writeScopeRemediationHint(service string) string {
 	}
 }
 
+func applyProviderNotConfiguredError() *safeToolError {
+	return newApplyFailure("", nil, 0, outcomeNotSent, applyErrorDetail{
+		Code:    applyErrConfigError,
+		Message: "Google Workspace provider is not configured on this server.",
+	})
+}
+
 func (r *toolRegistry) toolWorkitApply(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
 	if r.writeCatalog == nil {
 		return nil, newApplyFailure("", nil, 0, outcomeNotSent, applyErrorDetail{
@@ -262,10 +271,7 @@ func (r *toolRegistry) toolWorkitApply(ctx context.Context, claims TokenClaims, 
 	}
 
 	if r.providers == nil || !r.providers.providerConfigured(ProviderGoogle) {
-		return nil, newApplyFailure("", nil, 0, outcomeNotSent, applyErrorDetail{
-			Code:    applyErrConfigError,
-			Message: "Google Workspace provider is not configured on this server.",
-		})
+		return nil, applyProviderNotConfiguredError()
 	}
 
 	env, err := decodeStrictApplyEnvelope(rawArgs)
@@ -1022,7 +1028,7 @@ func escapeWritePathSegment(op *writeOp, paramName, val string) (string, error) 
 		return "", fmt.Errorf("%w: path parameter %q contains control characters", errApplyInvalidParam, paramName)
 	}
 
-	if val == "." || val == ".." || strings.Contains(val, "..") {
+	if val == "." || val == ".." {
 		return "", fmt.Errorf("%w: path parameter %q contains disallowed dot segment", errApplyInvalidParam, paramName)
 	}
 
@@ -1501,6 +1507,10 @@ func validateTaskBody(body map[string]any, requireTitle bool) error {
 		dueStr, ok := rawDue.(string)
 		if !ok || strings.TrimSpace(dueStr) == "" {
 			return fmt.Errorf("%w: due must be an RFC 3339 timestamp string", errApplyInvalidBody)
+		}
+
+		if !strictRFC3339Regexp.MatchString(dueStr) {
+			return fmt.Errorf("%w: due must be a valid RFC 3339 timestamp", errApplyInvalidBody)
 		}
 
 		if _, parseErr := time.Parse(time.RFC3339Nano, dueStr); parseErr != nil {

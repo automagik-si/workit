@@ -873,6 +873,10 @@ func (r *toolRegistry) call(
 	}
 
 	if def.Provider != "" && !r.providerConfigured(def.Provider) {
+		if def.Name == toolNameWorkitApply {
+			return marshalSafeToolError(applyProviderNotConfiguredError())
+		}
+
 		return mcpToolResult{
 			Content: []mcpToolContent{{Type: "text", Text: providerNotConfiguredErr(def.Provider).Error()}},
 			IsError: true,
@@ -888,16 +892,7 @@ func (r *toolRegistry) call(
 	if err != nil {
 		var safeErr *safeToolError
 		if errors.As(err, &safeErr) {
-			encodedErr, marshalErr := json.Marshal(safeErr.payload)
-			if marshalErr != nil {
-				return mcpToolResult{}, -32603, fmt.Errorf("marshal safe tool error: %w", marshalErr)
-			}
-
-			return mcpToolResult{
-				Content:           []mcpToolContent{{Type: "text", Text: string(encodedErr)}},
-				StructuredContent: safeErr.payload,
-				IsError:           true,
-			}, 0, nil
+			return marshalSafeToolError(safeErr)
 		}
 
 		return mcpToolResult{ //nolint:nilerr // Tool failures are returned as MCP IsError results.
@@ -914,6 +909,19 @@ func (r *toolRegistry) call(
 	return mcpToolResult{
 		Content:           []mcpToolContent{{Type: "text", Text: string(encoded)}},
 		StructuredContent: out,
+	}, 0, nil
+}
+
+func marshalSafeToolError(safeErr *safeToolError) (mcpToolResult, int, error) {
+	encodedErr, marshalErr := json.Marshal(safeErr.payload)
+	if marshalErr != nil {
+		return mcpToolResult{}, -32603, fmt.Errorf("marshal safe tool error: %w", marshalErr)
+	}
+
+	return mcpToolResult{
+		Content:           []mcpToolContent{{Type: "text", Text: string(encodedErr)}},
+		StructuredContent: safeErr.payload,
+		IsError:           true,
 	}, 0, nil
 }
 

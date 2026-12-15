@@ -133,6 +133,11 @@ func compileWriteOperation(
 		return compiledWriteOperation{}, fmt.Errorf("%w: %s unknown body validator %q", errWritePolicyMismatch, m.ID, pol.BodyValidator)
 	}
 
+	opDesc := compactDescription(pol.Description)
+	if opDesc == "" {
+		return compiledWriteOperation{}, fmt.Errorf("%w: %s missing policy description", errWritePolicyMismatch, m.ID)
+	}
+
 	if m.Request == nil || strings.TrimSpace(m.Request.Ref) != pol.RequestRef {
 		return compiledWriteOperation{}, fmt.Errorf("%w: %s request.$ref mismatch (want %q)", errWriteSchemaMissing, m.ID, pol.RequestRef)
 	}
@@ -166,7 +171,7 @@ func compileWriteOperation(
 		ID:            pol.ID,
 		Service:       pol.Service,
 		Version:       pol.Version,
-		Description:   compactDescription(m.Description),
+		Description:   opDesc,
 		Origin:        pol.Origin,
 		RootURL:       pol.RootURL,
 		ServicePath:   pol.ServicePath,
@@ -277,6 +282,11 @@ func compileWriteParams(
 			enumVals = slices.Clone(pp.Enum)
 		}
 
+		paramDesc := compactDescription(pp.Description)
+		if paramDesc == "" {
+			return nil, fmt.Errorf("%w: %s.%s missing policy description", errWriteParamMismatch, opID, pp.Name)
+		}
+
 		out = append(out, compiledParam{
 			Name:        pp.Name,
 			Location:    pp.Location,
@@ -284,7 +294,7 @@ func compileWriteParams(
 			Required:    pp.Required,
 			Enum:        enumVals,
 			Pattern:     strings.TrimSpace(dp.Pattern),
-			Description: compactDescription(dp.Description),
+			Description: paramDesc,
 		})
 	}
 

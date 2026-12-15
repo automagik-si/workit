@@ -524,6 +524,26 @@ func TestWorkitApply_ZeroCallPathsAndStrictValidation(t *testing.T) {
 			wantCode: errCodeInvalidArguments,
 		},
 		{
+			name:     "Standalone dot segment rejected on documentId",
+			rawJSON:  `{"op":"docs.documents.batchUpdate","args":{"documentId":"."},"body":{"requests":[{"insertText":{"text":"hi","location":{"index":1}}}]},"dry_run":true}`,
+			wantCode: errCodeInvalidArguments,
+		},
+		{
+			name:     "Standalone dot-dot segment rejected on documentId",
+			rawJSON:  `{"op":"docs.documents.batchUpdate","args":{"documentId":".."},"body":{"requests":[{"insertText":{"text":"hi","location":{"index":1}}}]},"dry_run":true}`,
+			wantCode: errCodeInvalidArguments,
+		},
+		{
+			name:     "Standalone dot segment rejected on Sheets range",
+			rawJSON:  `{"op":"sheets.spreadsheets.values.update","args":{"spreadsheetId":"s1","range":".","valueInputOption":"RAW"},"body":{"values":[["x"]]},"dry_run":true}`,
+			wantCode: errCodeInvalidArguments,
+		},
+		{
+			name:     "Standalone dot-dot segment rejected on Sheets range",
+			rawJSON:  `{"op":"sheets.spreadsheets.values.append","args":{"spreadsheetId":"s1","range":"..","valueInputOption":"RAW"},"body":{"values":[["x"]]},"dry_run":true}`,
+			wantCode: errCodeInvalidArguments,
+		},
+		{
 			name:     "Path pre-escape %2f rejected",
 			rawJSON:  `{"op":"docs.documents.batchUpdate","args":{"documentId":"a%2fb"},"body":{"requests":[{"insertText":{"text":"hi","location":{"index":1}}}]},"dry_run":true}`,
 			wantCode: errCodeInvalidArguments,
@@ -1507,9 +1527,13 @@ func TestWorkitApply_VisibilityMatrixDescribeInstructionsAndPublicDiscovery(t *t
 								t.Fatalf("expected JSON-RPC -32003 for workit_apply (ro=%v writeClaim=%v), got %+v", readOnly, hasWriteClaim, directResp)
 							}
 						case !googleOn:
-							rawRes, _ := json.Marshal(directResp.Result)
-							if directResp.Error != nil || !strings.Contains(string(rawRes), "not enabled") {
-								t.Fatalf("expected Google not enabled error, got %+v", directResp)
+							sc, _ := decodeApplyError(t, directResp)
+
+							errObj, _ := sc["error"].(map[string]any)
+							if sc["outcome"] != outcomeNotSent ||
+								errObj["code"] != applyErrConfigError ||
+								errObj["retryable"] != false {
+								t.Fatalf("expected structured provider_not_configured error, got %+v", sc)
 							}
 						default:
 							sc := decodeStructuredResult(t, directResp)
@@ -1657,4 +1681,286 @@ func TestWorkitApply_VisibilityMatrixDescribeInstructionsAndPublicDiscovery(t *t
 			t.Errorf("RO /llms-full.txt missing read-only writes notice")
 		}
 	})
+}
+
+func TestWorkitApply_TasksDueStrictRFC3339Validation(t *testing.T) {
+	t.Parallel()
+
+	h := newApplyTestHarness(t)
+	h.seedGoogleCred(t, "acc-1@example.com",
+		[]string{"https://www.googleapis.com/auth/tasks"},
+		[]string{"https://www.googleapis.com/auth/tasks"},
+	)
+
+	tok := mintTestDirectToken(t, h.priv, "alice", DefaultResourceURL, "workit:read workit:write")
+	sess := initializeTestSession(t, h.srv, tok)
+
+	invalidDues := []string{
+		"2026-12-20T9:00:00Z",
+		"2026-12-20T09:00:00+01:60",
+		"2026-12-20T09:00:00+24:00",
+		"2026-12-20",
+	}
+
+	taskOps := []struct {
+		op   string
+		args map[string]any
+		body func(due string) map[string]any
+	}{
+		{
+			op:   "tasks.tasks.insert",
+			args: map[string]any{"tasklist": "@default"},
+			body: func(due string) map[string]any {
+				return map[string]any{"title": "Ship R1", "due": due}
+			},
+		},
+		{
+			op:   "tasks.tasks.patch",
+			args: map[string]any{"tasklist": "@default", "task": "task-1"},
+			body: func(due string) map[string]any {
+				return map[string]any{"due": due}
+			},
+		},
+	}
+
+	for _, taskOp := range taskOps {
+		for _, badDue := range invalidDues {
+			for _, dryRun := range []bool{true, false} {
+				sc, _ := decodeApplyError(t, callMCPTool(t, h.srv, tok, sess, "workit_apply", map[string]any{
+					"op":      taskOp.op,
+					"args":    taskOp.args,
+					"body":    taskOp.body(badDue),
+					"dry_run": dryRun,
+				}))
+
+				errObj, _ := sc["error"].(map[string]any)
+				if sc["outcome"] != outcomeNotSent ||
+					errObj["code"] != errCodeInvalidArguments ||
+					errObj["retryable"] != false {
+					t.Fatalf("op=%s due=%q dry_run=%v: expected invalid_arguments/not_sent/retryable=false, got %+v",
+						taskOp.op, badDue, dryRun, sc)
+				}
+			}
+		}
+	}
+
+	if h.refreshCalls.Load() != 0 || h.apiCalls.Load() != 0 {
+		t.Fatalf("invalid due timestamps must make 0 refresh and 0 API calls, got refresh=%d api=%d",
+			h.refreshCalls.Load(), h.apiCalls.Load())
+	}
+
+	// Valid RFC 3339 timestamps (Z, fractional seconds, positive/negative offsets) must succeed.
+	validDues := []string{
+		"2026-12-20T09:00:00Z",
+		"2026-12-20T09:00:00.123456Z",
+		"2026-12-20T09:00:00+05:30",
+		"2026-12-20T09:00:00-03:00",
+	}
+
+	h.apiFn = func(_ *http.Request) (*http.Response, error) {
+		return jsonHTTPResponse(http.StatusOK, map[string]any{"id": "task-1"}), nil
+	}
+
+	for _, taskOp := range taskOps {
+		for _, goodDue := range validDues {
+			previewSC := decodeStructuredResult(t, callMCPTool(t, h.srv, tok, sess, "workit_apply", map[string]any{
+				"op":      taskOp.op,
+				"args":    taskOp.args,
+				"body":    taskOp.body(goodDue),
+				"dry_run": true,
+			}))
+			if previewSC["dry_run"] != true || previewSC["authorized"] != true {
+				t.Fatalf("op=%s due=%q preview failed: %+v", taskOp.op, goodDue, previewSC)
+			}
+
+			liveSC := decodeStructuredResult(t, callMCPTool(t, h.srv, tok, sess, "workit_apply", map[string]any{
+				"op":      taskOp.op,
+				"args":    taskOp.args,
+				"body":    taskOp.body(goodDue),
+				"dry_run": false,
+			}))
+			if liveSC["outcome"] != outcomeApplied {
+				t.Fatalf("op=%s due=%q live apply failed: %+v", taskOp.op, goodDue, liveSC)
+			}
+		}
+	}
+}
+
+func TestWorkitApply_GoogleDisabledReturnsStructuredSafeError(t *testing.T) {
+	t.Parallel()
+
+	pub, priv, _ := generateTestEdDSAKey(t, "test-k1")
+
+	store, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatalf("NewMemoryTokenStore: %v", err)
+	}
+
+	srv, err := NewServer(Config{
+		BaseURL:        DefaultResourceURL,
+		ResourceURL:    DefaultResourceURL,
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		M365ClientID:   "m365-cid-1",
+		M365TenantID:   "common",
+		MasterKey:      testMasterKey(t),
+		TokenStore:     store,
+		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+			StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	t.Cleanup(func() { _ = srv.Close() })
+
+	var upstreamCalls atomic.Int32
+	srv.tools.providers.googleWriteBaseTransport = roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		upstreamCalls.Add(1)
+		return jsonHTTPResponse(http.StatusOK, map[string]any{}), nil
+	})
+
+	tokWrite := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+	sess := initializeTestSession(t, srv, tokWrite)
+
+	for _, dryRun := range []bool{true, false} {
+		sc, _ := decodeApplyError(t, callMCPTool(t, srv, tokWrite, sess, "workit_apply", map[string]any{
+			"op":      "slides.presentations.create",
+			"body":    map[string]any{"title": "Deck"},
+			"dry_run": dryRun,
+		}))
+
+		errObj, _ := sc["error"].(map[string]any)
+		if sc["outcome"] != outcomeNotSent ||
+			errObj["code"] != applyErrConfigError ||
+			errObj["retryable"] != false {
+			t.Fatalf("dry_run=%v: expected provider_not_configured/not_sent/retryable=false, got %+v", dryRun, sc)
+		}
+	}
+
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("expected 0 upstream calls when Google is disabled, got %d", upstreamCalls.Load())
+	}
+
+	// Read-only scope denial still returns JSON-RPC -32003 before provider check.
+	tokRead := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read")
+
+	deniedResp := callMCPTool(t, srv, tokRead, sess, "workit_apply", map[string]any{
+		"op":      "slides.presentations.create",
+		"body":    map[string]any{"title": "Deck"},
+		"dry_run": true,
+	})
+	if deniedResp.Error == nil || deniedResp.Error.Code != -32003 {
+		t.Fatalf("expected JSON-RPC -32003 for read-only token, got %+v", deniedResp)
+	}
+
+	// Other Google tools keep their existing plain-text provider-disabled response.
+	driveResp := callMCPTool(t, srv, tokWrite, sess, "drive_list", map[string]any{})
+	if driveResp.Error != nil {
+		t.Fatalf("drive_list unexpected JSON-RPC error: %+v", driveResp.Error)
+	}
+
+	rawDrive, _ := json.Marshal(driveResp.Result)
+	if !strings.Contains(string(rawDrive), "not enabled") || strings.Contains(string(rawDrive), "structuredContent") {
+		t.Fatalf("expected plain-text provider disabled error for drive_list, got %s", rawDrive)
+	}
+}
+
+func TestWorkitApply_SheetsQuotedRangeWithConsecutivePeriods(t *testing.T) {
+	t.Parallel()
+
+	quotedRange := "'Jan..Mar'!A1:B2"
+
+	cases := []struct {
+		op              string
+		wantMethod      string
+		wantEscapedPath string
+		mockResp        map[string]any
+	}{
+		{
+			op:              "sheets.spreadsheets.values.update",
+			wantMethod:      http.MethodPut,
+			wantEscapedPath: "/v4/spreadsheets/sheet-1/values/%27Jan..Mar%27%21A1:B2",
+			mockResp: map[string]any{
+				"spreadsheetId": "sheet-1",
+				"updatedRange":  "'Jan..Mar'!A1:B2",
+				"updatedCells":  2,
+			},
+		},
+		{
+			op:              "sheets.spreadsheets.values.append",
+			wantMethod:      http.MethodPost,
+			wantEscapedPath: "/v4/spreadsheets/sheet-1/values/%27Jan..Mar%27%21A1:B2:append",
+			mockResp: map[string]any{
+				"spreadsheetId": "sheet-1",
+				"updates": map[string]any{
+					"updatedRange": "'Jan..Mar'!A3:B3",
+					"updatedRows":  1,
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.op, func(t *testing.T) {
+			t.Parallel()
+
+			h := newApplyTestHarness(t)
+			h.seedGoogleCred(t, "acc-1@example.com",
+				[]string{"https://www.googleapis.com/auth/spreadsheets"},
+				[]string{"https://www.googleapis.com/auth/spreadsheets"},
+			)
+
+			tok := mintTestDirectToken(t, h.priv, "alice", DefaultResourceURL, "workit:read workit:write")
+			sess := initializeTestSession(t, h.srv, tok)
+
+			h.apiFn = func(_ *http.Request) (*http.Response, error) {
+				return jsonHTTPResponse(http.StatusOK, tc.mockResp), nil
+			}
+
+			payload := map[string]any{
+				"op": tc.op,
+				"args": map[string]any{
+					"spreadsheetId":    "sheet-1",
+					"range":            quotedRange,
+					"valueInputOption": "RAW",
+				},
+				"body": map[string]any{
+					"values":         []any{[]any{"Metric", 10}},
+					"majorDimension": "ROWS",
+				},
+				"dry_run": true,
+			}
+
+			previewSC := decodeStructuredResult(t, callMCPTool(t, h.srv, tok, sess, "workit_apply", payload))
+			if previewSC["dry_run"] != true || previewSC["authorized"] != true {
+				t.Fatalf("%s preview failed for %q: %+v", tc.op, quotedRange, previewSC)
+			}
+
+			paramsMap, _ := previewSC["params"].(map[string]any)
+			if paramsMap["range"] != quotedRange {
+				t.Fatalf("%s preview params.range = %v, want %q", tc.op, paramsMap["range"], quotedRange)
+			}
+
+			payload["dry_run"] = false
+
+			liveSC := decodeStructuredResult(t, callMCPTool(t, h.srv, tok, sess, "workit_apply", payload))
+			if liveSC["outcome"] != outcomeApplied {
+				t.Fatalf("%s live apply failed for %q: %+v", tc.op, quotedRange, liveSC)
+			}
+
+			h.mu.Lock()
+			captured := h.lastAPIReq
+			h.mu.Unlock()
+
+			if captured == nil {
+				t.Fatalf("%s did not capture HTTP request", tc.op)
+			}
+
+			if captured.Method != tc.wantMethod || captured.EscapedPath != tc.wantEscapedPath {
+				t.Fatalf("%s request = %s %q, want %s %q",
+					tc.op, captured.Method, captured.EscapedPath, tc.wantMethod, tc.wantEscapedPath)
+			}
+		})
+	}
 }
