@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1112,5 +1114,621 @@ func TestConnectionsToken_BrokerTokenExecutionOnlyIsolation(t *testing.T) {
 		if tokResp.AccessToken != tc.wantToken {
 			t.Fatalf("POST %s access_token = %q, want %q", tc.path, tokResp.AccessToken, tc.wantToken)
 		}
+	}
+}
+
+func TestResolveGoogleConnectionScopes_AllD1ServiceRows(t *testing.T) {
+	t.Parallel()
+
+	const prefix = "https://www.googleapis.com/auth/"
+
+	readOnly := true
+	readWrite := false
+
+	withBase := func(extra ...string) []string {
+		out := make([]string, 0, 3+len(extra))
+		out = append(out, "email", prefix+"userinfo.email", "openid")
+
+		for _, s := range extra {
+			out = append(out, prefix+s)
+		}
+
+		slices.Sort(out)
+
+		return out
+	}
+
+	cases := []struct {
+		name     string
+		services []string
+		readonly *bool
+		want     []string
+		wantErr  error
+	}{
+		// slides
+		{name: "slides/readonly_false", services: []string{"slides"}, readonly: &readWrite, want: withBase("presentations", "drive")},
+		{name: "slides/readonly_nil", services: []string{"slides"}, readonly: nil, want: withBase("presentations.readonly", "drive.readonly")},
+		{name: "slides/readonly_true", services: []string{"slides"}, readonly: &readOnly, want: withBase("presentations.readonly", "drive.readonly")},
+
+		// docs
+		{name: "docs/readonly_false", services: []string{"docs"}, readonly: &readWrite, want: withBase("documents", "drive")},
+		{name: "docs/readonly_nil", services: []string{"docs"}, readonly: nil, want: withBase("documents.readonly", "drive.readonly")},
+		{name: "docs/readonly_true", services: []string{"docs"}, readonly: &readOnly, want: withBase("documents.readonly", "drive.readonly")},
+
+		// sheets
+		{name: "sheets/readonly_false", services: []string{"sheets"}, readonly: &readWrite, want: withBase("spreadsheets", "drive")},
+		{name: "sheets/readonly_nil", services: []string{"sheets"}, readonly: nil, want: withBase("spreadsheets.readonly", "drive.readonly")},
+		{name: "sheets/readonly_true", services: []string{"sheets"}, readonly: &readOnly, want: withBase("spreadsheets.readonly", "drive.readonly")},
+
+		// tasks
+		{name: "tasks/readonly_false", services: []string{"tasks"}, readonly: &readWrite, want: withBase("tasks")},
+		{name: "tasks/readonly_nil", services: []string{"tasks"}, readonly: nil, want: withBase("tasks.readonly")},
+		{name: "tasks/readonly_true", services: []string{"tasks"}, readonly: &readOnly, want: withBase("tasks.readonly")},
+
+		// gmail
+		{name: "gmail/readonly_false", services: []string{"gmail"}, readonly: &readWrite, want: withBase("gmail.modify")},
+		{name: "gmail/readonly_nil", services: []string{"gmail"}, readonly: nil, want: withBase("gmail.readonly")},
+		{name: "gmail/readonly_true", services: []string{"gmail"}, readonly: &readOnly, want: withBase("gmail.readonly")},
+
+		// drive
+		{name: "drive/readonly_false", services: []string{"drive"}, readonly: &readWrite, want: withBase("drive")},
+		{name: "drive/readonly_nil", services: []string{"drive"}, readonly: nil, want: withBase("drive.readonly")},
+		{name: "drive/readonly_true", services: []string{"drive"}, readonly: &readOnly, want: withBase("drive.readonly")},
+
+		// drive_file
+		{name: "drive_file/readonly_false", services: []string{"drive_file"}, readonly: &readWrite, want: withBase("drive.file")},
+		{name: "drive_file/readonly_nil", services: []string{"drive_file"}, readonly: nil, want: withBase("drive.file")},
+		{name: "drive_file/readonly_true", services: []string{"drive_file"}, readonly: &readOnly, wantErr: errDriveFileReadonlyConflict},
+
+		// omitted services (nil and empty slice)
+		{name: "omitted_nil/readonly_false", services: nil, readonly: &readWrite, want: withBase("drive.file")},
+		{name: "omitted_nil/readonly_nil", services: nil, readonly: nil, want: withBase("drive.file")},
+		{name: "omitted_nil/readonly_true", services: nil, readonly: &readOnly, wantErr: errDriveFileReadonlyConflict},
+		{name: "omitted_empty/readonly_false", services: []string{}, readonly: &readWrite, want: withBase("drive.file")},
+		{name: "omitted_empty/readonly_nil", services: []string{}, readonly: nil, want: withBase("drive.file")},
+		{name: "omitted_empty/readonly_true", services: []string{}, readonly: &readOnly, wantErr: errDriveFileReadonlyConflict},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := resolveGoogleConnectionScopes(tc.services, tc.readonly)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("resolveGoogleConnectionScopes(%v, %v) err = %v, want %v", tc.services, tc.readonly, err, tc.wantErr)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("resolveGoogleConnectionScopes(%v, %v) unexpected error: %v", tc.services, tc.readonly, err)
+			}
+
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("resolveGoogleConnectionScopes(%v, %v) =\n  %v\nwant:\n  %v", tc.services, tc.readonly, got, tc.want)
+			}
+		})
+	}
+}
+
+func makeSyntheticIDToken(t *testing.T, email string) string {
+	t.Helper()
+
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
+
+	rawPayload, err := json.Marshal(map[string]string{"email": email})
+	if err != nil {
+		t.Fatalf("marshal synthetic id_token payload: %v", err)
+	}
+
+	payload := base64.RawURLEncoding.EncodeToString(rawPayload)
+
+	return hdr + "." + payload + ".sig"
+}
+
+func TestConnections_GoogleConfirmedGrantsCallbackFlows(t *testing.T) {
+	t.Parallel()
+
+	const (
+		prefix             = "https://www.googleapis.com/auth/"
+		scopeUserinfoEmail = prefix + "userinfo.email"
+		scopePresentations = prefix + "presentations"
+		scopePresRO        = prefix + "presentations.readonly"
+		scopeDrive         = prefix + "drive"
+		scopeDriveRO       = prefix + "drive.readonly"
+		scopeGmailModify   = prefix + "gmail.modify"
+		scopeSpreadsheets  = prefix + "spreadsheets"
+	)
+
+	type tokenReply struct {
+		AccessToken  string
+		RefreshToken string
+		IDToken      string
+		Scope        string
+		IncludeScope bool
+		UserinfoMail string
+	}
+
+	stores := []struct {
+		name string
+		open func(t *testing.T, key []byte) (ProviderTokenStore, func() ProviderTokenStore, func())
+	}{
+		{
+			name: "memory",
+			open: func(t *testing.T, key []byte) (ProviderTokenStore, func() ProviderTokenStore, func()) {
+				t.Helper()
+
+				st, err := NewMemoryTokenStore(key)
+				if err != nil {
+					t.Fatalf("NewMemoryTokenStore: %v", err)
+				}
+
+				return st, nil, func() {}
+			},
+		},
+		{
+			name: "sqlite",
+			open: func(t *testing.T, key []byte) (ProviderTokenStore, func() ProviderTokenStore, func()) {
+				t.Helper()
+
+				ctx := context.Background()
+				dbPath := filepath.Join(t.TempDir(), "grants.db")
+
+				open := func() *SQLiteTokenStore {
+					st, err := NewSQLiteTokenStore(ctx, dbPath, key)
+					if err != nil {
+						t.Fatalf("NewSQLiteTokenStore: %v", err)
+					}
+
+					return st
+				}
+
+				current := open()
+
+				return current, func() ProviderTokenStore {
+						if err := current.Close(); err != nil {
+							t.Fatalf("close sqlite store: %v", err)
+						}
+
+						current = open()
+
+						return current
+					}, func() {
+						_ = current.Close()
+					}
+			},
+		},
+	}
+
+	for _, stCase := range stores {
+		t.Run(stCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := context.Background()
+			key := testMasterKey(t)
+			pub, priv, _ := generateTestEdDSAKey(t, "test-k1")
+
+			store, reopen, cleanup := stCase.open(t, key)
+			defer cleanup()
+
+			var (
+				replyMu   sync.Mutex
+				nextReply tokenReply
+			)
+
+			setReply := func(r tokenReply) {
+				replyMu.Lock()
+				defer replyMu.Unlock()
+
+				nextReply = r
+			}
+
+			getReply := func() tokenReply {
+				replyMu.Lock()
+				defer replyMu.Unlock()
+
+				return nextReply
+			}
+
+			googleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				cur := getReply()
+
+				w.Header().Set("Content-Type", "application/json")
+
+				switch r.URL.Path {
+				case "/token":
+					if err := r.ParseForm(); err != nil {
+						http.Error(w, "bad form", http.StatusBadRequest)
+						return
+					}
+
+					if r.Form.Get("grant_type") == "refresh_token" {
+						// Used by broker token export checks at the end.
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"access_token": "acc-ref",
+							"token_type":   "Bearer",
+							"expires_in":   120,
+							"scope":        cur.Scope,
+						})
+
+						return
+					}
+
+					payload := map[string]any{
+						"access_token":  cur.AccessToken,
+						"refresh_token": cur.RefreshToken,
+						"token_type":    "Bearer",
+						"expires_in":    3600,
+					}
+					if cur.IDToken != "" {
+						payload["id_token"] = cur.IDToken
+					}
+
+					if cur.IncludeScope {
+						payload["scope"] = cur.Scope
+					}
+
+					_ = json.NewEncoder(w).Encode(payload)
+				case "/userinfo":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"email": cur.UserinfoMail,
+					})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer googleSrv.Close()
+
+			m365Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+
+				switch r.URL.Path {
+				case "/organizations/oauth2/v2.0/token":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"access_token":  "m365-acc",
+						"refresh_token": "m365-rt",
+						"token_type":    "Bearer",
+						"expires_in":    3600,
+						"scope":         "offline_access User.Read Mail.Read Calendars.Read",
+					})
+				case "/v1.0/me":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"mail": "m365@example.test",
+					})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer m365Srv.Close()
+
+			srv, err := NewServer(Config{
+				BaseURL:            "https://workit.automagik.si",
+				ResourceURL:        "https://workit.automagik.si",
+				UpstreamIssuer:     DefaultUpstreamIssuer,
+				GoogleClientID:     "g-cid",
+				GoogleClientSecret: "g-csec",
+				GoogleTokenURL:     googleSrv.URL + "/token",
+				GoogleUserinfoURL:  googleSrv.URL + "/userinfo",
+				M365ClientID:       "m365-cid",
+				M365TenantID:       "organizations",
+				M365AuthBaseURL:    m365Srv.URL,
+				M365GraphMeURL:     m365Srv.URL + "/v1.0/me",
+				MasterKey:          key,
+				TokenStore:         store,
+				UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+					StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+				}),
+			})
+			if err != nil {
+				t.Fatalf("NewServer: %v", err)
+			}
+
+			tokWrite := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+			tokRead := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read")
+			tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}
+
+			connectProvider := func(provider Provider, body string, code string) []string {
+				t.Helper()
+
+				startReq := httptest.NewRequest(http.MethodPost, "/connections/"+string(provider)+"/start", strings.NewReader(body))
+				startReq.Header.Set("Authorization", "Bearer "+tokWrite)
+				startRec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(startRec, startReq)
+
+				if startRec.Code != http.StatusOK {
+					t.Fatalf("POST /connections/%s/start = %d (%s)", provider, startRec.Code, startRec.Body.String())
+				}
+
+				var startResp startConnectionResponse
+				if decErr := json.Unmarshal(startRec.Body.Bytes(), &startResp); decErr != nil {
+					t.Fatalf("decode start response: %v", decErr)
+				}
+
+				authParsed, bindCookie := completeBeginFlow(t, srv, startResp.AuthURL)
+
+				cbReq := httptest.NewRequest(
+					http.MethodGet,
+					"/connections/"+string(provider)+"/callback?code="+url.QueryEscape(code)+"&state="+url.QueryEscape(authParsed.Query().Get("state")),
+					nil,
+				)
+				cbReq.AddCookie(bindCookie)
+				cbRec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(cbRec, cbReq)
+
+				if cbRec.Code != http.StatusOK {
+					t.Fatalf("GET /connections/%s/callback = %d (%s)", provider, cbRec.Code, cbRec.Body.String())
+				}
+
+				return startResp.Scopes
+			}
+
+			// 1. Full consent via userinfo email path (unsorted + duplicated returned scopes).
+			setReply(tokenReply{
+				AccessToken:  "acc-1",
+				RefreshToken: "rt-1",
+				IncludeScope: true,
+				Scope: strings.Join([]string{
+					scopePresentations,
+					"openid",
+					scopeDrive,
+					"email",
+					scopeUserinfoEmail,
+					scopeDrive,
+				}, "  "),
+				UserinfoMail: "full@example.test",
+			})
+			reqFull := connectProvider(ProviderGoogle, `{"services":["slides"],"readonly":false}`, "code-full")
+
+			credFull, err := store.Get(ctx, tenant, ProviderGoogle, "full@example.test")
+			if err != nil {
+				t.Fatalf("Get full: %v", err)
+			}
+
+			wantFull := []string{"email", scopeDrive, scopePresentations, scopeUserinfoEmail, "openid"}
+
+			if !slices.Equal(credFull.Scopes, reqFull) {
+				t.Fatalf("full Scopes = %v, want %v", credFull.Scopes, reqFull)
+			}
+
+			if !slices.Equal(credFull.ConfirmedScopes, wantFull) {
+				t.Fatalf("full ConfirmedScopes = %v, want %v", credFull.ConfirmedScopes, wantFull)
+			}
+
+			// 2. Partial consent via id_token email path (user unchecks drive; only presentations returned).
+			setReply(tokenReply{
+				AccessToken:  "acc-2",
+				RefreshToken: "rt-2",
+				IDToken:      makeSyntheticIDToken(t, "partial@example.test"),
+				IncludeScope: true,
+				Scope:        strings.Join([]string{"openid", "email", scopeUserinfoEmail, scopePresentations}, " "),
+			})
+			reqPartial := connectProvider(ProviderGoogle, `{"services":["slides"],"readonly":false}`, "code-partial")
+
+			credPartial, err := store.Get(ctx, tenant, ProviderGoogle, "partial@example.test")
+			if err != nil {
+				t.Fatalf("Get partial: %v", err)
+			}
+
+			wantPartial := []string{"email", scopePresentations, scopeUserinfoEmail, "openid"}
+
+			if !slices.Equal(credPartial.Scopes, reqPartial) {
+				t.Fatalf("partial Scopes = %v, want %v", credPartial.Scopes, reqPartial)
+			}
+
+			if !slices.Equal(credPartial.ConfirmedScopes, wantPartial) {
+				t.Fatalf("partial ConfirmedScopes = %v, want %v", credPartial.ConfirmedScopes, wantPartial)
+			}
+
+			// 3. Extra incremental scopes + wrong-cased scope:
+			//    Google returns gmail.modify and spreadsheets (unrequested) and Presentations (wrong case).
+			//    ConfirmedScopes MUST contain ONLY exact requested ∩ returned.
+			setReply(tokenReply{
+				AccessToken:  "acc-3",
+				RefreshToken: "rt-3",
+				IncludeScope: true,
+				Scope: strings.Join([]string{
+					"openid",
+					"email",
+					scopeUserinfoEmail,
+					scopeDrive,
+					prefix + "Presentations",
+					scopeGmailModify,
+					scopeSpreadsheets,
+				}, " "),
+				UserinfoMail: "incremental@example.test",
+			})
+			connectProvider(ProviderGoogle, `{"services":["slides"],"readonly":false}`, "code-incr")
+
+			credIncr, err := store.Get(ctx, tenant, ProviderGoogle, "incremental@example.test")
+			if err != nil {
+				t.Fatalf("Get incremental: %v", err)
+			}
+
+			wantIncr := []string{"email", scopeDrive, scopeUserinfoEmail, "openid"}
+			if !slices.Equal(credIncr.ConfirmedScopes, wantIncr) {
+				t.Fatalf("incremental ConfirmedScopes = %v, want %v", credIncr.ConfirmedScopes, wantIncr)
+			}
+
+			// 4a. Absent "scope" field in token response -> callback succeeds AND ConfirmedScopes is nil.
+			setReply(tokenReply{
+				AccessToken:  "acc-4",
+				RefreshToken: "rt-4",
+				IncludeScope: false,
+				UserinfoMail: "absent@example.test",
+			})
+			reqAbsent := connectProvider(ProviderGoogle, `{"services":["slides"],"readonly":false}`, "code-absent")
+
+			credAbsent, err := store.Get(ctx, tenant, ProviderGoogle, "absent@example.test")
+			if err != nil {
+				t.Fatalf("Get absent: %v", err)
+			}
+
+			if !slices.Equal(credAbsent.Scopes, reqAbsent) {
+				t.Fatalf("absent Scopes = %v, want %v", credAbsent.Scopes, reqAbsent)
+			}
+
+			if credAbsent.ConfirmedScopes != nil {
+				t.Fatalf("absent ConfirmedScopes = %#v, want nil (never backfill from pending.Scopes)", credAbsent.ConfirmedScopes)
+			}
+
+			// 4b. Empty whitespace "scope" field -> callback succeeds AND ConfirmedScopes is nil.
+			setReply(tokenReply{
+				AccessToken:  "acc-5",
+				RefreshToken: "rt-5",
+				IncludeScope: true,
+				Scope:        "   \t  ",
+				UserinfoMail: "empty@example.test",
+			})
+			connectProvider(ProviderGoogle, `{"services":["slides"],"readonly":false}`, "code-empty")
+
+			credEmpty, err := store.Get(ctx, tenant, ProviderGoogle, "empty@example.test")
+			if err != nil {
+				t.Fatalf("Get empty: %v", err)
+			}
+
+			if credEmpty.ConfirmedScopes != nil {
+				t.Fatalf("empty ConfirmedScopes = %#v, want nil", credEmpty.ConfirmedScopes)
+			}
+
+			// 4c. Disjoint "scope" field -> callback succeeds AND ConfirmedScopes is nil.
+			setReply(tokenReply{
+				AccessToken:  "acc-6",
+				RefreshToken: "rt-6",
+				IncludeScope: true,
+				Scope:        scopeGmailModify,
+				UserinfoMail: "disjoint@example.test",
+			})
+			connectProvider(ProviderGoogle, `{"services":["slides"],"readonly":false}`, "code-disjoint")
+
+			credDisjoint, err := store.Get(ctx, tenant, ProviderGoogle, "disjoint@example.test")
+			if err != nil {
+				t.Fatalf("Get disjoint: %v", err)
+			}
+
+			if credDisjoint.ConfirmedScopes != nil {
+				t.Fatalf("disjoint ConfirmedScopes = %#v, want nil", credDisjoint.ConfirmedScopes)
+			}
+
+			// 5. Reconnect replacement on same account: narrowed scopes replace old grants atomically,
+			//    then absent scope clears ConfirmedScopes completely.
+			setReply(tokenReply{
+				AccessToken:  "acc-7",
+				RefreshToken: "rt-7",
+				IncludeScope: true,
+				Scope:        strings.Join([]string{"openid", "email", scopeUserinfoEmail, scopePresRO}, " "),
+				UserinfoMail: "full@example.test",
+			})
+			connectProvider(ProviderGoogle, `{"services":["slides"],"readonly":true}`, "code-reconn-ro")
+
+			credReconnRO, err := store.Get(ctx, tenant, ProviderGoogle, "full@example.test")
+			if err != nil {
+				t.Fatalf("Get reconnected RO: %v", err)
+			}
+
+			if credReconnRO.RefreshToken != "rt-7" {
+				t.Fatalf("reconnected RO RefreshToken = %q, want %q", credReconnRO.RefreshToken, "rt-7")
+			}
+
+			wantReconnRO := []string{"email", scopePresRO, scopeUserinfoEmail, "openid"}
+			if !slices.Equal(credReconnRO.ConfirmedScopes, wantReconnRO) {
+				t.Fatalf("reconnected RO ConfirmedScopes = %v, want %v", credReconnRO.ConfirmedScopes, wantReconnRO)
+			}
+
+			if slices.Contains(credReconnRO.ConfirmedScopes, scopePresentations) || slices.Contains(credReconnRO.ConfirmedScopes, scopeDrive) {
+				t.Fatalf("old write scopes lingered after reconnect: %v", credReconnRO.ConfirmedScopes)
+			}
+
+			// Verify direct read-only token export succeeds while ConfirmedScopes is populated on an RO grant.
+			setReply(tokenReply{Scope: scopeDriveRO + " " + scopePresRO})
+
+			directROPopulated := tokenBrokerRequest(srv, http.MethodPost, "/connections/google/"+url.PathEscape("full@example.test")+"/token", tokRead)
+			if directROPopulated.Code != http.StatusOK {
+				t.Fatalf("direct read-only token export on populated RO grant = %d, want 200 (%s)", directROPopulated.Code, directROPopulated.Body.String())
+			}
+
+			// Reconnect again with absent scope -> ConfirmedScopes cleared to nil.
+			setReply(tokenReply{
+				AccessToken:  "acc-8",
+				RefreshToken: "rt-8",
+				IncludeScope: false,
+				UserinfoMail: "full@example.test",
+			})
+			connectProvider(ProviderGoogle, `{"services":["slides"],"readonly":true}`, "code-reconn-nil")
+
+			credReconnNil, err := store.Get(ctx, tenant, ProviderGoogle, "full@example.test")
+			if err != nil {
+				t.Fatalf("Get reconnected nil: %v", err)
+			}
+
+			if credReconnNil.RefreshToken != "rt-8" {
+				t.Fatalf("reconnected nil RefreshToken = %q, want %q", credReconnNil.RefreshToken, "rt-8")
+			}
+
+			if credReconnNil.ConfirmedScopes != nil {
+				t.Fatalf("reconnected nil ConfirmedScopes = %#v, want nil", credReconnNil.ConfirmedScopes)
+			}
+
+			// 6. M365 unchanged: ConfirmedScopes remains nil even when token response contains scope.
+			connectProvider(ProviderM365, `{}`, "m365-code-1")
+
+			credM365, err := store.Get(ctx, tenant, ProviderM365, "m365@example.test")
+			if err != nil {
+				t.Fatalf("Get m365: %v", err)
+			}
+
+			if credM365.ConfirmedScopes != nil {
+				t.Fatalf("M365 ConfirmedScopes = %#v, want nil", credM365.ConfirmedScopes)
+			}
+
+			// 7. GET /connections JSON contract unchanged (must NOT expose confirmed_scopes).
+			listRec := tokenBrokerRequest(srv, http.MethodGet, "/connections", tokRead)
+			if listRec.Code != http.StatusOK {
+				t.Fatalf("GET /connections = %d (%s)", listRec.Code, listRec.Body.String())
+			}
+
+			if strings.Contains(listRec.Body.String(), "confirmed_scopes") {
+				t.Fatalf("GET /connections unexpectedly exposed confirmed_scopes: %s", listRec.Body.String())
+			}
+
+			// 8. Broker token export & read-only behavior unchanged when ConfirmedScopes is populated.
+			setReply(tokenReply{Scope: scopeDriveRO + " " + scopePresRO})
+
+			brokerTok, err := srv.oauthAS.signAccessToken("mcp-client", tenant.Subject, tenant.Issuer, "fam-grants", []string{scopeRead, scopeWrite})
+			if err != nil {
+				t.Fatalf("signAccessToken: %v", err)
+			}
+
+			brokerRec := tokenBrokerRequest(srv, http.MethodPost, "/connections/google/"+url.PathEscape("partial@example.test")+"/token", brokerTok)
+			if brokerRec.Code != http.StatusForbidden {
+				t.Fatalf("broker token export = %d, want 403 (%s)", brokerRec.Code, brokerRec.Body.String())
+			}
+
+			directRO := tokenBrokerRequest(srv, http.MethodPost, "/connections/google/"+url.PathEscape("full@example.test")+"/token", tokRead)
+			if directRO.Code != http.StatusOK {
+				t.Fatalf("direct read-only token export on RO grant = %d, want 200 (%s)", directRO.Code, directRO.Body.String())
+			}
+
+			directROOnWrite := tokenBrokerRequest(srv, http.MethodPost, "/connections/google/"+url.PathEscape("partial@example.test")+"/token", tokRead)
+			if directROOnWrite.Code != http.StatusForbidden {
+				t.Fatalf("direct read-only token export on write grant = %d, want 403 (%s)", directROOnWrite.Code, directROOnWrite.Body.String())
+			}
+
+			// 9. SQLite reopen check: persisted confirmed grants and cleared reconnect survive restart.
+			if reopen != nil {
+				reopened := reopen()
+
+				gotPartial, err := reopened.Get(ctx, tenant, ProviderGoogle, "partial@example.test")
+				if err != nil || !slices.Equal(gotPartial.ConfirmedScopes, wantPartial) {
+					t.Fatalf("reopened partial ConfirmedScopes = %#v (err=%v), want %v", gotPartial.ConfirmedScopes, err, wantPartial)
+				}
+
+				gotCleared, err := reopened.Get(ctx, tenant, ProviderGoogle, "full@example.test")
+				if err != nil || gotCleared.ConfirmedScopes != nil || gotCleared.RefreshToken != "rt-8" {
+					t.Fatalf("reopened cleared credential = %+v (err=%v), want nil ConfirmedScopes and RefreshToken %q", gotCleared, err, "rt-8")
+				}
+			}
+		})
 	}
 }

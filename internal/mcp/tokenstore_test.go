@@ -3,11 +3,13 @@ package mcp
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -157,8 +159,8 @@ func TestSQLiteTokenStore_AEADNonTransplantableAcrossTenants(t *testing.T) {
 
 	defer func() { _ = store.Close() }()
 
-	tenantA := TenantKey{Issuer: "https://id.automagik.si/api/auth", Subject: "alice"}
-	tenantB := TenantKey{Issuer: "https://id.automagik.si/api/auth", Subject: "bob"}
+	tenantA := TenantKey{Issuer: "https://id.automagik.si/api/auth", Subject: "user-1"}
+	tenantB := TenantKey{Issuer: "https://id.automagik.si/api/auth", Subject: "user-2"}
 
 	const secretRT = "super-secret-refresh-token-12345"
 
@@ -479,5 +481,452 @@ func TestSQLiteDiskPath(t *testing.T) {
 		if got != tc.want || inMemory != tc.inMemory {
 			t.Fatalf("ResolveSQLiteDBPath(%q) = (%q, %t), want (%q, %t)", tc.dsn, got, inMemory, tc.want, tc.inMemory)
 		}
+	}
+}
+
+func TestTokenStore_ConfirmedScopesParity(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	key := testMasterKey(t)
+
+	const (
+		scopeDrive         = "https://www.googleapis.com/auth/drive"
+		scopeDriveMixed    = "https://www.googleapis.com/auth/Drive"
+		scopePresentations = "https://www.googleapis.com/auth/presentations"
+		scopeReadOnly      = "https://www.googleapis.com/auth/presentations.readonly"
+	)
+
+	newStores := []struct {
+		name   string
+		create func(t *testing.T) (store ProviderTokenStore, reopen func() ProviderTokenStore, cleanup func())
+	}{
+		{
+			name: "memory",
+			create: func(t *testing.T) (ProviderTokenStore, func() ProviderTokenStore, func()) {
+				t.Helper()
+
+				st, err := NewMemoryTokenStore(key)
+				if err != nil {
+					t.Fatalf("NewMemoryTokenStore: %v", err)
+				}
+
+				return st, nil, func() {}
+			},
+		},
+		{
+			name: "sqlite",
+			create: func(t *testing.T) (ProviderTokenStore, func() ProviderTokenStore, func()) {
+				t.Helper()
+
+				dbPath := filepath.Join(t.TempDir(), "confirmed.db")
+
+				openStore := func() *SQLiteTokenStore {
+					st, err := NewSQLiteTokenStore(ctx, dbPath, key)
+					if err != nil {
+						t.Fatalf("NewSQLiteTokenStore: %v", err)
+					}
+
+					return st
+				}
+
+				current := openStore()
+
+				reopen := func() ProviderTokenStore {
+					if err := current.Close(); err != nil {
+						t.Fatalf("Close sqlite store: %v", err)
+					}
+
+					current = openStore()
+
+					return current
+				}
+
+				cleanup := func() {
+					_ = current.Close()
+				}
+
+				return current, reopen, cleanup
+			},
+		},
+	}
+
+	tenantA := TenantKey{Issuer: "https://id.automagik.si/api/auth", Subject: "user-1"}
+	tenantB := TenantKey{Issuer: "https://id.automagik.si/api/auth", Subject: "user-2"}
+
+	for _, factory := range newStores {
+		t.Run(factory.name, func(t *testing.T) {
+			t.Parallel()
+
+			store, reopen, cleanup := factory.create(t)
+			defer cleanup()
+
+			// 1. Round-trip normalization (sorted, deduplicated, trimmed, blank entries removed, case-sensitive)
+			//    and defensive copy against caller slice mutation.
+			inputConfirmed := []string{
+				"  " + scopePresentations + "  ",
+				"",
+				"   ",
+				scopeDrive,
+				scopeDriveMixed,
+				scopeDrive,
+			}
+			wantConfirmed := []string{scopeDriveMixed, scopeDrive, scopePresentations}
+
+			credA1 := StoredCredential{
+				Tenant:          tenantA,
+				Provider:        ProviderGoogle,
+				Account:         "user1@example.com",
+				Scopes:          []string{scopeDrive, scopePresentations},
+				ConfirmedScopes: inputConfirmed,
+				RefreshToken:    "tok-1",
+				UpdatedAt:       time.Now().UTC().Truncate(time.Second),
+			}
+
+			if err := store.Put(ctx, credA1); err != nil {
+				t.Fatalf("Put credA1: %v", err)
+			}
+
+			// Mutate caller's input slice after Put; stored state must be unaffected.
+			inputConfirmed[0] = "https://www.googleapis.com/auth/mutated"
+
+			assertGetAndList := func(st ProviderTokenStore, want []string, wantRefresh string) {
+				t.Helper()
+
+				got, err := st.Get(ctx, tenantA, ProviderGoogle, credA1.Account)
+				if err != nil {
+					t.Fatalf("Get: %v", err)
+				}
+
+				if got.RefreshToken != wantRefresh {
+					t.Fatalf("Get RefreshToken = %q, want %q", got.RefreshToken, wantRefresh)
+				}
+
+				if !slices.Equal(got.ConfirmedScopes, want) {
+					t.Fatalf("Get ConfirmedScopes = %#v, want %#v", got.ConfirmedScopes, want)
+				}
+
+				if want == nil && got.ConfirmedScopes != nil {
+					t.Fatalf("Get ConfirmedScopes = %#v, want nil", got.ConfirmedScopes)
+				}
+
+				if len(got.ConfirmedScopes) > 0 {
+					got.ConfirmedScopes[0] = "https://www.googleapis.com/auth/mutated-from-get"
+				}
+
+				listed, err := st.List(ctx, tenantA)
+				if err != nil {
+					t.Fatalf("List: %v", err)
+				}
+
+				var found *StoredCredential
+
+				for i := range listed {
+					if listed[i].Provider == ProviderGoogle && listed[i].Account == credA1.Account {
+						found = &listed[i]
+						break
+					}
+				}
+
+				if found == nil {
+					t.Fatalf("List missing %s", credA1.Account)
+				}
+
+				if found.RefreshToken != wantRefresh {
+					t.Fatalf("List RefreshToken = %q, want %q", found.RefreshToken, wantRefresh)
+				}
+
+				if !slices.Equal(found.ConfirmedScopes, want) {
+					t.Fatalf("List ConfirmedScopes = %#v, want %#v", found.ConfirmedScopes, want)
+				}
+
+				if want == nil && found.ConfirmedScopes != nil {
+					t.Fatalf("List ConfirmedScopes = %#v, want nil", found.ConfirmedScopes)
+				}
+
+				if len(found.ConfirmedScopes) > 0 {
+					found.ConfirmedScopes[0] = "https://www.googleapis.com/auth/mutated-from-list"
+				}
+
+				// Re-read after mutating List slice to confirm defensive copy.
+				reRead, err := st.Get(ctx, tenantA, ProviderGoogle, credA1.Account)
+				if err != nil {
+					t.Fatalf("re-read Get: %v", err)
+				}
+
+				if !slices.Equal(reRead.ConfirmedScopes, want) {
+					t.Fatalf("re-read ConfirmedScopes = %#v, want %#v", reRead.ConfirmedScopes, want)
+				}
+			}
+
+			assertGetAndList(store, wantConfirmed, credA1.RefreshToken)
+
+			if reopen != nil {
+				store = reopen()
+				assertGetAndList(store, wantConfirmed, credA1.RefreshToken)
+			}
+
+			// 2. Tenant & account isolation (second account, second tenant, and M365 credential).
+			if err := store.Put(ctx, StoredCredential{
+				Tenant:          tenantA,
+				Provider:        ProviderGoogle,
+				Account:         "user2@example.com",
+				Scopes:          []string{scopeReadOnly},
+				ConfirmedScopes: []string{scopeReadOnly},
+				RefreshToken:    "tok-2",
+			}); err != nil {
+				t.Fatalf("Put credA2: %v", err)
+			}
+
+			if err := store.Put(ctx, StoredCredential{
+				Tenant:          tenantA,
+				Provider:        ProviderM365,
+				Account:         "user1@example.com",
+				Scopes:          []string{"offline_access", "User.Read"},
+				ConfirmedScopes: nil,
+				RefreshToken:    "tok-3",
+			}); err != nil {
+				t.Fatalf("Put m365: %v", err)
+			}
+
+			if err := store.Put(ctx, StoredCredential{
+				Tenant:          tenantB,
+				Provider:        ProviderGoogle,
+				Account:         "user1@example.com",
+				Scopes:          []string{scopeDrive},
+				ConfirmedScopes: []string{"", " \t "},
+				RefreshToken:    "tok-4",
+			}); err != nil {
+				t.Fatalf("Put tenantB: %v", err)
+			}
+
+			gotA2, err := store.Get(ctx, tenantA, ProviderGoogle, "user2@example.com")
+			if err != nil || !slices.Equal(gotA2.ConfirmedScopes, []string{scopeReadOnly}) {
+				t.Fatalf("tenantA secondary ConfirmedScopes = %#v (err=%v), want [%q]", gotA2.ConfirmedScopes, err, scopeReadOnly)
+			}
+
+			gotM365, err := store.Get(ctx, tenantA, ProviderM365, "user1@example.com")
+			if err != nil || gotM365.ConfirmedScopes != nil {
+				t.Fatalf("tenantA m365 ConfirmedScopes = %#v (err=%v), want nil", gotM365.ConfirmedScopes, err)
+			}
+
+			gotB, err := store.Get(ctx, tenantB, ProviderGoogle, "user1@example.com")
+			if err != nil || gotB.ConfirmedScopes != nil {
+				t.Fatalf("tenantB ConfirmedScopes = %#v (err=%v), want nil", gotB.ConfirmedScopes, err)
+			}
+
+			// 3. Reconnect replacement: narrower ConfirmedScopes replaces older grants atomically.
+			credA1.Scopes = []string{scopeReadOnly}
+			credA1.ConfirmedScopes = []string{scopeReadOnly}
+			credA1.RefreshToken = "tok-5"
+
+			if err := store.Put(ctx, credA1); err != nil {
+				t.Fatalf("Put narrowed credA1: %v", err)
+			}
+
+			assertGetAndList(store, []string{scopeReadOnly}, credA1.RefreshToken)
+
+			if reopen != nil {
+				store = reopen()
+				assertGetAndList(store, []string{scopeReadOnly}, credA1.RefreshToken)
+			}
+
+			// 4. Reconnect replacement: empty ConfirmedScopes clears stored confirmed_scopes_json cleanly.
+			credA1.ConfirmedScopes = []string{}
+			credA1.RefreshToken = "tok-6"
+
+			if err := store.Put(ctx, credA1); err != nil {
+				t.Fatalf("Put cleared credA1: %v", err)
+			}
+
+			assertGetAndList(store, nil, credA1.RefreshToken)
+
+			if reopen != nil {
+				store = reopen()
+				assertGetAndList(store, nil, credA1.RefreshToken)
+
+				if sqlStore, ok := store.(*SQLiteTokenStore); ok {
+					var rawConfirmed sql.NullString
+
+					err := sqlStore.DB().QueryRowContext(
+						ctx,
+						`SELECT confirmed_scopes_json FROM mcp_provider_tokens WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?`,
+						tenantA.Issuer,
+						tenantA.Subject,
+						string(ProviderGoogle),
+						credA1.Account,
+					).Scan(&rawConfirmed)
+					if err != nil {
+						t.Fatalf("query raw confirmed_scopes_json: %v", err)
+					}
+
+					if rawConfirmed.Valid {
+						t.Fatalf("expected SQL NULL for cleared confirmed_scopes_json, got %q", rawConfirmed.String)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestSQLiteTokenStore_LegacyUpgradeNoConfirmedScopesBackfill(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	key := testMasterKey(t)
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+
+	// Build a pre-migration database whose mcp_provider_tokens table has NO confirmed_scopes_json column.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open legacy db: %v", err)
+	}
+
+	const legacySchema = `
+	CREATE TABLE mcp_provider_tokens (
+		issuer TEXT NOT NULL,
+		subject TEXT NOT NULL,
+		provider TEXT NOT NULL,
+		account TEXT NOT NULL,
+		scopes_json TEXT NOT NULL,
+		refresh_token_ct BLOB NOT NULL,
+		updated_at TEXT NOT NULL,
+		PRIMARY KEY (issuer, subject, provider, account)
+	);`
+	if _, execErr := rawDB.ExecContext(ctx, legacySchema); execErr != nil {
+		_ = rawDB.Close()
+
+		t.Fatalf("create legacy schema: %v", execErr)
+	}
+
+	tenant := TenantKey{Issuer: "https://id.automagik.si/api/auth", Subject: "legacy-user"}
+	account := "legacy@example.com"
+	legacyScopes := []string{
+		"https://www.googleapis.com/auth/drive",
+		"https://www.googleapis.com/auth/presentations",
+	}
+
+	subkey, err := deriveSubkey(key, "workit-mcp:tokenstore")
+	if err != nil {
+		_ = rawDB.Close()
+
+		t.Fatalf("deriveSubkey: %v", err)
+	}
+
+	ct, err := encryptWithAAD(subkey, credentialAAD(tenant, ProviderGoogle, account), []byte("tok-7"))
+	if err != nil {
+		_ = rawDB.Close()
+
+		t.Fatalf("encryptWithAAD: %v", err)
+	}
+
+	if _, insertErr := rawDB.ExecContext(
+		ctx,
+		`INSERT INTO mcp_provider_tokens (issuer, subject, provider, account, scopes_json, refresh_token_ct, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		tenant.Issuer,
+		tenant.Subject,
+		string(ProviderGoogle),
+		account,
+		`["https://www.googleapis.com/auth/drive","https://www.googleapis.com/auth/presentations"]`,
+		ct,
+		time.Now().UTC().Format(time.RFC3339Nano),
+	); insertErr != nil {
+		_ = rawDB.Close()
+
+		t.Fatalf("insert legacy row: %v", insertErr)
+	}
+
+	if closeErr := rawDB.Close(); closeErr != nil {
+		t.Fatalf("close raw legacy db: %v", closeErr)
+	}
+
+	// Reopen via NewSQLiteTokenStore; migration must add confirmed_scopes_json with ZERO backfill.
+	store, err := NewSQLiteTokenStore(ctx, dbPath, key)
+	if err != nil {
+		t.Fatalf("NewSQLiteTokenStore upgrade: %v", err)
+	}
+
+	hasCol, err := sqliteTableHasColumn(ctx, store.DB(), "mcp_provider_tokens", "confirmed_scopes_json")
+	if err != nil || !hasCol {
+		_ = store.Close()
+
+		t.Fatalf("confirmed_scopes_json column missing after migration (hasCol=%t, err=%v)", hasCol, err)
+	}
+
+	got, err := store.Get(ctx, tenant, ProviderGoogle, account)
+	if err != nil {
+		_ = store.Close()
+
+		t.Fatalf("Get legacy row: %v", err)
+	}
+
+	if !slices.Equal(got.Scopes, legacyScopes) || got.RefreshToken != "tok-7" {
+		_ = store.Close()
+
+		t.Fatalf("legacy row corrupted: %+v", got)
+	}
+
+	if got.ConfirmedScopes != nil {
+		_ = store.Close()
+
+		t.Fatalf("legacy row must NOT backfill ConfirmedScopes from scopes_json, got %#v", got.ConfirmedScopes)
+	}
+
+	listed, err := store.List(ctx, tenant)
+	if err != nil || len(listed) != 1 || listed[0].ConfirmedScopes != nil || !slices.Equal(listed[0].Scopes, legacyScopes) {
+		_ = store.Close()
+
+		t.Fatalf("List legacy row = %+v (err=%v), want intact Scopes and nil ConfirmedScopes", listed, err)
+	}
+
+	// Reopening a second time must remain idempotent and keep legacy ConfirmedScopes nil.
+	if closeErr := store.Close(); closeErr != nil {
+		t.Fatalf("Close after first open: %v", closeErr)
+	}
+
+	store, err = NewSQLiteTokenStore(ctx, dbPath, key)
+	if err != nil {
+		t.Fatalf("NewSQLiteTokenStore second open: %v", err)
+	}
+
+	// Subsequent Put persists ConfirmedScopes and survives close/reopen.
+	wantConfirmed := []string{"https://www.googleapis.com/auth/presentations"}
+	if putErr := store.Put(ctx, StoredCredential{
+		Tenant:          tenant,
+		Provider:        ProviderGoogle,
+		Account:         account,
+		Scopes:          legacyScopes,
+		ConfirmedScopes: wantConfirmed,
+		RefreshToken:    "tok-8",
+	}); putErr != nil {
+		_ = store.Close()
+
+		t.Fatalf("Put reconnected row: %v", putErr)
+	}
+
+	if closeErr := store.Close(); closeErr != nil {
+		t.Fatalf("Close after reconnect Put: %v", closeErr)
+	}
+
+	store, err = NewSQLiteTokenStore(ctx, dbPath, key)
+	if err != nil {
+		t.Fatalf("NewSQLiteTokenStore third open: %v", err)
+	}
+
+	defer func() { _ = store.Close() }()
+
+	gotAfter, err := store.Get(ctx, tenant, ProviderGoogle, account)
+	if err != nil {
+		t.Fatalf("Get after reopen: %v", err)
+	}
+
+	if gotAfter.RefreshToken != "tok-8" || !slices.Equal(gotAfter.ConfirmedScopes, wantConfirmed) {
+		t.Fatalf("reopened credential = %+v, want ConfirmedScopes=%v", gotAfter, wantConfirmed)
+	}
+
+	listedAfter, err := store.List(ctx, tenant)
+	if err != nil || len(listedAfter) != 1 || !slices.Equal(listedAfter[0].ConfirmedScopes, wantConfirmed) {
+		t.Fatalf("List after reopen = %+v (err=%v), want ConfirmedScopes=%v", listedAfter, err, wantConfirmed)
 	}
 }
