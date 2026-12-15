@@ -491,8 +491,11 @@ func (s *Server) initializeInstructions(profile string, claims TokenClaims) stri
 
 	if s.cfg.ReadOnly {
 		parts = append(parts, "This server is running in read-only mode; remote workspace write tools are disabled.")
-	} else if googleEnabled && !isCore && canWrite {
-		parts = append(parts, "Ask the user before sending email, creating calendar events, or uploading files.")
+	} else if googleEnabled && canWrite {
+		parts = append(parts, "For compiled Google Workspace writes, call workit_describe with kind=\"write\", preview with workit_apply (dry_run=true), confirm with the user, and only then execute with workit_apply (dry_run=false).")
+		if !isCore {
+			parts = append(parts, "Ask the user before sending email, creating calendar events, or uploading files.")
+		}
 	}
 
 	return strings.Join(parts, " ")
@@ -989,7 +992,7 @@ func (s *Server) dispatchJSONRPC(ctx context.Context, claims TokenClaims, profil
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
-				"tools": s.tools.list(profile),
+				"tools": s.tools.listForClaims(profile, claims),
 			},
 		}
 	case "tools/call":

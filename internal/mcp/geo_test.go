@@ -242,7 +242,9 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 		"workit_docx_track_replace",
 		"workit_artifact_upload",
 		"workit_connect_provider",
-		"NOT yet exposed as hosted MCP write tools",
+		"workit_apply",
+		"10 compiled Google Workspace ops",
+		"Microsoft 365 remains read-only",
 		"Native CLI (`wk`) — Extended Workspace & Local Tools",
 		"read-only Groups and Time",
 		"PDF conversion via LibreOffice",
@@ -283,6 +285,7 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 		"~/.gemini/antigravity-cli/mcp_config.json",
 		"Native CLI (`wk`) — Full Read & Write",
 		"--server https://selfhost.example.com",
+		"NOT yet exposed as hosted MCP write tools",
 	} {
 		if strings.Contains(body, forbidden) {
 			t.Errorf("/llms.txt must not contain %q", forbidden)
@@ -2458,6 +2461,7 @@ func TestGEO_UnconfiguredM365OmittedFromDiscoveryAndServerCard(t *testing.T) {
 		"workit_artifact_fetch",
 		"workit_artifact_upload",
 		"workit_read",
+		"workit_apply",
 		"workit_describe",
 	}
 
@@ -2478,7 +2482,7 @@ func TestGEO_UnconfiguredM365OmittedFromDiscoveryAndServerCard(t *testing.T) {
 			name:            "google only omits m365",
 			googleID:        "google-cid",
 			googleSecret:    "google-csec",
-			wantCardTools:   17,
+			wantCardTools:   18,
 			wantCardDesc:    []string{"Google Workspace", "WK_M365_CLIENT_ID"},
 			forbidCardTools: m365Tools,
 			wantProse: []string{

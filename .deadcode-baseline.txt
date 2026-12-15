@@ -5,7 +5,7 @@ internal/docx/comments.go:613:6: unreachable func: addCommentExtendedWithParent
 internal/docx/pdf.go:95:6: unreachable func: LibreOfficeVersion
 internal/docx/session.go:127:23: unreachable func: EditSession.RawPart
 internal/docx/session.go:326:23: unreachable func: EditSession.Path
-internal/googleapi/mcp_client.go:38:6: unreachable func: NewHTTPClientFromRefreshToken
+internal/googleapi/mcp_client.go:39:6: unreachable func: NewHTTPClientFromRefreshToken
 internal/googleauth/headless.go:66:6: unreachable func: NewPollTimeoutError
 internal/mcp/server.go:385:18: unreachable func: Server.BrokerJWKSURL
 internal/mcp/server.go:390:18: unreachable func: Server.ListenAndServe

@@ -898,9 +898,12 @@ func (s *Server) renderLLMsTxt() string {
 	b.WriteString("## Hosted Streamable HTTP MCP Server\n\n")
 	fmt.Fprintf(&b, "- **Endpoint**: `%s`\n", endpoint)
 
-	if googleEnabled {
+	switch {
+	case googleEnabled && !s.cfg.ReadOnly:
+		fmt.Fprintf(&b, "- **Compact Tool Profile (`?profile=core`)**: `%s?profile=core` — recommended for clients with tighter context budgets or models that perform better with a smaller tool list (exposes only the 5 core `workit_*` router/status/catalog tools for `workit:write` callers — 4 without `workit:write` — instead of all dedicated service and DOCX tools, while retaining 51 compiled Google Workspace reads via `workit_read` and 10 compiled writes via `workit_apply`).\n", endpoint)
+	case googleEnabled:
 		fmt.Fprintf(&b, "- **Compact Tool Profile (`?profile=core`)**: `%s?profile=core` — recommended for clients with tighter context budgets or models that perform better with a smaller tool list (exposes only the 4 core `workit_*` router/status/catalog tools instead of all dedicated service and DOCX tools, while retaining full read access across all 8 Google Workspace services via `workit_read`).\n", endpoint)
-	} else {
+	default:
 		fmt.Fprintf(&b, "- **Compact Tool Profile (`?profile=core`)**: `%s?profile=core` — recommended for clients with tighter context budgets or models that perform better with a smaller tool list (exposes only the core `workit_*` status and account-linking tools).\n", endpoint)
 	}
 
@@ -953,9 +956,12 @@ func (s *Server) renderLLMsTxt() string {
 
 	b.WriteString("### Compact Tool Profile (`?profile=core`)\n\n")
 
-	if googleEnabled {
+	switch {
+	case googleEnabled && !s.cfg.ReadOnly:
+		fmt.Fprintf(&b, "Use `%s?profile=core` for clients with tighter context budgets or models that perform better with a smaller tool list — it exposes only the 5 core `workit_*` tools (`workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`, `workit_apply` for `workit:write` callers; 4 without `workit:write`) while retaining 51 compiled Google Workspace reads via `workit_read` and 10 compiled writes via `workit_apply`.\n\n", endpoint)
+	case googleEnabled:
 		fmt.Fprintf(&b, "Use `%s?profile=core` for clients with tighter context budgets or models that perform better with a smaller tool list — it exposes only the 4 core `workit_*` tools (`workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`) while retaining full read access across all 8 Google Workspace services via `workit_read`.\n\n", endpoint)
-	} else {
+	default:
 		fmt.Fprintf(&b, "Use `%s?profile=core` for clients with tighter context budgets or models that perform better with a smaller tool list — it exposes only the core `workit_*` status and account-linking tools (`workit_connection_status`, `workit_connect_provider`).\n\n", endpoint)
 	}
 
@@ -1001,9 +1007,12 @@ func (s *Server) renderLLMsTxt() string {
 		b.WriteString("- **Hosted MCP — Read (staged artifacts & status)**: `workit_connection_status` and `workit_docx_inspect`. No hosted workspace provider is enabled on this server.\n")
 	}
 
-	if googleEnabled {
-		b.WriteString("- **Hosted MCP — Remote Workspace Writes (`workit:write`, non-read-only server)**: `gmail_send`, `calendar_create_event`, and `workit_artifact_upload` (creates a NEW Google Drive file; never overwrites). Slides, Docs, Sheets, and Tasks mutations are NOT yet exposed as hosted MCP write tools — use the native `wk` CLI for extended services and write operations.\n")
-	} else {
+	switch {
+	case googleEnabled && !s.cfg.ReadOnly:
+		b.WriteString("- **Hosted MCP — Remote Workspace Writes (10 compiled Google Workspace ops + 3 dedicated tools; requires `workit:write`, non-read-only server, and confirmed Google write consent)**: `workit_apply` (preview with `dry_run: true`, execute with `dry_run: false`) for 10 compiled Slides, Docs, Sheets, and Tasks write operations, plus dedicated tools `gmail_send`, `calendar_create_event`, and `workit_artifact_upload` (creates a NEW Google Drive file; never overwrites). Microsoft 365 remains read-only. Use the native `wk` CLI for extended services and additional write operations.\n")
+	case googleEnabled:
+		b.WriteString("- **Hosted MCP — Remote Workspace Writes**: Disabled on this server (running in read-only mode).\n")
+	default:
 		b.WriteString("- **Hosted MCP — Remote Workspace Writes**: None enabled on this server.\n")
 	}
 

@@ -45,18 +45,19 @@ type providerFactoryConfig struct {
 }
 
 type providerFactory struct {
-	store               ProviderTokenStore
-	googleClientID      string
-	googleClientSecret  string
-	googleTokenURL      string
-	googleAPIEndpoint   string
-	googleBaseTransport *http.Transport
-	m365ClientID        string
-	m365TenantID        string
-	m365AuthBaseURL     string
-	m365GraphBaseURL    string
-	lockSeed            maphash.Seed
-	credentialLocks     [64]sync.Mutex
+	store                    ProviderTokenStore
+	googleClientID           string
+	googleClientSecret       string
+	googleTokenURL           string
+	googleAPIEndpoint        string
+	googleBaseTransport      *http.Transport
+	googleWriteBaseTransport http.RoundTripper
+	m365ClientID             string
+	m365TenantID             string
+	m365AuthBaseURL          string
+	m365GraphBaseURL         string
+	lockSeed                 maphash.Seed
+	credentialLocks          [64]sync.Mutex
 }
 
 func newProviderFactory(cfg providerFactoryConfig) *providerFactory {
@@ -409,6 +410,68 @@ func (f *providerFactory) googleReadHTTPClient(
 		},
 		CheckRedirect: checkRedirect,
 	}, nil
+}
+
+func (f *providerFactory) writeBaseTransport() http.RoundTripper {
+	if f.googleWriteBaseTransport != nil {
+		return f.googleWriteBaseTransport
+	}
+
+	if f.googleBaseTransport != nil {
+		return f.googleBaseTransport
+	}
+
+	return googleapi.NewBaseTransport()
+}
+
+// googleWriteRefreshToken exchanges a stored Google refresh token against the
+// pinned Google token endpoint with redirects disabled and no RetryTransport.
+func (f *providerFactory) googleWriteRefreshToken(
+	ctx context.Context,
+	cred StoredCredential,
+) (*oauth2.Token, error) {
+	if !f.providerConfigured(ProviderGoogle) {
+		return nil, providerNotConfiguredErr(ProviderGoogle)
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, fmt.Errorf("refresh google write token: %w", ctxErr)
+	}
+
+	// Pin refresh to google.Endpoint.TokenURL (never honor googleTokenURL overrides).
+	ts, err := googleapi.NewRefreshTokenSource(
+		ctx,
+		f.googleClientID,
+		f.googleClientSecret,
+		cred.RefreshToken,
+		cred.Scopes,
+		googleapi.WithMCPBaseTransport(f.writeBaseTransport()),
+		googleapi.WithMCPNoRedirects(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create google write token source: %w", err)
+	}
+
+	tok, err := ts.Token()
+	if err != nil {
+		return nil, fmt.Errorf("refresh google write token: %w", err)
+	}
+
+	return tok, nil
+}
+
+// googleWriteHTTPClient builds a single-attempt, no-redirect *http.Client for
+// workit_apply, bypassing RetryTransport completely.
+func (f *providerFactory) googleWriteHTTPClient(tok *oauth2.Token) *http.Client {
+	return &http.Client{
+		Transport: &oauth2.Transport{
+			Source: oauth2.StaticTokenSource(tok),
+			Base:   f.writeBaseTransport(),
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return googleapi.ErrRedirectNotAllowed
+		},
+	}
 }
 
 func (f *providerFactory) driveServiceFromCredential(ctx context.Context, cred StoredCredential) (*drive.Service, error) {

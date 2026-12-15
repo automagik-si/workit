@@ -145,10 +145,12 @@ type toolRegistry struct {
 	connections   *connectionManager
 	providers     *providerFactory
 	catalog       *googleReadCatalog
+	writeCatalog  *googleWriteCatalog
 	cursors       *cursorCodec
 	artifacts     *artifactStore
 	nowFn         func() time.Time
 	doctorTimeout time.Duration
+	applyTimeout  time.Duration
 	defs          []mcpToolDefinition
 	handlers      map[string]func(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error)
 }
@@ -173,6 +175,11 @@ func newToolRegistry(
 		return nil, err
 	}
 
+	writeCat, err := loadGoogleWriteCatalog()
+	if err != nil {
+		return nil, err
+	}
+
 	cursors, err := newCursorCodec(masterKey)
 	if err != nil {
 		return nil, err
@@ -183,12 +190,13 @@ func newToolRegistry(
 	}
 
 	reg := &toolRegistry{
-		readOnly:    readOnly,
-		connections: conns,
-		providers:   providers,
-		catalog:     cat,
-		cursors:     cursors,
-		nowFn:       nowFn,
+		readOnly:     readOnly,
+		connections:  conns,
+		providers:    providers,
+		catalog:      cat,
+		writeCatalog: writeCat,
+		cursors:      cursors,
+		nowFn:        nowFn,
 	}
 
 	googleEnabled := reg.providerConfigured(ProviderGoogle)
@@ -250,38 +258,7 @@ func newToolRegistry(
 			Requires: scopeWrite,
 			Core:     true,
 		},
-		{
-			Name:        "workit_describe",
-			Description: "Search or inspect compiled read-only Google Workspace API operations with parameter schemas and live per-caller grant status.",
-			InputSchema: objectSchema(map[string]any{
-				"account": map[string]any{
-					"type":        paramTypeString,
-					"description": descGoogleAccount,
-				},
-				"query": map[string]any{
-					"type":        paramTypeString,
-					"description": "Optional keyword search across compiled operation IDs, descriptions, and aliases (for example \"messages\" or \"spreadsheet\"). Ignored when op is set.",
-				},
-				"op": map[string]any{
-					"type":        paramTypeString,
-					"description": "Optional exact canonical Google Workspace operation ID to inspect in full (for example \"gmail.users.messages.list\" or \"drive.files.get\").",
-				},
-				"service": map[string]any{
-					"type":        paramTypeString,
-					"description": "Optional Google Workspace service filter (accepted values: \"gmail\", \"drive\", \"calendar\", \"docs\", \"sheets\", \"slides\", \"tasks\", \"people\").",
-				},
-				"limit": map[string]any{
-					"type":        paramTypeInteger,
-					"minimum":     1,
-					"maximum":     maxDescribeLimit,
-					"description": "Optional maximum number of matching operations to return when searching (1 to 10; defaults to 5).",
-				},
-			}),
-			Annotations: toolAnnotations(true, false, true, false),
-			Requires:    scopeRead,
-			Core:        true,
-			Provider:    ProviderGoogle,
-		},
+		workitDescribeToolDefinition(true),
 		{
 			Name:        "workit_read",
 			Description: workitReadDescription,
@@ -325,6 +302,37 @@ func newToolRegistry(
 			}, "calls"),
 			Annotations: toolAnnotations(true, false, true, true),
 			Requires:    scopeRead,
+			Core:        true,
+			Provider:    ProviderGoogle,
+		},
+		{
+			Name:        "workit_apply",
+			Description: workitApplyDescription,
+			InputSchema: objectSchema(map[string]any{
+				"account": map[string]any{
+					"type":        paramTypeString,
+					"description": descGoogleAccount,
+				},
+				"op": map[string]any{
+					"type":        paramTypeString,
+					"description": "Canonical compiled Google Workspace write operation ID (for example \"slides.presentations.batchUpdate\", \"docs.documents.create\", \"sheets.spreadsheets.values.update\", or \"tasks.tasks.insert\"). Discover available ops via workit_describe with kind=\"write\".",
+				},
+				"args": map[string]any{
+					"type":        "object",
+					"description": "Optional operation-specific path and query parameters as exact string key-value pairs (for example {\"presentationId\": \"deck123\"} or {\"spreadsheetId\": \"sheet123\", \"range\": \"Sheet1!A1:B2\", \"valueInputOption\": \"RAW\"}). Defaults to {} when omitted.",
+				},
+				"body": map[string]any{
+					"type":        "object",
+					"description": "Strict JSON request body matching the operation's closed D1 schema (for example {\"title\": \"Q4 Plan\"} or {\"requests\": [...]}). Unknown keys, nulls, and duplicate JSON keys are rejected.",
+				},
+				"dry_run": map[string]any{
+					"type":        paramTypeBoolean,
+					"description": "Required explicit boolean. Set true to validate locally and preview the write with zero Google API requests; set false only after user confirmation to execute one non-retried mutation.",
+				},
+			}, "op", "body", "dry_run"),
+			Annotations: toolAnnotations(false, true, false, true),
+			Requires:    scopeWrite,
+			IsWrite:     true,
 			Core:        true,
 			Provider:    ProviderGoogle,
 		},
@@ -671,6 +679,7 @@ func newToolRegistry(
 		"workit_connect_provider":  reg.toolConnectProvider,
 		"workit_describe":          reg.toolWorkitDescribe,
 		"workit_read":              reg.toolWorkitRead,
+		"workit_apply":             reg.toolWorkitApply,
 		"drive_list":               reg.toolDriveList,
 		"drive_search":             reg.toolDriveSearch,
 		"drive_get":                reg.toolDriveGet,
@@ -715,12 +724,68 @@ func connectProviderToolDescription(googleEnabled, m365Enabled bool) string {
 	}
 }
 
+func workitDescribeToolDefinition(includeWrites bool) mcpToolDefinition {
+	props := map[string]any{
+		"account": map[string]any{
+			"type":        paramTypeString,
+			"description": descGoogleAccount,
+		},
+		"query": map[string]any{
+			"type":        paramTypeString,
+			"description": "Optional keyword search across compiled operation IDs, descriptions, and aliases (for example \"messages\" or \"spreadsheet\"). Ignored when op is set.",
+		},
+		"op": map[string]any{
+			"type":        paramTypeString,
+			"description": "Optional exact canonical Google Workspace operation ID to inspect in full (for example \"gmail.users.messages.list\" or \"drive.files.get\").",
+		},
+		"service": map[string]any{
+			"type":        paramTypeString,
+			"description": "Optional Google Workspace service filter (accepted values: \"gmail\", \"drive\", \"calendar\", \"docs\", \"sheets\", \"slides\", \"tasks\", \"people\").",
+		},
+		"limit": map[string]any{
+			"type":        paramTypeInteger,
+			"minimum":     1,
+			"maximum":     maxDescribeLimit,
+			"description": "Optional maximum number of matching operations to return when searching (1 to 10; defaults to 5).",
+		},
+	}
+
+	desc := "Search or inspect compiled read-only Google Workspace API operations with parameter schemas and live per-caller grant status."
+	if includeWrites {
+		desc = "Search or inspect compiled Google Workspace API operations (51 read-only ops for workit_read and 10 write ops for workit_apply) with parameter schemas and live per-caller grant status."
+		props["kind"] = map[string]any{
+			"type":        paramTypeString,
+			"enum":        []string{"read", "write"},
+			"description": "Optional catalog kind filter (\"read\" or \"write\"). Defaults to \"read\" when searching; when op is set without kind, searches both read and write catalogs.",
+		}
+	}
+
+	return mcpToolDefinition{
+		Name:        "workit_describe",
+		Description: desc,
+		InputSchema: objectSchema(props),
+		Annotations: toolAnnotations(true, false, true, false),
+		Requires:    scopeRead,
+		Core:        true,
+		Provider:    ProviderGoogle,
+	}
+}
+
 func (r *toolRegistry) providerConfigured(provider Provider) bool {
 	return r.connections != nil && r.connections.providerConfigured(provider)
 }
 
+func (r *toolRegistry) canAccessWriteCatalog(claims TokenClaims) bool {
+	return r.writeCatalog != nil &&
+		!r.readOnly &&
+		r.providerConfigured(ProviderGoogle) &&
+		claims.HasScope(scopeWrite)
+}
+
 func (r *toolRegistry) list(profile string) []mcpToolDefinition {
+	includeWrites := r.writeCatalog != nil && !r.readOnly && r.providerConfigured(ProviderGoogle)
 	out := make([]mcpToolDefinition, 0, len(r.defs))
+
 	for _, def := range r.defs {
 		if profile == mcpProfileCore && !def.Core {
 			continue
@@ -728,6 +793,42 @@ func (r *toolRegistry) list(profile string) []mcpToolDefinition {
 
 		if def.Provider != "" && !r.providerConfigured(def.Provider) {
 			continue
+		}
+
+		if def.IsWrite && r.readOnly {
+			continue
+		}
+
+		if def.Name == "workit_describe" {
+			def = workitDescribeToolDefinition(includeWrites)
+		}
+
+		out = append(out, def)
+	}
+
+	return out
+}
+
+func (r *toolRegistry) listForClaims(profile string, claims TokenClaims) []mcpToolDefinition {
+	canWrite := claims.HasScope(scopeWrite)
+	includeWrites := r.canAccessWriteCatalog(claims)
+	out := make([]mcpToolDefinition, 0, len(r.defs))
+
+	for _, def := range r.defs {
+		if profile == mcpProfileCore && !def.Core {
+			continue
+		}
+
+		if def.Provider != "" && !r.providerConfigured(def.Provider) {
+			continue
+		}
+
+		if def.IsWrite && (r.readOnly || !canWrite) {
+			continue
+		}
+
+		if def.Name == "workit_describe" {
+			def = workitDescribeToolDefinition(includeWrites)
 		}
 
 		out = append(out, def)
@@ -785,6 +886,20 @@ func (r *toolRegistry) call(
 
 	out, err := handler(withMCPProfile(ctx, profile), claims, rawArgs)
 	if err != nil {
+		var safeErr *safeToolError
+		if errors.As(err, &safeErr) {
+			encodedErr, marshalErr := json.Marshal(safeErr.payload)
+			if marshalErr != nil {
+				return mcpToolResult{}, -32603, fmt.Errorf("marshal safe tool error: %w", marshalErr)
+			}
+
+			return mcpToolResult{
+				Content:           []mcpToolContent{{Type: "text", Text: string(encodedErr)}},
+				StructuredContent: safeErr.payload,
+				IsError:           true,
+			}, 0, nil
+		}
+
 		return mcpToolResult{ //nolint:nilerr // Tool failures are returned as MCP IsError results.
 			Content: []mcpToolContent{{Type: "text", Text: err.Error()}},
 			IsError: true,
