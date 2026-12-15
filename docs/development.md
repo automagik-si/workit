@@ -4,7 +4,7 @@
 
 ## Build from Source
 
-Requires Go 1.25+ (matching `go.mod`) and GNU Make.
+Requires Go 1.26+ (matching `go.mod`) and GNU Make.
 
 ```bash
 git clone https://github.com/automagik-si/workit.git
