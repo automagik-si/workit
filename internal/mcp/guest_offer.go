@@ -247,6 +247,7 @@ type resolvedGrantExecution struct {
 	resourceConstraints map[string]string
 	accessToken         string
 	expiresAt           time.Time
+	onUnauthorized      func()
 }
 
 type resolvedGrantContextKey struct{}
@@ -286,13 +287,14 @@ type guestCustodyEngine struct {
 	exchangeTimeout time.Duration
 	nowFn           func() time.Time
 
-	mu            sync.Mutex
-	closed        bool
-	sweepTimer    *time.Timer
-	claims        map[string]*pendingClaimEntry
-	offers        map[string]*ephemeralOffer
-	handles       map[string]*executionHandle
-	grantAccounts map[string]grantAccountMeta
+	mu             sync.Mutex
+	closed         bool
+	sweepTimer     *time.Timer
+	claims         map[string]*pendingClaimEntry
+	offers         map[string]*ephemeralOffer
+	handles        map[string]*executionHandle
+	grantAccounts  map[string]grantAccountMeta
+	onGrantDeleted func(tenant TenantKey, grantID []byte)
 }
 
 func newGuestCustodyEngine(cfg guestCustodyConfig) (*guestCustodyEngine, error) {
@@ -2751,6 +2753,14 @@ func (e *guestCustodyEngine) deleteClientGrant(
 		e.artifacts.PurgeAccount(normTenant, knownMeta.provider, knownMeta.account)
 	}
 
+	e.mu.Lock()
+	onGrantDeleted := e.onGrantDeleted
+	e.mu.Unlock()
+
+	if onGrantDeleted != nil {
+		onGrantDeleted(normTenant, cloneBytes(grantID))
+	}
+
 	return deleted, nil
 }
 
@@ -2868,6 +2878,13 @@ func (e *guestCustodyEngine) UseGrant(ctx context.Context, req GrantUseRequest) 
 
 	if err != nil {
 		return GrantUseResult{}, err
+	}
+
+	if exec.onUnauthorized != nil && hc != nil {
+		hc.Transport = &leaseUnauthorizedTransport{
+			base:           hc.Transport,
+			onUnauthorized: exec.onUnauthorized,
+		}
 	}
 
 	return GrantUseResult{

@@ -1604,6 +1604,225 @@ export function createVaultClient(shell, config) {
     return true;
   }
 
+  async function lookupLeaseProposal(opts) {
+    const gen = currentGen();
+    const pairingRef = String((opts && opts.pairingRef) || "").trim();
+    if (!pairingRef) {
+      throw new Error("pairing_ref is required");
+    }
+    const res = await shell.fetchVaultAPI(
+      "/leases/v1/proposals/lookup",
+      "POST",
+      { pairing_ref: pairingRef },
+      gen,
+    );
+    assertOpCurrent(gen);
+    return res.data;
+  }
+
+  async function approveLeaseProposal(opts) {
+    const gen = currentGen();
+    if (!unlockedSeed || !unlockedVaultId || !unlockedRecipientPk) {
+      throw new Error("vault must be unlocked before approving a delegated lease");
+    }
+    const manifest = (opts && opts.manifest) || cachedManifest;
+    const proposal = opts && opts.proposal;
+    const grant = opts && opts.grant;
+    if (!manifest || !manifest.vault || !proposal || !proposal.pairing_ref || !proposal.proposal_digest) {
+      throw new Error("manifest and looked-up lease proposal are required");
+    }
+    if (!grant || !grant.grant_id || !grant.blob) {
+      throw new Error("matching unlocked vault grant is required");
+    }
+    if (
+      grant.provider !== proposal.provider ||
+      String(grant.account || "").toLowerCase() !== String(proposal.account || "").toLowerCase()
+    ) {
+      throw new Error("selected vault grant does not match lease proposal provider or account");
+    }
+
+    const trustSet = resolveTrustSet(opts && opts.trustSet);
+    const preNowSec = sampleNowSec(opts);
+    const verified = verifySelectedGrantPreOpen({
+      manifest,
+      grant,
+      trustSet,
+      vaultId: unlockedVaultId,
+      epoch: manifest.vault.epoch,
+      recipientPk: unlockedRecipientPk,
+      requirePending: false,
+      requireCurrent: true,
+      nowSec: preNowSec,
+    });
+
+    const offerCeremony = await shell.runVerifiedCeremony("lease_approve", {
+      epoch: manifest.vault.epoch,
+      revision: manifest.vault.revision,
+      proposalDigest: proposal.proposal_digest,
+      expectedGen: gen,
+    });
+    assertOpCurrent(gen);
+
+    const offerRes = await shell.fetchVaultAPI(
+      "/leases/v1/proposals/offer",
+      "POST",
+      {
+        permit_id: offerCeremony.permit.permit_id,
+        pairing_ref: proposal.pairing_ref,
+        grant_id: grant.grant_id,
+        expected_epoch: manifest.vault.epoch,
+        expected_revision: manifest.vault.revision,
+      },
+      gen,
+    );
+    assertOpCurrent(gen);
+    const offer = offerRes.data;
+
+    const postOfferNowSec = sampleNowSec(opts);
+    verifySelectedGrantPreOpen({
+      manifest,
+      grant,
+      trustSet,
+      vaultId: unlockedVaultId,
+      epoch: manifest.vault.epoch,
+      recipientPk: unlockedRecipientPk,
+      requirePending: false,
+      requireCurrent: true,
+      nowSec: postOfferNowSec,
+    });
+
+    if (
+      !offer ||
+      offer.grant_id !== grant.grant_id ||
+      Number(offer.generation) !== Number(grant.generation) ||
+      !offer.proposal ||
+      offer.proposal.action !== "lease_approve" ||
+      offer.proposal.client_id !== proposal.client_id ||
+      offer.proposal.request_hash !== proposal.proposal_digest ||
+      Number(offer.proposal.max_calls) !== Number(proposal.max_calls)
+    ) {
+      throw new Error("lease guest offer does not match the reviewed immutable proposal");
+    }
+    if (typeof offer.offer_expiry !== "number" || postOfferNowSec >= offer.offer_expiry) {
+      throw new Error("lease guest offer is expired or invalid");
+    }
+    if (typeof offer.proposal.deadline !== "number" || postOfferNowSec >= offer.proposal.deadline) {
+      throw new Error("lease proposal deadline has expired");
+    }
+
+    const offerOps = Array.isArray(offer.proposal.allowed_ops) ? offer.proposal.allowed_ops : [];
+    const reviewedOps = Array.isArray(proposal.allowed_ops) ? proposal.allowed_ops : [];
+    if (
+      offerOps.length !== reviewedOps.length ||
+      offerOps.some((op, idx) => op !== reviewedOps[idx])
+    ) {
+      throw new Error("lease guest offer allowed_ops mismatch against reviewed proposal");
+    }
+
+    const requestHashBytes = decodeBase64URL(proposal.proposal_digest);
+    const guestPub = decodeBase64URL(offer.guest_public_key);
+    const qBytes = marshalOperationProposal({
+      action: offer.proposal.action,
+      clientId: offer.proposal.client_id,
+      sid: offer.proposal.sid,
+      allowedOps: offerOps,
+      resourceConstraints: offer.proposal.resource_constraints || undefined,
+      maxCalls: BigInt(offer.proposal.max_calls),
+      deadline: BigInt(offer.proposal.deadline),
+      requestHash: requestHashBytes,
+    });
+    const transcriptBytes = marshalGuestOfferTranscript({
+      bindingBytes: verified.parsed.outerB,
+      blobDigest: verified.parsed.blobDigest,
+      proposalBytes: qBytes,
+      bootId: decodeBase64URL(offer.boot_id),
+      challenge: decodeBase64URL(offer.challenge),
+      guestPublicKey: guestPub,
+      offerExpiry: BigInt(offer.offer_expiry),
+    });
+
+    verifyOffer(
+      trustSet,
+      decodeBase64URL(offer.signer_id),
+      decodeBase64URL(offer.offer_signature),
+      transcriptBytes,
+    );
+
+    const opened = await openGrantDEK(unlockedSeed, verified.blobBytes, unlockedRecipientPk);
+    let guestFrame;
+    try {
+      assertOpCurrent(gen);
+      guestFrame = await sealGuestUse(guestPub, opened.dek, transcriptBytes);
+      assertOpCurrent(gen);
+    } finally {
+      wipeBytes(opened.dek);
+    }
+
+    const approveCeremony = await shell.runVerifiedCeremony("lease_approve", {
+      epoch: manifest.vault.epoch,
+      revision: manifest.vault.revision,
+      proposalDigest: proposal.proposal_digest,
+      expectedGen: gen,
+    });
+    assertOpCurrent(gen);
+
+    const postApproveNowSec = sampleNowSec(opts);
+    if (
+      postApproveNowSec >= offer.offer_expiry ||
+      postApproveNowSec >= offer.proposal.deadline ||
+      BigInt(postApproveNowSec) >= verified.parsed.binding.expiresAt
+    ) {
+      throw new Error("lease guest offer or grant expired before approval submission");
+    }
+
+    const approveRes = await shell.fetchVaultAPI(
+      "/leases/v1/approve",
+      "POST",
+      {
+        permit_id: approveCeremony.permit.permit_id,
+        pairing_ref: proposal.pairing_ref,
+        expected_epoch: manifest.vault.epoch,
+        expected_revision: manifest.vault.revision,
+        offer_id: offer.offer_id,
+        guest_frame: encodeBase64URL(guestFrame),
+      },
+      gen,
+    );
+    assertOpCurrent(gen);
+
+    if (
+      approveRes.data &&
+      (approveRes.data.rotated === true ||
+        (Number.isSafeInteger(approveRes.data.generation) && approveRes.data.generation !== grant.generation))
+    ) {
+      cachedUnlockedGrants = cachedUnlockedGrants.filter((g) => !g || g.grant_id !== grant.grant_id);
+    }
+
+    shell.setText("vault-error", "");
+    shell.setText("vault-status", "Delegated lease approved and active in RAM");
+    return approveRes.data;
+  }
+
+  async function listActiveLeases() {
+    const gen = currentGen();
+    const res = await shell.fetchVaultAPI("/leases/v1", "GET", undefined, gen);
+    assertOpCurrent(gen);
+    return res.data && Array.isArray(res.data.leases) ? res.data.leases : [];
+  }
+
+  async function revokeLease(leaseId) {
+    const gen = currentGen();
+    const trimmed = String(leaseId || "").trim();
+    if (!trimmed) {
+      throw new Error("lease_id is required");
+    }
+    await shell.fetchVaultAPI("/leases/v1/" + encodeURIComponent(trimmed), "DELETE", undefined, gen);
+    assertOpCurrent(gen);
+    shell.setText("vault-error", "");
+    shell.setText("vault-status", "Delegated lease revoked immediately");
+    return true;
+  }
+
   return {
     loadManifest,
     createVault,
@@ -1617,6 +1836,10 @@ export function createVaultClient(shell, config) {
     ackPendingGrant,
     executeInteractiveRead,
     deleteVaultGrant,
+    lookupLeaseProposal,
+    approveLeaseProposal,
+    listActiveLeases,
+    revokeLease,
     getUnlockedGrants: () => cachedUnlockedGrants.slice(),
     getManifest: () => cachedManifest,
     lock: () => {

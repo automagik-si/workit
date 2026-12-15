@@ -123,6 +123,7 @@ type vaultGrantEngine struct {
 	nextOpID        uint64
 	inFlight        map[uint64]*vaultInFlightOp
 	onVaultCancel   func(tenant TenantKey, vaultID []byte)
+	onGrantDeleted  func(tenant TenantKey, grantID []byte)
 
 	testHookBeforeCallbackCommit       func(ctx context.Context)
 	testHookAfterRefreshBeforeDispatch func(ctx context.Context)
@@ -470,7 +471,12 @@ func (e *vaultGrantEngine) cancelAndDrainTenant(tenant TenantKey, vaultID []byte
 		op.cancel()
 		waitChans = append(waitChans, op.done)
 	}
+	cancelHook := e.onVaultCancel
 	e.mu.Unlock()
+
+	if cancelHook != nil && len(vaultID) > 0 {
+		cancelHook(norm, cloneBytes(vaultID))
+	}
 
 	for _, ch := range waitChans {
 		<-ch
@@ -493,7 +499,12 @@ func (e *vaultGrantEngine) cancelAndDrainGrant(tenant TenantKey, grantID []byte)
 			waitChans = append(waitChans, op.done)
 		}
 	}
+	grantDeletedHook := e.onGrantDeleted
 	e.mu.Unlock()
+
+	if grantDeletedHook != nil {
+		grantDeletedHook(norm, cloneBytes(grantID))
+	}
 
 	for _, ch := range waitChans {
 		<-ch
@@ -2547,8 +2558,13 @@ func (e *vaultGrantEngine) finalizeVaultGrantDeleteCleanup(
 	}
 
 	delete(e.grantAccounts, grantHex)
+	onGrantDeleted := e.onGrantDeleted
 	e.scheduleSweepLocked(e.nowFn().UTC())
 	e.mu.Unlock()
+
+	if onGrantDeleted != nil {
+		onGrantDeleted(norm, cloneBytes(grantID))
+	}
 
 	e.connections.cancelSealedGrant(norm, grantID)
 

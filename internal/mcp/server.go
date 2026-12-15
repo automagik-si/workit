@@ -73,6 +73,7 @@ type Config struct {
 	CustodyPolicy             CustodyPolicy
 	EnableClientCustody       bool
 	EnableBrowserVault        bool
+	EnableDelegatedLeases     bool
 	VaultRPID                 string
 	UpstreamPasskeyLookupURL  string
 	UpstreamPasskeyCounterURL string
@@ -130,6 +131,8 @@ type Server struct {
 	custody       *guestCustodyEngine
 	vaultAuth     *vaultAuthManager
 	vaultGrants   *vaultGrantEngine
+	leaseStore    LeaseStore
+	leases        *leaseManager
 	artifacts     *artifactStore
 	tools         *toolRegistry
 	mux           *http.ServeMux
@@ -172,13 +175,24 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	grantStore, _ := cfg.TokenStore.(GrantStore)
-	if (cfg.CustodyPolicy.SealedOnly || cfg.EnableClientCustody || cfg.EnableBrowserVault) && grantStore == nil {
+	if (cfg.CustodyPolicy.SealedOnly || cfg.EnableClientCustody || cfg.EnableBrowserVault || cfg.EnableDelegatedLeases) && grantStore == nil {
 		return nil, errMissingGrantStore
+	}
+
+	leaseStore, _ := cfg.TokenStore.(LeaseStore)
+	if cfg.EnableDelegatedLeases && leaseStore == nil {
+		return nil, errMissingLeaseStore
 	}
 
 	if grantStore != nil {
 		if lockErr := lockStartupExchangingGrants(grantStore); lockErr != nil {
 			return nil, fmt.Errorf("lock unresolved exchanging grants on startup: %w", lockErr)
+		}
+	}
+
+	if leaseStore != nil {
+		if bootErr := runStartupLeaseAuditHygiene(leaseStore, cfg.Now().UTC()); bootErr != nil {
+			return nil, fmt.Errorf("run startup lease audit hygiene: %w", bootErr)
 		}
 	}
 
@@ -308,7 +322,7 @@ func NewServer(cfg Config) (*Server, error) {
 	tools.registerArtifactTools(artifacts)
 
 	var custodyEngine *guestCustodyEngine
-	if cfg.EnableClientCustody || (cfg.EnableBrowserVault && len(cfg.GuestSignerKey) > 0) {
+	if cfg.EnableClientCustody || ((cfg.EnableBrowserVault || cfg.EnableDelegatedLeases) && len(cfg.GuestSignerKey) > 0) {
 		custodyEngine, err = newGuestCustodyEngine(guestCustodyConfig{
 			Environment:         cfg.Environment,
 			ResourceURL:         cfg.ResourceURL,
@@ -400,6 +414,53 @@ func NewServer(cfg Config) (*Server, error) {
 		})
 	}
 
+	var leaseMgr *leaseManager
+
+	if cfg.EnableDelegatedLeases {
+		vaultStore, _ := cfg.TokenStore.(VaultStore)
+		leaseMgr = newLeaseManager(leaseManagerConfig{
+			Environment:  cfg.Environment,
+			ResourceURL:  cfg.ResourceURL,
+			BaseURL:      cfg.BaseURL,
+			LeaseStore:   leaseStore,
+			VaultStore:   vaultStore,
+			GrantStore:   grantStore,
+			OAuthAS:      as,
+			Custody:      custodyEngine,
+			VaultGrants:  vaultGrants,
+			Catalog:      tools.catalog,
+			WriteCatalog: tools.writeCatalog,
+			Now:          cfg.Now,
+		})
+
+		as.onFamilyRevoked = func(familyID string) {
+			leaseMgr.RevokeByFamily(familyID, "family_reuse")
+		}
+		as.onTenantSessionsRevoked = func(tenant TenantKey) {
+			leaseMgr.RevokeByTenant(tenant, "sessions_revoked")
+		}
+		conns.onDisconnect = func(tenant TenantKey, provider Provider, account string) {
+			leaseMgr.RevokeByAccount(tenant, provider, account, "provider_disconnect")
+		}
+
+		if vaultGrants != nil {
+			vaultGrants.onVaultCancel = func(tenant TenantKey, vaultID []byte) {
+				leaseMgr.RevokeByVault(tenant, vaultID, "vault_changed")
+			}
+			vaultGrants.onGrantDeleted = func(tenant TenantKey, grantID []byte) {
+				leaseMgr.RevokeByGrant(tenant, grantID, "grant_deleted")
+			}
+		}
+
+		if custodyEngine != nil {
+			custodyEngine.onGrantDeleted = func(tenant TenantKey, grantID []byte) {
+				leaseMgr.RevokeByGrant(tenant, grantID, "grant_deleted")
+			}
+		}
+
+		tools.registerLeaseTools(leaseMgr, cfg.BaseURL)
+	}
+
 	allowedOrigin := make(map[string]struct{}, len(cfg.AllowedOrigins))
 	for _, orig := range cfg.AllowedOrigins {
 		if norm := normalizeOrigin(orig); norm != "" {
@@ -417,6 +478,8 @@ func NewServer(cfg Config) (*Server, error) {
 		custody:       custodyEngine,
 		vaultAuth:     vaultAuth,
 		vaultGrants:   vaultGrants,
+		leaseStore:    leaseStore,
+		leases:        leaseMgr,
 		artifacts:     artifacts,
 		tools:         tools,
 		mux:           http.NewServeMux(),
@@ -427,8 +490,9 @@ func NewServer(cfg Config) (*Server, error) {
 	srv.registerRoutes()
 	srv.registerCustodyRoutes()
 	srv.registerVaultRoutes()
+	srv.registerLeaseRoutes()
 
-	if grantStore != nil {
+	if grantStore != nil || leaseStore != nil {
 		srv.grantPurgeStop = make(chan struct{})
 		srv.grantPurgeDone = make(chan struct{})
 
@@ -629,6 +693,10 @@ func (s *Server) Close() error {
 			<-s.grantPurgeDone
 		}
 
+		if s.leases != nil {
+			s.leases.Close()
+		}
+
 		if s.vaultGrants != nil {
 			s.vaultGrants.Close()
 		}
@@ -662,6 +730,19 @@ var startGrantPurgeWorker = func(s *Server, grants GrantStore, interval time.Dur
 var lockStartupExchangingGrants = func(grants GrantStore) error {
 	if _, err := grants.LockUnresolvedExchangingGrants(grantPurgeContext{}); err != nil {
 		return fmt.Errorf("lock startup exchanging grants: %w", err)
+	}
+
+	return nil
+}
+
+var runStartupLeaseAuditHygiene = func(store LeaseStore, now time.Time) error {
+	if _, err := store.MarkActiveLeasesInterruptedOnBoot(grantPurgeContext{}, now); err != nil {
+		return fmt.Errorf("mark active leases interrupted on boot: %w", err)
+	}
+
+	cutoff := now.UTC().Add(-leaseAuditRetention).Unix()
+	if _, err := store.PurgeExpiredLeaseEvents(grantPurgeContext{}, cutoff); err != nil {
+		return fmt.Errorf("purge expired lease events on boot: %w", err)
 	}
 
 	return nil
@@ -705,8 +786,19 @@ func (c grantPurgeContext) Value(any) any { return nil }
 func (s *Server) sweepExpiredGrants(grants GrantStore) {
 	sweepCtx := grantPurgeContext{stop: s.grantPurgeStop}
 	now := s.nowFn().UTC()
-	_, _ = grants.PurgeExpiredPendingGrants(sweepCtx, now)
-	_, _ = grants.PurgeExpiredGrants(sweepCtx, now)
+
+	if grants != nil {
+		_, _ = grants.PurgeExpiredPendingGrants(sweepCtx, now)
+		_, _ = grants.PurgeExpiredGrants(sweepCtx, now)
+	}
+
+	if s.leases != nil {
+		s.leases.Sweep(now)
+	}
+
+	if s.leaseStore != nil {
+		_, _ = s.leaseStore.PurgeExpiredLeaseEvents(sweepCtx, now.Add(-leaseAuditRetention).Unix())
+	}
 
 	if s.custody != nil {
 		s.custody.Sweep(now)
@@ -849,9 +941,49 @@ func (s *Server) writeDocument(w http.ResponseWriter, r *http.Request, name, tit
 	writeBrowserPage(w, http.StatusOK, name, s.newDocumentPage(name, title), false)
 }
 
+func (s *Server) isLeaseBoundFamily(ctx context.Context, claims TokenClaims) (bool, error) {
+	if !claims.IsBrokerIssued() || !isCanonicalBrokerSessionID(claims.SessionID) {
+		return false, nil
+	}
+
+	if s.leases != nil && s.leases.HasActiveLeaseForFamily(claims.SessionID) {
+		return true, nil
+	}
+
+	if s.leaseStore == nil {
+		return false, nil
+	}
+
+	bound, err := s.leaseStore.IsLeaseFamilyBound(ctx, claims.SessionID)
+	if err != nil {
+		return false, fmt.Errorf("check lease family binding: %w", err)
+	}
+
+	return bound, nil
+}
+
+func (s *Server) rejectLeaseBoundManagementRoute(w http.ResponseWriter, r *http.Request, claims TokenClaims) bool {
+	bound, err := s.isLeaseBoundFamily(r.Context(), claims)
+	if err != nil {
+		writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "lease family check unavailable")
+		return true
+	}
+
+	if bound {
+		writeOAuthError(w, http.StatusForbidden, errCodeLeasePolicyDenied, "management routes are not permitted on lease-bound broker families")
+		return true
+	}
+
+	return false
+}
+
 func (s *Server) handleConnectionsRoot(w http.ResponseWriter, r *http.Request) {
 	claims, ok := s.authenticateBearer(w, r)
 	if !ok {
+		return
+	}
+
+	if s.rejectLeaseBoundManagementRoute(w, r, claims) {
 		return
 	}
 
@@ -879,6 +1011,10 @@ func (s *Server) handleConnectionsSubpath(w http.ResponseWriter, r *http.Request
 
 	claims, ok := s.authenticateBearer(w, r)
 	if !ok {
+		return
+	}
+
+	if s.rejectLeaseBoundManagementRoute(w, r, claims) {
 		return
 	}
 
@@ -922,6 +1058,10 @@ func (s *Server) handleConnectionsSubpath(w http.ResponseWriter, r *http.Request
 
 		provider := Provider(strings.ToLower(parts[0]))
 		s.connections.handleDeleteConnection(w, r, claims, provider, account, func() {
+			if s.leases != nil {
+				s.leases.RevokeByAccount(claims.TenantKey(), provider, account, "provider_disconnect")
+			}
+
 			if s.artifacts != nil {
 				s.artifacts.PurgeAccount(claims.TenantKey(), provider, account)
 			}
@@ -1159,6 +1299,7 @@ type jsonRPCRequest struct {
 type jsonRPCError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
 }
 
 type jsonRPCResponse struct {
@@ -1294,8 +1435,14 @@ func (s *Server) handleMCPPost(w http.ResponseWriter, r *http.Request, claims To
 
 	dispatchCtx := r.Context()
 
+	leaseBound, leaseBoundErr := s.isLeaseBoundFamily(dispatchCtx, claims)
+	if leaseBoundErr != nil {
+		writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "lease family check unavailable")
+		return
+	}
+
 	if rawGrantHandle != "" {
-		if req.Method != "tools/call" || s.custody == nil {
+		if leaseBound || req.Method != "tools/call" || s.custody == nil {
 			writeJSONResponse(w, http.StatusForbidden, jsonRPCResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,
@@ -1325,7 +1472,12 @@ func (s *Server) handleMCPPost(w http.ResponseWriter, r *http.Request, claims To
 		dispatchCtx = withResolvedGrantExecution(dispatchCtx, exec)
 	}
 
-	resp := s.dispatchJSONRPC(dispatchCtx, claims, sess.Profile, req)
+	resp, deadFamily := s.dispatchJSONRPC(dispatchCtx, claims, sess.Profile, req, leaseBound)
+	if deadFamily {
+		s.writeUnauthorizedWithScope(w, scopeRead)
+		return
+	}
+
 	s.writeMCPResponse(w, r, resp)
 }
 
@@ -1376,22 +1528,41 @@ func (s *Server) handleMCPDelete(w http.ResponseWriter, r *http.Request, claims 
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) dispatchJSONRPC(ctx context.Context, claims TokenClaims, profile string, req jsonRPCRequest) jsonRPCResponse {
+func (s *Server) dispatchJSONRPC(
+	ctx context.Context,
+	claims TokenClaims,
+	profile string,
+	req jsonRPCRequest,
+	leaseBound bool,
+) (jsonRPCResponse, bool) {
 	switch req.Method {
 	case "ping":
 		return jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result:  map[string]any{},
-		}
+		}, false
 	case "tools/list":
+		var toolList []mcpToolDefinition
+
+		if leaseBound {
+			var allowed map[string]struct{}
+			if s.leases != nil {
+				allowed = s.leases.ActiveLeaseAllowedTools(claims.SessionID)
+			}
+
+			toolList = s.tools.listForLeaseBoundFamily(profile, claims, allowed, s.cfg.EnableDelegatedLeases && s.leases != nil)
+		} else {
+			toolList = s.tools.listForClaims(profile, claims)
+		}
+
 		return jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
-				"tools": s.tools.listForClaims(profile, claims),
+				"tools": toolList,
 			},
-		}
+		}, false
 	case "tools/call":
 		var params struct {
 			Name      string          `json:"name"`
@@ -1403,29 +1574,103 @@ func (s *Server) dispatchJSONRPC(ctx context.Context, claims TokenClaims, profil
 				JSONRPC: "2.0",
 				ID:      req.ID,
 				Error:   &jsonRPCError{Code: -32602, Message: "invalid tools/call params"},
-			}
+			}, false
 		}
 
-		res, errCode, err := s.tools.call(ctx, claims, profile, strings.TrimSpace(params.Name), params.Arguments)
+		toolName := strings.TrimSpace(params.Name)
+		callCtx := ctx
+
+		if leaseBound && toolName != toolNameWorkitLeaseRequest {
+			if isForbiddenLeaseTool(toolName) && toolName != toolNameWorkitRead {
+				return jsonRPCResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Error: &jsonRPCError{
+						Code:    -32003,
+						Message: errLeaseOperationDenied.Error(),
+						Data:    map[string]any{leaseFieldError: errCodeLeasePolicyDenied, custodyConstraintTool: toolName},
+					},
+				}, false
+			}
+
+			if s.leases == nil {
+				return jsonRPCResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Error: &jsonRPCError{
+						Code:    -32003,
+						Message: "unlock_required: delegated lease requires human unlock at /unlock",
+						Data:    map[string]any{leaseFieldError: errCodeLeaseUnlockRequired, "unlock_url": vaultUnlockReturnPath},
+					},
+				}, false
+			}
+
+			leaseCtx, exec, releaseLease, prepErr := s.leases.PrepareDispatch(ctx, claims, toolName, params.Arguments)
+			if prepErr != nil {
+				if errors.Is(prepErr, errLeaseFamilyInactive) {
+					return jsonRPCResponse{}, true
+				}
+
+				if errors.Is(prepErr, errLeaseUnlockRequired) {
+					return jsonRPCResponse{
+						JSONRPC: "2.0",
+						ID:      req.ID,
+						Error: &jsonRPCError{
+							Code:    -32003,
+							Message: "unlock_required: active delegated lease required; unlock at /unlock",
+							Data:    map[string]any{leaseFieldError: errCodeLeaseUnlockRequired, "unlock_url": vaultUnlockReturnPath},
+						},
+					}, false
+				}
+
+				if errors.Is(prepErr, errLeaseOperationDenied) || errors.Is(prepErr, errLeaseCallCapExceeded) {
+					return jsonRPCResponse{
+						JSONRPC: "2.0",
+						ID:      req.ID,
+						Error: &jsonRPCError{
+							Code:    -32003,
+							Message: prepErr.Error(),
+							Data:    map[string]any{leaseFieldError: errCodeLeasePolicyDenied},
+						},
+					}, false
+				}
+
+				return jsonRPCResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Error: &jsonRPCError{
+						Code:    -32000,
+						Message: "temporarily_unavailable: " + prepErr.Error(),
+						Data:    map[string]any{leaseFieldError: "temporarily_unavailable"},
+					},
+				}, false
+			}
+
+			defer releaseLease()
+
+			callCtx = withResolvedGrantExecution(leaseCtx, exec)
+		}
+
+		res, errCode, err := s.tools.call(callCtx, claims, profile, toolName, params.Arguments)
 		if err != nil {
 			return jsonRPCResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,
 				Error:   &jsonRPCError{Code: errCode, Message: err.Error()},
-			}
+			}, false
 		}
 
 		return jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result:  res,
-		}
+		}, false
 	default:
 		return jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Error:   &jsonRPCError{Code: -32601, Message: "method not found: " + req.Method},
-		}
+		}, false
 	}
 }
 

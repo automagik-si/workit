@@ -1103,9 +1103,20 @@ func (f *providerFactory) m365Client(ctx context.Context, tenant TenantKey, acco
 			return nil, StoredCredential{}, err
 		}
 
-		client, err := f.m365AccessTokenClient(ctx, exec.accessToken)
-		if err != nil {
-			return nil, StoredCredential{}, err
+		var client *msgraph.Client
+
+		if exec.onUnauthorized != nil && useRes.HTTPClient != nil {
+			opts := []msgraph.Option{msgraph.WithHTTPClient(useRes.HTTPClient)}
+			if f.m365GraphBaseURL != "" {
+				opts = append(opts, msgraph.WithBaseURL(f.m365GraphBaseURL))
+			}
+
+			client = msgraph.NewClientWithTokenSource(nil, opts...)
+		} else {
+			client, err = f.m365AccessTokenClient(ctx, exec.accessToken)
+			if err != nil {
+				return nil, StoredCredential{}, err
+			}
 		}
 
 		return client, StoredCredential{

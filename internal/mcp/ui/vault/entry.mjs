@@ -217,6 +217,7 @@ export function bootstrapVaultBrowserUI(win, doc) {
   let displayedVaultVersion = null;
   let displayedSlotsById = new Map();
   let displayedGrantsById = new Map();
+  let displayedLeaseProposal = null;
   const blankedSelects = new Set();
 
   function cancelPendingRecoveryConfirm(reason) {
@@ -231,9 +232,14 @@ export function bootstrapVaultBrowserUI(win, doc) {
     displayedVaultVersion = null;
     displayedSlotsById = new Map();
     displayedGrantsById = new Map();
+    displayedLeaseProposal = null;
     setCheckboxChecked(doc, "vault-remove-slot-confirm", false);
     setCheckboxChecked(doc, "vault-delete-grant-confirm", false);
     setCheckboxChecked(doc, "vault-exec-approve-check", false);
+    setCheckboxChecked(doc, "lease-approve-confirm", false);
+    setInputValue(doc, "lease-pairing-ref-input", "");
+    shell.setText("lease-proposal-summary", "");
+    shell.setText("lease-active-list", "");
     cancelPendingRecoveryConfirm("vault cleared during recovery confirmation");
   });
 
@@ -343,6 +349,9 @@ export function bootstrapVaultBrowserUI(win, doc) {
       !sameSlotTarget(prevSelectedSlot, nextSelectedSlot)
     ) {
       setCheckboxChecked(doc, "vault-remove-slot-confirm", false);
+    }
+    if (!sameVaultVersion(prevVaultVersion, nextVaultVersion)) {
+      setCheckboxChecked(doc, "lease-approve-confirm", false);
     }
     displayedVaultVersion = nextVaultVersion;
     displayedSlotsById = nextSlotsById;
@@ -838,12 +847,187 @@ export function bootstrapVaultBrowserUI(win, doc) {
       })().catch((err) => reportError(err, "Interactive read execution failed"));
     });
 
+    const formatLeaseProposalText = (p) => {
+      if (!p) {
+        return "";
+      }
+      const ops = Array.isArray(p.allowed_ops) ? p.allowed_ops.join(", ") : "";
+      const constraints =
+        p.resource_constraints && typeof p.resource_constraints === "object"
+          ? Object.keys(p.resource_constraints)
+              .sort()
+              .map((k) => String(k) + "=" + String(p.resource_constraints[k]))
+              .join(", ")
+          : "";
+      return [
+        "Client ID: " + String(p.client_id || ""),
+        "Provider: " + String(p.provider || ""),
+        "Account: " + String(p.account || ""),
+        "Allowed ops: " + ops,
+        "Constraints: " + constraints,
+        "Max duration: " + String(p.requested_duration_s || 0) + "s",
+        "Max calls: " + String(p.max_calls || 0),
+        "Disclosure: " + String(p.disclosure_summary || ""),
+        "Proposal expires: " + String(p.expires_at || ""),
+      ].join("\n");
+    };
+
+    const renderActiveLeases = (leases) => {
+      const items = Array.isArray(leases) ? leases : [];
+      if (items.length === 0) {
+        shell.setText("lease-active-list", "No active delegated leases.");
+        setSelectOptions(doc, "lease-revoke-select", []);
+        return;
+      }
+      shell.setText(
+        "lease-active-list",
+        "Active delegated leases: " +
+          items
+            .map(
+              (l) =>
+                String(l.client_id) +
+                " -> " +
+                String(l.provider) +
+                ":" +
+                String(l.account) +
+                " (" +
+                String(l.used_calls) +
+                "/" +
+                String(l.max_calls) +
+                " calls, expires " +
+                String(l.expires_at) +
+                ")",
+            )
+            .join("; "),
+      );
+      setSelectOptions(
+        doc,
+        "lease-revoke-select",
+        items.map((l) => ({
+          value: l.lease_id,
+          label:
+            String(l.client_id) +
+            " — " +
+            String(l.provider) +
+            ":" +
+            String(l.account) +
+            " (" +
+            String(l.lease_id).slice(0, 8) +
+            ")",
+        })),
+      );
+    };
+
+    const refreshActiveLeases = async () => {
+      try {
+        const leases = await client.listActiveLeases();
+        renderActiveLeases(leases);
+      } catch {
+        // Delegated leases may be disabled (404); leave list silent on bootstrap.
+      }
+    };
+
+    bindEvent(doc, "lease-pairing-ref-input", "input", () => {
+      displayedLeaseProposal = null;
+      setCheckboxChecked(doc, "lease-approve-confirm", false);
+      shell.setText("lease-proposal-summary", "");
+    });
+
+    bindClick(doc, "lease-lookup-btn", () => {
+      void (async () => {
+        setCheckboxChecked(doc, "lease-approve-confirm", false);
+        const pairingRef = readInputValue(doc, "lease-pairing-ref-input").trim();
+        await ensureSessionAndManifest();
+        const proposal = await client.lookupLeaseProposal({ pairingRef });
+        displayedLeaseProposal = proposal;
+        shell.setText("lease-proposal-summary", formatLeaseProposalText(proposal));
+        shell.setText("vault-error", "");
+        shell.setText("vault-status", "Review lease request details and check approval before activating.");
+      })().catch((err) => {
+        displayedLeaseProposal = null;
+        setCheckboxChecked(doc, "lease-approve-confirm", false);
+        shell.setText("lease-proposal-summary", "");
+        reportError(err, "Lease request lookup failed");
+      });
+    });
+
+    bindClick(doc, "lease-approve-btn", () => {
+      void (async () => {
+        if (!isCheckboxChecked(doc, "lease-approve-confirm")) {
+          throw new Error("check the approval box after reviewing the delegated lease details");
+        }
+        const capturedProposal = displayedLeaseProposal ? Object.assign({}, displayedLeaseProposal) : null;
+        const capturedVaultVersion = displayedVaultVersion ? Object.assign({}, displayedVaultVersion) : null;
+        if (!capturedProposal || !capturedProposal.pairing_ref || !capturedProposal.grant || !capturedVaultVersion) {
+          setCheckboxChecked(doc, "lease-approve-confirm", false);
+          throw new Error("look up a valid lease pairing reference before approving");
+        }
+        const manifest = await ensureSessionAndManifest();
+        const freshVault = manifest && manifest.has_vault && manifest.vault ? manifest.vault : null;
+        if (
+          !freshVault ||
+          freshVault.vault_id !== capturedVaultVersion.vaultId ||
+          freshVault.epoch !== capturedVaultVersion.epoch ||
+          freshVault.revision !== capturedVaultVersion.revision
+        ) {
+          setCheckboxChecked(doc, "lease-approve-confirm", false);
+          throw new Error("vault state changed before lease approval; review and approve again");
+        }
+        let grant = findGrantById(manifest, capturedProposal.grant.grant_id);
+        if (!grant || !grant.blob || !client.getUnlockedState().unlocked) {
+          await client.unlockWithPasskey({ manifest });
+          renderManifestState(manifest);
+          grant = findGrantById(manifest, capturedProposal.grant.grant_id);
+        }
+        if (!grant || !grant.blob) {
+          setCheckboxChecked(doc, "lease-approve-confirm", false);
+          throw new Error("matching vault grant is unavailable; unlock and review again");
+        }
+        await client.approveLeaseProposal({
+          manifest,
+          proposal: capturedProposal,
+          grant,
+        });
+        displayedLeaseProposal = null;
+        setCheckboxChecked(doc, "lease-approve-confirm", false);
+        setInputValue(doc, "lease-pairing-ref-input", "");
+        shell.setText("lease-proposal-summary", "");
+        const updated = await client.loadManifest();
+        renderManifestState(updated);
+        await refreshActiveLeases();
+      })().catch((err) => reportError(err, "Delegated lease approval failed"));
+    });
+
+    bindClick(doc, "lease-refresh-btn", () => {
+      void (async () => {
+        await ensureSessionAndManifest();
+        const leases = await client.listActiveLeases();
+        renderActiveLeases(leases);
+      })().catch((err) => reportError(err, "Refresh active leases failed"));
+    });
+
+    bindClick(doc, "lease-revoke-btn", () => {
+      void (async () => {
+        const leaseId = readInputValue(doc, "lease-revoke-select").trim();
+        if (!leaseId) {
+          throw new Error("select an active delegated lease to revoke");
+        }
+        await ensureSessionAndManifest();
+        await client.revokeLease(leaseId);
+        const leases = await client.listActiveLeases();
+        renderActiveLeases(leases);
+      })().catch((err) => reportError(err, "Lease revocation failed"));
+    });
+
     void shell.loadSession().then((sess) => {
       if (sess && sess.authenticated) {
         return client
           .loadManifest()
           .then((manifest) => {
             renderManifestState(manifest);
+            if (manifest && manifest.delegated_leases_enabled === true) {
+              return refreshActiveLeases().then(() => manifest);
+            }
             return manifest;
           })
           .catch(() => null);

@@ -162,6 +162,10 @@ const (
 	subkeyDomainOAuthOwnerIndex    = "workit-mcp:oauth-owner-index"
 	subkeyDomainGrantOwnerTag      = grantOwnerTagDomain
 	subkeyDomainGrantAccountTag    = grantAccountTagDomain
+	subkeyDomainLeaseTag           = leaseTagDomain
+	subkeyDomainLeaseOwnerTag      = leaseOwnerTagDomain
+	subkeyDomainLeaseFamilyTag     = leaseFamilyTagDomain
+	subkeyDomainLeaseClientTag     = leaseClientTagDomain
 	subkeyDomainCursor             = cursorDomainLabel
 )
 
@@ -176,6 +180,10 @@ var serviceMasterSubkeyDomains = []string{
 	subkeyDomainOAuthOwnerIndex,
 	subkeyDomainGrantOwnerTag,
 	subkeyDomainGrantAccountTag,
+	subkeyDomainLeaseTag,
+	subkeyDomainLeaseOwnerTag,
+	subkeyDomainLeaseFamilyTag,
+	subkeyDomainLeaseClientTag,
 	subkeyDomainCursor,
 }
 
@@ -272,6 +280,7 @@ type SQLiteTokenStore struct {
 	oauthOwnerIndexKey  []byte
 	grantOwnerTagKey    []byte
 	grantAccountTagKey  []byte
+	leaseTags           leaseAuditTagKeys
 	maxOAuthClients     int
 	familyLookupTimeout time.Duration
 	nowFn               func() time.Time
@@ -327,6 +336,11 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 		return nil, err
 	}
 
+	leaseTags, err := deriveLeaseAuditTagKeys(masterKey)
+	if err != nil {
+		return nil, err
+	}
+
 	// Lock the database file down before SQLite touches it: the -wal and -shm
 	// sidecars inherit the mode of the main file when WAL mode creates them.
 	dbFile, inMemory, resolveErr := ResolveSQLiteDBPath(trimmedPath)
@@ -366,6 +380,7 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 		oauthOwnerIndexKey: oauthOwnerIndexKey,
 		grantOwnerTagKey:   grantOwnerTagKey,
 		grantAccountTagKey: grantAccountTagKey,
+		leaseTags:          leaseTags,
 		maxOAuthClients:    maxPersistedOAuthClients,
 	}
 
@@ -695,6 +710,10 @@ func initSQLiteTokenSchema(ctx context.Context, db *sql.DB) error {
 	}
 
 	if err := ensureVaultSchema(ctx, db); err != nil {
+		return err
+	}
+
+	if err := ensureLeaseSchema(ctx, db); err != nil {
 		return err
 	}
 
@@ -1510,6 +1529,7 @@ type MemoryTokenStore struct {
 	masterKey          []byte
 	grantOwnerTagKey   []byte
 	grantAccountTagKey []byte
+	leaseTags          leaseAuditTagKeys
 	entries            map[memoryCredKey]memoryCredEntry
 	grants             map[string]GrantHead
 	grantByAccount     map[memoryGrantAccountKey]string
@@ -1517,6 +1537,8 @@ type MemoryTokenStore struct {
 	vaultByOwner       map[string]string
 	vaultSlots         map[string]map[string]VaultSlot
 	vaultGrants        map[string]VaultGrantBody
+	nextLeaseEventID   int64
+	leaseEvents        []LeaseEventRecord
 	oauthState         *memoryOAuthStateStore
 	nowFn              func() time.Time
 }
@@ -1559,10 +1581,16 @@ func NewMemoryTokenStore(masterKey []byte) (*MemoryTokenStore, error) {
 		return nil, err
 	}
 
+	leaseTags, err := deriveLeaseAuditTagKeys(rawKey)
+	if err != nil {
+		return nil, err
+	}
+
 	return &MemoryTokenStore{
 		masterKey:          subkey,
 		grantOwnerTagKey:   grantOwnerTagKey,
 		grantAccountTagKey: grantAccountTagKey,
+		leaseTags:          leaseTags,
 		entries:            make(map[memoryCredKey]memoryCredEntry),
 		grants:             make(map[string]GrantHead),
 		grantByAccount:     make(map[memoryGrantAccountKey]string),
@@ -1635,6 +1663,17 @@ func (m *MemoryTokenStore) liveOAuthFamilyNow(
 	nowFn func() time.Time,
 ) (bool, error) {
 	return m.oauthState.liveOAuthFamilyNow(ctx, tenant, familyID, clientID, scopes, nowFn)
+}
+
+func (m *MemoryTokenStore) liveOAuthFamilyExpiry(
+	ctx context.Context,
+	tenant TenantKey,
+	familyID string,
+	clientID string,
+	scopes []string,
+	nowFn func() time.Time,
+) (time.Time, bool, error) {
+	return m.oauthState.liveOAuthFamilyExpiry(ctx, tenant, familyID, clientID, scopes, nowFn)
 }
 
 // RevokeTenantSessions deletes all in-memory OAuth refresh sessions owned by tenant.
@@ -2049,6 +2088,17 @@ type clockedOAuthStateStore interface {
 		scopes []string,
 		nowFn func() time.Time,
 	) (bool, error)
+}
+
+type oauthFamilyExpiryStore interface {
+	liveOAuthFamilyExpiry(
+		ctx context.Context,
+		tenant TenantKey,
+		familyID string,
+		clientID string,
+		scopes []string,
+		nowFn func() time.Time,
+	) (time.Time, bool, error)
 }
 
 func equalScopeSets(left, right []string) bool {
@@ -2804,6 +2854,12 @@ func (s *SQLiteTokenStore) rotateOAuthRefreshToken(
 				return fmt.Errorf("revoke oauth refresh family tokens: %w", revTokErr)
 			}
 
+			outRec = refreshTokenRecord{
+				FamilyID:       familyID,
+				ClientID:       rec.ClientID,
+				Subject:        rec.Subject,
+				UpstreamIssuer: rec.UpstreamIssuer,
+			}
 			status = refreshRotateReusedOrRevoked
 
 			return nil
@@ -2829,6 +2885,12 @@ func (s *SQLiteTokenStore) rotateOAuthRefreshToken(
 		}
 
 		if affected != 1 {
+			outRec = refreshTokenRecord{
+				FamilyID:       familyID,
+				ClientID:       rec.ClientID,
+				Subject:        rec.Subject,
+				UpstreamIssuer: rec.UpstreamIssuer,
+			}
 			status = refreshRotateReusedOrRevoked
 			return nil
 		}
@@ -2907,34 +2969,46 @@ func (s *SQLiteTokenStore) liveOAuthFamilyNow(
 	scopes []string,
 	nowFn func() time.Time,
 ) (bool, error) {
+	_, live, err := s.liveOAuthFamilyExpiry(ctx, tenant, familyID, clientID, scopes, nowFn)
+	return live, err
+}
+
+func (s *SQLiteTokenStore) liveOAuthFamilyExpiry(
+	ctx context.Context,
+	tenant TenantKey,
+	familyID string,
+	clientID string,
+	scopes []string,
+	nowFn func() time.Time,
+) (time.Time, bool, error) {
 	if s == nil || s.db == nil {
-		return false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, errNilDatabase)
+		return time.Time{}, false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, errNilDatabase)
 	}
 
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, ctxErr)
+		return time.Time{}, false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, ctxErr)
 	}
 
 	if !isCanonicalBrokerSessionID(familyID) {
-		return false, nil
+		return time.Time{}, false, nil
 	}
 
 	if clientID == "" || strings.TrimSpace(clientID) != clientID {
-		return false, nil
+		return time.Time{}, false, nil
 	}
 
 	normTenant := tenant.normalized()
 	if err := normTenant.Validate(); err != nil {
-		return false, nil
+		return time.Time{}, false, nil
 	}
 
 	ownerDigest, err := oauthOwnerDigest(s.oauthOwnerIndexKey, normTenant)
 	if err != nil {
 		if errors.Is(err, ErrInvalidMasterKey) {
-			return false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, err)
+			return time.Time{}, false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, err)
 		}
 
-		return false, nil
+		return time.Time{}, false, nil
 	}
 
 	if nowFn == nil {
@@ -2981,27 +3055,27 @@ func (s *SQLiteTokenStore) liveOAuthFamilyNow(
 	if queryErr != nil {
 		if errors.Is(queryErr, sql.ErrNoRows) {
 			if budgetErr := checkLookupBudget(); budgetErr != nil {
-				return false, budgetErr
+				return time.Time{}, false, budgetErr
 			}
 
-			return false, nil
+			return time.Time{}, false, nil
 		}
 
-		return false, fmt.Errorf("%w: query live oauth family: %w", errBrokerSessionUnavailable, queryErr)
+		return time.Time{}, false, fmt.Errorf("%w: query live oauth family: %w", errBrokerSessionUnavailable, queryErr)
 	}
 
 	if budgetErr := checkLookupBudget(); budgetErr != nil {
-		return false, budgetErr
+		return time.Time{}, false, budgetErr
 	}
 
 	plain, decErr := decryptWithAAD(s.oauthRefreshKey, oauthRefreshTokenAAD(tokenHash, familyID), ct)
 	if decErr != nil {
-		return false, fmt.Errorf("%w: decrypt live oauth family: %w", errBrokerSessionUnavailable, decErr)
+		return time.Time{}, false, fmt.Errorf("%w: decrypt live oauth family: %w", errBrokerSessionUnavailable, decErr)
 	}
 
 	var rec refreshTokenRecord
 	if unmarshalErr := json.Unmarshal(plain, &rec); unmarshalErr != nil {
-		return false, fmt.Errorf("%w: decode live oauth family: %w", errBrokerSessionUnavailable, unmarshalErr)
+		return time.Time{}, false, fmt.Errorf("%w: decode live oauth family: %w", errBrokerSessionUnavailable, unmarshalErr)
 	}
 
 	recTenant := TenantKey{Issuer: rec.UpstreamIssuer, Subject: rec.Subject}.normalized()
@@ -3013,28 +3087,28 @@ func (s *SQLiteTokenStore) liveOAuthFamilyNow(
 		strings.TrimSpace(rec.ClientID) != rec.ClientID ||
 		recTenant.Validate() != nil ||
 		recTenant != normTenant {
-		return false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, errInconsistentRefreshRecord)
+		return time.Time{}, false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, errInconsistentRefreshRecord)
 	}
 
 	if rec.ClientID != clientID || !equalScopeSets(rec.Scopes, scopes) {
 		if budgetErr := checkLookupBudget(); budgetErr != nil {
-			return false, budgetErr
+			return time.Time{}, false, budgetErr
 		}
 
-		return false, nil
+		return time.Time{}, false, nil
 	}
 
 	postNow := nowFn().UTC()
 
 	if budgetErr := checkLookupBudget(); budgetErr != nil {
-		return false, budgetErr
+		return time.Time{}, false, budgetErr
 	}
 
 	if outerExpiresAt < postNow.UnixNano() || postNow.After(rec.ExpiresAt.UTC()) {
-		return false, nil
+		return time.Time{}, false, nil
 	}
 
-	return true, nil
+	return rec.ExpiresAt.UTC(), true, nil
 }
 
 func pruneExpiredRefreshState(ctx context.Context, conn *sql.Conn, now time.Time) error {
@@ -3085,6 +3159,7 @@ type memoryOAuthStateStore struct {
 	authCodes     map[string]*authCodeRecord
 	refreshTokens map[string]*refreshTokenRecord
 	families      map[string]*memoryRefreshFamily
+	leaseFamilies map[string]int64
 }
 
 func newMemoryOAuthStateStore() *memoryOAuthStateStore {
@@ -3095,6 +3170,7 @@ func newMemoryOAuthStateStore() *memoryOAuthStateStore {
 		authCodes:     make(map[string]*authCodeRecord),
 		refreshTokens: make(map[string]*refreshTokenRecord),
 		families:      make(map[string]*memoryRefreshFamily),
+		leaseFamilies: make(map[string]int64),
 	}
 }
 
@@ -3357,6 +3433,7 @@ func (m *memoryOAuthStateStore) RevokeTenantSessions(ctx context.Context, tenant
 
 	for famID := range matchedFamilies {
 		delete(m.families, famID)
+		delete(m.leaseFamilies, famID)
 	}
 
 	return nil
@@ -3400,7 +3477,12 @@ func (m *memoryOAuthStateStore) rotateOAuthRefreshToken(
 			}
 		}
 
-		return refreshTokenRecord{}, refreshRotateReusedOrRevoked, nil
+		return refreshTokenRecord{
+			FamilyID:       rec.FamilyID,
+			ClientID:       rec.ClientID,
+			Subject:        rec.Subject,
+			UpstreamIssuer: rec.UpstreamIssuer,
+		}, refreshRotateReusedOrRevoked, nil
 	}
 
 	if rec.ClientID != clientID || nowUTC.After(rec.ExpiresAt) {
@@ -3449,21 +3531,33 @@ func (m *memoryOAuthStateStore) liveOAuthFamilyNow(
 	scopes []string,
 	nowFn func() time.Time,
 ) (bool, error) {
+	_, live, err := m.liveOAuthFamilyExpiry(ctx, tenant, familyID, clientID, scopes, nowFn)
+	return live, err
+}
+
+func (m *memoryOAuthStateStore) liveOAuthFamilyExpiry(
+	ctx context.Context,
+	tenant TenantKey,
+	familyID string,
+	clientID string,
+	scopes []string,
+	nowFn func() time.Time,
+) (time.Time, bool, error) {
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, ctxErr)
+		return time.Time{}, false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, ctxErr)
 	}
 
 	if !isCanonicalBrokerSessionID(familyID) {
-		return false, nil
+		return time.Time{}, false, nil
 	}
 
 	if clientID == "" || strings.TrimSpace(clientID) != clientID {
-		return false, nil
+		return time.Time{}, false, nil
 	}
 
 	normTenant := tenant.normalized()
 	if err := normTenant.Validate(); err != nil {
-		return false, nil
+		return time.Time{}, false, nil
 	}
 
 	if nowFn == nil {
@@ -3475,12 +3569,12 @@ func (m *memoryOAuthStateStore) liveOAuthFamilyNow(
 
 	fam, ok := m.families[familyID]
 	if !ok || fam == nil || fam.revoked || fam.owner != normTenant || fam.currentTokenHash == "" {
-		return false, nil
+		return time.Time{}, false, nil
 	}
 
 	rec, ok := m.refreshTokens[fam.currentTokenHash]
 	if !ok || rec == nil || rec.Used {
-		return false, nil
+		return time.Time{}, false, nil
 	}
 
 	recTenant := TenantKey{Issuer: rec.UpstreamIssuer, Subject: rec.Subject}.normalized()
@@ -3490,28 +3584,28 @@ func (m *memoryOAuthStateStore) liveOAuthFamilyNow(
 		strings.TrimSpace(rec.ClientID) != rec.ClientID ||
 		recTenant.Validate() != nil ||
 		recTenant != normTenant {
-		return false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, errInconsistentRefreshRecord)
+		return time.Time{}, false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, errInconsistentRefreshRecord)
 	}
 
 	if rec.ClientID != clientID || !equalScopeSets(rec.Scopes, scopes) {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, ctxErr)
+			return time.Time{}, false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, ctxErr)
 		}
 
-		return false, nil
+		return time.Time{}, false, nil
 	}
 
 	nowUTC := nowFn().UTC()
 
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, ctxErr)
+		return time.Time{}, false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, ctxErr)
 	}
 
 	if nowUTC.After(rec.ExpiresAt.UTC()) {
-		return false, nil
+		return time.Time{}, false, nil
 	}
 
-	return true, nil
+	return rec.ExpiresAt.UTC(), true, nil
 }
 
 func (m *memoryOAuthStateStore) pruneRefreshLocked(nowUTC time.Time) {
@@ -3535,6 +3629,7 @@ func (m *memoryOAuthStateStore) pruneRefreshLocked(nowUTC time.Time) {
 	for famID, fam := range m.families {
 		if _, hasTokens := activeFamilies[famID]; !hasTokens && fam.updatedAt.Before(staleCutoff) {
 			delete(m.families, famID)
+			delete(m.leaseFamilies, famID)
 		}
 	}
 }

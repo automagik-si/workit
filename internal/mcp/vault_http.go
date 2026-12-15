@@ -115,17 +115,18 @@ type vaultManifestSignerHTTP struct {
 }
 
 type vaultManifestHTTPResponse struct {
-	Environment  string                          `json:"environment"`
-	ResourceURL  string                          `json:"resource_url"`
-	Issuer       string                          `json:"issuer"`
-	Subject      string                          `json:"subject"`
-	RPID         string                          `json:"rp_id"`
-	HasVault     bool                            `json:"has_vault"`
-	Exists       bool                            `json:"exists"`
-	Vault        *vaultManifestVaultHTTP         `json:"vault,omitempty"`
-	Credentials  []vaultManifestCredentialHTTP   `json:"credentials"`
-	Grants       []vaultManifestGrantSummaryHTTP `json:"grants"`
-	GuestSigners []vaultManifestSignerHTTP       `json:"guest_signers"`
+	Environment            string                          `json:"environment"`
+	ResourceURL            string                          `json:"resource_url"`
+	Issuer                 string                          `json:"issuer"`
+	Subject                string                          `json:"subject"`
+	RPID                   string                          `json:"rp_id"`
+	HasVault               bool                            `json:"has_vault"`
+	Exists                 bool                            `json:"exists"`
+	Vault                  *vaultManifestVaultHTTP         `json:"vault,omitempty"`
+	Credentials            []vaultManifestCredentialHTTP   `json:"credentials"`
+	Grants                 []vaultManifestGrantSummaryHTTP `json:"grants"`
+	GuestSigners           []vaultManifestSignerHTTP       `json:"guest_signers"`
+	DelegatedLeasesEnabled bool                            `json:"delegated_leases_enabled,omitempty"`
 }
 
 type vaultUnlockHTTPRequest struct {
@@ -213,14 +214,15 @@ func (s *Server) handleVaultManifest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := vaultManifestHTTPResponse{
-		Environment:  envLabel,
-		ResourceURL:  s.vaultAuth.resourceURL,
-		Issuer:       sess.Tenant.Issuer,
-		Subject:      sess.Subject,
-		RPID:         s.vaultAuth.rpID,
-		Credentials:  []vaultManifestCredentialHTTP{},
-		Grants:       []vaultManifestGrantSummaryHTTP{},
-		GuestSigners: s.manifestGuestSigners(),
+		Environment:            envLabel,
+		ResourceURL:            s.vaultAuth.resourceURL,
+		Issuer:                 sess.Tenant.Issuer,
+		Subject:                sess.Subject,
+		RPID:                   s.vaultAuth.rpID,
+		Credentials:            []vaultManifestCredentialHTTP{},
+		Grants:                 []vaultManifestGrantSummaryHTTP{},
+		GuestSigners:           s.manifestGuestSigners(),
+		DelegatedLeasesEnabled: s.cfg.EnableDelegatedLeases && s.leases != nil,
 	}
 
 	if s.vaultAuth.upstreamClientID != "" && s.vaultAuth.upstreamClientKey != "" {

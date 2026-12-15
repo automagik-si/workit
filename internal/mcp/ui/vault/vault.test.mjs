@@ -2062,3 +2062,306 @@ test("Finding 6: delayed Web Crypto unwrap/recovery across lock, pagehide, visib
     assert.equal(elements.get("vault-recovery-display").textContent, "");
   }
 });
+
+test("Phase 2B-7: delegated lease lookup, offer verification, guest-use approval, listing, and revoke", async () => {
+  const { window, document, elements } = makeTemplateDOM();
+  const nodeCrypto = await import("node:crypto");
+  const vecs = JSON.parse(readFileSync(vectorsPath, "utf8"));
+  const vCase = vecs.cases[1];
+  const signerIdBytes = fromHex(vCase.signer_id_hex);
+  const signerSeed = fromHex(vCase.signer_seed_hex);
+  const pkcs8Prefix = Buffer.from("302e020100300506032b657004220420", "hex");
+  const signerPriv = nodeCrypto.createPrivateKey({
+    key: Buffer.concat([pkcs8Prefix, Buffer.from(signerSeed)]),
+    format: "der",
+    type: "pkcs8",
+  });
+
+  const credBytes = new Uint8Array(16).fill(0x51);
+  const credId = vault.encodeBase64URL(credBytes);
+  const prfInput = new Uint8Array(32).fill(0x52);
+  const prfOut = new Uint8Array(32).fill(0x53);
+  const vmk = new Uint8Array(32).fill(0x54);
+  const salt = new Uint8Array(32).fill(0x55);
+  const seedSalt = new Uint8Array(32).fill(0x56);
+  const vaultIdBytes = new Uint8Array(16).fill(0x57);
+  const grantIdBytes = new Uint8Array(16).fill(0x58);
+  const kp = await vault.generateXWingKeyPair();
+  const guestKP = await vault.generateXWingKeyPair();
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const vBytes = vault.buildVaultContextV({
+    environment: "production",
+    resourceURL: "https://workit.automagik.si",
+    issuer: "https://id.automagik.si",
+    subject: "user-lease-ui",
+    rpId: "automagik.si",
+    vaultId: vaultIdBytes,
+    epoch: 1n,
+    vaultPublicKey: kp.publicKey,
+  });
+  const pkSlot = {
+    kind: "passkey",
+    slotId: credBytes,
+    prfInput,
+    salt,
+    wrappedVMK: null,
+  };
+  pkSlot.wrappedVMK = await vault.wrapVMK(vBytes, pkSlot, prfOut, vmk);
+  const wrappedSeed = await vault.wrapSeed(vBytes, seedSalt, vmk, kp.seed);
+
+  const signedGrant = await makePinnedSignedVaultGrant({
+    environment: "production",
+    resourceURL: "https://workit.automagik.si",
+    issuer: "https://id.automagik.si",
+    subject: "user-lease-ui",
+    vaultIdBytes,
+    epoch: 1,
+    grantIdBytes,
+    generation: 1,
+    provider: "google",
+    account: "lease-ui@example.test",
+    recipientPk: kp.publicKey,
+    issuedAt: nowSec - 60,
+    expiresAt: nowSec + 86400,
+    state: "current",
+    revision: 2,
+  });
+
+  const pairingRef = vault.encodeBase64URL(new Uint8Array(32).fill(0x61));
+  const proposalDigestBytes = vault.sha256Digest(vault.utf8Bytes("immutable-lease-proposal-1"));
+  const proposalDigest = vault.encodeBase64URL(proposalDigestBytes);
+  const offerId = vault.encodeBase64URL(new Uint8Array(32).fill(0x62));
+  const bootId = new Uint8Array(16).fill(0x63);
+  const challenge = new Uint8Array(32).fill(0x64);
+  const sid = vault.encodeBase64URL(new Uint8Array(16).fill(0x65));
+  const leaseId = vault.encodeBase64URL(new Uint8Array(16).fill(0x66));
+  const deadline = nowSec + 1800;
+  const offerExpiry = nowSec + 55;
+
+  const qBytes = vault.marshalOperationProposal({
+    action: "lease_approve",
+    clientId: "broker-client-ui",
+    sid,
+    allowedOps: ["gmail_search"],
+    resourceConstraints: { account: "lease-ui@example.test", provider: "google" },
+    maxCalls: 10n,
+    deadline: BigInt(deadline),
+    requestHash: proposalDigestBytes,
+  });
+  const tBytes = vault.marshalGuestOfferTranscript({
+    bindingBytes: signedGrant.outerB,
+    blobDigest: signedGrant.blobDigest,
+    proposalBytes: qBytes,
+    bootId,
+    challenge,
+    guestPublicKey: guestKP.publicKey,
+    offerExpiry: BigInt(offerExpiry),
+  });
+  const offerMsg = vault.encodeFields(vault.utf8Bytes("workit/offer/v1"), tBytes);
+  const offerSig = new Uint8Array(nodeCrypto.sign(null, Buffer.from(offerMsg), signerPriv));
+
+  let activeLeases = [];
+  let permitSeq = 0;
+
+  const shell = vault.createVaultShell({
+    window,
+    document,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    navigator: {
+      credentials: {
+        get: async () => ({
+          rawId: credBytes.buffer,
+          response: {
+            clientDataJSON: vault.utf8Bytes("{}").buffer,
+            authenticatorData: new Uint8Array(37).buffer,
+            signature: new Uint8Array(64).buffer,
+          },
+          getClientExtensionResults: () => ({ prf: { results: { first: prfOut.buffer } } }),
+        }),
+      },
+    },
+    fetch: async (url, init) => {
+      const method = (init && init.method) || "GET";
+      if (url === "/vault/v1/session") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            authenticated: true,
+            subject: "user-lease-ui",
+            csrf_token: "csrf-lease-ui",
+            scopes: ["workit:read", "workit:write"],
+          }),
+        };
+      }
+      if (url === "/vault/v1/manifest") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            environment: "production",
+            resource_url: "https://workit.automagik.si",
+            issuer: "https://id.automagik.si",
+            subject: "user-lease-ui",
+            rp_id: "automagik.si",
+            has_vault: true,
+            delegated_leases_enabled: true,
+            vault: {
+              vault_id: vault.encodeBase64URL(vaultIdBytes),
+              epoch: 1,
+              revision: 1,
+              slots: [{ kind: "passkey", slot_id: credId, epoch: 1, prf_input: vault.encodeBase64URL(prfInput) }],
+            },
+            credentials: [{ credential_id: credId, active: true }],
+            grants: [signedGrant.grantRow],
+          }),
+        };
+      }
+      if (url === "/vault/v1/challenge") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            challenge_id: vault.encodeBase64URL(new Uint8Array(32).fill(1)),
+            challenge: vault.encodeBase64URL(new Uint8Array(32).fill(2)),
+            rp_id: "automagik.si",
+          }),
+        };
+      }
+      if (url === "/vault/v1/verify") {
+        permitSeq += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            permit_id: vault.encodeBase64URL(new Uint8Array(32).fill(10 + permitSeq)),
+          }),
+        };
+      }
+      if (url === "/vault/v1/unlock") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            vault_id: vault.encodeBase64URL(vaultIdBytes),
+            epoch: 1,
+            revision: 1,
+            recipient_pk: vault.encodeBase64URL(kp.publicKey),
+            seed_salt: vault.encodeBase64URL(seedSalt),
+            wrapped_seed: vault.encodeBase64URL(wrappedSeed),
+            slots: [
+              {
+                kind: "passkey",
+                slot_id: credId,
+                epoch: 1,
+                prf_input: vault.encodeBase64URL(prfInput),
+                salt: vault.encodeBase64URL(salt),
+                wrapped_vmk: vault.encodeBase64URL(pkSlot.wrappedVMK),
+              },
+            ],
+            grants: [signedGrant.grantRow],
+          }),
+        };
+      }
+      if (url === "/leases/v1/proposals/lookup" && method === "POST") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            pairing_ref: pairingRef,
+            proposal_digest: proposalDigest,
+            client_id: "broker-client-ui",
+            provider: "google",
+            account: "lease-ui@example.test",
+            allowed_ops: ["gmail_search"],
+            resource_constraints: { account: "lease-ui@example.test", provider: "google" },
+            requested_duration_s: 1800,
+            max_calls: 10,
+            disclosure_summary: "Read-only RAM access-token lease",
+            expires_at: new Date((nowSec + 300) * 1000).toISOString(),
+            grant: signedGrant.grantRow,
+          }),
+        };
+      }
+      if (url === "/leases/v1/proposals/offer" && method === "POST") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            offer_id: offerId,
+            grant_id: signedGrant.grantRow.grant_id,
+            generation: 1,
+            boot_id: vault.encodeBase64URL(bootId),
+            challenge: vault.encodeBase64URL(challenge),
+            guest_public_key: vault.encodeBase64URL(guestKP.publicKey),
+            offer_expiry: offerExpiry,
+            signer_id: vault.encodeBase64URL(signerIdBytes),
+            offer_signature: vault.encodeBase64URL(offerSig),
+            proposal: {
+              action: "lease_approve",
+              client_id: "broker-client-ui",
+              sid,
+              allowed_ops: ["gmail_search"],
+              resource_constraints: { account: "lease-ui@example.test", provider: "google" },
+              max_calls: 10,
+              deadline,
+              request_hash: proposalDigest,
+            },
+          }),
+        };
+      }
+      if (url === "/leases/v1/approve" && method === "POST") {
+        const parsed = JSON.parse(init.body);
+        const frameBytes = vault.decodeBase64URL(parsed.guest_frame);
+        assert.equal(frameBytes.length, 1191, "guest_frame must be exact 1191-byte X-Wing HPKE frame");
+        const created = {
+          lease_id: leaseId,
+          client_id: "broker-client-ui",
+          provider: "google",
+          account: "lease-ui@example.test",
+          allowed_ops: ["gmail_search"],
+          max_calls: 10,
+          used_calls: 0,
+          expires_at: new Date(deadline * 1000).toISOString(),
+          grant_id: signedGrant.grantRow.grant_id,
+          generation: 1,
+          rotated: false,
+        };
+        activeLeases = [created];
+        return { ok: true, status: 201, json: async () => created };
+      }
+      if (url === "/leases/v1" && method === "GET") {
+        return { ok: true, status: 200, json: async () => ({ leases: activeLeases }) };
+      }
+      if (url === "/leases/v1/" + encodeURIComponent(leaseId) && method === "DELETE") {
+        activeLeases = [];
+        return { ok: true, status: 204, json: async () => null };
+      }
+      throw new Error("unexpected fetch " + method + " " + url);
+    },
+  });
+
+  const client = vault.createVaultClient(shell);
+  await shell.loadSession();
+  const manifest = await client.loadManifest();
+  await client.unlockWithPasskey({ manifest });
+
+  const proposal = await client.lookupLeaseProposal({ pairingRef });
+  assert.equal(proposal.client_id, "broker-client-ui");
+  assert.equal(proposal.proposal_digest, proposalDigest);
+
+  const unlockedGrant = client.getUnlockedGrants()[0];
+  const approved = await client.approveLeaseProposal({ manifest, proposal, grant: unlockedGrant });
+  assert.equal(approved.lease_id, leaseId);
+
+  const listed = await client.listActiveLeases();
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].lease_id, leaseId);
+
+  await client.revokeLease(leaseId);
+  const afterRevoke = await client.listActiveLeases();
+  assert.equal(afterRevoke.length, 0);
+  assert.equal(elements.get("vault-status").textContent, "Delegated lease revoked immediately");
+});

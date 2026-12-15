@@ -149,6 +149,8 @@ type toolRegistry struct {
 	writeCatalog  *googleWriteCatalog
 	cursors       *cursorCodec
 	artifacts     *artifactStore
+	leases        *leaseManager
+	leaseBaseURL  string
 	nowFn         func() time.Time
 	doctorTimeout time.Duration
 	applyTimeout  time.Duration
@@ -833,6 +835,147 @@ func (r *toolRegistry) listForClaims(profile string, claims TokenClaims) []mcpTo
 		}
 
 		out = append(out, def)
+	}
+
+	return out
+}
+
+func (r *toolRegistry) registerLeaseTools(leases *leaseManager, baseURL string) {
+	if r == nil || leases == nil {
+		return
+	}
+
+	r.leases = leases
+	r.leaseBaseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+
+	r.defs = append(r.defs, mcpToolDefinition{
+		Name:        toolNameWorkitLeaseRequest,
+		Description: "Request a short-lived (<=1h) read-only delegated lease pairing reference for human approval at /unlock. Metadata-only: returns a pairing reference, never tokens or workspace data.",
+		InputSchema: objectSchema(map[string]any{
+			"provider": map[string]any{
+				"type":        paramTypeString,
+				"enum":        []string{string(ProviderGoogle), string(ProviderM365)},
+				"description": "Workspace provider for the delegated read-only lease (\"google\" or \"m365\").",
+			},
+			"account": map[string]any{
+				"type":        paramTypeString,
+				"description": "Single connected workspace account email to scope the lease to.",
+			},
+			"allowed_ops": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": paramTypeString},
+				"description": "Allowlisted read-only compiled catalog op IDs or dedicated read tools permitted by this lease.",
+			},
+			"resource_constraints": map[string]any{
+				"type":                 "object",
+				"additionalProperties": map[string]any{"type": paramTypeString},
+				"description":          "Optional closed-schema resource constraints (label, folder, query, calendar_id, target, max_limit).",
+			},
+			"duration_s": map[string]any{
+				"type":        paramTypeInteger,
+				"description": "Requested lease duration in seconds (1..3600, default 3600).",
+			},
+			"max_calls": map[string]any{
+				"type":        paramTypeInteger,
+				"description": "Maximum upstream provider read calls allowed on this lease (1..100, default 100).",
+			},
+		}, "provider", "account", "allowed_ops"),
+		Annotations: toolAnnotations(true, false, false, false),
+		Requires:    scopeRead,
+		Core:        true,
+	})
+
+	r.handlers[toolNameWorkitLeaseRequest] = r.toolLeaseRequest
+}
+
+func (r *toolRegistry) toolLeaseRequest(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
+	if r.leases == nil {
+		return nil, errDelegatedLeasesDisabled
+	}
+
+	args, err := decodeToolArgs[leaseProposalCreateHTTPRequest](rawArgs)
+	if err != nil {
+		return nil, err
+	}
+
+	prop, pairingRef, propErr := r.leases.CreateProposal(ctx, claims, leaseProposalInput{
+		Provider:            args.Provider,
+		Account:             args.Account,
+		AllowedOps:          args.AllowedOps,
+		ResourceConstraints: args.ResourceConstraints,
+		DurationSec:         args.DurationS,
+		MaxCalls:            args.MaxCalls,
+	})
+	if propErr != nil {
+		code := errCodeLeaseProposalInvalid
+
+		switch {
+		case errors.Is(propErr, errLeaseProposalConflict):
+			code = errCodeLeaseConflict
+		case errors.Is(propErr, errLeaseBrokerRequired):
+			code = errCodeLeaseBrokerRequired
+		case errors.Is(propErr, errLeaseFamilyInactive):
+			code = errCodeLeaseFamilyInactive
+		}
+
+		return nil, &safeToolError{
+			payload: map[string]any{
+				leaseFieldError:   code,
+				leaseFieldMessage: propErr.Error(),
+			},
+		}
+	}
+
+	unlockURL := vaultUnlockReturnPath
+	if r.leaseBaseURL != "" {
+		unlockURL = r.leaseBaseURL + vaultUnlockReturnPath
+	}
+
+	return leaseProposalCreateHTTPResponse{
+		PairingRef:          pairingRef,
+		ProposalDigest:      encodeCanonicalBase64URL(prop.proposalDigest[:]),
+		UnlockURL:           unlockURL,
+		ExpiresAt:           prop.expiresAt,
+		ClientID:            prop.clientID,
+		Provider:            prop.provider,
+		Account:             prop.account,
+		AllowedOps:          cloneStringSlice(prop.allowedOps),
+		ResourceConstraints: cloneStringMap(prop.resourceConstraints),
+		RequestedDurationS:  int64(prop.requestedDuration / time.Second),
+		MaxCalls:            prop.maxCalls,
+		DisclosureSummary:   prop.disclosureSummary,
+	}, nil
+}
+
+func (r *toolRegistry) listForLeaseBoundFamily(
+	profile string,
+	claims TokenClaims,
+	allowedTools map[string]struct{},
+	allowLeaseRequest bool,
+) []mcpToolDefinition {
+	all := r.listForClaims(profile, claims)
+	out := make([]mcpToolDefinition, 0, len(allowedTools)+1)
+
+	for _, def := range all {
+		if def.IsWrite {
+			continue
+		}
+
+		if def.Name == toolNameWorkitLeaseRequest {
+			if allowLeaseRequest {
+				out = append(out, def)
+			}
+
+			continue
+		}
+
+		if isForbiddenLeaseTool(def.Name) && def.Name != toolNameWorkitRead {
+			continue
+		}
+
+		if _, ok := allowedTools[def.Name]; ok {
+			out = append(out, def)
+		}
 	}
 
 	return out
