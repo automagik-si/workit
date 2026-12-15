@@ -30,6 +30,9 @@ const (
 	mimeTypeTextMarkdown           = "text/markdown"
 	mimeTypeTextHTML               = "text/html"
 	mimeTypeXHTML                  = "application/xhtml+xml"
+	mimeTypeTextWildcard           = "text/*"
+	mimeTypeAnyWildcard            = "*/*"
+	acceptCharsetUTF8              = "utf-8"
 )
 
 type sitemapURLSet struct {
@@ -326,33 +329,56 @@ func writeGEOResponse(w http.ResponseWriter, r *http.Request, contentType string
 	}
 }
 
-// parseAcceptQValue parses an RFC 9110 quality weight in [0, 1].
+// isValidAcceptQValue validates an RFC 9110 §12.4.2 qvalue grammar strictly:
+//
+//	qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )
+func isValidAcceptQValue(s string) bool {
+	if len(s) == 0 || len(s) > 5 {
+		return false
+	}
+
+	switch s[0] {
+	case '0':
+		if len(s) == 1 {
+			return true
+		}
+
+		if s[1] != '.' {
+			return false
+		}
+
+		for i := 2; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return false
+			}
+		}
+
+		return true
+	case '1':
+		if len(s) == 1 {
+			return true
+		}
+
+		if s[1] != '.' {
+			return false
+		}
+
+		for i := 2; i < len(s); i++ {
+			if s[i] != '0' {
+				return false
+			}
+		}
+
+		return true
+	default:
+		return false
+	}
+}
+
+// parseAcceptQValue parses a strict RFC 9110 §12.4.2 quality weight in [0, 1].
 func parseAcceptQValue(raw string) (float64, bool) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return 0, false
-	}
-
-	dots := 0
-	digits := 0
-
-	for i := range len(trimmed) {
-		ch := trimmed[i]
-
-		switch {
-		case ch >= '0' && ch <= '9':
-			digits++
-		case ch == '.':
-			dots++
-			if dots > 1 {
-				return 0, false
-			}
-		default:
-			return 0, false
-		}
-	}
-
-	if digits == 0 || trimmed[0] == '.' {
+	if !isValidAcceptQValue(trimmed) {
 		return 0, false
 	}
 
@@ -364,80 +390,285 @@ func parseAcceptQValue(raw string) (float64, bool) {
 	return q, true
 }
 
-func parseAcceptMediaRange(item string) (string, float64, bool) {
+// splitAcceptQuoted splits s on sep bytes that appear outside RFC 9110
+// quoted-string literals, honoring backslash-escaped characters inside quotes.
+func splitAcceptQuoted(s string, sep byte) []string {
+	var parts []string
+
+	inQuotes := false
+	escaped := false
+	start := 0
+
+	for i := range len(s) {
+		ch := s[i]
+
+		if inQuotes {
+			if escaped {
+				escaped = false
+				continue
+			}
+
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+
+			if ch == '"' {
+				inQuotes = false
+			}
+
+			continue
+		}
+
+		if ch == '"' {
+			inQuotes = true
+			continue
+		}
+
+		if ch == sep {
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+
+	parts = append(parts, s[start:])
+
+	return parts
+}
+
+func isHTTPTokenChar(ch byte) bool {
+	if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
+		return true
+	}
+
+	switch ch {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	default:
+		return false
+	}
+}
+
+func isHTTPToken(s string) bool {
+	if s == "" {
+		return false
+	}
+
+	for i := range len(s) {
+		if !isHTTPTokenChar(s[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// parseAcceptParamValue parses an RFC 9110 parameter value (token or quoted-string).
+func parseAcceptParamValue(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+
+	if trimmed[0] != '"' {
+		if !isHTTPToken(trimmed) {
+			return "", false
+		}
+
+		return trimmed, true
+	}
+
+	if len(trimmed) < 2 {
+		return "", false
+	}
+
+	var out strings.Builder
+
+	escaped := false
+
+	for i := 1; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if escaped {
+			out.WriteByte(ch)
+
+			escaped = false
+
+			continue
+		}
+
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+
+		if ch == '"' {
+			if i != len(trimmed)-1 {
+				return "", false
+			}
+
+			return out.String(), true
+		}
+
+		out.WriteByte(ch)
+	}
+
+	return "", false
+}
+
+type acceptMediaRange struct {
+	mediaType string
+	charset   string
+	q         float64
+}
+
+func parseAcceptMediaRange(item string) (acceptMediaRange, bool) {
 	trimmed := strings.TrimSpace(item)
 	if trimmed == "" {
-		return "", 0, false
+		return acceptMediaRange{}, false
 	}
 
-	mediaRaw, params, hasParams := strings.Cut(trimmed, ";")
+	segments := splitAcceptQuoted(trimmed, ';')
 
-	mediaType := strings.ToLower(strings.TrimSpace(mediaRaw))
-	if mediaType == "" {
-		return "", 0, false
+	mediaType := strings.ToLower(strings.TrimSpace(segments[0]))
+
+	mainType, subType, hasSlash := strings.Cut(mediaType, "/")
+	if !hasSlash || !isHTTPToken(mainType) || !isHTTPToken(subType) {
+		return acceptMediaRange{}, false
 	}
 
-	q := 1.0
-	if !hasParams {
-		return mediaType, q, true
+	if mainType == "*" && subType != "*" {
+		return acceptMediaRange{}, false
 	}
 
-	for param := range strings.SplitSeq(params, ";") {
-		param = strings.TrimSpace(param)
+	parsed := acceptMediaRange{
+		mediaType: mediaType,
+		q:         1.0,
+	}
+	seenQ := false
+
+	for _, rawParam := range segments[1:] {
+		param := strings.TrimSpace(rawParam)
 		if param == "" {
 			continue
 		}
 
-		key, val, hasEq := strings.Cut(param, "=")
+		keyRaw, valRaw, hasEq := strings.Cut(param, "=")
 		if !hasEq {
+			return acceptMediaRange{}, false
+		}
+
+		key := strings.ToLower(strings.TrimSpace(keyRaw))
+		if !isHTTPToken(key) {
+			return acceptMediaRange{}, false
+		}
+
+		if key == "q" {
+			if seenQ {
+				return acceptMediaRange{}, false
+			}
+
+			parsedQ, ok := parseAcceptQValue(valRaw)
+			if !ok {
+				return acceptMediaRange{}, false
+			}
+
+			parsed.q = parsedQ
+			seenQ = true
+
 			continue
 		}
 
-		if strings.ToLower(strings.TrimSpace(key)) == "q" {
-			parsedQ, ok := parseAcceptQValue(val)
-			if !ok {
-				return "", 0, false
+		val, ok := parseAcceptParamValue(valRaw)
+		if !ok {
+			return acceptMediaRange{}, false
+		}
+
+		if !seenQ && key == "charset" {
+			lowerCharset := strings.ToLower(strings.TrimSpace(val))
+			if parsed.charset != "" && parsed.charset != lowerCharset {
+				return acceptMediaRange{}, false
 			}
 
-			q = parsedQ
+			parsed.charset = lowerCharset
+		}
+	}
 
+	return parsed, true
+}
+
+func matchAcceptSpecificity(r acceptMediaRange, exactTypes []string, allowWildcards bool) int {
+	if r.charset != "" && r.charset != acceptCharsetUTF8 {
+		return 0
+	}
+
+	baseSpec := 0
+
+	for _, exact := range exactTypes {
+		if r.mediaType == exact {
+			baseSpec = 3
 			break
 		}
 	}
 
-	return mediaType, q, true
+	if baseSpec == 0 && allowWildcards {
+		switch r.mediaType {
+		case mimeTypeTextWildcard:
+			baseSpec = 2
+		case mimeTypeAnyWildcard:
+			baseSpec = 1
+		}
+	}
+
+	if baseSpec == 0 {
+		return 0
+	}
+
+	if r.charset == acceptCharsetUTF8 {
+		return baseSpec*2 + 1
+	}
+
+	return baseSpec * 2
 }
 
-// prefersMarkdown reports whether an RFC 9110 Accept header explicitly
-// requests text/markdown with q > 0 at a weight greater than or equal to
-// any explicit text/html or application/xhtml+xml weight.
+// prefersMarkdown reports whether an RFC 9110 Accept header explicitly opts
+// into text/markdown (compatible with charset=utf-8) with q > 0 at a weight
+// greater than or equal to the effective weight for text/html (considering
+// exact text/html or application/xhtml+xml > text/* > */* specificity).
 func prefersMarkdown(acceptHeader string) bool {
 	if strings.TrimSpace(acceptHeader) == "" {
 		return false
 	}
 
-	markdownQ := -1.0
+	mdSpec := 0
+	mdQ := -1.0
+	htmlSpec := 0
 	htmlQ := -1.0
 
-	for item := range strings.SplitSeq(acceptHeader, ",") {
-		mediaType, q, ok := parseAcceptMediaRange(item)
+	mdTypes := []string{mimeTypeTextMarkdown}
+	htmlTypes := []string{mimeTypeTextHTML, mimeTypeXHTML}
+
+	for _, item := range splitAcceptQuoted(acceptHeader, ',') {
+		parsed, ok := parseAcceptMediaRange(item)
 		if !ok {
 			continue
 		}
 
-		switch mediaType {
-		case mimeTypeTextMarkdown:
-			if q > markdownQ {
-				markdownQ = q
+		if spec := matchAcceptSpecificity(parsed, mdTypes, false); spec > 0 {
+			if spec > mdSpec || (spec == mdSpec && parsed.q > mdQ) {
+				mdSpec = spec
+				mdQ = parsed.q
 			}
-		case mimeTypeTextHTML, mimeTypeXHTML:
-			if q > htmlQ {
-				htmlQ = q
+		}
+
+		if spec := matchAcceptSpecificity(parsed, htmlTypes, true); spec > 0 {
+			if spec > htmlSpec || (spec == htmlSpec && parsed.q > htmlQ) {
+				htmlSpec = spec
+				htmlQ = parsed.q
 			}
 		}
 	}
 
-	return markdownQ > 0 && markdownQ >= htmlQ
+	return mdQ > 0 && mdQ >= htmlQ
 }
 
 func (s *Server) writeHomeMarkdown(w http.ResponseWriter, r *http.Request) {
@@ -515,10 +746,51 @@ func (s *Server) handleSitemapXML(w http.ResponseWriter, r *http.Request) {
 	writeGEOResponse(w, r, "application/xml; charset=utf-8", body, false)
 }
 
+func resourceHasPath(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+
+	return strings.TrimRight(u.Path, "/") != ""
+}
+
+func (s *Server) cliAuthCommands() (loginCmd, deviceLoginCmd, connectCmd, connectNote string) {
+	baseURL := strings.TrimRight(s.cfg.BaseURL, "/")
+	resourceURL := strings.TrimRight(s.cfg.ResourceURL, "/")
+	issuer := strings.TrimRight(s.cfg.UpstreamIssuer, "/")
+
+	var extraFlags strings.Builder
+	if resourceURL != "" && resourceURL != DefaultResourceURL {
+		fmt.Fprintf(&extraFlags, " --resource %s", resourceURL)
+	}
+
+	if issuer != "" && issuer != DefaultUpstreamIssuer {
+		fmt.Fprintf(&extraFlags, " --issuer %s", issuer)
+	}
+
+	flags := extraFlags.String()
+	loginCmd = "wk auth id-login" + flags
+	deviceLoginCmd = "wk auth id-login --device-code" + flags
+	connectCmd = "wk auth connect google"
+
+	hasPath := resourceHasPath(resourceURL)
+	if hasPath && baseURL != "" && originFromBaseURL(baseURL) != "" && originFromBaseURL(baseURL) == originFromBaseURL(resourceURL) {
+		connectCmd = "wk auth connect google --server " + baseURL
+		connectNote = fmt.Sprintf(" (`--server %s` targets the connection server origin when the resource URI includes a path)", baseURL)
+	} else if baseURL != "" && (hasPath || (resourceURL != "" && baseURL != resourceURL)) {
+		connectNote = fmt.Sprintf(" (for path-based resources, pass `--server %s` to target the connection server origin, which must share the stored session resource origin)", baseURL)
+	}
+
+	return loginCmd, deviceLoginCmd, connectCmd, connectNote
+}
+
 func (s *Server) renderLLMsTxt() string {
 	baseURL := strings.TrimRight(s.cfg.BaseURL, "/")
 	resourceURL := strings.TrimRight(s.cfg.ResourceURL, "/")
+	upstreamIssuer := strings.TrimRight(s.cfg.UpstreamIssuer, "/")
 	endpoint := s.mcpEndpointURL()
+	loginCmd, deviceLoginCmd, connectCmd, connectNote := s.cliAuthCommands()
 
 	var b strings.Builder
 
@@ -530,8 +802,8 @@ func (s *Server) renderLLMsTxt() string {
 	b.WriteString("## Hosted Streamable HTTP MCP Server\n\n")
 	fmt.Fprintf(&b, "- **Endpoint**: `%s`\n", endpoint)
 	b.WriteString("- **Protocol**: MCP 2025-03-26+ (`streamable-http`)\n")
-	b.WriteString("- **Authentication (Interactive Desktop / IDE Clients)**: OAuth 2.1 Authorization Code + mandatory `S256` PKCE, RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration (DCR), and Client ID Metadata Documents (CIMD) federated via Automagik ID (`https://id.automagik.si`) — zero Google Cloud project setup required.\n")
-	fmt.Fprintf(&b, "- **Authentication (Headless / Server Agents — RFC 8628 Device Flow)**: No local browser callback required. Run `wk auth id-login --device-code` followed by `wk auth connect google` via Automagik ID (`https://id.automagik.si`). This issues a direct `at+jwt` Bearer token scoped to `resource=%s` that works BOTH for the native `wk` CLI AND directly as `Authorization: Bearer <token>` on `POST %s`.\n", resourceURL, endpoint)
+	fmt.Fprintf(&b, "- **Authentication (Interactive Desktop / IDE Clients)**: OAuth 2.1 Authorization Code + mandatory `S256` PKCE, RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration (DCR), and Client ID Metadata Documents (CIMD) federated via Automagik ID / configured upstream issuer (`%s`) — zero Google Cloud project setup required.\n", upstreamIssuer)
+	fmt.Fprintf(&b, "- **Authentication (CLI & Headless Agents — RFC 8628 Device Flow)**: Sign in interactively with `%s` or headlessly without a local browser callback via `%s`. Login stores the Automagik ID session locally (returning session metadata; it does not print a raw bearer token), and `%s` starts browser provider consent%s. Direct `at+jwt` Bearer tokens issued by the configured upstream issuer (`%s`) and scoped to `resource=%s` also authenticate directly as `Authorization: Bearer <token>` on `POST %s`.\n", loginCmd, deviceLoginCmd, connectCmd, connectNote, upstreamIssuer, resourceURL, endpoint)
 	fmt.Fprintf(&b, "- **Protected Resource Metadata**: `%s`\n", s.protectedResourceMetadataURL())
 	fmt.Fprintf(&b, "- **Authorization Server Metadata**: `%s/.well-known/oauth-authorization-server`\n", baseURL)
 	fmt.Fprintf(&b, "- **MCP Server Card**: `%s/.well-known/mcp.json`\n\n", baseURL)
@@ -552,7 +824,7 @@ func (s *Server) renderLLMsTxt() string {
 	b.WriteString("```\n\n")
 
 	b.WriteString("### Antigravity\n\n")
-	b.WriteString("Config file: `~/.gemini/antigravity-cli/mcp_config.json` (or `~/.gemini/config/mcp_config.json`).\n\n```json\n")
+	b.WriteString("Config file: `~/.gemini/config/mcp_config.json` (or workspace `.agents/mcp_config.json`).\n\n```json\n")
 	fmt.Fprintf(&b, "{\"mcpServers\":{\"workit\":{\"serverUrl\":\"%s\"}}}\n", endpoint)
 	b.WriteString("```\n\n")
 
@@ -568,22 +840,29 @@ func (s *Server) renderLLMsTxt() string {
 
 	b.WriteString("## Headless Agent Self-Connect (RFC 8628 Device Flow)\n\n")
 	b.WriteString("Interactive desktop/IDE clients use OAuth 2.1 Authorization Code + PKCE (`S256`) + Dynamic Client Registration (`/.well-known/oauth-authorization-server`).\n\n")
-	b.WriteString("Headless / server agents without a local browser callback authenticate directly via Automagik ID RFC 8628 Device Authorization Grant:\n\n```bash\n")
-	b.WriteString("wk auth id-login --device-code\n")
-	b.WriteString("wk auth connect google\n")
+	b.WriteString("For CLI and headless / server agents, choose either interactive browser login or the RFC 8628 Device Authorization Grant (no local browser callback required), then link a workspace provider:\n\n```bash\n")
+	b.WriteString("# Choose one login method:\n")
+	fmt.Fprintf(&b, "%s               # interactive browser login\n", loginCmd)
+	b.WriteString("# or:\n")
+	fmt.Fprintf(&b, "%s # headless / server agents (RFC 8628)\n\n", deviceLoginCmd)
+	b.WriteString("# Then start browser provider consent to link Google Workspace:\n")
+	fmt.Fprintf(&b, "%s\n", connectCmd)
 	b.WriteString("```\n\n")
-	fmt.Fprintf(&b, "This issues a direct `at+jwt` Bearer token scoped to `resource=%s` that works BOTH for the native `wk` CLI AND directly as `Authorization: Bearer <token>` on `POST %s`.\n\n", resourceURL, endpoint)
+	fmt.Fprintf(&b, "Login stores the Automagik ID session locally and returns session metadata (it does not print a raw bearer token), and `%s` opens or prints a browser consent URL%s. Direct `at+jwt` Bearer tokens issued by the configured upstream issuer (`%s`) and scoped to `resource=%s` also authenticate directly as `Authorization: Bearer <token>` on `POST %s`.\n\n", connectCmd, connectNote, upstreamIssuer, resourceURL, endpoint)
 
 	b.WriteString("## Capabilities (Hosted MCP vs Native CLI)\n\n")
 	b.WriteString("- **Hosted MCP — Read (51 compiled Google Workspace ops + Microsoft 365 (read-only pilot))**: `workit_describe` + `workit_read` across Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, People (including `slides.presentations.get` and `slides.presentations.pages.get`), plus legacy read tools (`drive_list`, `drive_search`, `drive_get`, `drive_read`, `gmail_search`, `gmail_get`, `calendar_list_events`, `workit_connection_status`, `workit_artifact_fetch`, `workit_docx_inspect`) and Microsoft 365 Outlook/Calendar read tools (`m365_outlook_search`, `m365_outlook_get`, `m365_calendar_events`, `m365_calendar_freebusy`).\n")
-	b.WriteString("- **Hosted MCP — Write (exact supported list)**: `gmail_send`, `calendar_create_event`, `workit_docx_track_replace` (tracked changes on staged DOCX artifacts), `workit_artifact_upload` (creates a NEW Google Drive file; never overwrites), and `workit_connect_provider`. Slides, Docs, Sheets, and Tasks mutations are NOT yet exposed as hosted MCP write tools — use the native `wk` CLI for extended services and write operations.\n")
-	b.WriteString("- **Native CLI (`wk`) — Full Read & Write (18+ services + offline OOXML DOCX editing)**: includes `wk slides` (`create`, `create-from-markdown`, `list-slides`, `read-slide`, `add-slide`, `replace-slide`, `update-notes`, `delete-slide`, `export`), `wk docs`, `wk sheets`, `wk drive`, `wk gmail`, `wk calendar`, `wk tasks`, `wk contacts`, `wk docx` (offline OOXML DOCX read, find/replace, paragraph insertion, tracked changes, comments, tables, Markdown rewrite, and PDF conversion with zero network or Google account required), plus extended services (Chat, Classroom, Forms, Apps Script, Keep, Groups, Drive Sync, Templates, Time).\n\n")
+	b.WriteString("- **Hosted MCP — Remote Workspace Writes (`workit:write`, non-read-only server)**: `gmail_send`, `calendar_create_event`, and `workit_artifact_upload` (creates a NEW Google Drive file; never overwrites). Slides, Docs, Sheets, and Tasks mutations are NOT yet exposed as hosted MCP write tools — use the native `wk` CLI for extended services and write operations.\n")
+	b.WriteString("- **Hosted MCP — Staged Artifact Editing (`workit:read`)**: `workit_docx_track_replace` (creates a derived staged DOCX artifact with tracked changes without mutating remote files).\n")
+	b.WriteString("- **Hosted MCP — Account Linking (`workit:write`)**: `workit_connect_provider` (starts an OAuth connection flow for Google Workspace or Microsoft 365).\n")
+	b.WriteString("- **Native CLI (`wk`) — Extended Workspace & Local Tools (18+ services + offline OOXML DOCX editing)**: includes read/write support for `wk slides` (`create`, `create-from-markdown`, `list-slides`, `read-slide`, `add-slide`, `replace-slide`, `update-notes`, `delete-slide`, `export`), `wk docs`, `wk sheets`, `wk drive`, `wk gmail`, `wk calendar`, `wk tasks`, `wk contacts`, and extended services (Chat, Classroom, Forms, Apps Script, Keep, Drive Sync, Templates; plus read-only Groups and Time), alongside offline `wk docx` (local OOXML DOCX read, find/replace, paragraph insertion, tracked changes, comments, tables, Markdown rewrite, and PDF conversion via LibreOffice with zero network or Google account required).\n\n")
 
 	b.WriteString("## CLI Install & Quick Start\n\n```bash\n")
 	b.WriteString("curl -sSL https://raw.githubusercontent.com/automagik-si/workit/dev/install.sh | sh\n")
-	b.WriteString("wk auth id-login                 # interactive browser login\n")
-	b.WriteString("wk auth id-login --device-code   # headless / server agents (RFC 8628)\n")
-	b.WriteString("wk auth connect google\n")
+	b.WriteString("# Choose one login method (stores Automagik ID session locally):\n")
+	fmt.Fprintf(&b, "%s               # interactive browser login\n", loginCmd)
+	fmt.Fprintf(&b, "# or: %s # headless / server agents (RFC 8628)\n", deviceLoginCmd)
+	fmt.Fprintf(&b, "%s # starts browser provider consent\n", connectCmd)
 	b.WriteString("```\n\n")
 
 	b.WriteString("## Self-Hosting\n\n")
@@ -591,7 +870,7 @@ func (s *Server) renderLLMsTxt() string {
 
 	b.WriteString("## FAQ\n\n")
 	b.WriteString("- **Do I need a Google Cloud project?** No. Hosted Workit handles OAuth 2.1 via Automagik ID with zero GCP setup. Local BYO OAuth credentials remain optional in the CLI.\n")
-	b.WriteString("- **How do headless agents authenticate without a local browser callback?** Run `wk auth id-login --device-code` followed by `wk auth connect google` (RFC 8628 Device Flow) to obtain a direct `at+jwt` Bearer token usable for both the `wk` CLI and `Authorization: Bearer <token>` MCP requests.\n")
+	fmt.Fprintf(&b, "- **How do headless agents authenticate without a local browser callback?** Run `%s` (RFC 8628 Device Flow) to store an Automagik ID session locally, then link Google via `%s` (use `--no-browser` on headless hosts to print the provider consent URL). For direct MCP HTTP requests, `at+jwt` Bearer tokens issued by the configured upstream issuer (`%s`) and scoped to `resource=%s` authenticate directly via `Authorization: Bearer <token>`.\n", deviceLoginCmd, connectCmd, upstreamIssuer, resourceURL)
 	b.WriteString("- **How is multi-tenant data isolated?** Provider refresh tokens are encrypted at rest with AES-256-GCM bound to each authenticated `(issuer, subject)` tenant and never shared across tenants.\n")
 	b.WriteString("- **What license is Workit under?** Apache License 2.0 (`LICENSE` and `NOTICE` in the repository).\n")
 	b.WriteString("- **Does Workit work offline for DOCX files?** Yes. `wk docx` edits local OOXML files including tracked changes without any cloud account.\n\n")
@@ -628,10 +907,10 @@ func (s *Server) renderLLMsFullTxt() string {
 	}
 
 	b.WriteString("\n## Agent Safety Flags (CLI)\n\n")
-	b.WriteString("- `--read-only`: Blocks all write, delete, and send operations at runtime.\n")
-	b.WriteString("- `--dry-run`: Previews the operation without executing mutating requests.\n")
+	b.WriteString("- `--read-only`: Blocks write, delete, and send operations on supported workspace commands at runtime (does not block offline local `wk docx` file writes).\n")
+	b.WriteString("- `--dry-run`: Previews supported mutating workspace commands without executing requests (does not prevent offline local `wk docx` file writes).\n")
 	b.WriteString("- `--command-tier core|extended|complete`: Restricts available CLI commands by capability tier.\n")
-	b.WriteString("- `--enable-commands <list>`: Allowlists specific services or commands.\n")
+	b.WriteString("- `--enable-commands <list>`: Allowlists specific top-level command groups.\n")
 	b.WriteString("- `--no-input`: Fails instead of prompting interactively.\n")
 	b.WriteString("- `--generate-input`: Emits a JSON input template for the selected command.\n")
 	b.WriteString("- `--json` / `--select <fields>`: Deterministic JSON output with field projection and discovery (`--select \"\"`).\n")

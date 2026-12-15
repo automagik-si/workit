@@ -214,7 +214,8 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 		`"url":"https://mcp.example.com/mcp"`,
 		"VS Code",
 		"~/.cursor/mcp.json",
-		"~/.gemini/antigravity-cli/mcp_config.json",
+		"~/.gemini/config/mcp_config.json",
+		".agents/mcp_config.json",
 		".vscode/mcp.json",
 		"Hosted MCP — Read",
 		"51 compiled Google Workspace ops",
@@ -224,14 +225,18 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 		"slides.presentations.pages.get",
 		"Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, People",
 		"Microsoft 365 (read-only pilot)",
-		"Hosted MCP — Write",
+		"Hosted MCP — Remote Workspace Writes",
+		"Hosted MCP — Staged Artifact Editing",
+		"Hosted MCP — Account Linking",
 		"gmail_send",
 		"calendar_create_event",
 		"workit_docx_track_replace",
 		"workit_artifact_upload",
 		"workit_connect_provider",
 		"NOT yet exposed as hosted MCP write tools",
-		"Native CLI (`wk`) — Full Read & Write",
+		"Native CLI (`wk`) — Extended Workspace & Local Tools",
+		"read-only Groups and Time",
+		"PDF conversion via LibreOffice",
 		"`wk slides`",
 		"`create-from-markdown`",
 		"`list-slides`",
@@ -243,7 +248,11 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 		"`export`",
 		"OOXML DOCX",
 		"RFC 8628",
-		"wk auth id-login --device-code",
+		"wk auth id-login --resource https://mcp.example.com",
+		"wk auth id-login --device-code --resource https://mcp.example.com",
+		"--server https://selfhost.example.com",
+		"does not print a raw bearer token",
+		"starts browser provider consent",
 		"at+jwt",
 		"resource=https://mcp.example.com",
 		"Authorization: Bearer <token>",
@@ -258,6 +267,15 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("/llms.txt missing %q", want)
+		}
+	}
+
+	for _, forbidden := range []string{
+		"~/.gemini/antigravity-cli/mcp_config.json",
+		"Native CLI (`wk`) — Full Read & Write",
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("/llms.txt must not contain %q", forbidden)
 		}
 	}
 
@@ -282,14 +300,20 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 	for _, want := range []string{
 		"--read-only",
 		"--dry-run",
+		"does not block offline local `wk docx` file writes",
+		"does not prevent offline local `wk docx` file writes",
 		"--command-tier",
+		"Allowlists specific top-level command groups",
 		"WK_MCP_RESOURCE_URL",
 		"WK_MCP_MASTER_KEY",
 		"WK_MCP_SECRETS_DIR",
 		"Hosted MCP — Read",
-		"Hosted MCP — Write",
-		"Native CLI (`wk`) — Full Read & Write",
-		"wk auth id-login --device-code",
+		"Hosted MCP — Remote Workspace Writes",
+		"Hosted MCP — Staged Artifact Editing",
+		"Hosted MCP — Account Linking",
+		"Native CLI (`wk`) — Extended Workspace & Local Tools",
+		"wk auth id-login --resource https://mcp.example.com",
+		"wk auth id-login --device-code --resource https://mcp.example.com",
 		"resource=https://mcp.example.com",
 	} {
 		if !strings.Contains(fullBody, want) {
@@ -310,6 +334,48 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 			t.Fatalf("POST %s = %d, want 405", path, postRec.Code)
 		}
 	}
+
+	t.Run("default hosted resource omits --resource flag", func(t *testing.T) {
+		t.Parallel()
+
+		defaultSrv := newGEOTestServer(t, DefaultResourceURL, DefaultResourceURL)
+
+		defaultRec := tokenBrokerRequest(defaultSrv, http.MethodGet, "/llms.txt", "")
+		if defaultRec.Code != http.StatusOK {
+			t.Fatalf("GET /llms.txt = %d, want 200", defaultRec.Code)
+		}
+
+		defaultBody := defaultRec.Body.String()
+		if strings.Contains(defaultBody, "--resource "+DefaultResourceURL) {
+			t.Errorf("default deployment /llms.txt should not repeat --resource %s", DefaultResourceURL)
+		}
+
+		if strings.Contains(defaultBody, "--server ") {
+			t.Error("default deployment /llms.txt should not add --server flag")
+		}
+	})
+
+	t.Run("path-based self-hosted resource includes --resource and --server", func(t *testing.T) {
+		t.Parallel()
+
+		pathSrv := newGEOTestServer(t, "https://api.example", "https://api.example/mcp")
+
+		pathRec := tokenBrokerRequest(pathSrv, http.MethodGet, "/llms.txt", "")
+		if pathRec.Code != http.StatusOK {
+			t.Fatalf("GET /llms.txt = %d, want 200", pathRec.Code)
+		}
+
+		pathBody := pathRec.Body.String()
+		for _, want := range []string{
+			"wk auth id-login --resource https://api.example/mcp",
+			"wk auth id-login --device-code --resource https://api.example/mcp",
+			"wk auth connect google --server https://api.example",
+		} {
+			if !strings.Contains(pathBody, want) {
+				t.Errorf("path-based /llms.txt missing %q", want)
+			}
+		}
+	})
 }
 
 func TestGEO_MCPServerCard(t *testing.T) {
@@ -701,10 +767,27 @@ func TestGEO_HomeContentNegotiationAndDiscoveryLinks(t *testing.T) {
 		{name: "html higher weight than markdown", accept: []string{"text/html;q=1.0, text/markdown;q=0.5"}},
 		{name: "xhtml higher weight than markdown", accept: []string{"application/xhtml+xml;q=0.9, text/markdown;q=0.5"}},
 		{name: "markdown rejected with q=0", accept: []string{"text/markdown;q=0"}},
+		{name: "markdown rejected with q=0.000", accept: []string{"text/markdown;q=0.000"}},
+		{name: "markdown rejected with q=0.", accept: []string{"text/markdown;q=0."}},
 		{name: "markdown invalid q ignored", accept: []string{"text/markdown;q=invalid"}},
 		{name: "markdown q above 1 ignored", accept: []string{"text/markdown;q=1.5"}},
 		{name: "markdown negative q ignored", accept: []string{"text/markdown;q=-0.5"}},
 		{name: "markdown NaN q ignored", accept: []string{"text/markdown;q=NaN"}},
+		{name: "markdown invalid qvalue leading zero 01", accept: []string{"text/markdown;q=01"}},
+		{name: "markdown invalid qvalue 4 digits 0.1234", accept: []string{"text/markdown;q=0.1234"}},
+		{name: "markdown invalid qvalue float rounding 1.00000000000000001", accept: []string{"text/markdown;q=1.00000000000000001"}},
+		{name: "markdown invalid quoted qvalue", accept: []string{`text/markdown;q="0.9"`}},
+		{name: "quoted comma before q=0", accept: []string{`text/markdown;note="a,b";q=0, text/html;q=0.8`}},
+		{name: "quoted semicolon q=1 before q=0", accept: []string{`text/markdown;note="a;q=1;b";q=0, text/html;q=0.8`}},
+		{name: "quoted text/markdown inside application/json", accept: []string{`application/json;note="x,text/markdown,y", text/html`}},
+		{name: "escaped quote inside quoted parameter hides markdown", accept: []string{`application/json;note="a\"b,text/markdown", text/html`}},
+		{name: "escaped quote inside quoted parameter hides semicolon q=1", accept: []string{`text/markdown;note="a\"b;q=1";q=0, text/html;q=0.8`}},
+		{name: "escaped backslash before closing quote", accept: []string{`text/markdown;note="a\\";q=0, text/html;q=0.8`}},
+		{name: "text wildcard higher weight than markdown", accept: []string{"text/markdown;q=0.3, text/*;q=0.8"}},
+		{name: "any wildcard higher weight than markdown", accept: []string{"text/markdown;q=0.3, */*;q=0.8"}},
+		{name: "markdown non-utf8 charset rejected alongside html", accept: []string{"text/html, text/markdown;charset=iso-8859-1"}},
+		{name: "markdown non-utf8 charset alone rejected", accept: []string{"text/markdown;charset=iso-8859-1"}},
+		{name: "specific utf-8 markdown q=0 overrides bare markdown", accept: []string{"text/markdown;charset=utf-8;q=0, text/markdown;q=0.9"}},
 	}
 
 	for _, tc := range htmlCases {
@@ -742,6 +825,10 @@ func TestGEO_HomeContentNegotiationAndDiscoveryLinks(t *testing.T) {
 		{name: "equal weight markdown and html", accept: []string{"text/markdown, text/html"}},
 		{name: "markdown with html q=0", accept: []string{"text/markdown;q=0.5, text/html;q=0"}},
 		{name: "uppercase media type and params", accept: []string{"TEXT/MARKDOWN; charset=utf-8; Q=0.8, text/html;q=0.7"}},
+		{name: "quoted uppercase utf-8 charset", accept: []string{`text/markdown;charset="UTF-8"`}},
+		{name: "explicit html lower weight overrides higher text wildcard", accept: []string{"text/markdown;q=0.5, text/html;q=0.2, text/*;q=0.8"}},
+		{name: "markdown q=1.000", accept: []string{"text/markdown;q=1.000, text/html;q=0.9"}},
+		{name: "markdown q=1.", accept: []string{"text/markdown;q=1., text/html;q=0.9"}},
 		{name: "multiple accept headers", accept: []string{"text/html;q=0.5", "text/markdown;q=0.9"}},
 		{name: "highest markdown q wins", accept: []string{"text/markdown;q=0.2, text/markdown;q=0.9, text/html;q=0.8"}},
 	}
@@ -793,6 +880,84 @@ func TestGEO_HomeContentNegotiationAndDiscoveryLinks(t *testing.T) {
 	if postRec.Code != http.StatusMethodNotAllowed || postRec.Header().Get("Allow") != "GET, HEAD" {
 		t.Fatalf("POST / = %d Allow=%q, want 405 Allow=GET, HEAD", postRec.Code, postRec.Header().Get("Allow"))
 	}
+
+	// 5. Preexisting Vary header tokens are preserved across GET and HEAD for both HTML and Markdown.
+	varyCases := []struct {
+		name     string
+		seedVary []string
+		wantVary []string
+	}{
+		{
+			name:     "preserves Origin and Accept-Encoding",
+			seedVary: []string{"Origin", "Accept-Encoding"},
+			wantVary: []string{"Origin", "Accept-Encoding", "Accept"},
+		},
+		{
+			name:     "preserves wildcard",
+			seedVary: []string{"*"},
+			wantVary: []string{"*"},
+		},
+		{
+			name:     "deduplicates case-insensitive accept",
+			seedVary: []string{"Origin, accept"},
+			wantVary: []string{"Origin, accept"},
+		},
+	}
+
+	for _, tc := range varyCases {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			for _, format := range []struct {
+				name            string
+				accept          string
+				wantContentType string
+			}{
+				{name: "html", accept: "text/html", wantContentType: "text/html; charset=utf-8"},
+				{name: "markdown", accept: "text/markdown", wantContentType: "text/markdown; charset=utf-8"},
+			} {
+				subName := fmt.Sprintf("vary/%s/%s/%s", tc.name, method, format.name)
+				t.Run(subName, func(t *testing.T) {
+					t.Parallel()
+
+					req := httptest.NewRequest(method, "/", nil)
+					req.Header.Set("Accept", format.accept)
+
+					rec := httptest.NewRecorder()
+					for _, v := range tc.seedVary {
+						rec.Header().Add("Vary", v)
+					}
+
+					srv.Handler().ServeHTTP(rec, req)
+
+					if rec.Code != http.StatusOK {
+						t.Fatalf("%s / = %d, want 200", method, rec.Code)
+					}
+
+					if gotCT := rec.Header().Get("Content-Type"); gotCT != format.wantContentType {
+						t.Errorf("Content-Type = %q, want %q", gotCT, format.wantContentType)
+					}
+
+					if gotVary := rec.Header().Values("Vary"); !slices.Equal(gotVary, tc.wantVary) {
+						t.Errorf("Header.Values(Vary) = %q, want %q", gotVary, tc.wantVary)
+					}
+				})
+			}
+		}
+	}
+
+	t.Run("addVaryHeader helper edge cases", func(t *testing.T) {
+		t.Parallel()
+
+		h := http.Header{}
+		addVaryHeader(h, "Origin")
+		addVaryHeader(h, "Accept-Encoding")
+		addVaryHeader(h, "accept-encoding")
+		addVaryHeader(h, "")
+
+		want := []string{"Origin", "Accept-Encoding"}
+		if got := h.Values("Vary"); !slices.Equal(got, want) {
+			t.Errorf("addVaryHeader Values(Vary) = %q, want %q", got, want)
+		}
+	})
 }
 
 func TestGEO_AuthPagesNoIndex(t *testing.T) {
