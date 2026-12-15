@@ -27,11 +27,19 @@
             <p class="who" id="vault-subject"></p>
             <p class="note" id="vault-meta"></p>
             <p class="note" id="vault-permit"></p>
+            <p class="note" id="vault-error" role="alert"></p>
+            <p class="note" id="vault-grants-list"></p>
+            <pre class="note" id="vault-recovery-display"></pre>
             <div class="stack">
               <a class="button primary" href="{{.SignInHref}}">Sign in with Automagik ID</a>
+              <button class="button primary" id="vault-unlock-btn" type="button">Unlock with passkey</button>
+              <label class="note" for="vault-recovery-input">Offline recovery code (52-char base32)</label>
+              <input id="vault-recovery-input" type="password" autocomplete="off" spellcheck="false" autocapitalize="characters">
+              <button class="button secondary" id="vault-recovery-unlock-btn" type="button">Unlock with recovery code</button>
               <button class="button secondary" id="vault-lock-btn" type="button">Lock vault</button>
               <button class="button secondary" id="vault-logout-btn" type="button">Sign out</button>
             </div>
+            <pre class="note" id="vault-exec-output"></pre>
           </div>
         </article>
       </main>

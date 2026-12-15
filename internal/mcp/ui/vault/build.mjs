@@ -1,45 +1,43 @@
 #!/usr/bin/env node
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const srcPath = resolve(here, "shell.js");
+const entryPath = resolve(here, "entry.mjs");
 const outPath = resolve(here, "../assets/vault.js");
 
-export function buildVaultBundle(sourceText) {
-  const stripped = sourceText.replace(/^export /gm, "");
-  return [
-    "// Code generated from internal/mcp/ui/vault/shell.js; DO NOT EDIT.",
-    '"use strict";',
-    "(() => {",
-    stripped.trimEnd(),
-    "",
-    '  if (typeof window !== "undefined" && typeof document !== "undefined") {',
-    "    const shell = createVaultShell({",
-    "      window,",
-    "      document,",
-    "      fetch: window.fetch.bind(window),",
-    "      navigator: window.navigator,",
-    "      setTimeout: window.setTimeout.bind(window),",
-    "      clearTimeout: window.clearTimeout.bind(window),",
-    "    });",
-    "    shell.installLifecycleGuards();",
-    '    if (document.readyState === "loading") {',
-    '      document.addEventListener("DOMContentLoaded", () => {',
-    "        void shell.loadSession();",
-    "      }, { once: true });",
-    "    } else {",
-    "      void shell.loadSession();",
-    "    }",
-    "  }",
-    "})();",
-    "",
-  ].join("\n");
+export async function buildVaultBundle() {
+  const esbuild = await import("esbuild");
+  const result = await esbuild.build({
+    entryPoints: [entryPath],
+    absWorkingDir: here,
+    bundle: true,
+    write: false,
+    format: "iife",
+    platform: "browser",
+    target: ["es2022"],
+    charset: "utf8",
+    legalComments: "none",
+    minify: false,
+    treeShaking: true,
+    define: {
+      "process.env.NODE_ENV": '"production"',
+    },
+    logOverride: {
+      "commonjs-variable-in-esm": "silent",
+    },
+    banner: {
+      js: "// Code generated from internal/mcp/ui/vault/entry.mjs; DO NOT EDIT.\n\"use strict\";",
+    },
+  });
+  if (!result.outputFiles || result.outputFiles.length !== 1) {
+    throw new Error("expected single esbuild output file");
+  }
+  return result.outputFiles[0].text;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const source = readFileSync(srcPath, "utf8");
-  const bundle = buildVaultBundle(source);
+  const bundle = await buildVaultBundle();
   writeFileSync(outPath, bundle, "utf8");
 }

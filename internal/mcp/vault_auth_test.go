@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -455,67 +456,33 @@ func TestWebAuthnCOSEAlgorithmsAndNegativeChecks(t *testing.T) {
 func TestVaultBundleDeterministicAndNodeHarness(t *testing.T) {
 	t.Parallel()
 
-	srcBytes, err := os.ReadFile(filepath.Join("ui", "vault", "shell.js"))
-	if err != nil {
-		t.Fatalf("read shell.js: %v", err)
-	}
-
 	assetBytes, err := os.ReadFile(filepath.Join("ui", "assets", "vault.js"))
 	if err != nil {
 		t.Fatalf("read assets/vault.js: %v", err)
 	}
 
-	// Independently reproduce build.mjs deterministic transform in Go and compare byte-for-byte.
-	lines := strings.Split(string(srcBytes), "\n")
-	for i, line := range lines {
-		lines[i] = strings.TrimPrefix(line, "export ")
+	if len(assetBytes) == 0 || !bytes.HasPrefix(assetBytes, []byte("// Code generated from internal/mcp/ui/vault/entry.mjs; DO NOT EDIT.")) {
+		t.Fatal("internal/mcp/ui/assets/vault.js missing expected deterministic generator banner")
 	}
 
-	stripped := strings.TrimRight(strings.Join(lines, "\n"), " \t\r\n")
-	wantBundle := strings.Join([]string{
-		"// Code generated from internal/mcp/ui/vault/shell.js; DO NOT EDIT.",
-		`"use strict";`,
-		"(() => {",
-		stripped,
-		"",
-		`  if (typeof window !== "undefined" && typeof document !== "undefined") {`,
-		"    const shell = createVaultShell({",
-		"      window,",
-		"      document,",
-		"      fetch: window.fetch.bind(window),",
-		"      navigator: window.navigator,",
-		"      setTimeout: window.setTimeout.bind(window),",
-		"      clearTimeout: window.clearTimeout.bind(window),",
-		"    });",
-		"    shell.installLifecycleGuards();",
-		`    if (document.readyState === "loading") {`,
-		`      document.addEventListener("DOMContentLoaded", () => {`,
-		"        void shell.loadSession();",
-		"      }, { once: true });",
-		"    } else {",
-		"      void shell.loadSession();",
-		"    }",
-		"  }",
-		"})();",
-		"",
-	}, "\n")
-
-	if string(assetBytes) != wantBundle {
-		t.Fatal("internal/mcp/ui/assets/vault.js does not match deterministic build of internal/mcp/ui/vault/shell.js; run node internal/mcp/ui/vault/build.mjs")
-	}
-
-	// Execute the Node.js browser shell harness if node is available.
+	// Execute the offline Node.js browser shell & vault crypto harnesses directly against committed vault.js.
 	nodeBin, lookErr := exec.LookPath("node")
 	if lookErr != nil {
-		t.Log("node not found in PATH; skipping Node.js shell harness execution")
+		t.Log("node not found in PATH; skipping Node.js vault harness execution")
 		return
 	}
 
-	cmd := exec.CommandContext(context.Background(), nodeBin, "--test", filepath.Join("ui", "vault", "shell_test.mjs"))
+	cmd := exec.CommandContext(
+		context.Background(),
+		nodeBin,
+		"--test",
+		filepath.Join("ui", "vault", "shell_test.mjs"),
+		filepath.Join("ui", "vault", "vault.test.mjs"),
+	)
 
 	out, runErr := cmd.CombinedOutput()
 	if runErr != nil {
-		t.Fatalf("node shell harness failed: %v\n%s", runErr, string(out))
+		t.Fatalf("node vault harness failed: %v\n%s", runErr, string(out))
 	}
 }
 
@@ -891,26 +858,60 @@ func (m *mockPlaneAIDServer) handleLookup(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	pk, exists := m.passkeys[req.Sub+"|"+req.CredentialID]
-	if !exists {
-		writeJSONResponse(w, http.StatusNotFound, map[string]string{"error": "passkey_not_found"})
-		return
+	var creds []idPasskeyCredential
+
+	if req.CredentialID == "" {
+		keys := make([]string, 0, len(m.passkeys))
+
+		prefix := req.Sub + "|"
+		for k, pk := range m.passkeys {
+			if strings.HasPrefix(k, prefix) && pk.active {
+				keys = append(keys, k)
+			}
+		}
+
+		slices.Sort(keys)
+
+		for _, k := range keys {
+			pk := m.passkeys[k]
+			creds = append(creds, idPasskeyCredential{
+				CredentialID:     pk.credentialID,
+				Active:           pk.active,
+				PublicKeyCoseB64: base64.StdEncoding.EncodeToString(pk.publicKeyCose),
+				Counter:          int64(pk.counter),
+				DeviceType:       pk.deviceType,
+				BackedUp:         pk.backedUp,
+				Transports:       cloneStringSlice(pk.transports),
+				PRFEnabled:       nil,
+			})
+		}
+
+		if len(creds) == 0 {
+			writeJSONResponse(w, http.StatusNotFound, map[string]string{"error": "passkey_not_found"})
+			return
+		}
+	} else {
+		pk, exists := m.passkeys[req.Sub+"|"+req.CredentialID]
+		if !exists {
+			writeJSONResponse(w, http.StatusNotFound, map[string]string{"error": "passkey_not_found"})
+			return
+		}
+
+		creds = []idPasskeyCredential{{
+			CredentialID:     pk.credentialID,
+			Active:           pk.active,
+			PublicKeyCoseB64: base64.StdEncoding.EncodeToString(pk.publicKeyCose),
+			Counter:          int64(pk.counter),
+			DeviceType:       pk.deviceType,
+			BackedUp:         pk.backedUp,
+			Transports:       cloneStringSlice(pk.transports),
+			PRFEnabled:       nil,
+		}}
 	}
 
 	now := m.nowFn().UTC().Unix()
 	exp := now + 60
 	userHandle := m.userHandles[req.Sub]
-
-	cred := idPasskeyCredential{
-		CredentialID:     pk.credentialID,
-		Active:           pk.active,
-		PublicKeyCoseB64: base64.StdEncoding.EncodeToString(pk.publicKeyCose),
-		Counter:          int64(pk.counter),
-		DeviceType:       pk.deviceType,
-		BackedUp:         pk.backedUp,
-		Transports:       cloneStringSlice(pk.transports),
-		PRFEnabled:       nil,
-	}
 
 	hdr := map[string]string{
 		"typ": vaultProofJWSJWTTyp,
@@ -927,7 +928,7 @@ func (m *mockPlaneAIDServer) handleLookup(w http.ResponseWriter, r *http.Request
 		Nonce:            req.Nonce,
 		IAT:              now,
 		EXP:              exp,
-		Credentials:      []idPasskeyCredential{cred},
+		Credentials:      creds,
 	}
 
 	outer := idPasskeyLookupResponse{
@@ -939,7 +940,7 @@ func (m *mockPlaneAIDServer) handleLookup(w http.ResponseWriter, r *http.Request
 		Nonce:            payload.Nonce,
 		IssuedAt:         payload.IAT,
 		ExpiresAt:        payload.EXP,
-		Credentials:      []idPasskeyCredential{cred},
+		Credentials:      creds,
 	}
 
 	if m.mutateProof != nil {

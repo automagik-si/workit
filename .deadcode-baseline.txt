@@ -26,9 +26,9 @@ internal/mcp/custody_store.go:2407:28: unreachable func: MemoryTokenStore.ListGr
 internal/mcp/custody_store.go:2448:28: unreachable func: MemoryTokenStore.LockUnresolvedExchangingGrants
 internal/mcp/custody_store.go:2472:28: unreachable func: MemoryTokenStore.PurgeExpiredPendingGrants
 internal/mcp/custody_store.go:2510:28: unreachable func: MemoryTokenStore.PurgeExpiredGrants
-internal/mcp/server.go:557:18: unreachable func: Server.BrokerJWKSURL
-internal/mcp/server.go:562:18: unreachable func: Server.ListenAndServe
-internal/mcp/server.go:581:18: unreachable func: Server.Shutdown
+internal/mcp/server.go:575:18: unreachable func: Server.BrokerJWKSURL
+internal/mcp/server.go:580:18: unreachable func: Server.ListenAndServe
+internal/mcp/server.go:599:18: unreachable func: Server.Shutdown
 internal/mcp/tokenstore.go:1524:28: unreachable func: MemoryTokenStore.now
 internal/mcp/tokenstore.go:1534:6: unreachable func: NewMemoryTokenStore
 internal/mcp/tokenstore.go:1577:28: unreachable func: MemoryTokenStore.saveOAuthClient
@@ -61,7 +61,6 @@ internal/mcp/tokenstore.go:3365:33: unreachable func: memoryOAuthStateStore.rota
 internal/mcp/tokenstore.go:3433:33: unreachable func: memoryOAuthStateStore.liveOAuthFamily
 internal/mcp/tokenstore.go:3444:33: unreachable func: memoryOAuthStateStore.liveOAuthFamilyNow
 internal/mcp/tokenstore.go:3517:33: unreachable func: memoryOAuthStateStore.pruneRefreshLocked
-internal/mcp/vault_auth.go:1658:28: unreachable func: vaultAuthManager.consumePermit
 internal/mcp/vault_store.go:1972:6: unreachable func: makeMemoryVaultSlotKey
 internal/mcp/vault_store.go:1977:28: unreachable func: MemoryTokenStore.CreateVault
 internal/mcp/vault_store.go:2023:28: unreachable func: MemoryTokenStore.GetVaultByOwner

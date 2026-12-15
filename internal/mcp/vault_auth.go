@@ -551,6 +551,15 @@ func (s *Server) registerVaultRoutes() {
 	s.mux.HandleFunc("/vault/v1/session", vaultSecureHeaders(s.vaultAuth.handleSession))
 	s.mux.HandleFunc("/vault/v1/challenge", vaultSecureHeaders(s.vaultAuth.handleChallenge))
 	s.mux.HandleFunc("/vault/v1/verify", vaultSecureHeaders(s.vaultAuth.handleVerify))
+	s.mux.HandleFunc("/vault/v1/manifest", vaultSecureHeaders(s.handleVaultManifest))
+	s.mux.HandleFunc("/vault/v1/create", vaultSecureHeaders(s.handleVaultCreate))
+	s.mux.HandleFunc("/vault/v1/slots/add", vaultSecureHeaders(s.handleVaultSlotAdd))
+	s.mux.HandleFunc("/vault/v1/slots/", vaultSecureHeaders(s.handleVaultSlotDelete))
+	s.mux.HandleFunc("/vault/v1/reset", vaultSecureHeaders(s.handleVaultReset))
+	s.mux.HandleFunc("/vault/v1/grants/start", vaultSecureHeaders(s.handleVaultGrantStart))
+	s.mux.HandleFunc("/vault/v1/grants/ack", vaultSecureHeaders(s.handleVaultGrantAck))
+	s.mux.HandleFunc("/vault/v1/grants/", vaultSecureHeaders(s.handleVaultGrantSubpath))
+	s.mux.HandleFunc("/vault/v1/execute", vaultSecureHeaders(s.handleVaultExecute))
 }
 
 func (m *vaultAuthManager) setLoginCookie(w http.ResponseWriter, val string, maxAge int) {
@@ -1159,6 +1168,45 @@ type vaultSessionHTTPResponse struct {
 	VaultRevision int64     `json:"vault_revision,omitempty"`
 }
 
+func (m *vaultAuthManager) authenticateVaultRead(w http.ResponseWriter, r *http.Request) (vaultSession, bool) {
+	if r.URL.RawQuery != "" || r.URL.ForceQuery {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "unexpected query parameters")
+		return vaultSession{}, false
+	}
+
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+		writeOAuthError(w, http.StatusForbidden, errCodeDirectTokenRequired, "browser vault requires direct browser session cookie")
+		return vaultSession{}, false
+	}
+
+	if origins := r.Header.Values("Origin"); len(origins) > 0 {
+		if len(origins) != 1 || normalizeOrigin(origins[0]) != m.resourceOrigin {
+			writeOAuthError(w, http.StatusForbidden, errCodeVaultForbiddenOrig, "forbidden origin")
+			return vaultSession{}, false
+		}
+	}
+
+	if fetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); fetchSite != "" {
+		if fetchSite != "same-origin" && fetchSite != "none" {
+			writeOAuthError(w, http.StatusForbidden, errCodeVaultForbiddenOrig, "cross-origin session fetch forbidden")
+			return vaultSession{}, false
+		}
+	}
+
+	sess, ok := m.loadActiveSession(r)
+	if !ok {
+		writeOAuthError(w, http.StatusUnauthorized, errCodeVaultUnauthorized, "unauthenticated")
+		return vaultSession{}, false
+	}
+
+	if sess.IsBroker || sess.Tenant.Issuer != m.upstreamIssuer || sess.Subject == "" {
+		writeOAuthError(w, http.StatusForbidden, errCodeDirectTokenRequired, "direct human identity required")
+		return vaultSession{}, false
+	}
+
+	return sess, true
+}
+
 func (m *vaultAuthManager) handleSession(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
@@ -1167,33 +1215,8 @@ func (m *vaultAuthManager) handleSession(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if r.URL.RawQuery != "" || r.URL.ForceQuery {
-		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "unexpected query parameters")
-		return
-	}
-
-	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
-		writeOAuthError(w, http.StatusForbidden, errCodeDirectTokenRequired, "browser vault requires direct browser session cookie")
-		return
-	}
-
-	if origins := r.Header.Values("Origin"); len(origins) > 0 {
-		if len(origins) != 1 || normalizeOrigin(origins[0]) != m.resourceOrigin {
-			writeOAuthError(w, http.StatusForbidden, errCodeVaultForbiddenOrig, "forbidden origin")
-			return
-		}
-	}
-
-	if fetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); fetchSite != "" {
-		if fetchSite != "same-origin" && fetchSite != "none" {
-			writeOAuthError(w, http.StatusForbidden, errCodeVaultForbiddenOrig, "cross-origin session fetch forbidden")
-			return
-		}
-	}
-
-	sess, ok := m.loadActiveSession(r)
+	sess, ok := m.authenticateVaultRead(w, r)
 	if !ok {
-		writeOAuthError(w, http.StatusUnauthorized, errCodeVaultUnauthorized, "unauthenticated")
 		return
 	}
 
@@ -1776,69 +1799,9 @@ func (m *vaultAuthManager) lookupVerifiedPasskey(
 	credentialID string,
 	expectedRPID string,
 ) (idPasskeyCredential, []byte, error) {
-	if m.upstreamClientID == "" || m.upstreamClientKey == "" || m.passkeyLookupURL == "" || m.upstreamJWKS == nil {
-		return idPasskeyCredential{}, nil, errVaultPasskeyUnavailable
-	}
-
-	nonceBytes, err := vaultRandom32()
-	if err != nil {
-		return idPasskeyCredential{}, nil, fmt.Errorf("%w: allocate lookup nonce: %w", errVaultPasskeyUnavailable, err)
-	}
-
-	sentNonce := encodeCanonicalBase64URL(nonceBytes)
-
-	payloadBytes, err := json.Marshal(idPasskeyLookupRequest{
-		Sub:          subject,
-		CredentialID: credentialID,
-		Audience:     m.resourceURL,
-		Nonce:        sentNonce,
-	})
-	if err != nil {
-		return idPasskeyCredential{}, nil, fmt.Errorf("%w: marshal lookup request: %w", errVaultPasskeyUnavailable, err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.passkeyLookupURL, bytes.NewReader(payloadBytes))
-	if err != nil {
-		return idPasskeyCredential{}, nil, fmt.Errorf("%w: build lookup request: %w", errVaultPasskeyUnavailable, err)
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Cache-Control", "no-store")
-	req.SetBasicAuth(m.upstreamClientID, m.upstreamClientKey)
-
-	resp, err := m.httpClient.Do(req)
-	if err != nil {
-		return idPasskeyCredential{}, nil, fmt.Errorf("%w: lookup transport error: %w", errVaultPasskeyUnavailable, err)
-	}
-
-	defer func() { _ = resp.Body.Close() }()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, vaultMaxPasskeyRespSize+1))
-	if err != nil || len(body) > vaultMaxPasskeyRespSize {
-		return idPasskeyCredential{}, nil, errVaultPasskeyUnavailable
-	}
-
-	if resp.StatusCode == http.StatusNotFound {
-		return idPasskeyCredential{}, nil, errVaultPasskeyNotFound
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return idPasskeyCredential{}, nil, fmt.Errorf("%w: lookup status %d", errVaultPasskeyUnavailable, resp.StatusCode)
-	}
-
-	var outer idPasskeyLookupResponse
-	if decErr := decodeStrictJSONBytes(body, &outer); decErr != nil {
-		return idPasskeyCredential{}, nil, fmt.Errorf("%w: decode lookup envelope: %w", errVaultProofInvalid, decErr)
-	}
-
-	proof, err := m.verifyPasskeyLookupProofJWS(ctx, outer.ProofJWS, subject, expectedRPID, sentNonce)
+	proof, err := m.fetchVerifiedPasskeyLookup(ctx, subject, credentialID, expectedRPID)
 	if err != nil {
 		return idPasskeyCredential{}, nil, err
-	}
-
-	if !equalPasskeyEnvelopeAndProof(outer, proof) {
-		return idPasskeyCredential{}, nil, fmt.Errorf("%w: outer envelope disagrees with verified proofJws", errVaultProofInvalid)
 	}
 
 	var (
@@ -1869,6 +1832,100 @@ func (m *vaultAuthManager) lookupVerifiedPasskey(
 	}
 
 	return matched, expectedUserHandle, nil
+}
+
+func (m *vaultAuthManager) lookupActivePasskeys(
+	ctx context.Context,
+	subject string,
+	expectedRPID string,
+) ([]idPasskeyCredential, error) {
+	proof, err := m.fetchVerifiedPasskeyLookup(ctx, subject, "", expectedRPID)
+	if err != nil {
+		return nil, err
+	}
+
+	active := make([]idPasskeyCredential, 0, len(proof.Credentials))
+	for _, cred := range proof.Credentials {
+		if cred.Active && strings.TrimSpace(cred.CredentialID) != "" {
+			active = append(active, cred)
+		}
+	}
+
+	return active, nil
+}
+
+func (m *vaultAuthManager) fetchVerifiedPasskeyLookup(
+	ctx context.Context,
+	subject string,
+	credentialID string,
+	expectedRPID string,
+) (idPasskeyProofPayload, error) {
+	if m.upstreamClientID == "" || m.upstreamClientKey == "" || m.passkeyLookupURL == "" || m.upstreamJWKS == nil {
+		return idPasskeyProofPayload{}, errVaultPasskeyUnavailable
+	}
+
+	nonceBytes, err := vaultRandom32()
+	if err != nil {
+		return idPasskeyProofPayload{}, fmt.Errorf("%w: allocate lookup nonce: %w", errVaultPasskeyUnavailable, err)
+	}
+
+	sentNonce := encodeCanonicalBase64URL(nonceBytes)
+
+	payloadBytes, err := json.Marshal(idPasskeyLookupRequest{
+		Sub:          subject,
+		CredentialID: credentialID,
+		Audience:     m.resourceURL,
+		Nonce:        sentNonce,
+	})
+	if err != nil {
+		return idPasskeyProofPayload{}, fmt.Errorf("%w: marshal lookup request: %w", errVaultPasskeyUnavailable, err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.passkeyLookupURL, bytes.NewReader(payloadBytes))
+	if err != nil {
+		return idPasskeyProofPayload{}, fmt.Errorf("%w: build lookup request: %w", errVaultPasskeyUnavailable, err)
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Cache-Control", "no-store")
+	req.SetBasicAuth(m.upstreamClientID, m.upstreamClientKey)
+
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		return idPasskeyProofPayload{}, fmt.Errorf("%w: lookup transport error: %w", errVaultPasskeyUnavailable, err)
+	}
+
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, vaultMaxPasskeyRespSize+1))
+	if err != nil || len(body) > vaultMaxPasskeyRespSize {
+		return idPasskeyProofPayload{}, errVaultPasskeyUnavailable
+	}
+
+	if resp.StatusCode == http.StatusNotFound {
+		return idPasskeyProofPayload{}, errVaultPasskeyNotFound
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return idPasskeyProofPayload{}, fmt.Errorf("%w: lookup status %d", errVaultPasskeyUnavailable, resp.StatusCode)
+	}
+
+	var outer idPasskeyLookupResponse
+	if decErr := decodeStrictJSONBytes(body, &outer); decErr != nil {
+		return idPasskeyProofPayload{}, fmt.Errorf("%w: decode lookup envelope: %w", errVaultProofInvalid, decErr)
+	}
+
+	proof, err := m.verifyPasskeyLookupProofJWS(ctx, outer.ProofJWS, subject, expectedRPID, sentNonce)
+	if err != nil {
+		return idPasskeyProofPayload{}, err
+	}
+
+	if !equalPasskeyEnvelopeAndProof(outer, proof) {
+		return idPasskeyProofPayload{}, fmt.Errorf("%w: outer envelope disagrees with verified proofJws", errVaultProofInvalid)
+	}
+
+	return proof, nil
 }
 
 func (m *vaultAuthManager) verifyPasskeyLookupProofJWS(
