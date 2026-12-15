@@ -1,18 +1,43 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 
-import {
+import { buildVaultBundle } from "./build.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const bundlePath = resolve(here, "../assets/vault.js");
+
+function loadCommittedVaultBundle() {
+  const code = readFileSync(bundlePath, "utf8");
+  const sandbox = {
+    module: { exports: {} },
+    crypto: globalThis.crypto,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+    DataView,
+    BigInt,
+    btoa,
+    atob,
+    Buffer,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+  };
+  vm.runInNewContext(code, sandbox);
+  return sandbox.module.exports;
+}
+
+const {
   IDLE_TIMEOUT_MS,
   buildVerifyPayload,
   createVaultShell,
   encodeBase64URL,
-} from "./shell.js";
-import { buildVaultBundle } from "./build.mjs";
-
-const here = dirname(fileURLToPath(import.meta.url));
+} = loadCommittedVaultBundle();
 
 function makeMockElement() {
   const listeners = new Map();
@@ -88,12 +113,15 @@ function makeMockDOM() {
   return { document, window, elements };
 }
 
-test("deterministic bundle matches shell.js and forbids unsafe APIs", () => {
-  const src = readFileSync(resolve(here, "shell.js"), "utf8");
-  const built = readFileSync(resolve(here, "../assets/vault.js"), "utf8");
-  assert.equal(built, buildVaultBundle(src));
+test("deterministic bundle matches sources and forbids unsafe APIs", async () => {
+  const shellSrc = readFileSync(resolve(here, "shell.js"), "utf8");
+  const built = readFileSync(bundlePath, "utf8");
 
-  const forbidden = [
+  if (existsSync(resolve(here, "node_modules/esbuild"))) {
+    assert.equal(built, await buildVaultBundle());
+  }
+
+  const forbiddenEverywhere = [
     "innerHTML",
     "outerHTML",
     "insertAdjacentHTML",
@@ -104,13 +132,18 @@ test("deterministic bundle matches shell.js and forbids unsafe APIs", () => {
     "serviceWorker",
     "eval(",
     "new Function",
-    "getClientExtensionResults",
     "toJSON",
   ];
-  for (const token of forbidden) {
-    assert.equal(src.includes(token), false, "shell.js must not reference " + token);
+  for (const name of ["shell.js", "crypto.mjs", "wrap.mjs", "prf.mjs", "trust.mjs", "unlock.mjs", "entry.mjs"]) {
+    const src = readFileSync(resolve(here, name), "utf8");
+    for (const token of forbiddenEverywhere) {
+      assert.equal(src.includes(token), false, name + " must not reference " + token);
+    }
+  }
+  for (const token of forbiddenEverywhere) {
     assert.equal(built.includes(token), false, "vault.js must not reference " + token);
   }
+  assert.equal(shellSrc.includes("getClientExtensionResults"), false, "shell.js must never call getClientExtensionResults");
 });
 
 test("verifyAction strips prf and clientExtensionResults from network payload", async () => {
@@ -208,6 +241,8 @@ test("verifyAction strips prf and clientExtensionResults from network payload", 
   assert.equal(verifyReq.init.credentials, "same-origin");
   assert.equal(verifyReq.init.mode, "same-origin");
   assert.equal(verifyReq.init.cache, "no-store");
+  assert.equal(verifyReq.init.referrer, "");
+  assert.equal(verifyReq.init.referrerPolicy, "same-origin");
 
   const parsed = JSON.parse(verifyReq.init.body);
   assert.deepEqual(

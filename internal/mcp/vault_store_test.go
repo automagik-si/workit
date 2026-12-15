@@ -1251,3 +1251,300 @@ func TestVaultSQLiteSchemaIdempotencyAndTamperRejection(t *testing.T) {
 		t.Fatalf("tampered idx_one_recovery ensureVaultSchema = %v, want errInvalidVaultSchema", checkErr)
 	}
 }
+
+func TestVaultStoreParityAtomicPendingAndRotationReplacement(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+
+	for _, fx := range openVaultStoreFixtures(ctx, t) {
+		t.Run(fx.name, func(t *testing.T) {
+			t.Parallel()
+
+			alice := TenantKey{Issuer: "https://id.example.test/api/auth", Subject: "user-atomic-f7"}
+			vRec := sampleVaultRecord(0x71)
+
+			createdVault, err := fx.vaults.CreateVault(
+				ctx,
+				alice,
+				vRec,
+				samplePasskeySlot(vRec.VaultID, 1, 0x72),
+				sampleRecoverySlot(vRec.VaultID, 1, 0x73),
+			)
+			if err != nil {
+				t.Fatalf("CreateVault: %v", err)
+			}
+
+			recipHashSum := sha256.Sum256(createdVault.RecipientPK)
+			recipHash := recipHashSum[:]
+			nowSec := time.Now().UTC().Unix()
+			pendingUntil := nowSec + 300
+			expiresAt := nowSec + 86400
+
+			// 1. Failed CreatePendingVaultGrant (body blob_hash mismatch) MUST leave ZERO orphaned head!
+			badGrantID := bytes.Repeat([]byte{0xa1}, grantIDLen)
+			badBlob := bytes.Repeat([]byte{0x41}, 128)
+			wrongHash := bytes.Repeat([]byte{0x99}, grantHashLen)
+
+			if _, badErr := fx.vaults.CreatePendingVaultGrant(
+				ctx,
+				alice,
+				"atomic-bad@example.test",
+				GrantHead{
+					GrantID:       badGrantID,
+					Provider:      ProviderGoogle,
+					Mode:          CustodyVault,
+					VaultID:       createdVault.VaultID,
+					Epoch:         1,
+					RecipientHash: recipHash,
+					Generation:    1,
+					BlobHash:      wrongHash,
+					BindingHash:   bytes.Repeat([]byte{0x11}, grantHashLen),
+					ExpiresAt:     expiresAt,
+					State:         GrantStatePending,
+					PendingUntil:  &pendingUntil,
+					Revision:      1,
+				},
+				VaultGrantBody{
+					GrantID:    badGrantID,
+					VaultID:    createdVault.VaultID,
+					Generation: 1,
+					Blob:       badBlob,
+					SignerID:   []byte("signer-atomic"),
+					Receipt:    bytes.Repeat([]byte{0xbb}, vaultReceiptLen),
+				},
+			); !errors.Is(badErr, errVaultGrantParentMismatch) {
+				t.Fatalf("CreatePendingVaultGrant mismatched blob_hash err = %v, want errVaultGrantParentMismatch", badErr)
+			}
+
+			if _, orphanErr := fx.grants.GetGrant(ctx, alice, badGrantID); !errors.Is(orphanErr, errGrantNotFound) {
+				t.Fatalf("expected zero orphaned head after failed CreatePendingVaultGrant, got %v", orphanErr)
+			}
+
+			// 2. Valid CreatePendingVaultGrant atomically persists BOTH head and body!
+			grantID := bytes.Repeat([]byte{0xa2}, grantIDLen)
+			blob1 := bytes.Repeat([]byte{0x42}, 160)
+			blob1Hash := sha256.Sum256(blob1)
+			bind1Hash := bytes.Repeat([]byte{0x21}, grantHashLen)
+
+			pendingHead, err := fx.vaults.CreatePendingVaultGrant(
+				ctx,
+				alice,
+				"atomic@example.test",
+				GrantHead{
+					GrantID:       grantID,
+					Provider:      ProviderGoogle,
+					Mode:          CustodyVault,
+					VaultID:       createdVault.VaultID,
+					Epoch:         1,
+					RecipientHash: recipHash,
+					Generation:    1,
+					BlobHash:      blob1Hash[:],
+					BindingHash:   bind1Hash,
+					ExpiresAt:     expiresAt,
+					State:         GrantStatePending,
+					PendingUntil:  &pendingUntil,
+					Revision:      1,
+				},
+				VaultGrantBody{
+					GrantID:    grantID,
+					VaultID:    createdVault.VaultID,
+					Generation: 1,
+					Blob:       blob1,
+					SignerID:   []byte("signer-atomic"),
+					Receipt:    bytes.Repeat([]byte{0xbc}, vaultReceiptLen),
+				},
+			)
+			if err != nil {
+				t.Fatalf("CreatePendingVaultGrant valid: %v", err)
+			}
+
+			currentHead, err := fx.grants.CommitGrant(ctx, expectedFromHead(alice, pendingHead), blob1Hash[:], bind1Hash)
+			if err != nil {
+				t.Fatalf("CommitGrant: %v", err)
+			}
+
+			exchangingHead, err := fx.grants.BeginGrantExchange(ctx, expectedFromHead(alice, currentHead))
+			if err != nil {
+				t.Fatalf("BeginGrantExchange: %v", err)
+			}
+
+			// 3. Failed CommitVaultGrantReplacement (mismatched blob hash or bad receipt) MUST roll back BOTH tables,
+			// leaving head at gen 1 exchanging and body at gen 1!
+			blob2 := bytes.Repeat([]byte{0x43}, 180)
+			blob2Hash := sha256.Sum256(blob2)
+			bind2Hash := bytes.Repeat([]byte{0x22}, grantHashLen)
+
+			if _, badRotErr := fx.vaults.CommitVaultGrantReplacement(
+				ctx,
+				expectedFromHead(alice, exchangingHead),
+				2,
+				wrongHash,
+				bind2Hash,
+				expiresAt-10,
+				VaultGrantBody{
+					GrantID:    grantID,
+					VaultID:    createdVault.VaultID,
+					Generation: 2,
+					Blob:       blob2,
+					SignerID:   []byte("signer-atomic"),
+					Receipt:    bytes.Repeat([]byte{0xbd}, vaultReceiptLen),
+				},
+			); !errors.Is(badRotErr, errVaultGrantParentMismatch) {
+				t.Fatalf("CommitVaultGrantReplacement bad hash err = %v, want errVaultGrantParentMismatch", badRotErr)
+			}
+
+			stillHead, err := fx.grants.GetGrant(ctx, alice, grantID)
+			if err != nil {
+				t.Fatalf("GetGrant after failed replacement: %v", err)
+			}
+
+			if stillHead.Generation != 1 || stillHead.State != GrantStateExchanging {
+				t.Fatalf("head diverged after failed replacement: gen=%d state=%s", stillHead.Generation, stillHead.State)
+			}
+
+			stillBody, err := fx.vaults.GetVaultGrant(ctx, alice, grantID)
+			if err != nil || stillBody.Generation != 1 || !bytes.Equal(stillBody.Blob, blob1) {
+				t.Fatalf("body diverged after failed replacement: err=%v gen=%d", err, stillBody.Generation)
+			}
+
+			// 4. Valid CommitVaultGrantReplacement atomically commits gen 2 current head + gen 2 body in ONE tx!
+			rotatedHead, err := fx.vaults.CommitVaultGrantReplacement(
+				ctx,
+				expectedFromHead(alice, exchangingHead),
+				2,
+				blob2Hash[:],
+				bind2Hash,
+				expiresAt-10,
+				VaultGrantBody{
+					GrantID:    grantID,
+					VaultID:    createdVault.VaultID,
+					Generation: 2,
+					Blob:       blob2,
+					SignerID:   []byte("signer-atomic"),
+					Receipt:    bytes.Repeat([]byte{0xbd}, vaultReceiptLen),
+				},
+			)
+			if err != nil {
+				t.Fatalf("CommitVaultGrantReplacement valid: %v", err)
+			}
+
+			if rotatedHead.Generation != 2 || rotatedHead.State != GrantStateCurrent || rotatedHead.PendingUntil != nil {
+				t.Fatalf("unexpected rotated head: %+v", rotatedHead)
+			}
+
+			rotatedBody, err := fx.vaults.GetVaultGrant(ctx, alice, grantID)
+			if err != nil || rotatedBody.Generation != 2 || !bytes.Equal(rotatedBody.Blob, blob2) {
+				t.Fatalf("unexpected rotated body: err=%v gen=%d", err, rotatedBody.Generation)
+			}
+		})
+	}
+
+	// 5. SQLite reopen consistency after failed replacement + lock AND after committed atomic replacement.
+	t.Run("sqlite_reopen_consistency", func(t *testing.T) {
+		t.Parallel()
+
+		dbPath := filepath.Join(t.TempDir(), "atomic-f7-reopen.db")
+		masterKey := bytes.Repeat([]byte{0x7a}, masterKeyLen)
+		fixedNow := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+
+		st1, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st1.nowFn = func() time.Time { return fixedNow }
+
+		alice := TenantKey{Issuer: "https://id.example.test/api/auth", Subject: "user-reopen-f7"}
+		vRec := sampleVaultRecord(0x75)
+
+		v, err := st1.CreateVault(ctx, alice, vRec, samplePasskeySlot(vRec.VaultID, 1, 0x76), sampleRecoverySlot(vRec.VaultID, 1, 0x77))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		recipHash := sha256.Sum256(v.RecipientPK)
+		gid := bytes.Repeat([]byte{0xa9}, grantIDLen)
+		blob1 := bytes.Repeat([]byte{0x51}, 128)
+		h1 := sha256.Sum256(blob1)
+		b1 := bytes.Repeat([]byte{0x31}, grantHashLen)
+		pUntil := fixedNow.Add(3 * time.Minute).Unix()
+		exp := fixedNow.Add(24 * time.Hour).Unix()
+
+		ph, err := st1.CreatePendingVaultGrant(ctx, alice, "reopen@example.test", GrantHead{
+			GrantID:       gid,
+			Provider:      ProviderGoogle,
+			Mode:          CustodyVault,
+			VaultID:       v.VaultID,
+			Epoch:         1,
+			RecipientHash: recipHash[:],
+			Generation:    1,
+			BlobHash:      h1[:],
+			BindingHash:   b1,
+			ExpiresAt:     exp,
+			State:         GrantStatePending,
+			PendingUntil:  &pUntil,
+			Revision:      1,
+		}, VaultGrantBody{
+			GrantID:    gid,
+			VaultID:    v.VaultID,
+			Generation: 1,
+			Blob:       blob1,
+			SignerID:   []byte("signer-reopen"),
+			Receipt:    bytes.Repeat([]byte{0xce}, vaultReceiptLen),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ch, err := st1.CommitGrant(ctx, expectedFromHead(alice, ph), h1[:], b1)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		eh, err := st1.BeginGrantExchange(ctx, expectedFromHead(alice, ch))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Trigger rollback via SQLite trigger or invalid expiry extension, then lock consistent gen 1 and reopen!
+		blob2 := bytes.Repeat([]byte{0x52}, 128)
+
+		h2 := sha256.Sum256(blob2)
+		if _, failErr := st1.CommitVaultGrantReplacement(ctx, expectedFromHead(alice, eh), 2, h2[:], b1, exp+1000, VaultGrantBody{
+			GrantID:    gid,
+			VaultID:    v.VaultID,
+			Generation: 2,
+			Blob:       blob2,
+			SignerID:   []byte("signer-reopen"),
+			Receipt:    bytes.Repeat([]byte{0xcf}, vaultReceiptLen),
+		}); failErr == nil {
+			t.Fatal("expected replacement extending expires_at to fail")
+		}
+
+		if _, lockErr := st1.LockGrant(ctx, expectedFromHead(alice, eh)); lockErr != nil {
+			t.Fatalf("LockGrant after rolled-back replacement: %v", lockErr)
+		}
+
+		_ = st1.Close()
+
+		st2, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st2.Close() }()
+
+		reopenedHead, err := st2.GetGrant(ctx, alice, gid)
+		if err != nil {
+			t.Fatalf("GetGrant after reopen: %v", err)
+		}
+
+		if reopenedHead.State != GrantStateLocked || reopenedHead.Generation != 1 {
+			t.Fatalf("unexpected reopened head: %+v", reopenedHead)
+		}
+
+		reopenedBody, err := st2.GetVaultGrant(ctx, alice, gid)
+		if err != nil || reopenedBody.Generation != 1 || !bytes.Equal(reopenedBody.Blob, blob1) {
+			t.Fatalf("reopened head/body mismatch: err=%v gen=%d", err, reopenedBody.Generation)
+		}
+	})
+}

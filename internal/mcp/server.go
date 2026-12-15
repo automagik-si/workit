@@ -129,6 +129,7 @@ type Server struct {
 	connections   *connectionManager
 	custody       *guestCustodyEngine
 	vaultAuth     *vaultAuthManager
+	vaultGrants   *vaultGrantEngine
 	artifacts     *artifactStore
 	tools         *toolRegistry
 	mux           *http.ServeMux
@@ -171,7 +172,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	grantStore, _ := cfg.TokenStore.(GrantStore)
-	if (cfg.CustodyPolicy.SealedOnly || cfg.EnableClientCustody) && grantStore == nil {
+	if (cfg.CustodyPolicy.SealedOnly || cfg.EnableClientCustody || cfg.EnableBrowserVault) && grantStore == nil {
 		return nil, errMissingGrantStore
 	}
 
@@ -307,7 +308,7 @@ func NewServer(cfg Config) (*Server, error) {
 	tools.registerArtifactTools(artifacts)
 
 	var custodyEngine *guestCustodyEngine
-	if cfg.EnableClientCustody {
+	if cfg.EnableClientCustody || (cfg.EnableBrowserVault && len(cfg.GuestSignerKey) > 0) {
 		custodyEngine, err = newGuestCustodyEngine(guestCustodyConfig{
 			Environment:         cfg.Environment,
 			ResourceURL:         cfg.ResourceURL,
@@ -352,7 +353,10 @@ func NewServer(cfg Config) (*Server, error) {
 		clear(validatedKey)
 	}
 
-	var vaultAuth *vaultAuthManager
+	var (
+		vaultAuth   *vaultAuthManager
+		vaultGrants *vaultGrantEngine
+	)
 
 	if cfg.EnableBrowserVault {
 		vaultStore, _ := cfg.TokenStore.(VaultStore)
@@ -381,6 +385,19 @@ func NewServer(cfg Config) (*Server, error) {
 
 			return nil, err
 		}
+
+		vaultGrants = newVaultGrantEngine(vaultGrantEngineConfig{
+			Environment: cfg.Environment,
+			ResourceURL: cfg.ResourceURL,
+			VaultStore:  vaultStore,
+			GrantStore:  grantStore,
+			Custody:     custodyEngine,
+			Connections: conns,
+			Providers:   providers,
+			Artifacts:   artifacts,
+			Tools:       tools,
+			Now:         cfg.Now,
+		})
 	}
 
 	allowedOrigin := make(map[string]struct{}, len(cfg.AllowedOrigins))
@@ -399,6 +416,7 @@ func NewServer(cfg Config) (*Server, error) {
 		connections:   conns,
 		custody:       custodyEngine,
 		vaultAuth:     vaultAuth,
+		vaultGrants:   vaultGrants,
 		artifacts:     artifacts,
 		tools:         tools,
 		mux:           http.NewServeMux(),
@@ -609,6 +627,10 @@ func (s *Server) Close() error {
 
 		if s.grantPurgeDone != nil {
 			<-s.grantPurgeDone
+		}
+
+		if s.vaultGrants != nil {
+			s.vaultGrants.Close()
 		}
 
 		if s.custody != nil {

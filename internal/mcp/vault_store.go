@@ -224,6 +224,16 @@ type VaultStore interface {
 	AddVaultSlot(ctx context.Context, expected VaultExpected, slot VaultSlot) (VaultRecord, error)
 	RemoveVaultSlot(ctx context.Context, expected VaultExpected, kind VaultSlotKind, slotID []byte) (VaultRecord, error)
 	ResetVaultEpoch(ctx context.Context, input VaultResetInput) (VaultRecord, error)
+	CreatePendingVaultGrant(ctx context.Context, tenant TenantKey, account string, head GrantHead, body VaultGrantBody) (GrantHead, error)
+	CommitVaultGrantReplacement(
+		ctx context.Context,
+		expected GrantExpected,
+		nextGeneration int64,
+		nextBlobHash []byte,
+		nextBindingHash []byte,
+		nextExpiresAt int64,
+		body VaultGrantBody,
+	) (GrantHead, error)
 	PutVaultGrant(ctx context.Context, expected VaultGrantExpected, body VaultGrantBody) error
 	UpdateVaultGrant(ctx context.Context, expected VaultGrantExpected, expectedPrevGeneration int64, body VaultGrantBody) error
 	GetVaultGrant(ctx context.Context, tenant TenantKey, grantID []byte) (VaultGrantBody, error)
@@ -1488,6 +1498,513 @@ func sqliteVaultRecipientMatchesHashTx(
 	return recipientPK, true, nil
 }
 
+// CreatePendingVaultGrant atomically inserts both a pending vault-mode grant head and its sealed grant body
+// inside a single SQLite IMMEDIATE transaction so enrollment never leaves an orphaned head without a body.
+func (s *SQLiteTokenStore) CreatePendingVaultGrant(
+	ctx context.Context,
+	tenant TenantKey,
+	account string,
+	head GrantHead,
+	body VaultGrantBody,
+) (GrantHead, error) {
+	if s == nil || s.db == nil {
+		return GrantHead{}, errNilDatabase
+	}
+
+	normTenant := tenant.normalized()
+	if err := normTenant.Validate(); err != nil {
+		return GrantHead{}, err
+	}
+
+	normAccount := normalizeAccount(account)
+	if normAccount == "" {
+		return GrantHead{}, ErrMissingAccount
+	}
+
+	ownerTag, err := computeGrantOwnerTag(s.grantOwnerTagKey, normTenant)
+	if err != nil {
+		return GrantHead{}, err
+	}
+
+	accountTag, err := computeGrantAccountTag(s.grantAccountTagKey, normAccount)
+	if err != nil {
+		return GrantHead{}, err
+	}
+
+	preparedHead := cloneGrantHead(head)
+	if len(preparedHead.OwnerTag) > 0 && !bytes.Equal(preparedHead.OwnerTag, ownerTag) {
+		return GrantHead{}, fmt.Errorf("%w: owner_tag mismatch", errInvalidGrantHead)
+	}
+
+	if len(preparedHead.AccountTag) > 0 && !bytes.Equal(preparedHead.AccountTag, accountTag) {
+		return GrantHead{}, fmt.Errorf("%w: account_tag mismatch", errInvalidGrantHead)
+	}
+
+	preparedHead.OwnerTag = ownerTag
+	preparedHead.AccountTag = accountTag
+
+	if preparedHead.Mode != CustodyVault {
+		return GrantHead{}, errVaultGrantModeMismatch
+	}
+
+	if preparedHead.State != GrantStatePending {
+		return GrantHead{}, fmt.Errorf("%w: initial vault grant head must be pending", errInvalidGrantTransition)
+	}
+
+	if preparedHead.Generation != 1 {
+		return GrantHead{}, fmt.Errorf("%w: initial vault grant generation must be 1", errInvalidGrantHead)
+	}
+
+	if preparedHead.Revision == 0 {
+		preparedHead.Revision = 1
+	} else if preparedHead.Revision != 1 {
+		return GrantHead{}, fmt.Errorf("%w: initial vault grant revision must be 1", errInvalidGrantHead)
+	}
+
+	if valErr := validateGrantHead(preparedHead); valErr != nil {
+		return GrantHead{}, valErr
+	}
+
+	preparedBody := cloneVaultGrantBody(body)
+	if valErr := validateVaultGrantBody(preparedBody); valErr != nil {
+		return GrantHead{}, valErr
+	}
+
+	if !bytes.Equal(preparedBody.GrantID, preparedHead.GrantID) ||
+		!bytes.Equal(preparedBody.VaultID, preparedHead.VaultID) ||
+		preparedBody.Generation != preparedHead.Generation {
+		return GrantHead{}, errVaultGrantParentMismatch
+	}
+
+	blobHash := sha256.Sum256(preparedBody.Blob)
+	if !bytes.Equal(blobHash[:], preparedHead.BlobHash) {
+		return GrantHead{}, errVaultGrantParentMismatch
+	}
+
+	err = s.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		if dlErr := validateGrantCreationDeadlines(s.now(), preparedHead.ExpiresAt, preparedHead.PendingUntil); dlErr != nil {
+			return dlErr
+		}
+
+		recipientPK, pkMatched, pkErr := sqliteVaultRecipientMatchesHashTx(
+			txCtx,
+			conn,
+			ownerTag,
+			preparedHead.VaultID,
+			preparedHead.Epoch,
+			preparedHead.RecipientHash,
+		)
+		if pkErr != nil {
+			return pkErr
+		}
+
+		if !pkMatched {
+			return errVaultGrantParentMismatch
+		}
+
+		var sharedMarker int
+
+		sharedErr := conn.QueryRowContext(
+			txCtx,
+			`SELECT 1 FROM mcp_provider_tokens
+			 WHERE issuer = ? AND subject = ? AND provider = ? AND account COLLATE mcp_account = ?
+			 LIMIT 1`,
+			normTenant.Issuer,
+			normTenant.Subject,
+			string(preparedHead.Provider),
+			normAccount,
+		).Scan(&sharedMarker)
+		if sharedErr == nil {
+			return errCustodyModeConflict
+		}
+
+		if !errors.Is(sharedErr, sql.ErrNoRows) {
+			return fmt.Errorf("check shared credential conflict: %w", sharedErr)
+		}
+
+		var dupMarker int
+
+		dupIDErr := conn.QueryRowContext(
+			txCtx,
+			`SELECT 1 FROM mcp_grant_heads WHERE grant_id = ? LIMIT 1`,
+			preparedHead.GrantID,
+		).Scan(&dupMarker)
+		if dupIDErr == nil {
+			return errGrantAlreadyExists
+		}
+
+		if !errors.Is(dupIDErr, sql.ErrNoRows) {
+			return fmt.Errorf("check duplicate grant_id: %w", dupIDErr)
+		}
+
+		dupAccErr := conn.QueryRowContext(
+			txCtx,
+			`SELECT 1 FROM mcp_grant_heads WHERE owner_tag = ? AND provider = ? AND account_tag = ? LIMIT 1`,
+			preparedHead.OwnerTag,
+			string(preparedHead.Provider),
+			preparedHead.AccountTag,
+		).Scan(&dupMarker)
+		if dupAccErr == nil {
+			return errGrantAlreadyExists
+		}
+
+		if !errors.Is(dupAccErr, sql.ErrNoRows) {
+			return fmt.Errorf("check duplicate account grant head: %w", dupAccErr)
+		}
+
+		dupBodyErr := conn.QueryRowContext(
+			txCtx,
+			`SELECT 1 FROM mcp_vault_grants WHERE grant_id = ? LIMIT 1`,
+			preparedBody.GrantID,
+		).Scan(&dupMarker)
+		if dupBodyErr == nil {
+			return errVaultGrantAlreadyExists
+		}
+
+		if !errors.Is(dupBodyErr, sql.ErrNoRows) {
+			return fmt.Errorf("check duplicate vault grant body: %w", dupBodyErr)
+		}
+
+		const insertHeadSQL = `
+		INSERT INTO mcp_grant_heads (
+			grant_id, owner_tag, account_tag, provider, mode, vault_id, epoch,
+			recipient_hash, generation, blob_hash, binding_hash, expires_at,
+			state, pending_until, revision
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+
+		headRes, headErr := conn.ExecContext(
+			txCtx,
+			insertHeadSQL,
+			preparedHead.GrantID,
+			preparedHead.OwnerTag,
+			preparedHead.AccountTag,
+			string(preparedHead.Provider),
+			string(preparedHead.Mode),
+			sqliteVaultIDArg(preparedHead.Mode, preparedHead.VaultID),
+			preparedHead.Epoch,
+			preparedHead.RecipientHash,
+			preparedHead.Generation,
+			preparedHead.BlobHash,
+			preparedHead.BindingHash,
+			preparedHead.ExpiresAt,
+			string(preparedHead.State),
+			sqlitePendingUntilArg(preparedHead.PendingUntil),
+			preparedHead.Revision,
+		)
+		if headErr != nil {
+			return fmt.Errorf("insert mcp_grant_heads: %w", headErr)
+		}
+
+		headAffected, affErr := headRes.RowsAffected()
+		if affErr != nil {
+			return fmt.Errorf("check inserted vault grant head rows: %w", affErr)
+		}
+
+		if headAffected != 1 {
+			return fmt.Errorf("%w: unexpected head insert count %d", errInvalidGrantHead, headAffected)
+		}
+
+		const insertBodySQL = `
+		INSERT INTO mcp_vault_grants (grant_id, vault_id, generation, blob, signer_id, receipt)
+		SELECT h.grant_id, h.vault_id, h.generation, ?, ?, ?
+		FROM mcp_grant_heads AS h
+		JOIN mcp_vaults AS v ON v.vault_id = h.vault_id AND v.owner_tag = h.owner_tag
+		WHERE h.grant_id = ?
+		  AND h.owner_tag = ?
+		  AND h.provider = ?
+		  AND h.mode = 'vault'
+		  AND h.vault_id = ?
+		  AND h.epoch = ?
+		  AND v.epoch = ?
+		  AND h.recipient_hash = ?
+		  AND v.recipient_pk = ?
+		  AND h.generation = ?
+		  AND h.state = 'pending'
+		  AND h.revision = ?
+		  AND h.blob_hash = ?
+		  AND h.binding_hash = ?`
+
+		bodyRes, bodyErr := conn.ExecContext(
+			txCtx,
+			insertBodySQL,
+			preparedBody.Blob,
+			preparedBody.SignerID,
+			preparedBody.Receipt,
+			preparedHead.GrantID,
+			ownerTag,
+			string(preparedHead.Provider),
+			preparedHead.VaultID,
+			preparedHead.Epoch,
+			preparedHead.Epoch,
+			preparedHead.RecipientHash,
+			recipientPK,
+			preparedHead.Generation,
+			preparedHead.Revision,
+			preparedHead.BlobHash,
+			preparedHead.BindingHash,
+		)
+		if bodyErr != nil {
+			return fmt.Errorf("insert mcp_vault_grants: %w", bodyErr)
+		}
+
+		bodyAffected, bodyAffErr := bodyRes.RowsAffected()
+		if bodyAffErr != nil {
+			return fmt.Errorf("check inserted vault grant body rows: %w", bodyAffErr)
+		}
+
+		if bodyAffected != 1 {
+			return errVaultGrantParentMismatch
+		}
+
+		return nil
+	})
+	if err != nil {
+		return GrantHead{}, err
+	}
+
+	return preparedHead, nil
+}
+
+// CommitVaultGrantReplacement atomically transitions an exchanging vault-mode grant head directly
+// to current at generation+1 AND updates the matching mcp_vault_grants body inside one SQLite
+// IMMEDIATE transaction. Any failure rolls back both tables so head and body never diverge.
+func (s *SQLiteTokenStore) CommitVaultGrantReplacement(
+	ctx context.Context,
+	expected GrantExpected,
+	nextGeneration int64,
+	nextBlobHash []byte,
+	nextBindingHash []byte,
+	nextExpiresAt int64,
+	body VaultGrantBody,
+) (GrantHead, error) {
+	if s == nil || s.db == nil {
+		return GrantHead{}, errNilDatabase
+	}
+
+	if err := validateGrantExpected(expected); err != nil {
+		return GrantHead{}, err
+	}
+
+	if expected.Mode != CustodyVault {
+		return GrantHead{}, errVaultGrantModeMismatch
+	}
+
+	if expected.State != GrantStateExchanging {
+		return GrantHead{}, fmt.Errorf("%w: commit vault replacement requires exchanging state", errInvalidGrantTransition)
+	}
+
+	if nextGeneration != expected.Generation+1 {
+		return GrantHead{}, fmt.Errorf("%w: next generation must increment by 1", errInvalidGrantTransition)
+	}
+
+	if len(nextBlobHash) != grantHashLen || len(nextBindingHash) != grantHashLen {
+		return GrantHead{}, fmt.Errorf("%w: replacement requires 32-byte blob_hash and binding_hash", errInvalidGrantHead)
+	}
+
+	if nextExpiresAt <= 0 {
+		return GrantHead{}, fmt.Errorf("%w: replacement requires positive expires_at", errInvalidGrantHead)
+	}
+
+	preparedBody := cloneVaultGrantBody(body)
+	if err := validateVaultGrantBody(preparedBody); err != nil {
+		return GrantHead{}, err
+	}
+
+	if !bytes.Equal(preparedBody.GrantID, expected.GrantID) ||
+		!bytes.Equal(preparedBody.VaultID, expected.VaultID) ||
+		preparedBody.Generation != nextGeneration {
+		return GrantHead{}, errVaultGrantParentMismatch
+	}
+
+	blobHash := sha256.Sum256(preparedBody.Blob)
+	if !bytes.Equal(blobHash[:], nextBlobHash) {
+		return GrantHead{}, errVaultGrantParentMismatch
+	}
+
+	ownerTag, err := computeGrantOwnerTag(s.grantOwnerTagKey, expected.Tenant)
+	if err != nil {
+		return GrantHead{}, err
+	}
+
+	var updated GrantHead
+
+	err = s.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		nowSec := s.now().Unix()
+
+		cur, curErr := sqliteGrantByIDOnlyTx(txCtx, conn, expected.GrantID)
+		if curErr != nil {
+			return curErr
+		}
+
+		if cur.Mode != CustodyVault {
+			return errVaultGrantModeMismatch
+		}
+
+		if !grantHeadMatchesExpected(cur, ownerTag, expected) {
+			return errGrantCASConflict
+		}
+
+		if cur.ExpiresAt <= nowSec {
+			return errGrantExpired
+		}
+
+		if nextExpiresAt > cur.ExpiresAt {
+			return fmt.Errorf("%w: replacement expires_at cannot extend existing grant", errInvalidGrantHead)
+		}
+
+		if nextExpiresAt <= nowSec {
+			return errGrantExpired
+		}
+
+		recipientPK, pkMatched, pkErr := sqliteVaultRecipientMatchesHashTx(
+			txCtx,
+			conn,
+			ownerTag,
+			expected.VaultID,
+			expected.Epoch,
+			expected.RecipientHash,
+		)
+		if pkErr != nil {
+			return pkErr
+		}
+
+		if !pkMatched {
+			return errVaultGrantParentMismatch
+		}
+
+		var existingGen int64
+
+		exErr := conn.QueryRowContext(
+			txCtx,
+			`SELECT generation FROM mcp_vault_grants WHERE grant_id = ? AND vault_id = ?`,
+			expected.GrantID,
+			expected.VaultID,
+		).Scan(&existingGen)
+		if errors.Is(exErr, sql.ErrNoRows) {
+			return errVaultGrantNotFound
+		}
+
+		if exErr != nil {
+			return fmt.Errorf("inspect existing vault grant body: %w", exErr)
+		}
+
+		if existingGen != expected.Generation {
+			return errVaultCASConflict
+		}
+
+		const updateHeadSQL = `
+		UPDATE mcp_grant_heads
+		SET generation = ?, blob_hash = ?, binding_hash = ?, expires_at = ?,
+		    state = 'current', pending_until = NULL, revision = revision + 1
+		WHERE grant_id = ? AND owner_tag = ? AND provider = ? AND mode = 'vault'
+		  AND vault_id = ? AND epoch = ? AND recipient_hash = ?
+		  AND generation = ? AND state = 'exchanging' AND revision = ?
+		  AND expires_at > ? AND expires_at >= ?`
+
+		headRes, headErr := conn.ExecContext(
+			txCtx,
+			updateHeadSQL,
+			nextGeneration,
+			nextBlobHash,
+			nextBindingHash,
+			nextExpiresAt,
+			expected.GrantID,
+			ownerTag,
+			string(expected.Provider),
+			expected.VaultID,
+			expected.Epoch,
+			expected.RecipientHash,
+			expected.Generation,
+			expected.Revision,
+			nowSec,
+			nextExpiresAt,
+		)
+		if headErr != nil {
+			return fmt.Errorf("commit rotated vault grant head: %w", headErr)
+		}
+
+		headAffected, headAffErr := headRes.RowsAffected()
+		if headAffErr != nil {
+			return fmt.Errorf("check rotated vault grant head rows: %w", headAffErr)
+		}
+
+		if headAffected != 1 {
+			return errGrantCASConflict
+		}
+
+		const updateBodySQL = `
+		UPDATE mcp_vault_grants
+		SET generation = ?, blob = ?, signer_id = ?, receipt = ?
+		WHERE grant_id = ?
+		  AND vault_id = ?
+		  AND generation = ?
+		  AND EXISTS (
+			SELECT 1
+			FROM mcp_grant_heads AS h
+			JOIN mcp_vaults AS v ON v.vault_id = h.vault_id AND v.owner_tag = h.owner_tag
+			WHERE h.grant_id = mcp_vault_grants.grant_id
+			  AND h.owner_tag = ?
+			  AND h.provider = ?
+			  AND h.mode = 'vault'
+			  AND h.vault_id = mcp_vault_grants.vault_id
+			  AND h.epoch = ?
+			  AND v.epoch = ?
+			  AND h.recipient_hash = ?
+			  AND v.recipient_pk = ?
+			  AND h.generation = ?
+			  AND h.state = 'current'
+			  AND h.revision = ?
+			  AND h.blob_hash = ?
+			  AND h.binding_hash = ?
+		  )`
+
+		bodyRes, bodyErr := conn.ExecContext(
+			txCtx,
+			updateBodySQL,
+			preparedBody.Generation,
+			preparedBody.Blob,
+			preparedBody.SignerID,
+			preparedBody.Receipt,
+			expected.GrantID,
+			expected.VaultID,
+			expected.Generation,
+			ownerTag,
+			string(expected.Provider),
+			expected.Epoch,
+			expected.Epoch,
+			expected.RecipientHash,
+			recipientPK,
+			nextGeneration,
+			expected.Revision+1,
+			nextBlobHash,
+			nextBindingHash,
+		)
+		if bodyErr != nil {
+			return fmt.Errorf("commit rotated vault grant body: %w", bodyErr)
+		}
+
+		bodyAffected, bodyAffErr := bodyRes.RowsAffected()
+		if bodyAffErr != nil {
+			return fmt.Errorf("check rotated vault grant body rows: %w", bodyAffErr)
+		}
+
+		if bodyAffected != 1 {
+			return errVaultCASConflict
+		}
+
+		var getErr error
+
+		updated, getErr = sqliteGrantByIDTx(txCtx, conn, ownerTag, expected.GrantID)
+
+		return getErr
+	})
+	if err != nil {
+		return GrantHead{}, err
+	}
+
+	return updated, nil
+}
+
 // PutVaultGrant inserts a sealed grant body only when the parent vault-mode grant head,
 // state/version tuple, exact blob and binding digests, and enrolled vault recipient public key hash match atomically.
 func (s *SQLiteTokenStore) PutVaultGrant(
@@ -2332,6 +2849,269 @@ func (m *MemoryTokenStore) verifyMemoryVaultGrantParentLocked(
 	}
 
 	return nil
+}
+
+// CreatePendingVaultGrant atomically inserts both a pending vault-mode grant head and its sealed body
+// under a single memory store mutex lock so enrollment never leaves an orphaned head without a body.
+func (m *MemoryTokenStore) CreatePendingVaultGrant(
+	ctx context.Context,
+	tenant TenantKey,
+	account string,
+	head GrantHead,
+	body VaultGrantBody,
+) (GrantHead, error) {
+	if err := ctx.Err(); err != nil {
+		return GrantHead{}, fmt.Errorf("create memory pending vault grant: %w", err)
+	}
+
+	normTenant := tenant.normalized()
+	if err := normTenant.Validate(); err != nil {
+		return GrantHead{}, err
+	}
+
+	normAccount := normalizeAccount(account)
+	if normAccount == "" {
+		return GrantHead{}, ErrMissingAccount
+	}
+
+	ownerTag, err := computeGrantOwnerTag(m.grantOwnerTagKey, normTenant)
+	if err != nil {
+		return GrantHead{}, err
+	}
+
+	accountTag, err := computeGrantAccountTag(m.grantAccountTagKey, normAccount)
+	if err != nil {
+		return GrantHead{}, err
+	}
+
+	preparedHead := cloneGrantHead(head)
+	if len(preparedHead.OwnerTag) > 0 && !bytes.Equal(preparedHead.OwnerTag, ownerTag) {
+		return GrantHead{}, fmt.Errorf("%w: owner_tag mismatch", errInvalidGrantHead)
+	}
+
+	if len(preparedHead.AccountTag) > 0 && !bytes.Equal(preparedHead.AccountTag, accountTag) {
+		return GrantHead{}, fmt.Errorf("%w: account_tag mismatch", errInvalidGrantHead)
+	}
+
+	preparedHead.OwnerTag = ownerTag
+	preparedHead.AccountTag = accountTag
+
+	if preparedHead.Mode != CustodyVault {
+		return GrantHead{}, errVaultGrantModeMismatch
+	}
+
+	if preparedHead.State != GrantStatePending {
+		return GrantHead{}, fmt.Errorf("%w: initial vault grant head must be pending", errInvalidGrantTransition)
+	}
+
+	if preparedHead.Generation != 1 {
+		return GrantHead{}, fmt.Errorf("%w: initial vault grant generation must be 1", errInvalidGrantHead)
+	}
+
+	if preparedHead.Revision == 0 {
+		preparedHead.Revision = 1
+	} else if preparedHead.Revision != 1 {
+		return GrantHead{}, fmt.Errorf("%w: initial vault grant revision must be 1", errInvalidGrantHead)
+	}
+
+	if valErr := validateGrantHead(preparedHead); valErr != nil {
+		return GrantHead{}, valErr
+	}
+
+	preparedBody := cloneVaultGrantBody(body)
+	if valErr := validateVaultGrantBody(preparedBody); valErr != nil {
+		return GrantHead{}, valErr
+	}
+
+	if !bytes.Equal(preparedBody.GrantID, preparedHead.GrantID) ||
+		!bytes.Equal(preparedBody.VaultID, preparedHead.VaultID) ||
+		preparedBody.Generation != preparedHead.Generation {
+		return GrantHead{}, errVaultGrantParentMismatch
+	}
+
+	blobHash := sha256.Sum256(preparedBody.Blob)
+	if !bytes.Equal(blobHash[:], preparedHead.BlobHash) {
+		return GrantHead{}, errVaultGrantParentMismatch
+	}
+
+	idKey := hex.EncodeToString(preparedHead.GrantID)
+	vaultKey := hex.EncodeToString(preparedHead.VaultID)
+	accKey := makeMemoryGrantAccountKey(preparedHead.OwnerTag, preparedHead.Provider, preparedHead.AccountTag)
+	credKey := memoryCredKey{
+		issuer:   normTenant.Issuer,
+		subject:  normTenant.Subject,
+		provider: preparedHead.Provider,
+		account:  normAccount,
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if dlErr := validateGrantCreationDeadlines(m.now(), preparedHead.ExpiresAt, preparedHead.PendingUntil); dlErr != nil {
+		return GrantHead{}, dlErr
+	}
+
+	vault, vOK := m.vaults[vaultKey]
+	if !vOK || !bytes.Equal(vault.OwnerTag, ownerTag) || vault.Epoch != preparedHead.Epoch {
+		return GrantHead{}, errVaultGrantParentMismatch
+	}
+
+	pkHash := sha256.Sum256(vault.RecipientPK)
+	if !bytes.Equal(pkHash[:], preparedHead.RecipientHash) {
+		return GrantHead{}, errVaultGrantParentMismatch
+	}
+
+	if _, sharedExists := m.entries[credKey]; sharedExists {
+		return GrantHead{}, errCustodyModeConflict
+	}
+
+	if _, dupID := m.grants[idKey]; dupID {
+		return GrantHead{}, errGrantAlreadyExists
+	}
+
+	if _, dupAcc := m.grantByAccount[accKey]; dupAcc {
+		return GrantHead{}, errGrantAlreadyExists
+	}
+
+	if _, dupBody := m.vaultGrants[idKey]; dupBody {
+		return GrantHead{}, errVaultGrantAlreadyExists
+	}
+
+	m.grants[idKey] = cloneGrantHead(preparedHead)
+	m.grantByAccount[accKey] = idKey
+	m.vaultGrants[idKey] = preparedBody
+
+	return cloneGrantHead(preparedHead), nil
+}
+
+// CommitVaultGrantReplacement atomically transitions an exchanging vault-mode grant head to current
+// at generation+1 and updates the matching body under a single memory store mutex lock.
+func (m *MemoryTokenStore) CommitVaultGrantReplacement(
+	ctx context.Context,
+	expected GrantExpected,
+	nextGeneration int64,
+	nextBlobHash []byte,
+	nextBindingHash []byte,
+	nextExpiresAt int64,
+	body VaultGrantBody,
+) (GrantHead, error) {
+	if err := ctx.Err(); err != nil {
+		return GrantHead{}, fmt.Errorf("commit memory vault grant replacement: %w", err)
+	}
+
+	if err := validateGrantExpected(expected); err != nil {
+		return GrantHead{}, err
+	}
+
+	if expected.Mode != CustodyVault {
+		return GrantHead{}, errVaultGrantModeMismatch
+	}
+
+	if expected.State != GrantStateExchanging {
+		return GrantHead{}, fmt.Errorf("%w: commit vault replacement requires exchanging state", errInvalidGrantTransition)
+	}
+
+	if nextGeneration != expected.Generation+1 {
+		return GrantHead{}, fmt.Errorf("%w: next generation must increment by 1", errInvalidGrantTransition)
+	}
+
+	if len(nextBlobHash) != grantHashLen || len(nextBindingHash) != grantHashLen {
+		return GrantHead{}, fmt.Errorf("%w: replacement requires 32-byte blob_hash and binding_hash", errInvalidGrantHead)
+	}
+
+	if nextExpiresAt <= 0 {
+		return GrantHead{}, fmt.Errorf("%w: replacement requires positive expires_at", errInvalidGrantHead)
+	}
+
+	preparedBody := cloneVaultGrantBody(body)
+	if err := validateVaultGrantBody(preparedBody); err != nil {
+		return GrantHead{}, err
+	}
+
+	if !bytes.Equal(preparedBody.GrantID, expected.GrantID) ||
+		!bytes.Equal(preparedBody.VaultID, expected.VaultID) ||
+		preparedBody.Generation != nextGeneration {
+		return GrantHead{}, errVaultGrantParentMismatch
+	}
+
+	blobHash := sha256.Sum256(preparedBody.Blob)
+	if !bytes.Equal(blobHash[:], nextBlobHash) {
+		return GrantHead{}, errVaultGrantParentMismatch
+	}
+
+	ownerTag, err := computeGrantOwnerTag(m.grantOwnerTagKey, expected.Tenant)
+	if err != nil {
+		return GrantHead{}, err
+	}
+
+	idKey := hex.EncodeToString(expected.GrantID)
+	vaultKey := hex.EncodeToString(expected.VaultID)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	nowSec := m.now().Unix()
+
+	cur, ok := m.grants[idKey]
+	if !ok {
+		return GrantHead{}, errGrantNotFound
+	}
+
+	if cur.Mode != CustodyVault {
+		return GrantHead{}, errVaultGrantModeMismatch
+	}
+
+	if !grantHeadMatchesExpected(cur, ownerTag, expected) {
+		return GrantHead{}, errGrantCASConflict
+	}
+
+	if cur.ExpiresAt <= nowSec {
+		return GrantHead{}, errGrantExpired
+	}
+
+	if nextExpiresAt > cur.ExpiresAt {
+		return GrantHead{}, fmt.Errorf("%w: replacement expires_at cannot extend existing grant", errInvalidGrantHead)
+	}
+
+	if nextExpiresAt <= nowSec {
+		return GrantHead{}, errGrantExpired
+	}
+
+	vault, vOK := m.vaults[vaultKey]
+	if !vOK || !bytes.Equal(vault.OwnerTag, ownerTag) || vault.Epoch != expected.Epoch {
+		return GrantHead{}, errVaultGrantParentMismatch
+	}
+
+	pkHash := sha256.Sum256(vault.RecipientPK)
+	if !bytes.Equal(pkHash[:], expected.RecipientHash) {
+		return GrantHead{}, errVaultGrantParentMismatch
+	}
+
+	existingBody, bodyOK := m.vaultGrants[idKey]
+	if !bodyOK {
+		return GrantHead{}, errVaultGrantNotFound
+	}
+
+	if !bytes.Equal(existingBody.VaultID, expected.VaultID) {
+		return GrantHead{}, errVaultGrantParentMismatch
+	}
+
+	if existingBody.Generation != expected.Generation {
+		return GrantHead{}, errVaultCASConflict
+	}
+
+	cur.Generation = nextGeneration
+	cur.BlobHash = cloneBytes(nextBlobHash)
+	cur.BindingHash = cloneBytes(nextBindingHash)
+	cur.ExpiresAt = nextExpiresAt
+	cur.State = GrantStateCurrent
+	cur.PendingUntil = nil
+	cur.Revision++
+
+	m.grants[idKey] = cloneGrantHead(cur)
+	m.vaultGrants[idKey] = preparedBody
+
+	return cloneGrantHead(cur), nil
 }
 
 // PutVaultGrant inserts a vault-mode grant body in memory after verifying full parent head, digests, and recipient binding.

@@ -9,6 +9,42 @@ const ALLOWED_VERIFY_KEYS = Object.freeze([
   "user_handle",
 ]);
 
+const SENSITIVE_TEXT_ELEMENT_IDS = Object.freeze([
+  "vault-subject",
+  "vault-meta",
+  "vault-permit",
+  "vault-recovery-display",
+  "vault-recovery-print-view",
+  "vault-grants-list",
+  "vault-slots-list",
+  "vault-exec-output",
+  "vault-guidance",
+  "vault-error",
+]);
+
+const SENSITIVE_INPUT_IDS = Object.freeze([
+  "vault-recovery-input",
+  "vault-recovery-confirm",
+  "vault-reset-confirm-text",
+  "vault-exec-args-input",
+]);
+
+const SENSITIVE_CHECKBOX_IDS = Object.freeze([
+  "vault-remove-slot-confirm",
+  "vault-reset-confirm-check",
+  "vault-delete-grant-confirm",
+  "vault-exec-approve-check",
+]);
+
+const SENSITIVE_SELECT_IDS = Object.freeze([
+  "vault-create-cred-select",
+  "vault-recovery-cred-select",
+  "vault-add-slot-select",
+  "vault-remove-slot-select",
+  "vault-reset-cred-select",
+  "vault-grant-select",
+]);
+
 function toUint8Array(input) {
   if (input instanceof Uint8Array) {
     return input;
@@ -115,6 +151,7 @@ export function createVaultShell(env) {
   let opGeneration = 0;
   const activeControllers = new Set();
   const trackedBuffers = [];
+  const clearListeners = new Set();
 
   function beginAbortableOp() {
     if (typeof AbortController !== "function") {
@@ -151,6 +188,67 @@ export function createVaultShell(env) {
     }
   }
 
+  function clearInputValue(id) {
+    if (!doc || typeof doc.getElementById !== "function") {
+      return;
+    }
+    const el = doc.getElementById(id);
+    if (el && "value" in el) {
+      el.value = "";
+    }
+  }
+
+  function clearCheckbox(id) {
+    if (!doc || typeof doc.getElementById !== "function") {
+      return;
+    }
+    const el = doc.getElementById(id);
+    if (el && "checked" in el) {
+      el.checked = false;
+    }
+  }
+
+  function clearSelect(id) {
+    if (!doc || typeof doc.getElementById !== "function") {
+      return;
+    }
+    const el = doc.getElementById(id);
+    if (el && typeof el.removeChild === "function") {
+      while (el.firstChild) {
+        el.removeChild(el.firstChild);
+      }
+    }
+    if (el && "value" in el) {
+      el.value = "";
+    }
+  }
+
+  function clearLink(id) {
+    if (!doc || typeof doc.getElementById !== "function") {
+      return;
+    }
+    const el = doc.getElementById(id);
+    if (!el) {
+      return;
+    }
+    el.textContent = "";
+    if (typeof el.removeAttribute === "function") {
+      el.removeAttribute("href");
+    } else if ("href" in el) {
+      el.href = "";
+    }
+  }
+
+  function getGeneration() {
+    return opGeneration;
+  }
+
+  function assertGeneration(expectedGen) {
+    if (expectedGen !== opGeneration || restoredFromBFCache || locked) {
+      throw new Error("vault operation cancelled after state clear");
+    }
+  }
+
   function trackBuffer(buf) {
     if (buf instanceof Uint8Array) {
       trackedBuffers.push(buf);
@@ -184,6 +282,12 @@ export function createVaultShell(env) {
     }, IDLE_TIMEOUT_MS);
   }
 
+  function onClear(fn) {
+    if (typeof fn === "function") {
+      clearListeners.add(fn);
+    }
+  }
+
   function clearSensitiveState(reason) {
     opGeneration += 1;
     abortActiveOps();
@@ -194,9 +298,28 @@ export function createVaultShell(env) {
     activePermit = null;
     locked = true;
 
-    setText("vault-subject", "");
-    setText("vault-meta", "");
-    setText("vault-permit", "");
+    for (const fn of clearListeners) {
+      try {
+        fn(reason);
+      } catch {
+        // Best-effort clear callback.
+      }
+    }
+
+    for (const id of SENSITIVE_TEXT_ELEMENT_IDS) {
+      setText(id, "");
+    }
+    for (const id of SENSITIVE_INPUT_IDS) {
+      clearInputValue(id);
+    }
+    for (const id of SENSITIVE_CHECKBOX_IDS) {
+      clearCheckbox(id);
+    }
+    for (const id of SENSITIVE_SELECT_IDS) {
+      clearSelect(id);
+    }
+    clearLink("vault-authorize-link");
+
     if (reason === "bfcache-restored") {
       setText("vault-status", "Page restored from cache. Reload and sign in again.");
     } else if (reason === "idle") {
@@ -217,7 +340,8 @@ export function createVaultShell(env) {
       credentials: "same-origin",
       mode: "same-origin",
       cache: "no-store",
-      referrerPolicy: "no-referrer",
+      referrer: "",
+      referrerPolicy: "same-origin",
       headers,
     };
     if (body !== undefined) {
@@ -227,6 +351,65 @@ export function createVaultShell(env) {
       opts.signal = signal;
     }
     return opts;
+  }
+
+  async function fetchVaultAPI(path, method, jsonBody, expectedGen) {
+    if (restoredFromBFCache) {
+      throw new Error("restored page cannot perform vault operations");
+    }
+    if (locked || !csrfToken) {
+      throw new Error("vault session is locked or unauthenticated");
+    }
+    const gen = typeof expectedGen === "number" ? expectedGen : opGeneration;
+    assertGeneration(gen);
+    resetIdleTimer();
+
+    const tokenForOp = csrfToken;
+    const ensureCurrent = () => {
+      assertGeneration(gen);
+    };
+
+    const headers = {};
+    let body;
+    if (method !== "GET" && method !== "HEAD") {
+      headers["X-Workit-Vault-CSRF"] = tokenForOp;
+    }
+    if (jsonBody !== undefined) {
+      headers["Content-Type"] = "application/json";
+      body = typeof jsonBody === "string" ? jsonBody : JSON.stringify(jsonBody);
+    }
+
+    const op = beginAbortableOp();
+    let resp;
+    try {
+      resp = await fetchFn(path, sameOriginFetchOptions(method, headers, body, op.signal));
+    } finally {
+      op.finish();
+    }
+    ensureCurrent();
+
+    if (resp.status === 204) {
+      resetIdleTimer();
+      return { status: 204, data: null };
+    }
+
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch {
+      data = null;
+    }
+    ensureCurrent();
+
+    if (!resp.ok) {
+      const msg = (data && (data.error_description || data.error)) || "HTTP " + String(resp.status);
+      const err = new Error(String(msg));
+      err.status = resp.status;
+      err.code = data && data.error ? String(data.error) : "request_failed";
+      throw err;
+    }
+    resetIdleTimer();
+    return { status: resp.status, data };
   }
 
   async function loadSession() {
@@ -285,7 +468,7 @@ export function createVaultShell(env) {
     return data;
   }
 
-  async function verifyAction(action, options) {
+  async function runVerifiedCeremony(action, options) {
     if (restoredFromBFCache) {
       throw new Error("restored page cannot perform vault operations");
     }
@@ -295,17 +478,15 @@ export function createVaultShell(env) {
     if (!nav || !nav.credentials || typeof nav.credentials.get !== "function") {
       throw new Error("WebAuthn credentials API unavailable");
     }
+    const opts = options || {};
+    const gen = typeof opts.expectedGen === "number" ? opts.expectedGen : opGeneration;
+    assertGeneration(gen);
     resetIdleTimer();
 
-    const gen = opGeneration;
     const tokenForOp = csrfToken;
     const ensureCurrent = () => {
-      if (gen !== opGeneration || restoredFromBFCache || locked) {
-        throw new Error("vault operation cancelled after state clear");
-      }
+      assertGeneration(gen);
     };
-
-    const opts = options || {};
     const chReq = { action };
     if (typeof opts.epoch === "number") {
       chReq.epoch = opts.epoch;
@@ -347,16 +528,26 @@ export function createVaultShell(env) {
 
     const challengeBytes = trackBuffer(decodeBase64URL(chData.challenge));
 
-    const publicKey = {
-      challenge: challengeBytes,
-      rpId: typeof chData.rp_id === "string" && chData.rp_id ? chData.rp_id : rpId,
-      userVerification: "required",
-    };
-    if (opts.allowCredentials) {
-      publicKey.allowCredentials = opts.allowCredentials;
-    }
-    if (opts.prfFirstInput instanceof Uint8Array) {
-      publicKey.extensions = { prf: { eval: { first: opts.prfFirstInput } } };
+    let publicKey;
+    if (typeof opts.buildPublicKey === "function") {
+      publicKey = opts.buildPublicKey(
+        challengeBytes,
+        typeof chData.rp_id === "string" && chData.rp_id ? chData.rp_id : rpId,
+      );
+    } else {
+      publicKey = {
+        challenge: challengeBytes,
+        rpId: typeof chData.rp_id === "string" && chData.rp_id ? chData.rp_id : rpId,
+        userVerification: "required",
+      };
+      if (opts.allowCredentials) {
+        publicKey.allowCredentials = opts.allowCredentials;
+      }
+      if (opts.prfFirstInput instanceof Uint8Array) {
+        publicKey.extensions = { prf: { eval: { first: opts.prfFirstInput } } };
+      } else if (opts.prfEvalByCredential) {
+        publicKey.extensions = { prf: { evalByCredential: opts.prfEvalByCredential } };
+      }
     }
 
     const credOp = beginAbortableOp();
@@ -402,7 +593,12 @@ export function createVaultShell(env) {
     activePermit = permit;
     setText("vault-permit", "Verified action: " + String(permit.action || action));
     resetIdleTimer();
-    return permit;
+    return { permit, assertion, rawIdB64Url: verifyBody.raw_id };
+  }
+
+  async function verifyAction(action, options) {
+    const res = await runVerifiedCeremony(action, options);
+    return res.permit;
   }
 
   async function logout() {
@@ -528,10 +724,16 @@ export function createVaultShell(env) {
   return {
     loadSession,
     verifyAction,
+    runVerifiedCeremony,
+    fetchVaultAPI,
     logout,
     lock: () => clearSensitiveState("locked"),
     trackBuffer,
     clearSensitiveState,
+    onClear,
+    setText,
+    getGeneration,
+    assertGeneration,
     installLifecycleGuards,
     getState: () => ({
       locked,
@@ -539,6 +741,7 @@ export function createVaultShell(env) {
       hasCsrfToken: Boolean(csrfToken),
       hasActivePermit: Boolean(activePermit),
       trackedBufferCount: trackedBuffers.length,
+      generation: opGeneration,
     }),
   };
 }
