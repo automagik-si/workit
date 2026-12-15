@@ -2199,3 +2199,83 @@ func TestGEO_ConnectCommandsMatchCloudConn(t *testing.T) {
 		})
 	}
 }
+
+func TestGEO_UnconfiguredM365OmittedFromDiscoveryAndServerCard(t *testing.T) {
+	t.Parallel()
+
+	store, err := NewMemoryTokenStore(nil)
+	if err != nil {
+		t.Fatalf("NewMemoryTokenStore: %v", err)
+	}
+
+	srv, err := NewServer(Config{
+		BaseURL:            DefaultResourceURL,
+		ResourceURL:        DefaultResourceURL,
+		UpstreamIssuer:     DefaultUpstreamIssuer,
+		GoogleClientID:     "google-cid",
+		GoogleClientSecret: "google-csec",
+		MasterKey:          testMasterKey(t),
+		TokenStore:         store,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	t.Cleanup(func() { _ = srv.Close() })
+
+	m365Tools := []string{
+		"m365_outlook_search",
+		"m365_outlook_get",
+		"m365_calendar_events",
+		"m365_calendar_freebusy",
+	}
+
+	// 1. /.well-known/mcp.json and /.well-known/mcp/server-card.json omit all 4 m365_* tools.
+	for _, path := range []string{"/.well-known/mcp.json", "/.well-known/mcp/server-card.json"} {
+		rec := tokenBrokerRequest(srv, http.MethodGet, path, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", path, rec.Code)
+		}
+
+		body := rec.Body.String()
+		for _, toolName := range m365Tools {
+			if strings.Contains(body, toolName) {
+				t.Errorf("%s must not advertise unconfigured tool %q", path, toolName)
+			}
+		}
+
+		var card mcpServerCard
+		if err := json.Unmarshal(rec.Body.Bytes(), &card); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+
+		if len(card.Tools) != 17 {
+			t.Fatalf("%s tools count = %d, want 17", path, len(card.Tools))
+		}
+	}
+
+	// 2. /llms.txt and /llms-full.txt omit m365_* tools and document self-hosted WK_M365_CLIENT_ID requirement.
+	for _, path := range []string{"/llms.txt", "/llms-full.txt"} {
+		rec := tokenBrokerRequest(srv, http.MethodGet, path, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", path, rec.Code)
+		}
+
+		body := rec.Body.String()
+		for _, toolName := range m365Tools {
+			if strings.Contains(body, toolName) {
+				t.Errorf("%s must not list unconfigured tool %q", path, toolName)
+			}
+		}
+
+		for _, want := range []string{
+			"Microsoft 365",
+			"not enabled on this server yet",
+			"WK_M365_CLIENT_ID",
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s missing %q", path, want)
+			}
+		}
+	}
+}

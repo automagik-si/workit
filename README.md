@@ -32,7 +32,7 @@ Workit is built and maintained by **[Automagik](https://automagik.si)** (Namaste
 1. **Hosted Streamable HTTP MCP server** at `https://workit.automagik.si/mcp` (MCP 2025-03-26+, OAuth 2.1 + RFC 9728, signed in with [Automagik ID](https://id.automagik.si)). Connect Claude Code, Claude Web/Desktop, ChatGPT Connectors, Codex, Antigravity, Cursor, or VS Code in one step — no local binary or GCP project required.
 2. **Native Go CLI (`wk`)** for terminal workflows, scripts, CI, and coding agents — 18+ Google Workspace services, optional read-only Microsoft 365 pilot, local DOCX editing with tracked changes, and JSON-first safety controls in one binary.
 
-Both share the same Automagik ID identity (`https://id.automagik.si`) and encrypted cloud connections at `https://workit.automagik.si`, so connecting Google or Microsoft 365 once works across both the CLI and MCP. Machine-readable discovery endpoints are published at [workit.automagik.si/llms.txt](https://workit.automagik.si/llms.txt) and [workit.automagik.si/.well-known/mcp.json](https://workit.automagik.si/.well-known/mcp.json).
+Both share the same Automagik ID identity (`https://id.automagik.si`) and encrypted cloud connections at `https://workit.automagik.si`, so connecting Google Workspace once works across both the CLI and MCP. (On the public hosted server `https://workit.automagik.si`, Microsoft 365 is not enabled yet; the read-only Microsoft 365 pilot is available for self-hosted deployments configured with `WK_M365_CLIENT_ID`.) Machine-readable discovery endpoints are published at [workit.automagik.si/llms.txt](https://workit.automagik.si/llms.txt) and [workit.automagik.si/.well-known/mcp.json](https://workit.automagik.si/.well-known/mcp.json).
 
 ---
 
@@ -82,7 +82,7 @@ claude mcp add --transport http workit https://workit.automagik.si/mcp
    ```text
    https://workit.automagik.si/mcp
    ```
-3. Complete the OAuth 2.1 sign-in with Automagik ID and link Google Workspace or Microsoft 365.
+3. Complete the OAuth 2.1 sign-in with Automagik ID and link Google Workspace (Microsoft 365 is not enabled on `https://workit.automagik.si` yet; available for self-hosted deployments with `WK_M365_CLIENT_ID`).
 
 ### ChatGPT Connectors
 
@@ -142,7 +142,7 @@ Add to `.vscode/mcp.json`:
 }
 ```
 
-On first connection, your MCP client completes OAuth 2.1 sign-in with Automagik ID (`id.automagik.si`), then you can connect Google Workspace or Microsoft 365 (read-only pilot) via the `workit_connect_provider` tool or `wk auth connect`.
+On first connection, your MCP client completes OAuth 2.1 sign-in with Automagik ID (`id.automagik.si`), then you can connect Google Workspace via the `workit_connect_provider` tool or `wk auth connect google`. Microsoft 365 (read-only pilot) is not enabled on the public hosted server (`https://workit.automagik.si`) yet and is available for self-hosted deployments configured with `WK_M365_CLIENT_ID`.
 
 ---
 
@@ -206,7 +206,9 @@ wk auth id-login --device-code
 wk auth connect google --no-browser
 ```
 
-### 2. Optional: Connect Microsoft 365 (read-only pilot)
+### 2. Optional: Connect Microsoft 365 (read-only pilot, self-hosted)
+
+> **Note:** Microsoft 365 is not enabled on the public hosted server (`https://workit.automagik.si`) yet. It is available for self-hosted `wk mcp serve` deployments configured with `WK_M365_CLIENT_ID`.
 
 ```bash
 wk auth connect m365
@@ -307,7 +309,7 @@ Full runtime and OAuth contract: [docs/apps-id-contract.md](docs/apps-id-contrac
 | **People** | Profile information, directory |
 | **Keep** | List/get/search notes, download attachments (Workspace) |
 | **Groups** | List groups, view members (Workspace) |
-| **Microsoft 365** | Read-only pilot for Outlook mail search/read and Calendar events/free-busy (`wk auth connect m365`) |
+| **Microsoft 365** | Read-only pilot for Outlook mail search/read and Calendar events/free-busy (not enabled on `https://workit.automagik.si` yet; available for self-hosted deployments with `WK_M365_CLIENT_ID`) |
 | **Templates** | Manage reusable DOCX templates, inspect placeholders, fill from JSON |
 | **Time** | Local/UTC time display for scripts and agents |
 
@@ -467,7 +469,7 @@ Full details: [SECURITY.md](SECURITY.md), [docs/auth.md](docs/auth.md), and [doc
 Add `https://workit.automagik.si/mcp` as a Streamable HTTP MCP server in Claude Code, Claude Web/Desktop Connectors, ChatGPT Connectors, Codex, Antigravity, Cursor, or VS Code. Sign in with [Automagik ID](https://id.automagik.si) over OAuth 2.1 and approve Google Workspace scopes — no Google Cloud Console project or client JSON file is required.
 
 ### Which services and local DOCX features does Workit support?
-Workit supports Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, People, and 18+ CLI services (Chat, Classroom, Forms, Apps Script, Contacts, Keep, Groups, Drive Sync, Templates, Time), a read-only Microsoft 365 pilot (Outlook mail and Calendar), and offline OOXML DOCX editing with tracked changes (`wk docx track`), comments, tables, and Markdown rewrites.
+Workit supports Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, People, and 18+ CLI services (Chat, Classroom, Forms, Apps Script, Contacts, Keep, Groups, Drive Sync, Templates, Time), a read-only Microsoft 365 pilot (Outlook mail and Calendar — not enabled on `https://workit.automagik.si` yet; available for self-hosted deployments configured with `WK_M365_CLIENT_ID`), and offline OOXML DOCX editing with tracked changes (`wk docx track`), comments, tables, and Markdown rewrites.
 
 ### How does Workit secure OAuth 2.1 tokens and isolate multi-tenant sessions?
 Workit implements OAuth 2.1 with RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration (DCR), Client ID Metadata Documents (CIMD), and mandatory `S256` PKCE. Provider refresh tokens are encrypted at rest with AES-256-GCM bound to each authenticated `(issuer, subject)` tenant and are never shared across tenants.

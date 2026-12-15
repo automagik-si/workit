@@ -437,6 +437,36 @@ func (s *Server) Close() error {
 	return nil
 }
 
+func (s *Server) providerConfigured(provider Provider) bool {
+	return s.connections != nil && s.connections.providerConfigured(provider)
+}
+
+func (s *Server) initializeInstructions(profile string) string {
+	parts := []string{
+		"Call workit_connection_status first to check linked accounts and available providers.",
+		"If no account is linked, call workit_connect_provider and share the authorization link with the user.",
+	}
+
+	switch {
+	case s.providerConfigured(ProviderGoogle):
+		if profile == mcpProfileCore {
+			parts = append(parts, "Use workit_read to batch up to 8 Google Workspace reads and workit_describe to discover compiled operations.")
+		} else {
+			parts = append(parts, "Use dedicated tools for simple requests, workit_read to batch up to 8 Google Workspace reads, and workit_describe to discover compiled operations.")
+		}
+	case s.providerConfigured(ProviderM365):
+		parts = append(parts, "Use the Microsoft 365 Outlook and Calendar tools to read mail and schedule availability.")
+	}
+
+	if s.cfg.ReadOnly {
+		parts = append(parts, "This server is running in read-only mode; remote workspace write tools are disabled.")
+	} else if s.providerConfigured(ProviderGoogle) && profile != mcpProfileCore {
+		parts = append(parts, "Ask the user before sending email, creating calendar events, or uploading files.")
+	}
+
+	return strings.Join(parts, " ")
+}
+
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -846,6 +876,7 @@ func (s *Server) handleMCPPost(w http.ResponseWriter, r *http.Request, claims To
 					"name":    s.cfg.AppName,
 					"version": s.serverVersion(),
 				},
+				"instructions": s.initializeInstructions(profile),
 			},
 		})
 

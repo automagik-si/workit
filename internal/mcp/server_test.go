@@ -23,14 +23,16 @@ func newTestServerWithDirectKeys(t *testing.T, readOnly bool, allowedOrigins ...
 	}
 
 	srv, err := NewServer(Config{
-		BaseURL:           "https://workit.automagik.si",
-		ResourceURL:       "https://workit.automagik.si",
-		UpstreamIssuer:    DefaultUpstreamIssuer,
-		MasterKey:         testMasterKey(t),
-		TokenStore:        store,
-		ReadOnly:          readOnly,
-		AllowedOrigins:    allowedOrigins,
-		HeartbeatInterval: 20 * time.Millisecond,
+		BaseURL:            "https://workit.automagik.si",
+		ResourceURL:        "https://workit.automagik.si",
+		UpstreamIssuer:     DefaultUpstreamIssuer,
+		GoogleClientID:     "test-google-cid",
+		GoogleClientSecret: "test-google-csec",
+		MasterKey:          testMasterKey(t),
+		TokenStore:         store,
+		ReadOnly:           readOnly,
+		AllowedOrigins:     allowedOrigins,
+		HeartbeatInterval:  20 * time.Millisecond,
 		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
 			StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
 		}),
@@ -442,4 +444,142 @@ func TestServer_MCPAuthOriginAndStreamableHTTPSessionIsolation(t *testing.T) {
 	if listCheck["result"] == nil {
 		t.Fatalf("missing initialize result")
 	}
+}
+
+func TestServer_MCPInitializeInstructions(t *testing.T) {
+	t.Parallel()
+
+	decodeInstructions := func(t *testing.T, srv *Server, token, profile string) string {
+		t.Helper()
+
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+
+		if profile != "" {
+			req.Header.Set(headerMCPProfile, profile)
+		}
+
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /mcp initialize = %d (%s)", rec.Code, rec.Body.String())
+		}
+
+		var resp struct {
+			Result struct {
+				ProtocolVersion string `json:"protocolVersion"`
+				Instructions    string `json:"instructions"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode initialize response: %v", err)
+		}
+
+		if resp.Result.ProtocolVersion != mcpProtocolVersion {
+			t.Fatalf("protocolVersion = %q, want %q", resp.Result.ProtocolVersion, mcpProtocolVersion)
+		}
+
+		return resp.Result.Instructions
+	}
+
+	t.Run("read-write google enabled", func(t *testing.T) {
+		t.Parallel()
+
+		srv, priv := newTestServerWithDirectKeys(t, false)
+		tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+
+		got := decodeInstructions(t, srv, tok, "")
+
+		want := "Call workit_connection_status first to check linked accounts and available providers. " +
+			"If no account is linked, call workit_connect_provider and share the authorization link with the user. " +
+			"Use dedicated tools for simple requests, workit_read to batch up to 8 Google Workspace reads, and workit_describe to discover compiled operations. " +
+			"Ask the user before sending email, creating calendar events, or uploading files."
+		if got != want {
+			t.Fatalf("read-write instructions =\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("read-only google enabled", func(t *testing.T) {
+		t.Parallel()
+
+		srv, priv := newTestServerWithDirectKeys(t, true)
+		tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read")
+
+		got := decodeInstructions(t, srv, tok, "")
+		if strings.TrimSpace(got) == "" {
+			t.Fatal("expected non-empty instructions in read-only mode")
+		}
+
+		for _, wantFragment := range []string{
+			"workit_connection_status",
+			"workit_connect_provider",
+			"workit_read",
+			"workit_describe",
+			"read-only mode",
+		} {
+			if !strings.Contains(got, wantFragment) {
+				t.Errorf("read-only instructions %q missing %q", got, wantFragment)
+			}
+		}
+
+		if strings.Contains(got, "Ask the user before sending email") {
+			t.Errorf("read-only instructions must omit write confirmation sentence: %q", got)
+		}
+	})
+
+	t.Run("core profile omits write confirmation", func(t *testing.T) {
+		t.Parallel()
+
+		srv, priv := newTestServerWithDirectKeys(t, false)
+		tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+
+		got := decodeInstructions(t, srv, tok, mcpProfileCore)
+		if !strings.Contains(got, "workit_read") || !strings.Contains(got, "workit_describe") {
+			t.Fatalf("core instructions missing batch/describe guidance: %q", got)
+		}
+
+		if strings.Contains(got, "Ask the user before sending email") {
+			t.Errorf("core profile instructions should omit write confirmation sentence: %q", got)
+		}
+	})
+
+	t.Run("m365-only server", func(t *testing.T) {
+		t.Parallel()
+
+		pub, priv, _ := generateTestEdDSAKey(t, "test-k1")
+
+		store, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatalf("NewMemoryTokenStore: %v", err)
+		}
+
+		srv, err := NewServer(Config{
+			BaseURL:        DefaultResourceURL,
+			ResourceURL:    DefaultResourceURL,
+			UpstreamIssuer: DefaultUpstreamIssuer,
+			M365ClientID:   "m365-only-cid",
+			MasterKey:      testMasterKey(t),
+			TokenStore:     store,
+			UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+				StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+
+		t.Cleanup(func() { _ = srv.Close() })
+
+		tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read")
+		got := decodeInstructions(t, srv, tok, "")
+
+		if !strings.Contains(got, "workit_connection_status") || !strings.Contains(got, "Microsoft 365") {
+			t.Fatalf("m365-only instructions missing expected guidance: %q", got)
+		}
+
+		if strings.Contains(got, "Google Workspace") {
+			t.Errorf("m365-only instructions must not advertise Google Workspace: %q", got)
+		}
+	})
 }

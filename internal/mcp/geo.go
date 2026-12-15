@@ -857,9 +857,18 @@ func (s *Server) renderLLMsTxt() string {
 	var b strings.Builder
 
 	b.WriteString("# Workit by Automagik\n\n")
-	b.WriteString("> Workit is an Apache-2.0 open-source Google Workspace & Microsoft 365 (read-only pilot) ")
-	b.WriteString("Streamable HTTP MCP server and native Go CLI (`wk`) built by Automagik (Namastex Labs), ")
-	b.WriteString("part of the `we unfold` Open Intelligence ecosystem.\n\n")
+
+	m365Enabled := s.providerConfigured(ProviderM365)
+	if m365Enabled {
+		b.WriteString("> Workit is an Apache-2.0 open-source Google Workspace & Microsoft 365 (read-only pilot) ")
+		b.WriteString("Streamable HTTP MCP server and native Go CLI (`wk`) built by Automagik (Namastex Labs), ")
+		b.WriteString("part of the `we unfold` Open Intelligence ecosystem.\n\n")
+	} else {
+		b.WriteString("> Workit is an Apache-2.0 open-source Google Workspace ")
+		b.WriteString("Streamable HTTP MCP server and native Go CLI (`wk`) built by Automagik (Namastex Labs), ")
+		b.WriteString("part of the `we unfold` Open Intelligence ecosystem ")
+		b.WriteString("(Microsoft 365 read-only pilot is not enabled on this server yet; available for self-hosted deployments with `WK_M365_CLIENT_ID`).\n\n")
+	}
 
 	b.WriteString("## Hosted Streamable HTTP MCP Server\n\n")
 	fmt.Fprintf(&b, "- **Endpoint**: `%s`\n", endpoint)
@@ -913,10 +922,21 @@ func (s *Server) renderLLMsTxt() string {
 	fmt.Fprintf(&b, "Login stores the Automagik ID session locally and returns session metadata (it does not print a raw bearer token), and `%s` opens or prints a browser consent URL%s. Direct `at+jwt` Bearer tokens issued by the configured upstream issuer (`%s`) and scoped to `resource=%s` also authenticate directly as `Authorization: Bearer <token>` on `POST %s`.\n\n", connectCmd, connectNote, upstreamIssuer, resourceURL, endpoint)
 
 	b.WriteString("## Capabilities (Hosted MCP vs Native CLI)\n\n")
-	b.WriteString("- **Hosted MCP — Read (51 compiled Google Workspace ops + Microsoft 365 (read-only pilot))**: `workit_describe` + `workit_read` across Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, People (including `slides.presentations.get` and `slides.presentations.pages.get`), plus legacy read tools (`drive_list`, `drive_search`, `drive_get`, `drive_read`, `gmail_search`, `gmail_get`, `calendar_list_events`, `workit_connection_status`, `workit_artifact_fetch`, `workit_docx_inspect`) and Microsoft 365 Outlook/Calendar read tools (`m365_outlook_search`, `m365_outlook_get`, `m365_calendar_events`, `m365_calendar_freebusy`).\n")
+
+	if m365Enabled {
+		b.WriteString("- **Hosted MCP — Read (51 compiled Google Workspace ops + Microsoft 365 (read-only pilot))**: `workit_describe` + `workit_read` across Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, People (including `slides.presentations.get` and `slides.presentations.pages.get`), plus legacy read tools (`drive_list`, `drive_search`, `drive_get`, `drive_read`, `gmail_search`, `gmail_get`, `calendar_list_events`, `workit_connection_status`, `workit_artifact_fetch`, `workit_docx_inspect`) and Microsoft 365 Outlook/Calendar read tools (`m365_outlook_search`, `m365_outlook_get`, `m365_calendar_events`, `m365_calendar_freebusy`).\n")
+	} else {
+		b.WriteString("- **Hosted MCP — Read (51 compiled Google Workspace ops)**: `workit_describe` + `workit_read` across Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, People (including `slides.presentations.get` and `slides.presentations.pages.get`), plus legacy read tools (`drive_list`, `drive_search`, `drive_get`, `drive_read`, `gmail_search`, `gmail_get`, `calendar_list_events`, `workit_connection_status`, `workit_artifact_fetch`, `workit_docx_inspect`). Microsoft 365 (read-only pilot) is not enabled on this server yet; it is available for self-hosted deployments configured with `WK_M365_CLIENT_ID`.\n")
+	}
+
 	b.WriteString("- **Hosted MCP — Remote Workspace Writes (`workit:write`, non-read-only server)**: `gmail_send`, `calendar_create_event`, and `workit_artifact_upload` (creates a NEW Google Drive file; never overwrites). Slides, Docs, Sheets, and Tasks mutations are NOT yet exposed as hosted MCP write tools — use the native `wk` CLI for extended services and write operations.\n")
 	b.WriteString("- **Hosted MCP — Staged Artifact Editing (`workit:read`)**: `workit_docx_track_replace` (creates a derived staged DOCX artifact with tracked changes without mutating remote files).\n")
-	b.WriteString("- **Hosted MCP — Account Linking (`workit:write`)**: `workit_connect_provider` (starts an OAuth connection flow for Google Workspace or Microsoft 365).\n")
+
+	if m365Enabled {
+		b.WriteString("- **Hosted MCP — Account Linking (`workit:write`)**: `workit_connect_provider` (starts an OAuth connection flow for Google Workspace or Microsoft 365).\n")
+	} else {
+		b.WriteString("- **Hosted MCP — Account Linking (`workit:write`)**: `workit_connect_provider` (starts an OAuth connection flow for Google Workspace; Microsoft 365 is not enabled on this server yet and is available for self-hosted deployments with `WK_M365_CLIENT_ID`).\n")
+	}
 	b.WriteString("- **Native CLI (`wk`) — Extended Workspace & Local Tools (18+ services + offline OOXML DOCX editing)**: includes read/write support for `wk slides` (`create`, `create-from-markdown`, `list-slides`, `read-slide`, `add-slide`, `replace-slide`, `update-notes`, `delete-slide`, `export`), `wk docs`, `wk sheets`, `wk drive`, `wk gmail`, `wk calendar`, `wk tasks`, `wk contacts`, and extended services (Chat, Classroom, Forms, Apps Script, Keep, Drive Sync, Templates; plus read-only Groups and Time), alongside offline `wk docx` (local OOXML DOCX read, find/replace, paragraph insertion, tracked changes, comments, tables, Markdown rewrite, and PDF conversion via LibreOffice with zero network or Google account required).\n\n")
 
 	b.WriteString("## CLI Install & Quick Start\n\n```bash\n")
@@ -1025,6 +1045,14 @@ func (s *Server) publicTools() []mcpPublicTool {
 	return out
 }
 
+func (s *Server) serverCardDescription() string {
+	if s.providerConfigured(ProviderM365) {
+		return workitDescription
+	}
+
+	return "Hosted Streamable HTTP MCP server (OAuth 2.1, zero GCP setup) and native Go CLI for Google Workspace and offline DOCX editing (Microsoft 365 read-only pilot available for self-hosted deployments with WK_M365_CLIENT_ID)."
+}
+
 func (s *Server) handleMCPServerCard(w http.ResponseWriter, r *http.Request) {
 	if !requireReadOnlyMethod(w, r) {
 		return
@@ -1035,7 +1063,7 @@ func (s *Server) handleMCPServerCard(w http.ResponseWriter, r *http.Request) {
 	card := mcpServerCard{
 		Name:            serverCardName,
 		Title:           serverCardTitle,
-		Description:     workitDescription,
+		Description:     s.serverCardDescription(),
 		Version:         s.serverVersion(),
 		ProtocolVersion: mcpProtocolVersion,
 		Endpoint:        s.mcpEndpointURL(),

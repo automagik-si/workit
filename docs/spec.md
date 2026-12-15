@@ -27,7 +27,6 @@ This replaces the existing separate CLIs (`gmcli`, `gccli`, `gdcli`) and the Pyt
 
 - Preserving legacy command names/flags/output formats
 - Importing existing `~/.gmcli`, `~/.gccli`, `~/.gdcli` state
-- Running an MCP server (this is a CLI)
 
 ## Language/runtime
 
