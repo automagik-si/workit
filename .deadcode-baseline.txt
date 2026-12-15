@@ -26,9 +26,9 @@ internal/mcp/custody_store.go:2355:28: unreachable func: MemoryTokenStore.ListGr
 internal/mcp/custody_store.go:2396:28: unreachable func: MemoryTokenStore.LockUnresolvedExchangingGrants
 internal/mcp/custody_store.go:2420:28: unreachable func: MemoryTokenStore.PurgeExpiredPendingGrants
 internal/mcp/custody_store.go:2457:28: unreachable func: MemoryTokenStore.PurgeExpiredGrants
-internal/mcp/server.go:495:18: unreachable func: Server.BrokerJWKSURL
-internal/mcp/server.go:500:18: unreachable func: Server.ListenAndServe
-internal/mcp/server.go:519:18: unreachable func: Server.Shutdown
+internal/mcp/server.go:497:18: unreachable func: Server.BrokerJWKSURL
+internal/mcp/server.go:502:18: unreachable func: Server.ListenAndServe
+internal/mcp/server.go:521:18: unreachable func: Server.Shutdown
 internal/mcp/tokenstore.go:1488:28: unreachable func: MemoryTokenStore.now
 internal/mcp/tokenstore.go:1498:6: unreachable func: NewMemoryTokenStore
 internal/mcp/tokenstore.go:1537:28: unreachable func: MemoryTokenStore.saveOAuthClient

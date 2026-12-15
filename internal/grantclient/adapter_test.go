@@ -14,7 +14,10 @@ import (
 	"github.com/automagik-si/workit/internal/grantseal"
 )
 
-var errTestUserDenied = errors.New("test user clicked deny")
+var (
+	errTestUserDenied      = errors.New("test user clicked deny")
+	errTestCustodyDisabled = errors.New("custody disabled 404")
+)
 
 type stubCustodyAPI struct {
 	signerPriv     ed25519.PrivateKey
@@ -34,8 +37,11 @@ type stubCustodyAPI struct {
 	corruptOffer   bool
 	staleOffer     bool
 	rotateOnce     bool
+	alwaysRotate   bool
+	nextGen        uint64
 	restartBeforeA bool
 	pendingGen2    bool
+	deleteErr      error
 	lastOfferPriv  grantseal.PrivateKey
 	lastOfferT     []byte
 }
@@ -92,13 +98,19 @@ func (s *stubCustodyAPI) AckClientCustody(_ context.Context, req AckRequest) (Ac
 
 	s.pendingGen2 = false
 
-	return AckResponse{
+	resp := AckResponse{
 		GrantID:    bytes.Clone(req.GrantID),
 		Generation: req.Generation,
 		State:      "current",
 		Revision:   int64(req.Generation) + 1,
 		ExpiresAt:  s.nowFn().Add(24 * time.Hour),
-	}, nil
+	}
+	if s.alwaysRotate && len(req.ClaimSecret) > 0 && req.Generation > 1 {
+		resp.WorkitGrant = fmt.Sprintf("wg-ack-gen-%d", req.Generation)
+		resp.WorkitGrantExpiresAt = s.nowFn().Add(45 * time.Second)
+	}
+
+	return resp, nil
 }
 
 func (s *stubCustodyAPI) OfferClientCustody(_ context.Context, req OfferRequest) (OfferResponse, error) {
@@ -167,6 +179,25 @@ func (s *stubCustodyAPI) UseClientCustody(_ context.Context, req UseRequest) (Us
 
 	clear(dek)
 
+	if s.alwaysRotate {
+		if s.nextGen < 2 {
+			s.nextGen = 2
+		}
+		gen := s.nextGen
+		s.nextGen++
+		blobN, receiptN := s.sealBlob(gen, fmt.Sprintf("tok-aaa-%d", gen))
+
+		return UseResponse{
+			ReplacementRequired: true,
+			GrantID:             bytes.Clone(s.grantID),
+			Generation:          gen,
+			Blob:                blobN,
+			SignerID:            receiptN.SignerID,
+			Receipt:             receiptN.Signature,
+			ExpiresAt:           s.nowFn().Add(5 * time.Minute),
+		}, nil
+	}
+
 	if s.rotateOnce {
 		s.rotateOnce = false
 		s.pendingGen2 = true
@@ -191,7 +222,7 @@ func (s *stubCustodyAPI) UseClientCustody(_ context.Context, req UseRequest) (Us
 }
 
 func (s *stubCustodyAPI) DeleteClientCustodyGrant(_ context.Context, _ []byte) error {
-	return nil
+	return s.deleteErr
 }
 
 func (s *stubCustodyAPI) ExecuteMCPWithGrant(_ context.Context, _ string, _ []byte, _ string) (MCPExecutionResponse, error) {
@@ -390,9 +421,55 @@ func TestAdapterVerificationApprovalRotationAndRecovery(t *testing.T) {
 		t.Fatal("stored blob_hash mismatch")
 	}
 
-	// 6. DeleteGrant erases local record & OS seed.
+	// 5b. Always-rotating provider completes each read in 1 /use + 1 ACK-released handle + 1 /mcp.
+	api.alwaysRotate = true
+	api.nextGen = 3
+	useBefore := api.useCalls.Load()
+	mcpBefore := api.mcpCalls.Load()
+
+	res3, err := adapter.ExecuteRead(ctx, ReadRequest{
+		GrantID:    api.grantID,
+		ClientID:   "cli-1",
+		ToolName:   "workit_read",
+		AllowedOps: []string{"gmail.users.messages.list"},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteRead always-rotating gen 3: %v", err)
+	}
+
+	if !res3.Rotated || res3.Generation != 3 || api.useCalls.Load()-useBefore != 1 || api.mcpCalls.Load()-mcpBefore != 1 {
+		t.Fatalf("always-rotating read 1 = (%+v, uses=%d, mcps=%d), want gen=3 uses=1 mcps=1", res3, api.useCalls.Load()-useBefore, api.mcpCalls.Load()-mcpBefore)
+	}
+
+	res4, err := adapter.ExecuteRead(ctx, ReadRequest{
+		GrantID:    api.grantID,
+		ClientID:   "cli-1",
+		ToolName:   "workit_read",
+		AllowedOps: []string{"gmail.users.messages.list"},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteRead always-rotating gen 4: %v", err)
+	}
+
+	if !res4.Rotated || res4.Generation != 4 || api.useCalls.Load()-useBefore != 2 || api.mcpCalls.Load()-mcpBefore != 2 {
+		t.Fatalf("always-rotating read 2 = (%+v, uses=%d, mcps=%d), want gen=4 uses=2 mcps=2", res4, api.useCalls.Load()-useBefore, api.mcpCalls.Load()-mcpBefore)
+	}
+	api.alwaysRotate = false
+
+	// 6. DeleteGrant treats confirmed ErrGrantNotFound as remote deletion complete and cleans up locally,
+	//    while preserving local state on non-ErrGrantNotFound errors.
+	api.deleteErr = errTestCustodyDisabled
+	if err := adapter.DeleteGrant(ctx, api.grantID); err == nil {
+		t.Fatal("expected DeleteGrant to fail on disabled endpoint error")
+	}
+
+	if _, err := store.LoadRecord(api.resourceURL, api.issuer, api.subject, api.grantID); err != nil {
+		t.Fatalf("local record should remain intact after non-ErrGrantNotFound delete error: %v", err)
+	}
+
+	api.deleteErr = ErrGrantNotFound
 	if err := adapter.DeleteGrant(ctx, api.grantID); err != nil {
-		t.Fatalf("DeleteGrant: %v", err)
+		t.Fatalf("DeleteGrant(ErrGrantNotFound): %v", err)
 	}
 
 	if _, err := store.LoadRecord(api.resourceURL, api.issuer, api.subject, api.grantID); !errors.Is(err, ErrRecordNotFound) {

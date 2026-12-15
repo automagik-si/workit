@@ -836,17 +836,45 @@ func parseGuestSignerPrivateKey(raw string) (ed25519.PrivateKey, error) {
 		return nil, errors.New("empty guest signer key")
 	}
 
-	var decoded []byte
-	var err error
-
-	if decoded, err = base64.RawURLEncoding.Strict().DecodeString(trimmed); err != nil {
-		if decoded, err = base64.StdEncoding.DecodeString(trimmed); err != nil {
-			if decoded, err = hex.DecodeString(trimmed); err != nil {
-				return nil, errors.New("guest signer key must be base64url, base64, or hex encoded")
-			}
+	if len(trimmed) == ed25519.SeedSize*2 || len(trimmed) == ed25519.PrivateKeySize*2 {
+		if decoded, err := hex.DecodeString(trimmed); err == nil {
+			return ed25519PrivateKeyFromBytes(decoded)
 		}
 	}
 
+	var (
+		decoded    []byte
+		decodedAny bool
+	)
+
+	for _, decodeFn := range []func(string) ([]byte, error){
+		base64.RawURLEncoding.Strict().DecodeString,
+		base64.StdEncoding.DecodeString,
+		hex.DecodeString,
+	} {
+		candidate, err := decodeFn(trimmed)
+		if err != nil {
+			continue
+		}
+
+		decodedAny = true
+		if len(candidate) == ed25519.SeedSize || len(candidate) == ed25519.PrivateKeySize {
+			return ed25519PrivateKeyFromBytes(candidate)
+		}
+
+		if len(decoded) == 0 {
+			decoded = candidate
+		}
+	}
+
+	if !decodedAny {
+		return nil, errors.New("guest signer key must be base64url, base64, or hex encoded")
+	}
+
+	return nil, fmt.Errorf("guest signer key must be 32-byte seed or 64-byte Ed25519 private key (got %d bytes)", len(decoded))
+}
+
+func ed25519PrivateKeyFromBytes(decoded []byte) (ed25519.PrivateKey, error) {
 	switch len(decoded) {
 	case ed25519.SeedSize:
 		return ed25519.NewKeyFromSeed(decoded), nil

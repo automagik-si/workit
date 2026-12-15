@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -565,5 +566,127 @@ func TestAuthConnectClientCustodyGuardsAndEndToEndCLI(t *testing.T) {
 	})
 	if !deleted.Load() || !strings.Contains(delOut, `"deleted": true`) {
 		t.Fatalf("grants delete failed: deleted=%v out=%s", deleted.Load(), delOut)
+	}
+}
+
+func TestAuthGrantsDryRunHonorsNoStorageAndNoNetwork(t *testing.T) {
+	var httpCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		httpCalls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	// File-backend keyring environment: opening OS-backed client custody store MUST fail if touched!
+	setupConnectedCLI(t, srv.URL)
+	grantIDB64 := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x21}, grantseal.IDSize))
+
+	cases := []struct {
+		name   string
+		args   []string
+		wantOp string
+	}{
+		{
+			name:   "recover",
+			args:   []string{"--json", "--dry-run", "auth", "grants", "recover", grantIDB64},
+			wantOp: "auth.grants.recover",
+		},
+		{
+			name:   "delete",
+			args:   []string{"--json", "--dry-run", "auth", "grants", "delete", grantIDB64},
+			wantOp: "auth.grants.delete",
+		},
+		{
+			name:   "connect_client",
+			args:   []string{"--json", "--dry-run", "auth", "connect", "google", "--custody=client", "--readonly"},
+			wantOp: "auth.connect",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := captureStdout(t, func() {
+				if err := Execute(tc.args); err != nil {
+					t.Fatalf("Execute(%v) failed: %v", tc.args, err)
+				}
+			})
+
+			var parsed map[string]any
+			if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+				t.Fatalf("dry-run JSON invalid (%q): %v", out, err)
+			}
+
+			if dry, _ := parsed["dry_run"].(bool); !dry {
+				t.Fatalf("expected dry_run=true in %s", out)
+			}
+
+			if op, _ := parsed["op"].(string); op != tc.wantOp {
+				t.Fatalf("dry-run op = %q, want %q", op, tc.wantOp)
+			}
+
+			if got := httpCalls.Load(); got != 0 {
+				t.Fatalf("dry-run made %d HTTP calls, want 0", got)
+			}
+		})
+	}
+}
+
+func TestParseGuestSignerPrivateKeyEncodings(t *testing.T) {
+	t.Parallel()
+
+	seed := bytes.Repeat([]byte{0x3a}, ed25519.SeedSize)
+	expectedPriv := ed25519.NewKeyFromSeed(seed)
+
+	validCases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "raw_b64url_seed_32b", raw: base64.RawURLEncoding.EncodeToString(seed)},
+		{name: "raw_b64url_priv_64b", raw: base64.RawURLEncoding.EncodeToString(expectedPriv)},
+		{name: "std_b64_seed_32b", raw: base64.StdEncoding.EncodeToString(seed)},
+		{name: "std_b64_priv_64b", raw: base64.StdEncoding.EncodeToString(expectedPriv)},
+		{name: "hex_seed_64chars_lower", raw: hex.EncodeToString(seed)},
+		{name: "hex_seed_64chars_upper", raw: strings.ToUpper(hex.EncodeToString(seed))},
+		{name: "hex_priv_128chars_lower", raw: hex.EncodeToString(expectedPriv)},
+		{name: "hex_priv_128chars_upper", raw: strings.ToUpper(hex.EncodeToString(expectedPriv))},
+		{name: "hex_seed_with_whitespace", raw: "  " + hex.EncodeToString(seed) + "\n"},
+	}
+
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := parseGuestSignerPrivateKey(tc.raw)
+			if err != nil {
+				t.Fatalf("parseGuestSignerPrivateKey(%s) error: %v", tc.name, err)
+			}
+
+			if !bytes.Equal(got, expectedPriv) {
+				t.Fatalf("parseGuestSignerPrivateKey(%s) key mismatch", tc.name)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "empty", raw: ""},
+		{name: "whitespace", raw: "   \t\n"},
+		{name: "invalid_chars", raw: "not!valid@encoding#"},
+		{name: "short_hex_16b", raw: hex.EncodeToString(bytes.Repeat([]byte{0x11}, 16))},
+		{name: "wrong_len_64_non_hex", raw: strings.Repeat("z", 64)},
+		{name: "wrong_len_b64_24b", raw: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x22}, 24))},
+		{name: "wrong_len_b64_48b", raw: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x22}, 48))},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if _, err := parseGuestSignerPrivateKey(tc.raw); err == nil {
+				t.Fatalf("parseGuestSignerPrivateKey(%s) succeeded, want error", tc.name)
+			}
+		})
 	}
 }

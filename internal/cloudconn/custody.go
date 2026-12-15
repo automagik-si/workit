@@ -95,11 +95,13 @@ type custodyAckWireReq struct {
 }
 
 type custodyAckWireResp struct {
-	GrantID    string    `json:"grant_id"`
-	Generation uint64    `json:"generation"`
-	State      string    `json:"state"`
-	Revision   int64     `json:"revision"`
-	ExpiresAt  time.Time `json:"expires_at"`
+	GrantID              string     `json:"grant_id"`
+	Generation           uint64     `json:"generation"`
+	State                string     `json:"state"`
+	Revision             int64      `json:"revision"`
+	ExpiresAt            time.Time  `json:"expires_at"`
+	WorkitGrant          string     `json:"workit_grant,omitempty"`
+	WorkitGrantExpiresAt *time.Time `json:"workit_grant_expires_at,omitempty"`
 }
 
 type custodyProposalWire struct {
@@ -287,13 +289,19 @@ func (c *Client) AckClientCustody(ctx context.Context, req grantclient.AckReques
 		return grantclient.AckResponse{}, fmt.Errorf("%w: grant_id: %w", errInvalidCustodyResponse, err)
 	}
 
-	return grantclient.AckResponse{
-		GrantID:    grantID,
-		Generation: wireResp.Generation,
-		State:      wireResp.State,
-		Revision:   wireResp.Revision,
-		ExpiresAt:  wireResp.ExpiresAt,
-	}, nil
+	resp := grantclient.AckResponse{
+		GrantID:     grantID,
+		Generation:  wireResp.Generation,
+		State:       wireResp.State,
+		Revision:    wireResp.Revision,
+		ExpiresAt:   wireResp.ExpiresAt,
+		WorkitGrant: wireResp.WorkitGrant,
+	}
+	if wireResp.WorkitGrantExpiresAt != nil {
+		resp.WorkitGrantExpiresAt = *wireResp.WorkitGrantExpiresAt
+	}
+
+	return resp, nil
 }
 
 // OfferClientCustody requests a fresh one-shot ephemeral guest offer via POST /custody/v1/offer.
@@ -436,7 +444,16 @@ func (c *Client) DeleteClientCustodyGrant(ctx context.Context, grantID []byte) e
 
 	encodedID := base64.RawURLEncoding.EncodeToString(grantID)
 
-	return c.doExpecting(ctx, http.MethodDelete, "/custody/v1/grants/"+encodedID, nil, nil, http.StatusNoContent)
+	status, err := c.doCustodyJSON(ctx, http.MethodDelete, "/custody/v1/grants/"+encodedID, nil, nil)
+	if err != nil {
+		return err
+	}
+
+	if status != http.StatusNoContent {
+		return fmt.Errorf("%w %d (expected %d)", errServerStatus, status, http.StatusNoContent)
+	}
+
+	return nil
 }
 
 // ExecuteMCPWithGrant sends a single exact MCP POST /mcp request carrying the
@@ -532,6 +549,10 @@ func (c *Client) initializeMCPSession(ctx context.Context, bearerToken string) (
 }
 
 func (c *Client) postCustodyJSON(ctx context.Context, path string, in, out any) (int, error) {
+	return c.doCustodyJSON(ctx, http.MethodPost, path, in, out)
+}
+
+func (c *Client) doCustodyJSON(ctx context.Context, method, path string, in, out any) (int, error) {
 	session, err := automagikid.ValidAccessToken(ctx, c.store, c.opts)
 	if err != nil {
 		return 0, fmt.Errorf("get Automagik ID access token: %w", err)
@@ -552,7 +573,7 @@ func (c *Client) postCustodyJSON(ctx context.Context, path string, in, out any) 
 		body = bytes.NewReader(payload)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.server+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, c.server+path, body)
 	if err != nil {
 		return 0, fmt.Errorf("prepare custody request: %w", err)
 	}
@@ -606,6 +627,16 @@ func mapCustodyHTTPError(status int, body []byte) error {
 		return errUnauthorized
 	case http.StatusForbidden:
 		return errForbidden
+	case http.StatusNotFound:
+		if errPayload.Error == "grant_not_found" {
+			return grantclient.ErrGrantNotFound
+		}
+
+		if errPayload.Error != "" {
+			return fmt.Errorf("%w %d (%s)", errServerStatus, status, errPayload.Error)
+		}
+
+		return fmt.Errorf("%w %d", errServerStatus, status)
 	case http.StatusGone:
 		return grantclient.ErrClaimGone
 	case http.StatusConflict:

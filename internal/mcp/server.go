@@ -77,6 +77,7 @@ type Config struct {
 	GuestSignerID             []byte
 	GuestTrustSet             map[string]ed25519.PublicKey
 	BootID                    []byte
+	CustodyExchangeTimeout    time.Duration
 	BearerValidator           BearerValidator
 	UpstreamJWKS              *EdDSAJWKSValidator
 	BrokerSigningKey          ed25519.PrivateKey
@@ -316,6 +317,7 @@ func NewServer(cfg Config) (*Server, error) {
 			Artifacts:        artifacts,
 			Catalog:          tools.catalog,
 			HTTPClient:       cfg.HTTPClient,
+			ExchangeTimeout:  cfg.CustodyExchangeTimeout,
 			Now:              cfg.Now,
 		})
 		if err != nil {

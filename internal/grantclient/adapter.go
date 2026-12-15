@@ -39,6 +39,8 @@ var (
 	ErrMissingTrustSet = errors.New("grantclient: guest verification trust set is required")
 	// ErrReplacementLoop indicates the server repeatedly demanded replacement without converging.
 	ErrReplacementLoop = errors.New("grantclient: repeated grant replacement without execution handle")
+	// ErrGrantNotFound indicates the server confirmed after owner authentication that the grant is absent.
+	ErrGrantNotFound = errors.New("grantclient: grant not found on server")
 )
 
 // StartRequest mirrors POST /custody/v1/start.
@@ -88,11 +90,13 @@ type AckRequest struct {
 
 // AckResponse mirrors POST /custody/v1/ack response.
 type AckResponse struct {
-	GrantID    []byte
-	Generation uint64
-	State      string
-	Revision   int64
-	ExpiresAt  time.Time
+	GrantID              []byte
+	Generation           uint64
+	State                string
+	Revision             int64
+	ExpiresAt            time.Time
+	WorkitGrant          string
+	WorkitGrantExpiresAt time.Time
 }
 
 // OfferRequest mirrors POST /custody/v1/offer.
@@ -549,8 +553,10 @@ func (a *Adapter) ExecuteRead(ctx context.Context, req ReadRequest) (ReadResult,
 			return ReadResult{}, fmt.Errorf("use guest offer: %w", err)
 		}
 
+		var workitGrant string
+
 		if useResp.ReplacementRequired {
-			nextRec, replErr := a.verifyAndCommitReplacementLocked(ctx, lock, rec, ownerPriv, useResp, offerResp.ReplacementClaimSecret, req.ClientID)
+			nextRec, ackWorkitGrant, replErr := a.verifyAndCommitReplacementLocked(ctx, lock, rec, ownerPriv, useResp, offerResp.ReplacementClaimSecret, req.ClientID)
 			clear(offerResp.ReplacementClaimSecret)
 
 			if replErr != nil {
@@ -560,16 +566,21 @@ func (a *Adapter) ExecuteRead(ctx context.Context, req ReadRequest) (ReadResult,
 			rec = nextRec
 			rotated = true
 
-			continue
+			if strings.TrimSpace(ackWorkitGrant) == "" {
+				continue
+			}
+
+			workitGrant = ackWorkitGrant
+		} else {
+			clear(offerResp.ReplacementClaimSecret)
+			workitGrant = useResp.WorkitGrant
 		}
 
-		clear(offerResp.ReplacementClaimSecret)
-
-		if strings.TrimSpace(useResp.WorkitGrant) == "" {
+		if strings.TrimSpace(workitGrant) == "" {
 			return ReadResult{}, fmt.Errorf("%w: server returned empty workit_grant handle", ErrVerificationFailed)
 		}
 
-		execResp, err := a.api.ExecuteMCPWithGrant(ctx, req.SessionID, mcpBody, useResp.WorkitGrant)
+		execResp, err := a.api.ExecuteMCPWithGrant(ctx, req.SessionID, mcpBody, workitGrant)
 		if err != nil {
 			return ReadResult{}, fmt.Errorf("execute mcp request with Workit-Grant: %w", err)
 		}
@@ -627,7 +638,7 @@ func (a *Adapter) DeleteGrant(ctx context.Context, grantID []byte) error {
 	}
 	defer func() { _ = lock.Unlock() }()
 
-	if err := a.api.DeleteClientCustodyGrant(ctx, grantID); err != nil {
+	if err := a.api.DeleteClientCustodyGrant(ctx, grantID); err != nil && !errors.Is(err, ErrGrantNotFound) {
 		return fmt.Errorf("delete server grant head: %w", err)
 	}
 
@@ -642,9 +653,9 @@ func (a *Adapter) verifyAndCommitReplacementLocked(
 	useResp UseResponse,
 	replacementClaimSecret []byte,
 	clientID string,
-) (GrantRecord, error) {
+) (GrantRecord, string, error) {
 	if useResp.Generation != prev.Generation+1 {
-		return GrantRecord{}, fmt.Errorf("%w: replacement generation %d != %d", ErrVerificationFailed, useResp.Generation, prev.Generation+1)
+		return GrantRecord{}, "", fmt.Errorf("%w: replacement generation %d != %d", ErrVerificationFailed, useResp.Generation, prev.Generation+1)
 	}
 
 	nextRec, err := a.verifySealedBlob(
@@ -658,15 +669,15 @@ func (a *Adapter) verifyAndCommitReplacementLocked(
 		useResp.Receipt,
 	)
 	if err != nil {
-		return GrantRecord{}, err
+		return GrantRecord{}, "", err
 	}
 
 	nextRec.PendingAck = true
 	if err := a.store.SaveRecordLocked(lock, nextRec); err != nil {
-		return GrantRecord{}, err
+		return GrantRecord{}, "", err
 	}
 
-	_, ackErr := a.api.AckClientCustody(ctx, AckRequest{
+	ackResp, ackErr := a.api.AckClientCustody(ctx, AckRequest{
 		GrantID:     nextRec.GrantID,
 		Generation:  nextRec.Generation,
 		BlobHash:    nextRec.BlobHash,
@@ -675,18 +686,19 @@ func (a *Adapter) verifyAndCommitReplacementLocked(
 	})
 	if ackErr != nil {
 		if errors.Is(ackErr, ErrRecoveryOfferRequired) {
-			return a.finishRecoveryAckLocked(ctx, lock, nextRec, ownerPriv, clientID)
+			rec, recErr := a.finishRecoveryAckLocked(ctx, lock, nextRec, ownerPriv, clientID)
+			return rec, "", recErr
 		}
 
-		return GrantRecord{}, fmt.Errorf("acknowledge replacement sealed grant: %w", ackErr)
+		return GrantRecord{}, "", fmt.Errorf("acknowledge replacement sealed grant: %w", ackErr)
 	}
 
 	nextRec.PendingAck = false
 	if err := a.store.SaveRecordLocked(lock, nextRec); err != nil {
-		return GrantRecord{}, err
+		return GrantRecord{}, "", err
 	}
 
-	return nextRec, nil
+	return nextRec, ackResp.WorkitGrant, nil
 }
 
 func (a *Adapter) finishRecoveryAckLocked(

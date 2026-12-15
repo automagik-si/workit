@@ -25,6 +25,7 @@ const (
 	errCodeOfferNotFound         = "offer_not_found"
 	errCodeProposalRejected      = "proposal_rejected"
 	errCodeGrantConflict         = "grant_conflict"
+	errCodeGrantNotFound         = "grant_not_found"
 	errCodeGrantExpired          = "grant_expired"
 	errCodeProviderExchange      = "provider_exchange_failed"
 	errCodePayloadTooLarge       = "payload_too_large"
@@ -84,11 +85,13 @@ type custodyAckHTTPRequest struct {
 }
 
 type custodyAckHTTPResponse struct {
-	GrantID    string     `json:"grant_id"`
-	Generation int64      `json:"generation"`
-	State      GrantState `json:"state"`
-	Revision   int64      `json:"revision"`
-	ExpiresAt  time.Time  `json:"expires_at"`
+	GrantID              string     `json:"grant_id"`
+	Generation           int64      `json:"generation"`
+	State                GrantState `json:"state"`
+	Revision             int64      `json:"revision"`
+	ExpiresAt            time.Time  `json:"expires_at"`
+	WorkitGrant          string     `json:"workit_grant,omitempty"`
+	WorkitGrantExpiresAt *time.Time `json:"workit_grant_expires_at,omitempty"`
 }
 
 type custodyProposalHTTP struct {
@@ -371,13 +374,22 @@ func (s *Server) handleCustodyAck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSONResponse(w, http.StatusOK, custodyAckHTTPResponse{
+	resp := custodyAckHTTPResponse{
 		GrantID:    encodeCanonicalBase64URL(out.GrantID),
 		Generation: out.Generation,
 		State:      out.State,
 		Revision:   out.Revision,
 		ExpiresAt:  out.ExpiresAt,
-	})
+	}
+	if out.WorkitGrant != "" {
+		resp.WorkitGrant = out.WorkitGrant
+		if !out.WorkitGrantExpiresAt.IsZero() {
+			exp := out.WorkitGrantExpiresAt.UTC()
+			resp.WorkitGrantExpiresAt = &exp
+		}
+	}
+
+	writeJSONResponse(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleCustodyOffer(w http.ResponseWriter, r *http.Request) {
@@ -600,7 +612,7 @@ func (s *Server) handleCustodyGrantDelete(w http.ResponseWriter, r *http.Request
 	}
 
 	if !deleted {
-		writeOAuthError(w, http.StatusNotFound, "not_found", "grant not found")
+		writeOAuthError(w, http.StatusNotFound, errCodeGrantNotFound, "grant not found")
 		return
 	}
 

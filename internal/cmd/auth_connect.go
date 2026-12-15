@@ -22,6 +22,11 @@ import (
 	"github.com/automagik-si/workit/internal/ui"
 )
 
+const (
+	fieldGrantID  = "grant_id"
+	fieldClientID = "client_id"
+)
+
 var (
 	connectPollInterval     = 2 * time.Second
 	connectOpenBrowser      = automagikid.OpenBrowser
@@ -447,9 +452,9 @@ func (c *AuthGrantsReadCmd) Run(ctx context.Context, flags *RootFlags) error {
 	}
 
 	if dryRunErr := dryRunExit(ctx, flags, "auth.grants.read", map[string]any{
-		"grant_id": c.GrantID,
-		"tool":     c.Tool,
-		"ops":      ops,
+		fieldGrantID: c.GrantID,
+		"tool":       c.Tool,
+		"ops":        ops,
 	}); dryRunErr != nil {
 		return dryRunErr
 	}
@@ -518,10 +523,17 @@ type AuthGrantsRecoverCmd struct {
 	Server      string `name:"server" help:"Workit origin (defaults to the Automagik ID resource)"`
 }
 
-func (c *AuthGrantsRecoverCmd) Run(ctx context.Context) error {
+func (c *AuthGrantsRecoverCmd) Run(ctx context.Context, flags *RootFlags) error {
 	grantID, err := decodeStrictBase64URLCLI(c.GrantID, grantseal.IDSize)
 	if err != nil {
 		return usagef("invalid grant-id: %w", err)
+	}
+
+	if dryRunErr := dryRunExit(ctx, flags, "auth.grants.recover", map[string]string{
+		fieldGrantID:  c.GrantID,
+		fieldClientID: c.ClientID,
+	}); dryRunErr != nil {
+		return dryRunErr
 	}
 
 	grantStore, err := openGrantClientStore()
@@ -561,7 +573,7 @@ func (c *AuthGrantsRecoverCmd) Run(ctx context.Context) error {
 	return writeResult(
 		ctx,
 		ui.FromContext(ctx),
-		kv("grant_id", base64.RawURLEncoding.EncodeToString(rec.GrantID)),
+		kv(fieldGrantID, base64.RawURLEncoding.EncodeToString(rec.GrantID)),
 		kv("generation", rec.Generation),
 		kv("recovered", true),
 	)
@@ -581,7 +593,7 @@ func (c *AuthGrantsDeleteCmd) Run(ctx context.Context, flags *RootFlags) error {
 	}
 
 	if dryRunErr := dryRunExit(ctx, flags, "auth.grants.delete", map[string]string{
-		"grant_id": c.GrantID,
+		fieldGrantID: c.GrantID,
 	}); dryRunErr != nil {
 		return dryRunErr
 	}
@@ -619,7 +631,7 @@ func (c *AuthGrantsDeleteCmd) Run(ctx context.Context, flags *RootFlags) error {
 		return err
 	}
 
-	return writeResult(ctx, ui.FromContext(ctx), kv("grant_id", c.GrantID), kv("deleted", true))
+	return writeResult(ctx, ui.FromContext(ctx), kv(fieldGrantID, c.GrantID), kv("deleted", true))
 }
 
 func parseCustodyTrustKeysFromEnv(rawFlag string) (map[string]ed25519.PublicKey, error) {

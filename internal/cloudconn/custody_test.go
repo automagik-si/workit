@@ -35,6 +35,8 @@ func TestCloudconnCustodyClientEndpointsAndGuards(t *testing.T) {
 	var leakClaimInURL atomic.Bool
 	var claimCalls atomic.Int32
 	var ackRecovery atomic.Bool
+	var ackWithHandle atomic.Bool
+	var deleteMode atomic.Int32
 	var gotWorkitGrant atomic.Value
 	var srv *httptest.Server
 
@@ -94,16 +96,30 @@ func TestCloudconnCustodyClientEndpointsAndGuards(t *testing.T) {
 				return
 			}
 
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			respBody := map[string]any{
 				"grant_id":   grantIDB64,
 				"generation": 1,
 				"state":      "current",
 				"revision":   2,
 				"expires_at": time.Now().Add(24 * time.Hour).UTC(),
-			})
+			}
+			if ackWithHandle.Load() {
+				respBody["workit_grant"] = "wg-ack-aaa"
+				respBody["workit_grant_expires_at"] = time.Now().Add(45 * time.Second).UTC()
+			}
+			_ = json.NewEncoder(w).Encode(respBody)
 
 		case r.Method == http.MethodDelete && r.URL.Path == "/custody/v1/grants/"+grantIDB64:
-			w.WriteHeader(http.StatusNoContent)
+			switch deleteMode.Load() {
+			case 1:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "grant_not_found", "error_description": "grant not found"})
+			case 2:
+				http.NotFound(w, r)
+			default:
+				w.WriteHeader(http.StatusNoContent)
+			}
 
 		case r.Method == http.MethodPost && r.URL.Path == "/mcp":
 			var rpc struct {
@@ -207,8 +223,20 @@ func TestCloudconnCustodyClientEndpointsAndGuards(t *testing.T) {
 	ackResp, err := client.AckClientCustody(context.Background(), grantclient.AckRequest{
 		GrantID: grantID, Generation: 1, BlobHash: hashBytes, BindingHash: hashBytes, ClaimSecret: claimTok,
 	})
-	if err != nil || ackResp.State != "current" {
+	if err != nil || ackResp.State != "current" || ackResp.WorkitGrant != "" {
 		t.Fatalf("ack ok = (%+v, %v)", ackResp, err)
+	}
+
+	ackWithHandle.Store(true)
+
+	ackHandleResp, err := client.AckClientCustody(context.Background(), grantclient.AckRequest{
+		GrantID: grantID, Generation: 1, BlobHash: hashBytes, BindingHash: hashBytes, ClaimSecret: claimTok,
+	})
+
+	ackWithHandle.Store(false)
+
+	if err != nil || ackHandleResp.WorkitGrant != "wg-ack-aaa" || ackHandleResp.WorkitGrantExpiresAt.IsZero() {
+		t.Fatalf("ack with withheld handle = (%+v, %v)", ackHandleResp, err)
 	}
 
 	// ExecuteMCPWithGrant auto-initializes session and attaches Workit-Grant header ONLY to tools/call.
@@ -221,8 +249,20 @@ func TestCloudconnCustodyClientEndpointsAndGuards(t *testing.T) {
 		t.Fatalf("server received Workit-Grant = %q, want wg-handle-aaa", got)
 	}
 
-	// Delete grant expects 204.
+	// Delete grant expects 204; structured grant_not_found maps to ErrGrantNotFound; plain 404 does not.
 	if err := client.DeleteClientCustodyGrant(context.Background(), grantID); err != nil {
 		t.Fatalf("DeleteClientCustodyGrant: %v", err)
+	}
+
+	deleteMode.Store(1)
+
+	if err := client.DeleteClientCustodyGrant(context.Background(), grantID); !errors.Is(err, grantclient.ErrGrantNotFound) {
+		t.Fatalf("DeleteClientCustodyGrant(grant_not_found) = %v, want ErrGrantNotFound", err)
+	}
+
+	deleteMode.Store(2)
+
+	if err := client.DeleteClientCustodyGrant(context.Background(), grantID); err == nil || errors.Is(err, grantclient.ErrGrantNotFound) {
+		t.Fatalf("DeleteClientCustodyGrant(plain 404) = %v, want non-ErrGrantNotFound error", err)
 	}
 }
