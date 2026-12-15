@@ -72,6 +72,10 @@ type Config struct {
 	GrantUseResolver          GrantUseResolver
 	CustodyPolicy             CustodyPolicy
 	EnableClientCustody       bool
+	EnableBrowserVault        bool
+	VaultRPID                 string
+	UpstreamPasskeyLookupURL  string
+	UpstreamPasskeyCounterURL string
 	Environment               string
 	GuestSignerKey            ed25519.PrivateKey
 	GuestSignerID             []byte
@@ -124,6 +128,7 @@ type Server struct {
 	oauthAS       *oauthAS
 	connections   *connectionManager
 	custody       *guestCustodyEngine
+	vaultAuth     *vaultAuthManager
 	artifacts     *artifactStore
 	tools         *toolRegistry
 	mux           *http.ServeMux
@@ -347,6 +352,37 @@ func NewServer(cfg Config) (*Server, error) {
 		clear(validatedKey)
 	}
 
+	var vaultAuth *vaultAuthManager
+
+	if cfg.EnableBrowserVault {
+		vaultStore, _ := cfg.TokenStore.(VaultStore)
+
+		vaultAuth, err = newVaultAuthManager(vaultAuthConfig{
+			ResourceURL:       cfg.ResourceURL,
+			UpstreamIssuer:    cfg.UpstreamIssuer,
+			UpstreamAuthURL:   cfg.UpstreamAuthURL,
+			UpstreamTokenURL:  cfg.UpstreamTokenURL,
+			UpstreamClientID:  cfg.UpstreamClientID,
+			UpstreamClientKey: cfg.UpstreamClientSecret,
+			PasskeyLookupURL:  cfg.UpstreamPasskeyLookupURL,
+			PasskeyCounterURL: cfg.UpstreamPasskeyCounterURL,
+			RPID:              cfg.VaultRPID,
+			UpstreamJWKS:      upstreamJWKS,
+			VaultStore:        vaultStore,
+			HTTPClient:        cfg.HTTPClient,
+			Now:               cfg.Now,
+		})
+		if err != nil {
+			if custodyEngine != nil {
+				custodyEngine.Close()
+			}
+
+			_ = artifacts.Close()
+
+			return nil, err
+		}
+	}
+
 	allowedOrigin := make(map[string]struct{}, len(cfg.AllowedOrigins))
 	for _, orig := range cfg.AllowedOrigins {
 		if norm := normalizeOrigin(orig); norm != "" {
@@ -362,6 +398,7 @@ func NewServer(cfg Config) (*Server, error) {
 		oauthAS:       as,
 		connections:   conns,
 		custody:       custodyEngine,
+		vaultAuth:     vaultAuth,
 		artifacts:     artifacts,
 		tools:         tools,
 		mux:           http.NewServeMux(),
@@ -371,6 +408,7 @@ func NewServer(cfg Config) (*Server, error) {
 
 	srv.registerRoutes()
 	srv.registerCustodyRoutes()
+	srv.registerVaultRoutes()
 
 	if grantStore != nil {
 		srv.grantPurgeStop = make(chan struct{})
@@ -503,7 +541,12 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	// Check assets before ServeMux can redirect dot segments to a cleaned URL.
 	if strings.HasPrefix(r.URL.Path, "/assets/") || strings.HasPrefix(r.URL.EscapedPath(), "/assets/") {
+		if s.serveVaultAsset(w, r) {
+			return
+		}
+
 		serveAsset(w, r)
+
 		return
 	}
 
@@ -570,6 +613,10 @@ func (s *Server) Close() error {
 
 		if s.custody != nil {
 			s.custody.Close()
+		}
+
+		if s.vaultAuth != nil {
+			s.vaultAuth.Close()
 		}
 
 		if s.connections != nil {
@@ -641,6 +688,10 @@ func (s *Server) sweepExpiredGrants(grants GrantStore) {
 
 	if s.custody != nil {
 		s.custody.Sweep(now)
+	}
+
+	if s.vaultAuth != nil {
+		s.vaultAuth.Sweep(now)
 	}
 
 	if s.connections != nil {
