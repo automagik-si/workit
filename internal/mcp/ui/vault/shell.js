@@ -20,6 +20,8 @@ const SENSITIVE_TEXT_ELEMENT_IDS = Object.freeze([
   "vault-exec-output",
   "vault-guidance",
   "vault-error",
+  "lease-proposal-summary",
+  "lease-active-list",
 ]);
 
 const SENSITIVE_INPUT_IDS = Object.freeze([
@@ -27,6 +29,7 @@ const SENSITIVE_INPUT_IDS = Object.freeze([
   "vault-recovery-confirm",
   "vault-reset-confirm-text",
   "vault-exec-args-input",
+  "lease-pairing-ref-input",
 ]);
 
 const SENSITIVE_CHECKBOX_IDS = Object.freeze([
@@ -34,6 +37,7 @@ const SENSITIVE_CHECKBOX_IDS = Object.freeze([
   "vault-reset-confirm-check",
   "vault-delete-grant-confirm",
   "vault-exec-approve-check",
+  "lease-approve-confirm",
 ]);
 
 const SENSITIVE_SELECT_IDS = Object.freeze([
@@ -43,6 +47,7 @@ const SENSITIVE_SELECT_IDS = Object.freeze([
   "vault-remove-slot-select",
   "vault-reset-cred-select",
   "vault-grant-select",
+  "lease-revoke-select",
 ]);
 
 function toUint8Array(input) {

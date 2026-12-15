@@ -1604,6 +1604,68 @@ export function createVaultClient(shell, config) {
     return true;
   }
 
+  function parseReviewedTimestampSec(value, fieldName) {
+    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) {
+      return value;
+    }
+    if (typeof value === "string" && value.trim().length > 0) {
+      const ms = Date.parse(value);
+      if (Number.isFinite(ms) && ms > 0) {
+        return Math.floor(ms / 1000);
+      }
+    }
+    throw new Error("reviewed lease proposal is missing a valid " + fieldName);
+  }
+
+  function canonicalizeStringMap(raw, label) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error(label + " must be a plain string map");
+    }
+    const keys = Object.keys(raw).sort();
+    const out = Object.create(null);
+    for (const k of keys) {
+      if (typeof raw[k] !== "string") {
+        throw new Error(label + " value for " + k + " must be a string");
+      }
+      out[k] = raw[k];
+    }
+    return { keys, map: out };
+  }
+
+  function sameCanonicalStringMap(aRaw, bRaw) {
+    const a = canonicalizeStringMap(aRaw, "reviewed resource_constraints");
+    const b = canonicalizeStringMap(bRaw, "offered resource_constraints");
+    if (a.keys.length !== b.keys.length) {
+      return false;
+    }
+    for (let i = 0; i < a.keys.length; i += 1) {
+      const k = a.keys[i];
+      if (k !== b.keys[i] || a.map[k] !== b.map[k]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function assertCanonicalOpsEqual(reviewedOpsRaw, offeredOpsRaw) {
+    if (!Array.isArray(reviewedOpsRaw) || reviewedOpsRaw.length === 0) {
+      throw new Error("reviewed lease proposal allowed_ops must be a non-empty array");
+    }
+    if (!Array.isArray(offeredOpsRaw) || offeredOpsRaw.length !== reviewedOpsRaw.length) {
+      throw new Error("lease guest offer allowed_ops mismatch against reviewed proposal");
+    }
+    for (let i = 0; i < reviewedOpsRaw.length; i += 1) {
+      const rOp = reviewedOpsRaw[i];
+      const oOp = offeredOpsRaw[i];
+      if (typeof rOp !== "string" || rOp.length === 0 || oOp !== rOp) {
+        throw new Error("lease guest offer allowed_ops mismatch against reviewed proposal");
+      }
+      if (i > 0 && rOp <= reviewedOpsRaw[i - 1]) {
+        throw new Error("lease proposal allowed_ops must be strictly sorted and unique");
+      }
+    }
+  }
+
   async function lookupLeaseProposal(opts) {
     const gen = currentGen();
     const pairingRef = String((opts && opts.pairingRef) || "").trim();
@@ -1631,6 +1693,21 @@ export function createVaultClient(shell, config) {
     if (!manifest || !manifest.vault || !proposal || !proposal.pairing_ref || !proposal.proposal_digest) {
       throw new Error("manifest and looked-up lease proposal are required");
     }
+    if (typeof proposal.sid !== "string" || proposal.sid.trim().length === 0) {
+      throw new Error("reviewed lease proposal is missing verifiable family binding (sid)");
+    }
+    const reviewedMaxExpiresAtSec = parseReviewedTimestampSec(proposal.max_expires_at, "max_expires_at");
+    const reviewedProposalExpirySec = parseReviewedTimestampSec(proposal.expires_at, "expires_at");
+    const reviewedConstraints = canonicalizeStringMap(
+      proposal.resource_constraints,
+      "reviewed resource_constraints",
+    );
+    if (
+      reviewedConstraints.map.provider !== proposal.provider ||
+      String(reviewedConstraints.map.account || "").toLowerCase() !== String(proposal.account || "").toLowerCase()
+    ) {
+      throw new Error("reviewed lease proposal constraints do not match provider or account");
+    }
     if (!grant || !grant.grant_id || !grant.blob) {
       throw new Error("matching unlocked vault grant is required");
     }
@@ -1643,6 +1720,9 @@ export function createVaultClient(shell, config) {
 
     const trustSet = resolveTrustSet(opts && opts.trustSet);
     const preNowSec = sampleNowSec(opts);
+    if (preNowSec >= reviewedProposalExpirySec || preNowSec >= reviewedMaxExpiresAtSec) {
+      throw new Error("reviewed lease proposal has expired");
+    }
     const verified = verifySelectedGrantPreOpen({
       manifest,
       grant,
@@ -1698,36 +1778,52 @@ export function createVaultClient(shell, config) {
       !offer.proposal ||
       offer.proposal.action !== "lease_approve" ||
       offer.proposal.client_id !== proposal.client_id ||
+      offer.proposal.sid !== proposal.sid ||
       offer.proposal.request_hash !== proposal.proposal_digest ||
       Number(offer.proposal.max_calls) !== Number(proposal.max_calls)
     ) {
       throw new Error("lease guest offer does not match the reviewed immutable proposal");
     }
-    if (typeof offer.offer_expiry !== "number" || postOfferNowSec >= offer.offer_expiry) {
+    assertCanonicalOpsEqual(proposal.allowed_ops, offer.proposal.allowed_ops);
+    if (!sameCanonicalStringMap(proposal.resource_constraints, offer.proposal.resource_constraints)) {
+      throw new Error("lease guest offer resource_constraints mismatch against reviewed proposal");
+    }
+    if (
+      typeof offer.offer_expiry !== "number" ||
+      !Number.isSafeInteger(offer.offer_expiry) ||
+      postOfferNowSec >= offer.offer_expiry
+    ) {
       throw new Error("lease guest offer is expired or invalid");
     }
-    if (typeof offer.proposal.deadline !== "number" || postOfferNowSec >= offer.proposal.deadline) {
+    if (
+      typeof offer.proposal.deadline !== "number" ||
+      !Number.isSafeInteger(offer.proposal.deadline) ||
+      postOfferNowSec >= offer.proposal.deadline
+    ) {
       throw new Error("lease proposal deadline has expired");
     }
-
-    const offerOps = Array.isArray(offer.proposal.allowed_ops) ? offer.proposal.allowed_ops : [];
-    const reviewedOps = Array.isArray(proposal.allowed_ops) ? proposal.allowed_ops : [];
-    if (
-      offerOps.length !== reviewedOps.length ||
-      offerOps.some((op, idx) => op !== reviewedOps[idx])
-    ) {
-      throw new Error("lease guest offer allowed_ops mismatch against reviewed proposal");
+    if (offer.proposal.deadline > reviewedMaxExpiresAtSec) {
+      throw new Error("lease guest offer deadline exceeds reviewed max_expires_at bound");
+    }
+    if (offer.proposal.deadline > postOfferNowSec + 3600) {
+      throw new Error("lease guest offer deadline exceeds 1-hour maximum ceiling");
+    }
+    if (BigInt(offer.proposal.deadline) > verified.parsed.binding.expiresAt) {
+      throw new Error("lease guest offer deadline exceeds grant expiry");
+    }
+    if (offer.offer_expiry > offer.proposal.deadline || postOfferNowSec >= reviewedProposalExpirySec) {
+      throw new Error("lease guest offer expiry exceeds reviewed proposal bounds");
     }
 
     const requestHashBytes = decodeBase64URL(proposal.proposal_digest);
     const guestPub = decodeBase64URL(offer.guest_public_key);
     const qBytes = marshalOperationProposal({
-      action: offer.proposal.action,
-      clientId: offer.proposal.client_id,
-      sid: offer.proposal.sid,
-      allowedOps: offerOps,
-      resourceConstraints: offer.proposal.resource_constraints || undefined,
-      maxCalls: BigInt(offer.proposal.max_calls),
+      action: "lease_approve",
+      clientId: proposal.client_id,
+      sid: proposal.sid,
+      allowedOps: proposal.allowed_ops.slice(),
+      resourceConstraints: reviewedConstraints.map,
+      maxCalls: BigInt(proposal.max_calls),
       deadline: BigInt(offer.proposal.deadline),
       requestHash: requestHashBytes,
     });

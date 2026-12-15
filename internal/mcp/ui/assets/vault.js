@@ -5710,19 +5710,23 @@
     "vault-slots-list",
     "vault-exec-output",
     "vault-guidance",
-    "vault-error"
+    "vault-error",
+    "lease-proposal-summary",
+    "lease-active-list"
   ]);
   var SENSITIVE_INPUT_IDS = Object.freeze([
     "vault-recovery-input",
     "vault-recovery-confirm",
     "vault-reset-confirm-text",
-    "vault-exec-args-input"
+    "vault-exec-args-input",
+    "lease-pairing-ref-input"
   ]);
   var SENSITIVE_CHECKBOX_IDS = Object.freeze([
     "vault-remove-slot-confirm",
     "vault-reset-confirm-check",
     "vault-delete-grant-confirm",
-    "vault-exec-approve-check"
+    "vault-exec-approve-check",
+    "lease-approve-confirm"
   ]);
   var SENSITIVE_SELECT_IDS = Object.freeze([
     "vault-create-cred-select",
@@ -5730,7 +5734,8 @@
     "vault-add-slot-select",
     "vault-remove-slot-select",
     "vault-reset-cred-select",
-    "vault-grant-select"
+    "vault-grant-select",
+    "lease-revoke-select"
   ]);
   function toUint8Array(input) {
     if (input instanceof Uint8Array) {
@@ -7812,6 +7817,64 @@
       shell.setText("vault-status", "Vault grant deleted");
       return true;
     }
+    function parseReviewedTimestampSec(value, fieldName) {
+      if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) {
+        return value;
+      }
+      if (typeof value === "string" && value.trim().length > 0) {
+        const ms = Date.parse(value);
+        if (Number.isFinite(ms) && ms > 0) {
+          return Math.floor(ms / 1e3);
+        }
+      }
+      throw new Error("reviewed lease proposal is missing a valid " + fieldName);
+    }
+    function canonicalizeStringMap(raw, label) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new Error(label + " must be a plain string map");
+      }
+      const keys = Object.keys(raw).sort();
+      const out = /* @__PURE__ */ Object.create(null);
+      for (const k of keys) {
+        if (typeof raw[k] !== "string") {
+          throw new Error(label + " value for " + k + " must be a string");
+        }
+        out[k] = raw[k];
+      }
+      return { keys, map: out };
+    }
+    function sameCanonicalStringMap(aRaw, bRaw) {
+      const a = canonicalizeStringMap(aRaw, "reviewed resource_constraints");
+      const b = canonicalizeStringMap(bRaw, "offered resource_constraints");
+      if (a.keys.length !== b.keys.length) {
+        return false;
+      }
+      for (let i = 0; i < a.keys.length; i += 1) {
+        const k = a.keys[i];
+        if (k !== b.keys[i] || a.map[k] !== b.map[k]) {
+          return false;
+        }
+      }
+      return true;
+    }
+    function assertCanonicalOpsEqual(reviewedOpsRaw, offeredOpsRaw) {
+      if (!Array.isArray(reviewedOpsRaw) || reviewedOpsRaw.length === 0) {
+        throw new Error("reviewed lease proposal allowed_ops must be a non-empty array");
+      }
+      if (!Array.isArray(offeredOpsRaw) || offeredOpsRaw.length !== reviewedOpsRaw.length) {
+        throw new Error("lease guest offer allowed_ops mismatch against reviewed proposal");
+      }
+      for (let i = 0; i < reviewedOpsRaw.length; i += 1) {
+        const rOp = reviewedOpsRaw[i];
+        const oOp = offeredOpsRaw[i];
+        if (typeof rOp !== "string" || rOp.length === 0 || oOp !== rOp) {
+          throw new Error("lease guest offer allowed_ops mismatch against reviewed proposal");
+        }
+        if (i > 0 && rOp <= reviewedOpsRaw[i - 1]) {
+          throw new Error("lease proposal allowed_ops must be strictly sorted and unique");
+        }
+      }
+    }
     async function lookupLeaseProposal(opts) {
       const gen = currentGen();
       const pairingRef = String(opts && opts.pairingRef || "").trim();
@@ -7838,6 +7901,18 @@
       if (!manifest || !manifest.vault || !proposal || !proposal.pairing_ref || !proposal.proposal_digest) {
         throw new Error("manifest and looked-up lease proposal are required");
       }
+      if (typeof proposal.sid !== "string" || proposal.sid.trim().length === 0) {
+        throw new Error("reviewed lease proposal is missing verifiable family binding (sid)");
+      }
+      const reviewedMaxExpiresAtSec = parseReviewedTimestampSec(proposal.max_expires_at, "max_expires_at");
+      const reviewedProposalExpirySec = parseReviewedTimestampSec(proposal.expires_at, "expires_at");
+      const reviewedConstraints = canonicalizeStringMap(
+        proposal.resource_constraints,
+        "reviewed resource_constraints"
+      );
+      if (reviewedConstraints.map.provider !== proposal.provider || String(reviewedConstraints.map.account || "").toLowerCase() !== String(proposal.account || "").toLowerCase()) {
+        throw new Error("reviewed lease proposal constraints do not match provider or account");
+      }
       if (!grant || !grant.grant_id || !grant.blob) {
         throw new Error("matching unlocked vault grant is required");
       }
@@ -7846,6 +7921,9 @@
       }
       const trustSet = resolveTrustSet(opts && opts.trustSet);
       const preNowSec = sampleNowSec(opts);
+      if (preNowSec >= reviewedProposalExpirySec || preNowSec >= reviewedMaxExpiresAtSec) {
+        throw new Error("reviewed lease proposal has expired");
+      }
       const verified = verifySelectedGrantPreOpen({
         manifest,
         grant,
@@ -7890,29 +7968,40 @@
         requireCurrent: true,
         nowSec: postOfferNowSec
       });
-      if (!offer || offer.grant_id !== grant.grant_id || Number(offer.generation) !== Number(grant.generation) || !offer.proposal || offer.proposal.action !== "lease_approve" || offer.proposal.client_id !== proposal.client_id || offer.proposal.request_hash !== proposal.proposal_digest || Number(offer.proposal.max_calls) !== Number(proposal.max_calls)) {
+      if (!offer || offer.grant_id !== grant.grant_id || Number(offer.generation) !== Number(grant.generation) || !offer.proposal || offer.proposal.action !== "lease_approve" || offer.proposal.client_id !== proposal.client_id || offer.proposal.sid !== proposal.sid || offer.proposal.request_hash !== proposal.proposal_digest || Number(offer.proposal.max_calls) !== Number(proposal.max_calls)) {
         throw new Error("lease guest offer does not match the reviewed immutable proposal");
       }
-      if (typeof offer.offer_expiry !== "number" || postOfferNowSec >= offer.offer_expiry) {
+      assertCanonicalOpsEqual(proposal.allowed_ops, offer.proposal.allowed_ops);
+      if (!sameCanonicalStringMap(proposal.resource_constraints, offer.proposal.resource_constraints)) {
+        throw new Error("lease guest offer resource_constraints mismatch against reviewed proposal");
+      }
+      if (typeof offer.offer_expiry !== "number" || !Number.isSafeInteger(offer.offer_expiry) || postOfferNowSec >= offer.offer_expiry) {
         throw new Error("lease guest offer is expired or invalid");
       }
-      if (typeof offer.proposal.deadline !== "number" || postOfferNowSec >= offer.proposal.deadline) {
+      if (typeof offer.proposal.deadline !== "number" || !Number.isSafeInteger(offer.proposal.deadline) || postOfferNowSec >= offer.proposal.deadline) {
         throw new Error("lease proposal deadline has expired");
       }
-      const offerOps = Array.isArray(offer.proposal.allowed_ops) ? offer.proposal.allowed_ops : [];
-      const reviewedOps = Array.isArray(proposal.allowed_ops) ? proposal.allowed_ops : [];
-      if (offerOps.length !== reviewedOps.length || offerOps.some((op, idx) => op !== reviewedOps[idx])) {
-        throw new Error("lease guest offer allowed_ops mismatch against reviewed proposal");
+      if (offer.proposal.deadline > reviewedMaxExpiresAtSec) {
+        throw new Error("lease guest offer deadline exceeds reviewed max_expires_at bound");
+      }
+      if (offer.proposal.deadline > postOfferNowSec + 3600) {
+        throw new Error("lease guest offer deadline exceeds 1-hour maximum ceiling");
+      }
+      if (BigInt(offer.proposal.deadline) > verified.parsed.binding.expiresAt) {
+        throw new Error("lease guest offer deadline exceeds grant expiry");
+      }
+      if (offer.offer_expiry > offer.proposal.deadline || postOfferNowSec >= reviewedProposalExpirySec) {
+        throw new Error("lease guest offer expiry exceeds reviewed proposal bounds");
       }
       const requestHashBytes = decodeBase64URL(proposal.proposal_digest);
       const guestPub = decodeBase64URL(offer.guest_public_key);
       const qBytes = marshalOperationProposal({
-        action: offer.proposal.action,
-        clientId: offer.proposal.client_id,
-        sid: offer.proposal.sid,
-        allowedOps: offerOps,
-        resourceConstraints: offer.proposal.resource_constraints || void 0,
-        maxCalls: BigInt(offer.proposal.max_calls),
+        action: "lease_approve",
+        clientId: proposal.client_id,
+        sid: proposal.sid,
+        allowedOps: proposal.allowed_ops.slice(),
+        resourceConstraints: reviewedConstraints.map,
+        maxCalls: BigInt(proposal.max_calls),
         deadline: BigInt(offer.proposal.deadline),
         requestHash: requestHashBytes
       });
@@ -8207,6 +8296,8 @@
     let displayedSlotsById = /* @__PURE__ */ new Map();
     let displayedGrantsById = /* @__PURE__ */ new Map();
     let displayedLeaseProposal = null;
+    let displayedLeaseGrant = null;
+    let leaseLookupSeq = 0;
     const blankedSelects = /* @__PURE__ */ new Set();
     function cancelPendingRecoveryConfirm(reason) {
       if (pendingRecoveryConfirm) {
@@ -8216,10 +8307,12 @@
       }
     }
     shell.onClear(() => {
+      leaseLookupSeq += 1;
       displayedVaultVersion = null;
       displayedSlotsById = /* @__PURE__ */ new Map();
       displayedGrantsById = /* @__PURE__ */ new Map();
       displayedLeaseProposal = null;
+      displayedLeaseGrant = null;
       setCheckboxChecked(doc, "vault-remove-slot-confirm", false);
       setCheckboxChecked(doc, "vault-delete-grant-confirm", false);
       setCheckboxChecked(doc, "vault-exec-approve-check", false);
@@ -8227,6 +8320,7 @@
       setInputValue(doc, "lease-pairing-ref-input", "");
       shell.setText("lease-proposal-summary", "");
       shell.setText("lease-active-list", "");
+      setSelectOptions(doc, "lease-revoke-select", []);
       cancelPendingRecoveryConfirm("vault cleared during recovery confirmation");
     });
     function requestRecoveryConfirmation({ grouped, canonical, printText }) {
@@ -8352,6 +8446,14 @@
         setCheckboxChecked(doc, "vault-exec-approve-check", false);
       } else if (!sameVaultVersion(prevVaultVersion, nextVaultVersion)) {
         setCheckboxChecked(doc, "vault-exec-approve-check", false);
+      }
+      if (displayedLeaseProposal && displayedLeaseProposal.grant && displayedLeaseProposal.grant.grant_id) {
+        const reviewedLeaseGrant = displayedLeaseGrant || displayedLeaseProposal.grant;
+        const nextLeaseGrant = nextGrantsById.get(displayedLeaseProposal.grant.grant_id) || null;
+        if (!nextLeaseGrant || !sameGrantTarget(reviewedLeaseGrant, nextLeaseGrant)) {
+          setCheckboxChecked(doc, "lease-approve-confirm", false);
+          displayedLeaseGrant = nextLeaseGrant ? Object.assign({}, nextLeaseGrant) : null;
+        }
       }
       displayedGrantsById = nextGrantsById;
       if (displayGrants.length === 0) {
@@ -8734,14 +8836,18 @@
           return "";
         }
         const ops = Array.isArray(p.allowed_ops) ? p.allowed_ops.join(", ") : "";
+        const categories = Array.isArray(p.data_categories) ? p.data_categories.join("; ") : "";
         const constraints = p.resource_constraints && typeof p.resource_constraints === "object" ? Object.keys(p.resource_constraints).sort().map((k) => String(k) + "=" + String(p.resource_constraints[k])).join(", ") : "";
         return [
-          "Client ID: " + String(p.client_id || ""),
+          "Recipient client ID: " + String(p.client_id || ""),
+          "Broker family (sid): " + String(p.sid || ""),
           "Provider: " + String(p.provider || ""),
           "Account: " + String(p.account || ""),
+          "Data categories readable: " + categories,
           "Allowed ops: " + ops,
           "Constraints: " + constraints,
           "Max duration: " + String(p.requested_duration_s || 0) + "s",
+          "Max lease expiry: " + String(p.max_expires_at || ""),
           "Max calls: " + String(p.max_calls || 0),
           "Disclosure: " + String(p.disclosure_summary || ""),
           "Proposal expires: " + String(p.expires_at || "")
@@ -8776,23 +8882,47 @@
         } catch {
         }
       };
-      bindEvent(doc, "lease-pairing-ref-input", "input", () => {
+      const clearDisplayedLeaseProposal = () => {
+        leaseLookupSeq += 1;
         displayedLeaseProposal = null;
+        displayedLeaseGrant = null;
         setCheckboxChecked(doc, "lease-approve-confirm", false);
         shell.setText("lease-proposal-summary", "");
-      });
+      };
+      bindEvent(doc, "lease-pairing-ref-input", "input", clearDisplayedLeaseProposal);
+      bindEvent(doc, "lease-pairing-ref-input", "change", clearDisplayedLeaseProposal);
       bindClick(doc, "lease-lookup-btn", () => {
+        const reqSeq = ++leaseLookupSeq;
+        displayedLeaseProposal = null;
+        displayedLeaseGrant = null;
+        setCheckboxChecked(doc, "lease-approve-confirm", false);
+        shell.setText("lease-proposal-summary", "");
         void (async () => {
-          setCheckboxChecked(doc, "lease-approve-confirm", false);
           const pairingRef = readInputValue(doc, "lease-pairing-ref-input").trim();
-          await ensureSessionAndManifest();
+          const manifest = await ensureSessionAndManifest();
+          if (reqSeq !== leaseLookupSeq) {
+            return;
+          }
           const proposal = await client.lookupLeaseProposal({ pairingRef });
+          if (reqSeq !== leaseLookupSeq) {
+            return;
+          }
+          if (readInputValue(doc, "lease-pairing-ref-input").trim() !== pairingRef) {
+            return;
+          }
+          const matchedGrant = proposal && proposal.grant && proposal.grant.grant_id ? findGrantById(manifest, proposal.grant.grant_id) || Object.assign({}, proposal.grant) : null;
           displayedLeaseProposal = proposal;
+          displayedLeaseGrant = matchedGrant ? Object.assign({}, matchedGrant) : null;
+          setCheckboxChecked(doc, "lease-approve-confirm", false);
           shell.setText("lease-proposal-summary", formatLeaseProposalText(proposal));
           shell.setText("vault-error", "");
           shell.setText("vault-status", "Review lease request details and check approval before activating.");
         })().catch((err) => {
+          if (reqSeq !== leaseLookupSeq) {
+            return;
+          }
           displayedLeaseProposal = null;
+          displayedLeaseGrant = null;
           setCheckboxChecked(doc, "lease-approve-confirm", false);
           shell.setText("lease-proposal-summary", "");
           reportError(err, "Lease request lookup failed");
@@ -8803,34 +8933,52 @@
           if (!isCheckboxChecked(doc, "lease-approve-confirm")) {
             throw new Error("check the approval box after reviewing the delegated lease details");
           }
+          const capturedLookupSeq = leaseLookupSeq;
+          const capturedPairingRef = readInputValue(doc, "lease-pairing-ref-input").trim();
           const capturedProposal = displayedLeaseProposal ? Object.assign({}, displayedLeaseProposal) : null;
+          const capturedGrant = displayedLeaseGrant ? Object.assign({}, displayedLeaseGrant) : capturedProposal && capturedProposal.grant ? Object.assign({}, capturedProposal.grant) : null;
           const capturedVaultVersion = displayedVaultVersion ? Object.assign({}, displayedVaultVersion) : null;
-          if (!capturedProposal || !capturedProposal.pairing_ref || !capturedProposal.grant || !capturedVaultVersion) {
+          if (!capturedProposal || !capturedProposal.pairing_ref || !capturedProposal.proposal_digest || !capturedProposal.grant || !capturedGrant || !capturedVaultVersion || capturedPairingRef !== capturedProposal.pairing_ref) {
             setCheckboxChecked(doc, "lease-approve-confirm", false);
             throw new Error("look up a valid lease pairing reference before approving");
           }
+          const assertReviewTargetCurrent = () => {
+            if (leaseLookupSeq !== capturedLookupSeq || !displayedLeaseProposal || displayedLeaseProposal.pairing_ref !== capturedProposal.pairing_ref || displayedLeaseProposal.proposal_digest !== capturedProposal.proposal_digest || readInputValue(doc, "lease-pairing-ref-input").trim() !== capturedPairingRef || !isCheckboxChecked(doc, "lease-approve-confirm")) {
+              setCheckboxChecked(doc, "lease-approve-confirm", false);
+              throw new Error("reviewed lease proposal or confirmation changed before approval; review and confirm again");
+            }
+          };
           const manifest = await ensureSessionAndManifest();
+          assertReviewTargetCurrent();
           const freshVault = manifest && manifest.has_vault && manifest.vault ? manifest.vault : null;
           if (!freshVault || freshVault.vault_id !== capturedVaultVersion.vaultId || freshVault.epoch !== capturedVaultVersion.epoch || freshVault.revision !== capturedVaultVersion.revision) {
             setCheckboxChecked(doc, "lease-approve-confirm", false);
             throw new Error("vault state changed before lease approval; review and approve again");
           }
-          let grant = findGrantById(manifest, capturedProposal.grant.grant_id);
-          if (!grant || !grant.blob || !client.getUnlockedState().unlocked) {
+          let grant = findGrantById(manifest, capturedGrant.grant_id);
+          if (!grant || !sameGrantTarget(capturedGrant, grant)) {
+            setCheckboxChecked(doc, "lease-approve-confirm", false);
+            throw new Error("reviewed vault grant changed before lease approval; review and confirm again");
+          }
+          if (!grant.blob || !client.getUnlockedState().unlocked) {
             await client.unlockWithPasskey({ manifest });
             renderManifestState(manifest);
-            grant = findGrantById(manifest, capturedProposal.grant.grant_id);
+            assertReviewTargetCurrent();
+            grant = findGrantById(manifest, capturedGrant.grant_id);
           }
-          if (!grant || !grant.blob) {
+          if (!grant || !grant.blob || !sameGrantTarget(capturedGrant, grant)) {
             setCheckboxChecked(doc, "lease-approve-confirm", false);
-            throw new Error("matching vault grant is unavailable; unlock and review again");
+            throw new Error("matching vault grant changed or is unavailable; unlock and review again");
           }
+          assertReviewTargetCurrent();
           await client.approveLeaseProposal({
             manifest,
             proposal: capturedProposal,
             grant
           });
+          leaseLookupSeq += 1;
           displayedLeaseProposal = null;
+          displayedLeaseGrant = null;
           setCheckboxChecked(doc, "lease-approve-confirm", false);
           setInputValue(doc, "lease-pairing-ref-input", "");
           shell.setText("lease-proposal-summary", "");

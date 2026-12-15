@@ -247,6 +247,8 @@ type resolvedGrantExecution struct {
 	resourceConstraints map[string]string
 	accessToken         string
 	expiresAt           time.Time
+	isDelegatedLease    bool
+	maxHTTPRequests     int64
 	onUnauthorized      func()
 }
 
@@ -2837,7 +2839,7 @@ func (e *guestCustodyEngine) UseGrant(ctx context.Context, req GrantUseRequest) 
 		return GrantUseResult{}, errSealedGrantUnlockRequired
 	}
 
-	if e.nowFn().UTC().After(exec.expiresAt) {
+	if !e.nowFn().UTC().Before(exec.expiresAt) {
 		return GrantUseResult{}, errCustodyHandleInvalid
 	}
 
@@ -2880,10 +2882,11 @@ func (e *guestCustodyEngine) UseGrant(ctx context.Context, req GrantUseRequest) 
 		return GrantUseResult{}, err
 	}
 
-	if exec.onUnauthorized != nil && hc != nil {
+	if (exec.onUnauthorized != nil || exec.maxHTTPRequests > 0) && hc != nil {
 		hc.Transport = &leaseUnauthorizedTransport{
 			base:           hc.Transport,
 			onUnauthorized: exec.onUnauthorized,
+			maxRequests:    exec.maxHTTPRequests,
 		}
 	}
 

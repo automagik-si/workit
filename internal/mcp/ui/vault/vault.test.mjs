@@ -71,6 +71,9 @@ function makeMockElement(tagName = "div") {
     get children() {
       return children;
     },
+    get options() {
+      return children;
+    },
     appendChild(child) {
       children.push(child);
       return child;
@@ -2273,14 +2276,17 @@ test("Phase 2B-7: delegated lease lookup, offer verification, guest-use approval
             pairing_ref: pairingRef,
             proposal_digest: proposalDigest,
             client_id: "broker-client-ui",
+            sid,
             provider: "google",
             account: "lease-ui@example.test",
             allowed_ops: ["gmail_search"],
             resource_constraints: { account: "lease-ui@example.test", provider: "google" },
             requested_duration_s: 1800,
             max_calls: 10,
-            disclosure_summary: "Read-only RAM access-token lease",
+            data_categories: ["Gmail message search results (message and thread IDs)"],
+            disclosure_summary: "Broker client broker-client-ui will receive Gmail search results",
             expires_at: new Date((nowSec + 300) * 1000).toISOString(),
+            max_expires_at: new Date(deadline * 1000).toISOString(),
             grant: signedGrant.grantRow,
           }),
         };
@@ -2364,4 +2370,576 @@ test("Phase 2B-7: delegated lease lookup, offer verification, guest-use approval
   const afterRevoke = await client.listActiveLeases();
   assert.equal(afterRevoke.length, 0);
   assert.equal(elements.get("vault-status").textContent, "Delegated lease revoked immediately");
+});
+
+test("Phase 2B-7 R1 Finding 11: approveLeaseProposal rejects mismatched constraints, sid, and deadline before sealing", async () => {
+  const { window, document } = makeTemplateDOM();
+  const nodeCrypto = await import("node:crypto");
+  const vecs = JSON.parse(readFileSync(vectorsPath, "utf8"));
+  const vCase = vecs.cases[1];
+  const signerIdBytes = fromHex(vCase.signer_id_hex);
+  const signerSeed = fromHex(vCase.signer_seed_hex);
+  const pkcs8Prefix = Buffer.from("302e020100300506032b657004220420", "hex");
+  const signerPriv = nodeCrypto.createPrivateKey({
+    key: Buffer.concat([pkcs8Prefix, Buffer.from(signerSeed)]),
+    format: "der",
+    type: "pkcs8",
+  });
+
+  const credBytes = new Uint8Array(16).fill(0x71);
+  const credId = vault.encodeBase64URL(credBytes);
+  const prfInput = new Uint8Array(32).fill(0x72);
+  const prfOut = new Uint8Array(32).fill(0x73);
+  const vmk = new Uint8Array(32).fill(0x74);
+  const salt = new Uint8Array(32).fill(0x75);
+  const seedSalt = new Uint8Array(32).fill(0x76);
+  const vaultIdBytes = new Uint8Array(16).fill(0x77);
+  const grantIdBytes = new Uint8Array(16).fill(0x78);
+  const kp = await vault.generateXWingKeyPair();
+  const guestKP = await vault.generateXWingKeyPair();
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const vBytes = vault.buildVaultContextV({
+    environment: "production",
+    resourceURL: "https://workit.automagik.si",
+    issuer: "https://id.automagik.si",
+    subject: "user-lease-neg",
+    rpId: "automagik.si",
+    vaultId: vaultIdBytes,
+    epoch: 1n,
+    vaultPublicKey: kp.publicKey,
+  });
+  const pkSlot = { kind: "passkey", slotId: credBytes, prfInput, salt, wrappedVMK: null };
+  pkSlot.wrappedVMK = await vault.wrapVMK(vBytes, pkSlot, prfOut, vmk);
+  const wrappedSeed = await vault.wrapSeed(vBytes, seedSalt, vmk, kp.seed);
+
+  const signedGrant = await makePinnedSignedVaultGrant({
+    environment: "production",
+    resourceURL: "https://workit.automagik.si",
+    issuer: "https://id.automagik.si",
+    subject: "user-lease-neg",
+    vaultIdBytes,
+    epoch: 1,
+    grantIdBytes,
+    generation: 1,
+    provider: "google",
+    account: "lease-neg@example.test",
+    recipientPk: kp.publicKey,
+    issuedAt: nowSec - 60,
+    expiresAt: nowSec + 86400,
+    state: "current",
+    revision: 2,
+  });
+
+  const pairingRef = vault.encodeBase64URL(new Uint8Array(32).fill(0x81));
+  const proposalDigestBytes = vault.sha256Digest(vault.utf8Bytes("immutable-lease-neg"));
+  const proposalDigest = vault.encodeBase64URL(proposalDigestBytes);
+  const offerId = vault.encodeBase64URL(new Uint8Array(32).fill(0x82));
+  const bootId = new Uint8Array(16).fill(0x83);
+  const challenge = new Uint8Array(32).fill(0x84);
+  const reviewedSid = vault.encodeBase64URL(new Uint8Array(16).fill(0x85));
+  const wrongSid = vault.encodeBase64URL(new Uint8Array(16).fill(0x86));
+  const reviewedDeadline = nowSec + 600;
+  const offerExpiry = nowSec + 55;
+
+  function buildSignedOffer(offerProposalOverrides) {
+    const p = Object.assign(
+      {
+        action: "lease_approve",
+        client_id: "broker-client-neg",
+        sid: reviewedSid,
+        allowed_ops: ["gmail_search"],
+        resource_constraints: {
+          account: "lease-neg@example.test",
+          label: "INBOX",
+          provider: "google",
+        },
+        max_calls: 5,
+        deadline: reviewedDeadline,
+        request_hash: proposalDigest,
+      },
+      offerProposalOverrides,
+    );
+    const qBytes = vault.marshalOperationProposal({
+      action: p.action,
+      clientId: p.client_id,
+      sid: p.sid,
+      allowedOps: p.allowed_ops,
+      resourceConstraints: p.resource_constraints,
+      maxCalls: BigInt(p.max_calls),
+      deadline: BigInt(p.deadline),
+      requestHash: proposalDigestBytes,
+    });
+    const tBytes = vault.marshalGuestOfferTranscript({
+      bindingBytes: signedGrant.outerB,
+      blobDigest: signedGrant.blobDigest,
+      proposalBytes: qBytes,
+      bootId,
+      challenge,
+      guestPublicKey: guestKP.publicKey,
+      offerExpiry: BigInt(offerExpiry),
+    });
+    const offerMsg = vault.encodeFields(vault.utf8Bytes("workit/offer/v1"), tBytes);
+    const offerSig = new Uint8Array(nodeCrypto.sign(null, Buffer.from(offerMsg), signerPriv));
+    return {
+      offer_id: offerId,
+      grant_id: signedGrant.grantRow.grant_id,
+      generation: 1,
+      boot_id: vault.encodeBase64URL(bootId),
+      challenge: vault.encodeBase64URL(challenge),
+      guest_public_key: vault.encodeBase64URL(guestKP.publicKey),
+      offer_expiry: offerExpiry,
+      signer_id: vault.encodeBase64URL(signerIdBytes),
+      offer_signature: vault.encodeBase64URL(offerSig),
+      proposal: p,
+    };
+  }
+
+  let currentOfferPayload = null;
+  let approvePostCount = 0;
+  let permitSeq = 0;
+
+  const shell = vault.createVaultShell({
+    window,
+    document,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    navigator: {
+      credentials: {
+        get: async () => ({
+          rawId: credBytes.buffer,
+          response: {
+            clientDataJSON: vault.utf8Bytes("{}").buffer,
+            authenticatorData: new Uint8Array(37).buffer,
+            signature: new Uint8Array(64).buffer,
+          },
+          getClientExtensionResults: () => ({ prf: { results: { first: prfOut.buffer } } }),
+        }),
+      },
+    },
+    fetch: async (url, init) => {
+      const method = (init && init.method) || "GET";
+      if (url === "/vault/v1/session") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            authenticated: true,
+            subject: "user-lease-neg",
+            csrf_token: "csrf-lease-neg",
+            scopes: ["workit:read", "workit:write"],
+          }),
+        };
+      }
+      if (url === "/vault/v1/manifest") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            environment: "production",
+            resource_url: "https://workit.automagik.si",
+            issuer: "https://id.automagik.si",
+            subject: "user-lease-neg",
+            rp_id: "automagik.si",
+            has_vault: true,
+            delegated_leases_enabled: true,
+            vault: {
+              vault_id: vault.encodeBase64URL(vaultIdBytes),
+              epoch: 1,
+              revision: 1,
+              slots: [{ kind: "passkey", slot_id: credId, epoch: 1, prf_input: vault.encodeBase64URL(prfInput) }],
+            },
+            credentials: [{ credential_id: credId, active: true }],
+            grants: [signedGrant.grantRow],
+          }),
+        };
+      }
+      if (url === "/vault/v1/challenge") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            challenge_id: vault.encodeBase64URL(new Uint8Array(32).fill(3)),
+            challenge: vault.encodeBase64URL(new Uint8Array(32).fill(4)),
+            rp_id: "automagik.si",
+          }),
+        };
+      }
+      if (url === "/vault/v1/verify") {
+        permitSeq += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            permit_id: vault.encodeBase64URL(new Uint8Array(32).fill(20 + permitSeq)),
+          }),
+        };
+      }
+      if (url === "/vault/v1/unlock") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            vault_id: vault.encodeBase64URL(vaultIdBytes),
+            epoch: 1,
+            revision: 1,
+            recipient_pk: vault.encodeBase64URL(kp.publicKey),
+            seed_salt: vault.encodeBase64URL(seedSalt),
+            wrapped_seed: vault.encodeBase64URL(wrappedSeed),
+            slots: [
+              {
+                kind: "passkey",
+                slot_id: credId,
+                epoch: 1,
+                prf_input: vault.encodeBase64URL(prfInput),
+                salt: vault.encodeBase64URL(salt),
+                wrapped_vmk: vault.encodeBase64URL(pkSlot.wrappedVMK),
+              },
+            ],
+            grants: [signedGrant.grantRow],
+          }),
+        };
+      }
+      if (url === "/leases/v1/proposals/offer" && method === "POST") {
+        return { ok: true, status: 200, json: async () => currentOfferPayload };
+      }
+      if (url === "/leases/v1/approve" && method === "POST") {
+        approvePostCount += 1;
+        return { ok: true, status: 201, json: async () => ({}) };
+      }
+      throw new Error("unexpected fetch " + method + " " + url);
+    },
+  });
+
+  const client = vault.createVaultClient(shell);
+  await shell.loadSession();
+  const manifest = await client.loadManifest();
+  await client.unlockWithPasskey({ manifest });
+  const unlockedGrant = client.getUnlockedGrants()[0];
+
+  const reviewedProposal = {
+    pairing_ref: pairingRef,
+    proposal_digest: proposalDigest,
+    client_id: "broker-client-neg",
+    sid: reviewedSid,
+    provider: "google",
+    account: "lease-neg@example.test",
+    allowed_ops: ["gmail_search"],
+    resource_constraints: {
+      account: "lease-neg@example.test",
+      label: "INBOX",
+      provider: "google",
+    },
+    requested_duration_s: 600,
+    max_calls: 5,
+    data_categories: ["Gmail message search results (message and thread IDs)"],
+    disclosure_summary: "Broker client broker-client-neg will receive Gmail search results",
+    expires_at: new Date((nowSec + 300) * 1000).toISOString(),
+    max_expires_at: new Date(reviewedDeadline * 1000).toISOString(),
+    grant: signedGrant.grantRow,
+  };
+
+  // Case 1: mismatched resource_constraints in offered Q (label dropped/altered).
+  currentOfferPayload = buildSignedOffer({
+    resource_constraints: { account: "lease-neg@example.test", label: "SENT", provider: "google" },
+  });
+  await assert.rejects(
+    () => client.approveLeaseProposal({ manifest, proposal: reviewedProposal, grant: unlockedGrant }),
+    /resource_constraints mismatch/,
+  );
+  assert.equal(approvePostCount, 0, "mismatched constraints must fail before /leases/v1/approve");
+
+  // Case 2: mismatched sid / family binding in offered Q.
+  currentOfferPayload = buildSignedOffer({ sid: wrongSid });
+  await assert.rejects(
+    () => client.approveLeaseProposal({ manifest, proposal: reviewedProposal, grant: unlockedGrant }),
+    /does not match the reviewed immutable proposal/,
+  );
+  assert.equal(approvePostCount, 0, "mismatched sid must fail before /leases/v1/approve");
+
+  // Case 3: offered Q deadline exceeds reviewed max_expires_at.
+  currentOfferPayload = buildSignedOffer({ deadline: reviewedDeadline + 120 });
+  await assert.rejects(
+    () => client.approveLeaseProposal({ manifest, proposal: reviewedProposal, grant: unlockedGrant }),
+    /deadline exceeds reviewed max_expires_at/,
+  );
+  assert.equal(approvePostCount, 0, "mismatched deadline must fail before /leases/v1/approve");
+});
+
+test("Phase 2B-7 R1 Findings 10 & 12: real vault.js IIFE sequences lookups, clears confirm on grant drift, and empties lease-revoke-select on lock/logout/pagehide", async () => {
+  const { window, document, elements } = makeTemplateDOM();
+  const code = readFileSync(bundlePath, "utf8");
+  const nowSec = Math.floor(Date.now() / 1000);
+  const vaultId = vault.encodeBase64URL(new Uint8Array(16).fill(0x91));
+  const grantId = vault.encodeBase64URL(new Uint8Array(16).fill(0x92));
+  const credId = vault.encodeBase64URL(new Uint8Array(16).fill(0x93));
+  const prfInput = vault.encodeBase64URL(new Uint8Array(32).fill(0x94));
+  const refSlow = vault.encodeBase64URL(new Uint8Array(32).fill(0xa1));
+  const refFast = vault.encodeBase64URL(new Uint8Array(32).fill(0xa2));
+  const sidSlow = vault.encodeBase64URL(new Uint8Array(16).fill(0xb1));
+  const sidFast = vault.encodeBase64URL(new Uint8Array(16).fill(0xb2));
+  const leaseId = vault.encodeBase64URL(new Uint8Array(16).fill(0xc1));
+
+  let grantGen = 1;
+  let grantRev = 2;
+  let offerCalls = 0;
+  let releaseSlowLookup = null;
+
+  const makeGrantRow = () => ({
+    grant_id: grantId,
+    provider: "google",
+    account: "lease-dom@example.test",
+    generation: grantGen,
+    state: "current",
+    revision: grantRev,
+    epoch: 1,
+    expires_at: new Date((nowSec + 86400) * 1000).toISOString(),
+    blob_hash: vault.encodeBase64URL(new Uint8Array(32).fill(grantGen)),
+    binding_hash: vault.encodeBase64URL(new Uint8Array(32).fill(grantRev)),
+  });
+
+  const activeLeaseList = [
+    {
+      lease_id: leaseId,
+      client_id: "broker-active",
+      provider: "google",
+      account: "lease-dom@example.test",
+      allowed_ops: ["gmail_search"],
+      resource_constraints: { account: "lease-dom@example.test", provider: "google" },
+      max_calls: 10,
+      used_calls: 1,
+      issued_at: new Date((nowSec - 10) * 1000).toISOString(),
+      expires_at: new Date((nowSec + 1800) * 1000).toISOString(),
+      grant_id: grantId,
+      generation: 1,
+    },
+  ];
+
+  window.fetch = async (url, init) => {
+    const method = (init && init.method) || "GET";
+    if (url === "/vault/v1/session") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          authenticated: true,
+          subject: "user-dom-r1",
+          csrf_token: "csrf-dom-r1",
+          scopes: ["workit:read", "workit:write"],
+        }),
+      };
+    }
+    if (url === "/vault/v1/manifest") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          environment: "production",
+          resource_url: "https://workit.automagik.si",
+          issuer: "https://id.automagik.si",
+          subject: "user-dom-r1",
+          rp_id: "automagik.si",
+          has_vault: true,
+          delegated_leases_enabled: true,
+          vault: {
+            vault_id: vaultId,
+            epoch: 1,
+            revision: 1,
+            slots: [{ kind: "passkey", slot_id: credId, epoch: 1, prf_input: prfInput }],
+          },
+          credentials: [{ credential_id: credId, active: true }],
+          grants: [makeGrantRow()],
+        }),
+      };
+    }
+    if (url === "/leases/v1" && method === "GET") {
+      return { ok: true, status: 200, json: async () => ({ leases: activeLeaseList }) };
+    }
+    if (url === "/vault/auth/logout" && method === "POST") {
+      return { ok: true, status: 204, json: async () => null };
+    }
+    if (url === "/leases/v1/proposals/lookup" && method === "POST") {
+      const body = JSON.parse(init.body);
+      if (body.pairing_ref === refSlow) {
+        await new Promise((resolve) => {
+          releaseSlowLookup = resolve;
+        });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            pairing_ref: refSlow,
+            proposal_digest: vault.encodeBase64URL(new Uint8Array(32).fill(0xd1)),
+            client_id: "client-slow-stale",
+            sid: sidSlow,
+            provider: "google",
+            account: "lease-dom@example.test",
+            allowed_ops: ["gmail_search"],
+            resource_constraints: { account: "lease-dom@example.test", provider: "google" },
+            requested_duration_s: 600,
+            max_calls: 5,
+            data_categories: ["Gmail message search results (message and thread IDs)"],
+            disclosure_summary: "Broker client client-slow-stale will receive Gmail search results",
+            expires_at: new Date((nowSec + 300) * 1000).toISOString(),
+            max_expires_at: new Date((nowSec + 600) * 1000).toISOString(),
+            grant: makeGrantRow(),
+          }),
+        };
+      }
+      if (body.pairing_ref === refFast) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            pairing_ref: refFast,
+            proposal_digest: vault.encodeBase64URL(new Uint8Array(32).fill(0xd2)),
+            client_id: "client-fast-current",
+            sid: sidFast,
+            provider: "google",
+            account: "lease-dom@example.test",
+            allowed_ops: ["calendar_list_events"],
+            resource_constraints: { account: "lease-dom@example.test", provider: "google" },
+            requested_duration_s: 900,
+            max_calls: 8,
+            data_categories: ["Google Calendar events"],
+            disclosure_summary: "Broker client client-fast-current will receive Google Calendar events",
+            expires_at: new Date((nowSec + 300) * 1000).toISOString(),
+            max_expires_at: new Date((nowSec + 900) * 1000).toISOString(),
+            grant: makeGrantRow(),
+          }),
+        };
+      }
+    }
+    if (url === "/leases/v1/proposals/offer" && method === "POST") {
+      offerCalls += 1;
+      throw new Error("offer should not be called after grant drift");
+    }
+    throw new Error("unexpected fetch " + method + " " + url);
+  };
+  window.navigator = { credentials: { get: async () => { throw new Error("unexpected webauthn"); } } };
+  window.setTimeout = () => 1;
+  window.clearTimeout = () => {};
+
+  const sandbox = {
+    window,
+    document,
+    crypto: globalThis.crypto,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+    DataView,
+    BigInt,
+    btoa,
+    atob,
+    Buffer,
+    URL,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+  };
+  vm.runInNewContext(code, sandbox);
+
+  const revokeSelect = elements.get("lease-revoke-select");
+  await waitForCondition(
+    () => revokeSelect.options.length === 1 && revokeSelect.value === leaseId,
+    "initial bootstrap populates lease-revoke-select",
+    elements,
+  );
+
+  // Finding 10a: Reversed slow/fast lookup responses must keep newer target & discard stale slow lookup!
+  const refInput = elements.get("lease-pairing-ref-input");
+  const summaryEl = elements.get("lease-proposal-summary");
+  const confirmBox = elements.get("lease-approve-confirm");
+
+  refInput.value = refSlow;
+  elements.get("lease-lookup-btn").click();
+  await waitForCondition(() => typeof releaseSlowLookup === "function", "slow lookup in flight", elements);
+
+  refInput.value = refFast;
+  refInput.dispatch("input");
+  elements.get("lease-lookup-btn").click();
+  await waitForCondition(
+    () => summaryEl.textContent.includes("client-fast-current") && summaryEl.textContent.includes("Google Calendar events"),
+    "fast lookup displayed with recipient client and data categories",
+    elements,
+  );
+  assert.equal(confirmBox.checked, false, "fresh lookup starts unchecked");
+  assert.equal(summaryEl.textContent.includes(sidFast), true, "summary displays verifiable sid");
+
+  confirmBox.checked = true;
+  releaseSlowLookup();
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(refInput.value, refFast, "input retains newer pairing ref");
+  assert.equal(summaryEl.textContent.includes("client-fast-current"), true, "stale slow lookup must NOT overwrite newer summary");
+  assert.equal(summaryEl.textContent.includes("client-slow-stale"), false, "stale slow client must be ignored");
+  assert.equal(confirmBox.checked, true, "discarded stale lookup must not corrupt newer confirmation");
+
+  // Finding 10b: Manifest refresh changing ONLY grant generation/revision clears confirmation and blocks approve!
+  grantGen = 2;
+  grantRev = 3;
+  elements.get("lease-refresh-btn").click();
+  await waitForCondition(
+    () => confirmBox.checked === false && elements.get("vault-grants-list").textContent.includes("gen 2, rev 3"),
+    "manifest refresh with grant drift clears lease-approve-confirm",
+    elements,
+  );
+
+  // Also test click-time grant drift during approve click (check box, bump grant gen/rev on server before approve).
+  confirmBox.checked = true;
+  grantGen = 3;
+  grantRev = 4;
+  elements.get("lease-approve-btn").click();
+  await waitForCondition(
+    () => confirmBox.checked === false && elements.get("vault-error").textContent.includes("changed"),
+    "approve rejects on grant drift via sameGrantTarget",
+    elements,
+  );
+  assert.equal(offerCalls, 0, "grant drift must reject before requesting lease offer");
+
+  // Finding 12: lease-revoke-select MUST be emptied (0 options, empty value) on lock, sign-out, and pagehide!
+  elements.get("lease-refresh-btn").click();
+  await waitForCondition(
+    () => revokeSelect.options.length === 1 && revokeSelect.value === leaseId,
+    "repopulate lease-revoke-select before lock",
+    elements,
+  );
+
+  // 12a. Lock button clears selector
+  elements.get("vault-lock-btn").click();
+  await waitForCondition(
+    () => revokeSelect.options.length === 0 && revokeSelect.value === "",
+    "lock empties lease-revoke-select",
+    elements,
+  );
+  assert.equal(revokeSelect.options.length, 0);
+  assert.equal(revokeSelect.value, "");
+
+  // 12b. Repopulate, then sign-out clears selector
+  elements.get("lease-refresh-btn").click();
+  await waitForCondition(
+    () => revokeSelect.options.length === 1 && revokeSelect.value === leaseId,
+    "repopulate lease-revoke-select before sign-out",
+    elements,
+  );
+  elements.get("vault-logout-btn").click();
+  await waitForCondition(
+    () => revokeSelect.options.length === 0 && revokeSelect.value === "",
+    "sign-out empties lease-revoke-select",
+    elements,
+  );
+  assert.equal(revokeSelect.options.length, 0);
+  assert.equal(revokeSelect.value, "");
+
+  // 12c. Repopulate, then pagehide clears selector
+  elements.get("lease-refresh-btn").click();
+  await waitForCondition(
+    () => revokeSelect.options.length === 1 && revokeSelect.value === leaseId,
+    "repopulate lease-revoke-select before pagehide",
+    elements,
+  );
+  window.dispatch("pagehide", {});
+  assert.equal(revokeSelect.options.length, 0, "pagehide must empty lease-revoke-select options");
+  assert.equal(revokeSelect.value, "", "pagehide must clear lease-revoke-select value");
 });

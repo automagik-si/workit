@@ -19,31 +19,35 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/automagik-si/workit/internal/grantseal"
 )
 
 const (
-	leaseActionApprove          = "lease_approve"
-	leaseMaxDuration            = 1 * time.Hour
-	leaseMaxDurationSec         = 3600
-	leaseDefaultMaxCalls        = 100
-	leaseMaxCallsCap            = 100
-	leaseAccessTokenSafetyBuf   = 30 * time.Second
-	leaseProposalTTL            = 5 * time.Minute
-	leaseOfferTTL               = 60 * time.Second
-	leasePairingRefBytes        = 32
-	leaseIDBytes                = 16
-	leaseMaxAllowedOps          = 16
-	leaseMaxRAMProposals        = 4096
-	leaseMaxRAMOffers           = 4096
-	leaseMaxRAMActive           = 4096
-	leaseProposalDigestDomain   = "workit/lease-proposal/v1"
-	leaseBestEffortAuditTimeout = 100 * time.Millisecond
-	toolNameWorkitLeaseRequest  = "workit_lease_request"
-	leaseFieldError             = "error"
-	leaseFieldMessage           = "message"
+	leaseActionApprove         = "lease_approve"
+	leaseMaxDuration           = 1 * time.Hour
+	leaseMaxDurationSec        = 3600
+	leaseDefaultMaxCalls       = 100
+	leaseMaxCallsCap           = 100
+	leaseAccessTokenSafetyBuf  = 30 * time.Second
+	leaseProposalTTL           = 5 * time.Minute
+	leaseOfferTTL              = 60 * time.Second
+	leasePairingRefBytes       = 32
+	leaseIDBytes               = 16
+	leaseMaxAllowedOps         = 16
+	leaseMaxRAMProposals       = 4096
+	leaseMaxRAMOffers          = 4096
+	leaseMaxRAMActive          = 4096
+	leaseProposalDigestDomain  = "workit/lease-proposal/v1"
+	leaseAuditQueueCap         = 256
+	leaseAuditWriteTimeout     = 5 * time.Second
+	leaseAuditShutdownTimeout  = 2 * time.Second
+	leaseMaxFreeBusySchedules  = 5
+	toolNameWorkitLeaseRequest = "workit_lease_request"
+	leaseFieldError            = "error"
+	leaseFieldMessage          = "message"
 
 	leaseForbiddenConnStatus    = "workit_connection_status"
 	leaseForbiddenConnProvider  = "workit_connect_provider"
@@ -61,6 +65,7 @@ const (
 	leaseConstraintCalendarID = "calendar_id"
 	leaseConstraintTarget     = "target"
 	leaseConstraintMaxLimit   = "max_limit"
+	leaseParamSpreadsheetID   = "spreadsheetId"
 )
 
 var (
@@ -79,6 +84,7 @@ var (
 	errLeaseAuditRequired      = errors.New("mcp: required delegated lease audit write failed")
 	errLeaseCapacityExceeded   = errors.New("mcp: delegated lease RAM capacity reached")
 	errLeaseBrokerRequired     = errors.New("mcp: broker-issued token with active session family required")
+	errLeaseHTTPBudgetExceeded = errors.New("mcp: delegated lease per-dispatch HTTP request budget exceeded")
 )
 
 var leaseAllowedConstraintKeys = map[string]struct{}{
@@ -92,13 +98,44 @@ var leaseAllowedConstraintKeys = map[string]struct{}{
 	leaseConstraintMaxLimit:   {},
 }
 
+type optionalInt64 struct {
+	Set   bool
+	Null  bool
+	Value int64
+}
+
+func (o *optionalInt64) UnmarshalJSON(data []byte) error {
+	o.Set = true
+
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		o.Null = true
+		return nil
+	}
+
+	var v int64
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return fmt.Errorf("invalid integer value: %w", err)
+	}
+
+	o.Value = v
+
+	return nil
+}
+
 type leaseProposalInput struct {
 	Provider            Provider
 	Account             string
 	AllowedOps          []string
 	ResourceConstraints map[string]string
-	DurationSec         int64
-	MaxCalls            int64
+	DurationSec         optionalInt64
+	MaxCalls            optionalInt64
+}
+
+type leaseProposalLookupResult struct {
+	proposal     *leaseProposal
+	grant        *vaultManifestGrantSummaryHTTP
+	maxExpiresAt time.Time
 }
 
 type leaseProposal struct {
@@ -115,6 +152,7 @@ type leaseProposal struct {
 	resourceConstraints map[string]string
 	requestedDuration   time.Duration
 	maxCalls            int64
+	dataCategories      []string
 	disclosureSummary   string
 	createdAt           time.Time
 	expiresAt           time.Time
@@ -161,6 +199,8 @@ type ephemeralLeaseOffer struct {
 	guestPub            grantseal.PublicKey
 	challenge           []byte
 	offerExpiry         time.Time
+	proposalExpiresAt   time.Time
+	proposalLeaseCutoff time.Time
 }
 
 func (o *ephemeralLeaseOffer) wipe() {
@@ -179,20 +219,22 @@ func (o *ephemeralLeaseOffer) wipe() {
 }
 
 type inFlightLeaseActivation struct {
-	id       uint64
-	tenant   TenantKey
-	familyID string
-	vaultID  []byte
-	grantID  []byte
-	provider Provider
-	account  string
-	cancel   context.CancelFunc
-	aborted  bool
-	done     chan struct{}
+	id         uint64
+	tenant     TenantKey
+	familyID   string
+	vaultID    []byte
+	grantID    []byte
+	generation int64
+	provider   Provider
+	account    string
+	cancel     context.CancelFunc
+	aborted    bool
+	done       chan struct{}
 }
 
 type activeLease struct {
 	leaseID             string
+	revision            uint64
 	tenant              TenantKey
 	clientID            string
 	sid                 string
@@ -208,6 +250,7 @@ type activeLease struct {
 	resourceConstraints map[string]string
 	maxCalls            int64
 	usedCalls           int64
+	inFlight            int
 	issuedAt            time.Time
 	expiresAt           time.Time
 	createdMono         time.Time
@@ -282,20 +325,31 @@ func (l *activeLease) summary(rotated bool) leaseSummary {
 	}
 }
 
+type leaseGrantGenKey struct {
+	tenant     TenantKey
+	grantIDHex string
+}
+
+func makeLeaseGrantGenKey(tenant TenantKey, grantID []byte) leaseGrantGenKey {
+	return leaseGrantGenKey{
+		tenant:     tenant.normalized(),
+		grantIDHex: hex.EncodeToString(grantID),
+	}
+}
+
 type leaseManagerConfig struct {
-	Environment    string
-	ResourceURL    string
-	BaseURL        string
-	LeaseStore     LeaseStore
-	VaultStore     VaultStore
-	GrantStore     GrantStore
-	OAuthAS        *oauthAS
-	Custody        *guestCustodyEngine
-	VaultGrants    *vaultGrantEngine
-	Catalog        *googleReadCatalog
-	WriteCatalog   *googleWriteCatalog
-	Now            func() time.Time
-	AuditTimeoutFn func() time.Duration
+	Environment  string
+	ResourceURL  string
+	BaseURL      string
+	LeaseStore   LeaseStore
+	VaultStore   VaultStore
+	GrantStore   GrantStore
+	OAuthAS      *oauthAS
+	Custody      *guestCustodyEngine
+	VaultGrants  *vaultGrantEngine
+	Catalog      *googleReadCatalog
+	WriteCatalog *googleWriteCatalog
+	Now          func() time.Time
 }
 
 type leaseManager struct {
@@ -312,18 +366,23 @@ type leaseManager struct {
 	writeCatalog *googleWriteCatalog
 	nowFn        func() time.Time
 
-	mu                 sync.Mutex
-	closed             bool
-	nextSeq            uint64
-	proposalsByRef     map[string]*leaseProposal
-	proposalByFamily   map[string]string // familyID -> refHashHex
-	offersByID         map[string]*ephemeralLeaseOffer
-	leasesByFamily     map[string]*activeLease
-	leasesByID         map[string]*activeLease
-	inFlightAct        map[uint64]*inFlightLeaseActivation
-	bestEffortTimeout  time.Duration
-	testHookAfterExch  func(ctx context.Context)
-	testHookAuditDelay time.Duration
+	mu                   sync.Mutex
+	closed               bool
+	nextSeq              uint64
+	proposalsByRef       map[string]*leaseProposal
+	proposalByFamily     map[string]string // familyID -> refHashHex
+	activatingByFamily   map[string]*inFlightLeaseActivation
+	offersByID           map[string]*ephemeralLeaseOffer
+	leasesByFamily       map[string]*activeLease
+	leasesByID           map[string]*activeLease
+	inFlightAct          map[uint64]*inFlightLeaseActivation
+	latestGrantGen       map[leaseGrantGenKey]int64
+	auditCh              chan LeaseEventInput
+	auditStop            chan struct{}
+	auditDone            chan struct{}
+	auditCancel          context.CancelFunc
+	auditShutdownTimeout time.Duration
+	testHookAfterExch    func(ctx context.Context)
 }
 
 func newLeaseManager(cfg leaseManagerConfig) *leaseManager {
@@ -337,27 +396,59 @@ func newLeaseManager(cfg leaseManagerConfig) *leaseManager {
 		nowFn = time.Now
 	}
 
-	return &leaseManager{
-		environment:       env,
-		resourceURL:       strings.TrimRight(strings.TrimSpace(cfg.ResourceURL), "/"),
-		baseURL:           strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
-		leaseStore:        cfg.LeaseStore,
-		vaultStore:        cfg.VaultStore,
-		grantStore:        cfg.GrantStore,
-		oauthAS:           cfg.OAuthAS,
-		custody:           cfg.Custody,
-		vaultGrants:       cfg.VaultGrants,
-		catalog:           cfg.Catalog,
-		writeCatalog:      cfg.WriteCatalog,
-		nowFn:             nowFn,
-		proposalsByRef:    make(map[string]*leaseProposal),
-		proposalByFamily:  make(map[string]string),
-		offersByID:        make(map[string]*ephemeralLeaseOffer),
-		leasesByFamily:    make(map[string]*activeLease),
-		leasesByID:        make(map[string]*activeLease),
-		inFlightAct:       make(map[uint64]*inFlightLeaseActivation),
-		bestEffortTimeout: leaseBestEffortAuditTimeout,
+	mgr := &leaseManager{
+		environment:          env,
+		resourceURL:          strings.TrimRight(strings.TrimSpace(cfg.ResourceURL), "/"),
+		baseURL:              strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
+		leaseStore:           cfg.LeaseStore,
+		vaultStore:           cfg.VaultStore,
+		grantStore:           cfg.GrantStore,
+		oauthAS:              cfg.OAuthAS,
+		custody:              cfg.Custody,
+		vaultGrants:          cfg.VaultGrants,
+		catalog:              cfg.Catalog,
+		writeCatalog:         cfg.WriteCatalog,
+		nowFn:                nowFn,
+		proposalsByRef:       make(map[string]*leaseProposal),
+		proposalByFamily:     make(map[string]string),
+		activatingByFamily:   make(map[string]*inFlightLeaseActivation),
+		offersByID:           make(map[string]*ephemeralLeaseOffer),
+		leasesByFamily:       make(map[string]*activeLease),
+		leasesByID:           make(map[string]*activeLease),
+		inFlightAct:          make(map[uint64]*inFlightLeaseActivation),
+		latestGrantGen:       make(map[leaseGrantGenKey]int64),
+		auditShutdownTimeout: leaseAuditShutdownTimeout,
 	}
+
+	if cfg.LeaseStore != nil {
+		startLeaseAuditWorker(mgr)
+	}
+
+	return mgr
+}
+
+// startLeaseAuditWorker launches the server-lifetime bounded async best-effort audit worker.
+// It is stopped deterministically by leaseManager.Close rather than bound to a caller context.
+var startLeaseAuditWorker = func(m *leaseManager) {
+	workerCtx, workerCancel := context.WithCancel(grantPurgeContext{})
+	m.auditCh = make(chan LeaseEventInput, leaseAuditQueueCap)
+	m.auditStop = make(chan struct{})
+	m.auditDone = make(chan struct{})
+	m.auditCancel = workerCancel
+
+	go m.runAuditWorker(workerCtx)
+}
+
+func (m *leaseManager) currentLeaseStore() LeaseStore {
+	if m == nil {
+		return nil
+	}
+
+	m.mu.Lock()
+	store := m.leaseStore
+	m.mu.Unlock()
+
+	return store
 }
 
 func (m *leaseManager) now() time.Time {
@@ -384,6 +475,7 @@ func (m *leaseManager) Close() {
 	}
 
 	m.mu.Lock()
+	alreadyClosed := m.closed
 	m.closed = true
 
 	for refHash, prop := range m.proposalsByRef {
@@ -392,6 +484,8 @@ func (m *leaseManager) Close() {
 	}
 
 	clear(m.proposalByFamily)
+	clear(m.activatingByFamily)
+	clear(m.latestGrantGen)
 
 	for offerID, offer := range m.offersByID {
 		offer.wipe()
@@ -417,10 +511,34 @@ func (m *leaseManager) Close() {
 		delete(m.leasesByID, lease.leaseID)
 	}
 
+	auditStop := m.auditStop
+	auditDone := m.auditDone
+	auditCancel := m.auditCancel
+	shutdownTimeout := m.auditShutdownTimeout
 	m.mu.Unlock()
 
 	for _, ch := range waitChans {
 		<-ch
+	}
+
+	if !alreadyClosed && auditStop != nil {
+		close(auditStop)
+
+		if shutdownTimeout <= 0 {
+			shutdownTimeout = leaseAuditShutdownTimeout
+		}
+
+		timer := time.NewTimer(shutdownTimeout)
+		select {
+		case <-auditDone:
+			timer.Stop()
+		case <-timer.C:
+			if auditCancel != nil {
+				auditCancel()
+			}
+
+			<-auditDone
+		}
 	}
 }
 
@@ -502,52 +620,58 @@ func (l *activeLease) auditEvent(at time.Time, kind LeaseEventKind, reason strin
 	}
 }
 
-var recordBestEffortLeaseAudit = func(store LeaseStore, timeout, delay time.Duration, ev LeaseEventInput) {
-	done := make(chan struct{})
+func (m *leaseManager) runAuditWorker(workerCtx context.Context) {
+	defer close(m.auditDone)
 
-	go func() {
-		defer close(done)
-
-		ctx, cancel := context.WithTimeout(grantPurgeContext{}, timeout)
-		defer cancel()
-
-		if delay > 0 {
-			timer := time.NewTimer(delay)
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				timer.Stop()
-				return
+	for {
+		select {
+		case ev := <-m.auditCh:
+			m.writeBestEffortEvent(workerCtx, ev)
+		case <-m.auditStop:
+			for {
+				select {
+				case ev := <-m.auditCh:
+					m.writeBestEffortEvent(workerCtx, ev)
+				default:
+					return
+				}
 			}
 		}
-
-		_ = store.RecordLeaseEvent(ctx, ev)
-	}()
-
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-
-	select {
-	case <-done:
-	case <-timer.C:
 	}
 }
 
-func (m *leaseManager) recordBestEffortAudit(ev LeaseEventInput) {
-	if m == nil || m.leaseStore == nil {
+func (m *leaseManager) writeBestEffortEvent(workerCtx context.Context, ev LeaseEventInput) {
+	if workerCtx.Err() != nil {
 		return
 	}
 
-	m.mu.Lock()
-	timeout := m.bestEffortTimeout
-	delay := m.testHookAuditDelay
-	m.mu.Unlock()
-
-	if timeout <= 0 {
-		timeout = leaseBestEffortAuditTimeout
+	store := m.currentLeaseStore()
+	if store == nil {
+		return
 	}
 
-	recordBestEffortLeaseAudit(m.leaseStore, timeout, delay, ev)
+	ctx, cancel := context.WithTimeout(workerCtx, leaseAuditWriteTimeout)
+	defer cancel()
+
+	_ = store.RecordLeaseEvent(ctx, ev)
+}
+
+func (m *leaseManager) recordBestEffortAudit(ev LeaseEventInput) {
+	if m == nil || m.auditCh == nil || m.auditStop == nil {
+		return
+	}
+
+	select {
+	case <-m.auditStop:
+		return
+	default:
+	}
+
+	select {
+	case m.auditCh <- ev:
+	default:
+		// Bounded queue full: drop best-effort terminal event rather than blocking revocation.
+	}
 }
 
 // HasActiveLeaseForFamily reports whether familyID currently has a non-expired, non-revoked active lease in RAM.
@@ -679,7 +803,15 @@ func (m *leaseManager) CreateProposal(
 		return nil, "", err
 	}
 
-	disclosure := buildLeaseDisclosureSummary(in.Provider, normAccount, canonicalOps, canonicalConstraints, duration, maxCalls)
+	disclosure, dataCategories := buildLeaseDisclosureSummary(
+		claims.ClientID,
+		in.Provider,
+		normAccount,
+		canonicalOps,
+		canonicalConstraints,
+		duration,
+		maxCalls,
+	)
 
 	prop := &leaseProposal{
 		pairingRef:          refBytes,
@@ -695,6 +827,7 @@ func (m *leaseManager) CreateProposal(
 		resourceConstraints: canonicalConstraints,
 		requestedDuration:   duration,
 		maxCalls:            maxCalls,
+		dataCategories:      dataCategories,
 		disclosureSummary:   disclosure,
 		createdAt:           now,
 		expiresAt:           expiresAt,
@@ -708,9 +841,20 @@ func (m *leaseManager) CreateProposal(
 		return nil, "", errLeaseEngineClosed
 	}
 
-	expiredEvents := m.pruneLocked(now)
+	expiredEvents := m.pruneLocked(m.now())
 
 	if _, hasProposal := m.proposalByFamily[claims.SessionID]; hasProposal {
+		m.mu.Unlock()
+		prop.wipe()
+
+		for _, ev := range expiredEvents {
+			m.recordBestEffortAudit(ev)
+		}
+
+		return nil, "", errLeaseProposalConflict
+	}
+
+	if _, isActivating := m.activatingByFamily[claims.SessionID]; isActivating {
 		m.mu.Unlock()
 		prop.wipe()
 
@@ -732,7 +876,7 @@ func (m *leaseManager) CreateProposal(
 		return nil, "", errLeaseProposalConflict
 	}
 
-	if len(m.proposalsByRef) >= leaseMaxRAMProposals {
+	if len(m.proposalsByRef)+len(m.activatingByFamily) >= leaseMaxRAMProposals {
 		m.mu.Unlock()
 		prop.wipe()
 
@@ -745,13 +889,14 @@ func (m *leaseManager) CreateProposal(
 
 	m.proposalsByRef[refHashHex] = prop
 	m.proposalByFamily[claims.SessionID] = refHashHex
+	snapshot := cloneLeaseProposal(prop)
 	m.mu.Unlock()
 
 	for _, ev := range expiredEvents {
 		m.recordBestEffortAudit(ev)
 	}
 
-	return cloneLeaseProposal(prop), refEncoded, nil
+	return snapshot, refEncoded, nil
 }
 
 func cloneLeaseProposal(p *leaseProposal) *leaseProposal {
@@ -772,6 +917,7 @@ func cloneLeaseProposal(p *leaseProposal) *leaseProposal {
 		resourceConstraints: cloneStringMap(p.resourceConstraints),
 		requestedDuration:   p.requestedDuration,
 		maxCalls:            p.maxCalls,
+		dataCategories:      cloneStringSlice(p.dataCategories),
 		disclosureSummary:   p.disclosureSummary,
 		createdAt:           p.createdAt,
 		expiresAt:           p.expiresAt,
@@ -790,18 +936,28 @@ func (m *leaseManager) validateProposalInput(
 		return "", nil, nil, 0, 0, fmt.Errorf("%w: single valid account is required", errLeaseProposalInvalid)
 	}
 
-	durationSec := in.DurationSec
-	if durationSec == 0 {
-		durationSec = leaseMaxDurationSec
+	durationSec := int64(leaseMaxDurationSec)
+
+	if in.DurationSec.Set {
+		if in.DurationSec.Null {
+			return "", nil, nil, 0, 0, fmt.Errorf("%w: duration_s must be between 1 and %d", errLeaseProposalInvalid, leaseMaxDurationSec)
+		}
+
+		durationSec = in.DurationSec.Value
 	}
 
 	if durationSec < 1 || durationSec > leaseMaxDurationSec {
 		return "", nil, nil, 0, 0, fmt.Errorf("%w: duration_s must be between 1 and %d", errLeaseProposalInvalid, leaseMaxDurationSec)
 	}
 
-	maxCalls := in.MaxCalls
-	if maxCalls == 0 {
-		maxCalls = leaseDefaultMaxCalls
+	maxCalls := int64(leaseDefaultMaxCalls)
+
+	if in.MaxCalls.Set {
+		if in.MaxCalls.Null {
+			return "", nil, nil, 0, 0, fmt.Errorf("%w: max_calls must be between 1 and %d", errLeaseProposalInvalid, leaseMaxCallsCap)
+		}
+
+		maxCalls = in.MaxCalls.Value
 	}
 
 	if maxCalls < 1 || maxCalls > leaseMaxCallsCap {
@@ -869,16 +1025,32 @@ func (m *leaseManager) validateProposalInput(
 			}
 
 			constraints[rawKey] = val
+		case leaseConstraintFolder:
+			if !isCanonicalLeaseIdentifier(val) {
+				return "", nil, nil, 0, 0, fmt.Errorf("%w: folder constraint must be a canonical identifier", errLeaseProposalInvalid)
+			}
+
+			constraints[rawKey] = val
+		case leaseConstraintLabel:
+			if !isCanonicalLeaseLabel(val) {
+				return "", nil, nil, 0, 0, fmt.Errorf("%w: label constraint must be a canonical label identifier", errLeaseProposalInvalid)
+			}
+
+			constraints[rawKey] = val
 		default:
 			constraints[rawKey] = val
 		}
+	}
+
+	if err := m.validateProposalConstraintsForOps(in.Provider, canonicalOps, constraints); err != nil {
+		return "", nil, nil, 0, 0, err
 	}
 
 	return normAccount, canonicalOps, constraints, time.Duration(durationSec) * time.Second, maxCalls, nil
 }
 
 func (m *leaseManager) isAllowedLeaseOp(provider Provider, op string) bool {
-	if isForbiddenLeaseTool(op) {
+	if isForbiddenLeaseTool(op) || op == toolDriveRead {
 		return false
 	}
 
@@ -1023,14 +1195,74 @@ func computeLeaseProposalDigest(
 	return sha256.Sum256(framed), nil
 }
 
+func describeLeaseDataCategories(provider Provider, allowedOps []string) []string {
+	seen := make(map[string]struct{}, len(allowedOps))
+	out := make([]string, 0, len(allowedOps))
+
+	add := func(cat string) {
+		if _, ok := seen[cat]; ok {
+			return
+		}
+
+		seen[cat] = struct{}{}
+		out = append(out, cat)
+	}
+
+	for _, op := range allowedOps {
+		switch {
+		case op == toolGmailSearch:
+			add("Gmail message search results (message and thread IDs)")
+		case op == toolGmailGet:
+			add("Gmail message headers, snippets, and contents")
+		case op == toolDriveList || op == toolDriveSearch:
+			add("Google Drive file listings and metadata")
+		case op == toolDriveGet:
+			add("Google Drive file metadata and sharing details")
+		case op == toolCalendarListEvents:
+			add("Google Calendar events")
+		case op == toolM365OutlookSearch:
+			add("Microsoft 365 Outlook message search results")
+		case op == toolM365OutlookGet:
+			add("Microsoft 365 Outlook message contents and headers")
+		case op == toolM365CalendarEvents:
+			add("Microsoft 365 Calendar events")
+		case op == toolM365CalendarFreeBusy:
+			add("Microsoft 365 Calendar free/busy availability")
+		case strings.HasPrefix(op, "gmail."):
+			add("Gmail messages, threads, drafts, and labels")
+		case strings.HasPrefix(op, "drive."):
+			add("Google Drive files, folders, comments, and permissions")
+		case strings.HasPrefix(op, "calendar."):
+			add("Google Calendar lists, events, and ACL metadata")
+		case strings.HasPrefix(op, "docs."):
+			add("Google Docs document contents")
+		case strings.HasPrefix(op, "sheets."):
+			add("Google Sheets spreadsheet metadata and cell values")
+		case strings.HasPrefix(op, "slides."):
+			add("Google Slides presentation contents")
+		case strings.HasPrefix(op, "tasks."):
+			add("Google Tasks lists and task items")
+		case strings.HasPrefix(op, "people."):
+			add("Google Contacts and directory profiles")
+		default:
+			add(fmt.Sprintf("%s read-only workspace data (%s)", provider, op))
+		}
+	}
+
+	sort.Strings(out)
+
+	return out
+}
+
 func buildLeaseDisclosureSummary(
+	clientID string,
 	provider Provider,
 	account string,
 	allowedOps []string,
 	constraints map[string]string,
 	duration time.Duration,
 	maxCalls int64,
-) string {
+) (string, []string) {
 	extraKeys := make([]string, 0, len(constraints))
 	for k := range constraints {
 		if k == custodyConstraintProvider || k == custodyConstraintAccount {
@@ -1047,8 +1279,12 @@ func buildLeaseDisclosureSummary(
 		constraintText = strings.Join(extraKeys, ", ")
 	}
 
-	return fmt.Sprintf(
-		"Read-only RAM access-token lease for %s account %s: ops [%s], constraints (%s), up to %d calls, max %ds (<=1h; shortened by token/grant/session expiry; no writes; no unattended renewal).",
+	categories := describeLeaseDataCategories(provider, allowedOps)
+
+	summary := fmt.Sprintf(
+		"Broker client %s will receive read-only results for [%s] from %s account %s: ops [%s], constraints (%s), up to %d calls, max %ds (<=1h; shortened by token/grant/session expiry; no writes; no unattended renewal).",
+		clientID,
+		strings.Join(categories, "; "),
 		provider,
 		account,
 		strings.Join(allowedOps, ", "),
@@ -1056,6 +1292,8 @@ func buildLeaseDisclosureSummary(
 		maxCalls,
 		int64(duration/time.Second),
 	)
+
+	return summary, categories
 }
 
 func (m *leaseManager) lookupProposalLocked(tenant TenantKey, rawRefBytes []byte, now time.Time) (*leaseProposal, bool) {
@@ -1087,19 +1325,18 @@ func (m *leaseManager) LookupProposal(
 	ctx context.Context,
 	sess vaultSession,
 	rawRefBytes []byte,
-) (*leaseProposal, *vaultManifestGrantSummaryHTTP, error) {
+) (leaseProposalLookupResult, error) {
 	if m == nil || m.isClosed() {
-		return nil, nil, errLeaseEngineClosed
+		return leaseProposalLookupResult{}, errLeaseEngineClosed
 	}
-
-	now := m.now()
 
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return nil, nil, errLeaseEngineClosed
+		return leaseProposalLookupResult{}, errLeaseEngineClosed
 	}
 
+	now := m.now()
 	expiredEvents := m.pruneLocked(now)
 	prop, ok := m.lookupProposalLocked(sess.Tenant, rawRefBytes, now)
 
@@ -1114,25 +1351,45 @@ func (m *leaseManager) LookupProposal(
 	}
 
 	if !ok {
-		return nil, nil, errLeaseProposalNotFound
+		return leaseProposalLookupResult{}, errLeaseProposalNotFound
 	}
 
-	_, live, famErr := m.checkFamilyExpiry(ctx, snapshot.tenant, snapshot.sid, snapshot.clientID, snapshot.callerScopes)
+	familyExpiry, live, famErr := m.checkFamilyExpiry(ctx, snapshot.tenant, snapshot.sid, snapshot.clientID, snapshot.callerScopes)
 	if famErr != nil {
-		return nil, nil, famErr
+		return leaseProposalLookupResult{}, famErr
 	}
 
 	if !live {
 		m.RevokeByFamily(snapshot.sid, "family_inactive")
-		return nil, nil, errLeaseFamilyInactive
+		return leaseProposalLookupResult{}, errLeaseFamilyInactive
 	}
 
 	grantSummary, err := m.findMatchingVaultGrantSummary(ctx, sess.Tenant, snapshot.provider, snapshot.account)
 	if err != nil {
-		return snapshot, nil, err
+		return leaseProposalLookupResult{proposal: snapshot}, err
 	}
 
-	return snapshot, grantSummary, nil
+	proposalLeaseCutoff := minTime(
+		snapshot.createdAt.Add(snapshot.requestedDuration),
+		snapshot.createdAt.Add(leaseMaxDuration),
+	)
+	maxLeaseExpiry := minTime(
+		proposalLeaseCutoff,
+		familyExpiry,
+		grantSummary.ExpiresAt,
+	)
+	maxExpiresAt := time.Unix(maxLeaseExpiry.Unix(), 0).UTC()
+	freshNow := m.now()
+
+	if maxExpiresAt.Unix() <= freshNow.Unix() || !maxExpiresAt.After(freshNow) {
+		return leaseProposalLookupResult{}, errLeaseLifetimeExpired
+	}
+
+	return leaseProposalLookupResult{
+		proposal:     snapshot,
+		grant:        grantSummary,
+		maxExpiresAt: maxExpiresAt,
+	}, nil
 }
 
 func (m *leaseManager) findMatchingVaultGrantSummary(
@@ -1195,16 +1452,21 @@ func (m *leaseManager) checkFamilyExpiry(
 		return time.Time{}, false, errLeaseFamilyInactive
 	}
 
-	if expStore, ok := m.oauthAS.stateStore.(oauthFamilyExpiryStore); ok {
-		return expStore.liveOAuthFamilyExpiry(ctx, tenant, familyID, clientID, scopes, m.oauthAS.nowFn)
+	expStore, ok := m.oauthAS.stateStore.(oauthFamilyExpiryStore)
+	if !ok {
+		return time.Time{}, false, fmt.Errorf("%w: authoritative family expiry unavailable", errBrokerSessionUnavailable)
 	}
 
-	live, err := m.oauthAS.stateStore.liveOAuthFamily(ctx, tenant, familyID, clientID, scopes, m.now())
+	expiry, live, err := expStore.liveOAuthFamilyExpiry(ctx, tenant, familyID, clientID, scopes, m.oauthAS.nowFn)
 	if err != nil || !live {
 		return time.Time{}, false, err
 	}
 
-	return m.now().Add(defaultRefreshTokenTTL), true, nil
+	if expiry.IsZero() {
+		return time.Time{}, false, fmt.Errorf("%w: authoritative family expiry is zero", errBrokerSessionUnavailable)
+	}
+
+	return expiry.UTC(), true, nil
 }
 
 // CreateProposalOffer mints an ephemeral one-shot X-Wing guest offer (<=60s) bound to immutable Q
@@ -1269,8 +1531,15 @@ func (m *leaseManager) CreateProposalOffer(
 	blobDigest := grantData.blobDigest
 	bindingDigest := grantData.bindingDigest
 
-	// Compute upper-bound lease deadline Q.Deadline (provider access token cutoff is additionally enforced at approval).
+	// Compute upper-bound lease deadline Q.Deadline clamped by immutable proposal cutoff
+	// (provider access token cutoff is additionally enforced at approval).
+	proposalLeaseCutoff := minTime(
+		snapshot.createdAt.Add(snapshot.requestedDuration),
+		snapshot.createdAt.Add(leaseMaxDuration),
+	)
+
 	qDeadline := minTime(
+		proposalLeaseCutoff,
 		now.Add(snapshot.requestedDuration),
 		now.Add(leaseMaxDuration),
 		time.Unix(head.ExpiresAt, 0).UTC(),
@@ -1398,6 +1667,8 @@ func (m *leaseManager) CreateProposalOffer(
 		guestPub:            guestPub,
 		challenge:           cloneBytes(challenge),
 		offerExpiry:         offerExpiry,
+		proposalExpiresAt:   snapshot.expiresAt,
+		proposalLeaseCutoff: proposalLeaseCutoff,
 	}
 	m.mu.Unlock()
 
@@ -1499,6 +1770,7 @@ func (m *leaseManager) ApproveLease(
 		vaultOffer,
 		innerBinding,
 		string(refreshBytes),
+		act.id,
 	)
 
 	// Discard refresh token immediately after provider exchange.
@@ -1691,6 +1963,14 @@ func (m *leaseManager) reverifyAndPublishLease(
 
 	now := m.now()
 
+	if !now.Before(offer.proposalExpiresAt) {
+		return leaseSummary{}, errLeaseProposalNotFound
+	}
+
+	if !now.Before(offer.offerExpiry) {
+		return leaseSummary{}, errLeaseOfferNotFound
+	}
+
 	if accessExpiry.IsZero() {
 		return leaseSummary{}, errLeaseLifetimeExpired
 	}
@@ -1700,8 +1980,11 @@ func (m *leaseManager) reverifyAndPublishLease(
 		time.Unix(curHead.ExpiresAt, 0).UTC(),
 		time.Unix(int64(finalBinding.ExpiresAt), 0).UTC(), //nolint:gosec // Validated positive timestamp.
 	)
+	signedQDeadline := time.Unix(int64(offer.proposal.Deadline), 0).UTC() //nolint:gosec // Validated positive timestamp.
 
 	expiresAt := minTime(
+		offer.proposalLeaseCutoff,
+		signedQDeadline,
 		now.Add(offer.requestedDuration),
 		now.Add(leaseMaxDuration),
 		providerCutoff,
@@ -1723,6 +2006,8 @@ func (m *leaseManager) reverifyAndPublishLease(
 	if len(finalBinding.ConfirmedScopes) > 0 {
 		effectiveScopes = cloneStringSlice(finalBinding.ConfirmedScopes)
 	}
+
+	grantKey := makeLeaseGrantGenKey(offer.tenant, offer.grantID)
 
 	placeholder := &activeLease{
 		leaseID:             leaseID,
@@ -1750,11 +2035,28 @@ func (m *leaseManager) reverifyAndPublishLease(
 		inFlightDone:        make(map[uint64]chan struct{}),
 	}
 
-	// Reserve family publication slot under authority lock before durable bind+audit write.
+	// Atomically promote activating family reservation to publishing placeholder under authority lock.
 	m.mu.Lock()
+	lockNow := m.now()
+
 	if m.closed || act.aborted || actCtx.Err() != nil || m.vaultGrants.isRetiringOrClosed(offer.tenant, offer.grantID) {
 		m.mu.Unlock()
 		return leaseSummary{}, errLeaseFamilyInactive
+	}
+
+	if curAct, hasAct := m.activatingByFamily[offer.sid]; !hasAct || curAct != act {
+		m.mu.Unlock()
+		return leaseSummary{}, errLeaseFamilyInactive
+	}
+
+	if latestGen, hasLatest := m.latestGrantGen[grantKey]; hasLatest && latestGen > finalGen {
+		m.mu.Unlock()
+		return leaseSummary{}, errGrantCASConflict
+	}
+
+	if !lockNow.Before(offer.proposalExpiresAt) || !lockNow.Before(expiresAt) || lockNow.Unix() >= expiresAt.Unix() || time.Since(placeholder.createdMono) >= placeholder.maxLifetime {
+		m.mu.Unlock()
+		return leaseSummary{}, errLeaseLifetimeExpired
 	}
 
 	if _, exists := m.leasesByFamily[offer.sid]; exists {
@@ -1762,11 +2064,15 @@ func (m *leaseManager) reverifyAndPublishLease(
 		return leaseSummary{}, errLeaseProposalConflict
 	}
 
-	if len(m.leasesByFamily) >= leaseMaxRAMActive {
+	if len(m.leasesByFamily)+len(m.activatingByFamily) > leaseMaxRAMActive {
 		m.mu.Unlock()
 		return leaseSummary{}, errLeaseCapacityExceeded
 	}
 
+	m.nextSeq++
+	placeholder.revision = m.nextSeq
+
+	delete(m.activatingByFamily, offer.sid)
 	m.leasesByFamily[offer.sid] = placeholder
 	m.leasesByID[leaseID] = placeholder
 	m.mu.Unlock()
@@ -1800,19 +2106,44 @@ func (m *leaseManager) reverifyAndPublishLease(
 		Reason:    "approved",
 	}
 
-	if m.leaseStore == nil {
+	store := m.currentLeaseStore()
+	if store == nil {
 		cleanupPlaceholder()
 		return leaseSummary{}, errMissingLeaseStore
 	}
 
-	if bindErr := m.leaseStore.BindLeaseFamilyAndRecordEvent(actCtx, offer.sid, now, issuedEvent); bindErr != nil {
+	if bindErr := store.BindLeaseFamilyAndRecordEvent(actCtx, offer.sid, now, issuedEvent); bindErr != nil {
 		cleanupPlaceholder()
 		return leaseSummary{}, fmt.Errorf("%w: %w", errLeaseAuditRequired, bindErr)
 	}
 
-	// Publish into RAM under authority lock ONLY if not closed/aborted/revoked mid-exchange or mid-audit.
+	// Publish into RAM under authority lock ONLY if not closed/aborted/revoked/rotated/expired mid-bind.
+	return m.finalizeLeasePublication(actCtx, offer, act, placeholder, grantKey, finalGen, expiresAt, accessToken, rotated)
+}
+
+func (m *leaseManager) finalizeLeasePublication(
+	actCtx context.Context,
+	offer *ephemeralLeaseOffer,
+	act *inFlightLeaseActivation,
+	placeholder *activeLease,
+	grantKey leaseGrantGenKey,
+	finalGen int64,
+	expiresAt time.Time,
+	accessToken string,
+	rotated bool,
+) (leaseSummary, error) {
+	leaseID := placeholder.leaseID
+
 	m.mu.Lock()
-	if m.closed || act.aborted || placeholder.revoked || actCtx.Err() != nil || m.vaultGrants.isRetiringOrClosed(offer.tenant, offer.grantID) {
+	pubNow := m.now()
+	expiredDuringBind := !pubNow.Before(expiresAt) ||
+		pubNow.Unix() >= expiresAt.Unix() ||
+		!pubNow.Before(offer.proposalExpiresAt) ||
+		time.Since(placeholder.createdMono) >= placeholder.maxLifetime
+	rotatedDuringBind := m.latestGrantGen[grantKey] > finalGen
+	revokedDuringBind := m.closed || act.aborted || placeholder.revoked || actCtx.Err() != nil || m.vaultGrants.isRetiringOrClosed(offer.tenant, offer.grantID)
+
+	if expiredDuringBind || rotatedDuringBind || revokedDuringBind {
 		if cur, ok := m.leasesByFamily[offer.sid]; ok && cur == placeholder {
 			delete(m.leasesByFamily, offer.sid)
 		}
@@ -1821,24 +2152,11 @@ func (m *leaseManager) reverifyAndPublishLease(
 			delete(m.leasesByID, leaseID)
 		}
 
+		placeholder.revoked = true
 		placeholder.wipe()
 		m.mu.Unlock()
 
-		m.recordBestEffortAudit(LeaseEventInput{
-			At:        m.now(),
-			LeaseID:   leaseID,
-			Tenant:    offer.tenant,
-			FamilyID:  offer.sid,
-			ClientID:  offer.clientID,
-			Provider:  offer.provider,
-			Ops:       cloneStringSlice(offer.allowedOps),
-			ExpiresAt: expiresAt.Unix(),
-			Calls:     0,
-			Event:     LeaseEventRevoked,
-			Reason:    "revoked_during_activation",
-		})
-
-		return leaseSummary{}, errLeaseFamilyInactive
+		return leaseSummary{}, m.recordFailedActivationAudit(pubNow, offer, leaseID, expiresAt, expiredDuringBind, rotatedDuringBind)
 	}
 
 	placeholder.accessToken = accessToken
@@ -1847,6 +2165,48 @@ func (m *leaseManager) reverifyAndPublishLease(
 	m.mu.Unlock()
 
 	return summary, nil
+}
+
+func (m *leaseManager) recordFailedActivationAudit(
+	pubNow time.Time,
+	offer *ephemeralLeaseOffer,
+	leaseID string,
+	expiresAt time.Time,
+	expiredDuringBind bool,
+	rotatedDuringBind bool,
+) error {
+	ev := LeaseEventInput{
+		At:        pubNow,
+		LeaseID:   leaseID,
+		Tenant:    offer.tenant,
+		FamilyID:  offer.sid,
+		ClientID:  offer.clientID,
+		Provider:  offer.provider,
+		Ops:       cloneStringSlice(offer.allowedOps),
+		ExpiresAt: expiresAt.Unix(),
+		Calls:     0,
+	}
+
+	switch {
+	case expiredDuringBind:
+		ev.Event = LeaseEventExpired
+		ev.Reason = "expired_during_activation"
+		m.recordBestEffortAudit(ev)
+
+		return errLeaseLifetimeExpired
+	case rotatedDuringBind:
+		ev.Event = LeaseEventRevoked
+		ev.Reason = "grant_rotated"
+		m.recordBestEffortAudit(ev)
+
+		return errGrantCASConflict
+	default:
+		ev.Event = LeaseEventRevoked
+		ev.Reason = "revoked_during_activation"
+		m.recordBestEffortAudit(ev)
+
+		return errLeaseFamilyInactive
+	}
 }
 
 func (m *leaseManager) consumeProposalAndOffer(
@@ -1862,7 +2222,6 @@ func (m *leaseManager) consumeProposalAndOffer(
 
 	refDigest := sha256.Sum256(rawRefBytes)
 	refHashHex := hex.EncodeToString(refDigest[:])
-	now := m.now()
 
 	m.mu.Lock()
 	if m.closed {
@@ -1870,6 +2229,7 @@ func (m *leaseManager) consumeProposalAndOffer(
 		return nil, nil, nil, nil, errLeaseEngineClosed
 	}
 
+	now := m.now()
 	expiredEvents := m.pruneLocked(now)
 
 	offer, ok := m.offersByID[offerID]
@@ -1913,7 +2273,42 @@ func (m *leaseManager) consumeProposalAndOffer(
 		return nil, nil, nil, nil, errLeaseProposalConflict
 	}
 
-	// Atomically consume the pairing proposal ONCE so it can never be replayed.
+	if _, isActivating := m.activatingByFamily[prop.sid]; isActivating {
+		m.mu.Unlock()
+		offer.wipe()
+
+		for _, ev := range expiredEvents {
+			m.recordBestEffortAudit(ev)
+		}
+
+		return nil, nil, nil, nil, errLeaseProposalConflict
+	}
+
+	if len(m.leasesByFamily)+len(m.activatingByFamily) >= leaseMaxRAMActive {
+		m.mu.Unlock()
+		offer.wipe()
+
+		for _, ev := range expiredEvents {
+			m.recordBestEffortAudit(ev)
+		}
+
+		return nil, nil, nil, nil, errLeaseCapacityExceeded
+	}
+
+	grantKey := makeLeaseGrantGenKey(offer.tenant, offer.grantID)
+	if latestGen, hasLatest := m.latestGrantGen[grantKey]; hasLatest && latestGen > offer.generation {
+		m.mu.Unlock()
+		offer.wipe()
+
+		for _, ev := range expiredEvents {
+			m.recordBestEffortAudit(ev)
+		}
+
+		return nil, nil, nil, nil, errGrantCASConflict
+	}
+
+	// Atomically consume the pairing proposal ONCE and retain an activation reservation
+	// for prop.sid until publication or error release.
 	delete(m.proposalsByRef, refHashHex)
 
 	if m.proposalByFamily[prop.sid] == refHashHex {
@@ -1934,17 +2329,19 @@ func (m *leaseManager) consumeProposalAndOffer(
 	actID := m.nextSeq
 	actCtx, cancel := context.WithCancel(ctx)
 	act := &inFlightLeaseActivation{
-		id:       actID,
-		tenant:   sess.Tenant,
-		familyID: offer.sid,
-		vaultID:  cloneBytes(offer.vaultID),
-		grantID:  cloneBytes(offer.grantID),
-		provider: offer.provider,
-		account:  offer.account,
-		cancel:   cancel,
-		done:     make(chan struct{}),
+		id:         actID,
+		tenant:     sess.Tenant,
+		familyID:   offer.sid,
+		vaultID:    cloneBytes(offer.vaultID),
+		grantID:    cloneBytes(offer.grantID),
+		generation: offer.generation,
+		provider:   offer.provider,
+		account:    offer.account,
+		cancel:     cancel,
+		done:       make(chan struct{}),
 	}
 	m.inFlightAct[actID] = act
+	m.activatingByFamily[offer.sid] = act
 	m.mu.Unlock()
 
 	for _, ev := range expiredEvents {
@@ -1956,6 +2353,10 @@ func (m *leaseManager) consumeProposalAndOffer(
 
 		m.mu.Lock()
 		delete(m.inFlightAct, actID)
+
+		if cur, ok := m.activatingByFamily[act.familyID]; ok && cur == act {
+			delete(m.activatingByFamily, act.familyID)
+		}
 		m.mu.Unlock()
 
 		close(act.done)
@@ -2136,10 +2537,82 @@ func (m *leaseManager) RevokeByGrant(tenant TenantKey, grantID []byte, reason st
 	}
 
 	norm := tenant.normalized()
+	grantKey := makeLeaseGrantGenKey(norm, grantID)
+
+	m.mu.Lock()
+	delete(m.latestGrantGen, grantKey)
+	m.mu.Unlock()
 
 	m.revokeMatching(reason, func(t TenantKey, _ string, _ []byte, gid []byte, _ Provider, _ string) bool {
 		return t == norm && bytes.Equal(gid, grantID)
 	})
+}
+
+// NotifyGrantReplaced invalidates all active leases, pending offers, and in-flight activations
+// referencing an older generation (< newGen) of (tenant, grantID), while preserving the activating
+// operation identified by ownerOpSeq that owns newGen.
+func (m *leaseManager) NotifyGrantReplaced(tenant TenantKey, grantID []byte, newGen int64, ownerOpSeq uint64) {
+	if m == nil || len(grantID) == 0 || newGen <= 0 {
+		return
+	}
+
+	norm := tenant.normalized()
+	grantKey := makeLeaseGrantGenKey(norm, grantID)
+
+	var events []LeaseEventInput
+
+	m.mu.Lock()
+	now := m.now()
+
+	if cur := m.latestGrantGen[grantKey]; newGen > cur {
+		m.latestGrantGen[grantKey] = newGen
+	}
+
+	if ownerOpSeq != 0 {
+		if ownerAct, ok := m.inFlightAct[ownerOpSeq]; ok && ownerAct != nil &&
+			ownerAct.tenant == norm && bytes.Equal(ownerAct.grantID, grantID) {
+			ownerAct.generation = newGen
+		}
+	}
+
+	for offerID, offer := range m.offersByID {
+		if offer.tenant == norm && bytes.Equal(offer.grantID, grantID) && offer.generation < newGen {
+			offer.wipe()
+			delete(m.offersByID, offerID)
+		}
+	}
+
+	for _, act := range m.inFlightAct {
+		if act.id == ownerOpSeq {
+			continue
+		}
+
+		if act.tenant == norm && bytes.Equal(act.grantID, grantID) && act.generation < newGen {
+			act.aborted = true
+			if act.cancel != nil {
+				act.cancel()
+			}
+		}
+	}
+
+	for familyID, lease := range m.leasesByFamily {
+		if lease.tenant == norm && bytes.Equal(lease.grantID, grantID) && lease.generation < newGen {
+			if !lease.revoked && !lease.publishing {
+				events = append(events, lease.auditEvent(now, LeaseEventRevoked, "grant_rotated"))
+			}
+
+			lease.revoked = true
+			_ = lease.cancelAllInFlight()
+			lease.wipe()
+			delete(m.leasesByFamily, familyID)
+			delete(m.leasesByID, lease.leaseID)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, ev := range events {
+		m.recordBestEffortAudit(ev)
+	}
 }
 
 // RevokeByAccount immediately revokes all leases, proposals, offers, and in-flight activations for (tenant, provider, account).
@@ -2253,21 +2726,24 @@ func (m *leaseManager) PrepareDispatch(
 		return nil, nil, nil, errLeaseFamilyInactive
 	}
 
-	if err := m.reverifyLeaseBackingState(ctx, normTenant, familyID); err != nil {
+	validatedLeaseID, validatedRev, err := m.reverifyLeaseBackingState(ctx, normTenant, claims)
+	if err != nil {
 		return nil, nil, nil, err
 	}
 
-	// Acquire authority lock to verify identity, deadline, policy/resource constraints, and atomically reserve call count.
-	now := m.now()
-
+	// Acquire authority lock to verify exact validated lease identity/revision, fresh clock,
+	// canonical typed policy/resource constraints, and atomically reserve call count.
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		return nil, nil, nil, errLeaseUnlockRequired
 	}
 
+	now := m.now()
+
 	lease, exists := m.leasesByFamily[familyID]
-	if !exists || lease == nil || lease.publishing || lease.revoked {
+	if !exists || lease == nil || lease.publishing || lease.revoked ||
+		lease.leaseID != validatedLeaseID || lease.revision != validatedRev {
 		m.mu.Unlock()
 		return nil, nil, nil, errLeaseUnlockRequired
 	}
@@ -2277,7 +2753,25 @@ func (m *leaseManager) PrepareDispatch(
 		return nil, nil, nil, errLeaseUnlockRequired
 	}
 
-	if !now.Before(lease.expiresAt) || time.Since(lease.createdMono) >= lease.maxLifetime {
+	grantKey := makeLeaseGrantGenKey(lease.tenant, lease.grantID)
+	if latestGen, hasLatest := m.latestGrantGen[grantKey]; hasLatest && latestGen > lease.generation {
+		ev := lease.auditEvent(now, LeaseEventRevoked, "grant_rotated")
+		lease.revoked = true
+		_ = lease.cancelAllInFlight()
+		lease.wipe()
+		delete(m.leasesByFamily, familyID)
+		delete(m.leasesByID, lease.leaseID)
+		m.mu.Unlock()
+
+		m.recordBestEffortAudit(ev)
+
+		return nil, nil, nil, errLeaseUnlockRequired
+	}
+
+	remainingWall := lease.expiresAt.Sub(now)
+	remainingMono := lease.maxLifetime - time.Since(lease.createdMono)
+
+	if !now.Before(lease.expiresAt) || remainingWall <= 0 || remainingMono <= 0 {
 		ev := lease.auditEvent(now, LeaseEventExpired, "lease_expired")
 		lease.revoked = true
 		_ = lease.cancelAllInFlight()
@@ -2292,16 +2786,7 @@ func (m *leaseManager) PrepareDispatch(
 	}
 
 	if lease.usedCalls >= lease.maxCalls {
-		var ev *LeaseEventInput
-
-		if len(lease.inFlightDone) == 0 {
-			auditEv := lease.auditEvent(now, LeaseEventExhausted, "call_cap_exhausted")
-			ev = &auditEv
-			lease.revoked = true
-			lease.wipe()
-			delete(m.leasesByFamily, familyID)
-			delete(m.leasesByID, lease.leaseID)
-		}
+		ev := m.maybeEvictExhaustedLocked(lease, now)
 		m.mu.Unlock()
 
 		if ev != nil {
@@ -2331,14 +2816,19 @@ func (m *leaseManager) PrepareDispatch(
 		return nil, nil, nil, errLeaseCallCapExceeded
 	}
 
-	// Atomically reserve call count under authority lock!
+	// Atomically reserve call count and track live inFlight under authority lock.
 	lease.usedCalls += callCount
+	lease.inFlight++
 	reservedCalls := lease.usedCalls
-	reachedCap := lease.usedCalls >= lease.maxCalls
+
+	remaining := remainingWall
+	if remainingMono < remaining {
+		remaining = remainingMono
+	}
 
 	m.nextSeq++
 	dispatchID := m.nextSeq
-	callCtx, callCancel := context.WithCancel(ctx)
+	callCtx, callCancel := context.WithTimeout(ctx, remaining)
 	doneCh := make(chan struct{})
 	lease.inFlightCancels[dispatchID] = callCancel
 	lease.inFlightDone[dispatchID] = doneCh
@@ -2370,59 +2860,55 @@ func (m *leaseManager) PrepareDispatch(
 		resourceConstraints: cloneStringMap(lease.resourceConstraints),
 		accessToken:         lease.accessToken,
 		expiresAt:           lease.expiresAt,
+		isDelegatedLease:    true,
+		maxHTTPRequests:     callCount,
 		onUnauthorized: func() {
 			m.RevokeByIDWithEvent(capturedLeaseID, LeaseEventInvalidToken, "upstream_unauthorized")
 		},
 	}
 	m.mu.Unlock()
 
+	var releaseOnce sync.Once
 	releaseFn := func() {
-		exec.accessToken = ""
+		releaseOnce.Do(func() {
+			exec.accessToken = ""
 
-		callCancel()
+			callCancel()
 
-		var exhaustedEv *LeaseEventInput
+			m.mu.Lock()
+			delete(lease.inFlightCancels, dispatchID)
+			delete(lease.inFlightDone, dispatchID)
 
-		m.mu.Lock()
-		delete(lease.inFlightCancels, dispatchID)
-		delete(lease.inFlightDone, dispatchID)
-
-		if reachedCap && !lease.revoked && len(lease.inFlightDone) == 0 {
-			ev := lease.auditEvent(m.now(), LeaseEventExhausted, "call_cap_exhausted")
-			exhaustedEv = &ev
-			lease.revoked = true
-			lease.wipe()
-
-			if cur, ok := m.leasesByFamily[familyID]; ok && cur == lease {
-				delete(m.leasesByFamily, familyID)
+			if lease.inFlight > 0 {
+				lease.inFlight--
 			}
 
-			if cur, ok := m.leasesByID[capturedLeaseID]; ok && cur == lease {
-				delete(m.leasesByID, capturedLeaseID)
+			exhaustedEv := m.maybeEvictExhaustedLocked(lease, m.now())
+			m.mu.Unlock()
+
+			close(doneCh)
+
+			if exhaustedEv != nil {
+				m.recordBestEffortAudit(*exhaustedEv)
 			}
-		}
-		m.mu.Unlock()
-
-		close(doneCh)
-
-		if exhaustedEv != nil {
-			m.recordBestEffortAudit(*exhaustedEv)
-		}
+		})
 	}
 
 	// Required dispatch audit write (outside authority lock). Fail dispatch cleanly and roll back reservation on error!
-	if m.leaseStore == nil {
+	store := m.currentLeaseStore()
+	if store == nil {
 		m.rollbackDispatchReservation(lease, dispatchID, callCount, callCancel, doneCh, exec)
 		return nil, nil, nil, errMissingLeaseStore
 	}
 
-	if auditErr := m.leaseStore.RecordLeaseEvent(callCtx, dispatchEvent); auditErr != nil {
+	if auditErr := store.RecordLeaseEvent(callCtx, dispatchEvent); auditErr != nil {
 		m.rollbackDispatchReservation(lease, dispatchID, callCount, callCancel, doneCh, exec)
 		return nil, nil, nil, fmt.Errorf("%w: %w", errLeaseAuditRequired, auditErr)
 	}
 
-	// Re-check cancellation in case lease was revoked while recording dispatch audit.
-	if callCtx.Err() != nil {
+	// Recheck fresh clock (strictly exclusive <), monotonic lifetime, lease identity/revision,
+	// and cancellation under mutex AFTER synchronous audit completes!
+	if !m.verifyPostAuditDispatch(callCtx, familyID, lease, validatedLeaseID, validatedRev) {
 		releaseFn()
 		return nil, nil, nil, errLeaseUnlockRequired
 	}
@@ -2430,15 +2916,119 @@ func (m *leaseManager) PrepareDispatch(
 	return callCtx, exec, releaseFn, nil
 }
 
-func (m *leaseManager) reverifyLeaseBackingState(ctx context.Context, normTenant TenantKey, familyID string) error {
+func (m *leaseManager) verifyPostAuditDispatch(
+	callCtx context.Context,
+	familyID string,
+	lease *activeLease,
+	validatedLeaseID string,
+	validatedRev uint64,
+) bool {
+	var expiredPostAuditEv *LeaseEventInput
+
+	m.mu.Lock()
+	postNow := m.now()
+	cur, stillPresent := m.leasesByFamily[familyID]
+	expiredPostAudit := !postNow.Before(lease.expiresAt) || time.Since(lease.createdMono) >= lease.maxLifetime
+	invalidPostAudit := m.closed ||
+		lease.revoked ||
+		callCtx.Err() != nil ||
+		!stillPresent ||
+		cur != lease ||
+		cur.leaseID != validatedLeaseID ||
+		cur.revision != validatedRev
+
+	if expiredPostAudit && !lease.revoked {
+		ev := lease.auditEvent(postNow, LeaseEventExpired, "lease_expired")
+		expiredPostAuditEv = &ev
+		lease.revoked = true
+		_ = lease.cancelAllInFlight()
+		lease.wipe()
+
+		if stillPresent && cur == lease {
+			delete(m.leasesByFamily, familyID)
+		}
+
+		if curByID, idOK := m.leasesByID[validatedLeaseID]; idOK && curByID == lease {
+			delete(m.leasesByID, validatedLeaseID)
+		}
+	}
+	m.mu.Unlock()
+
+	if expiredPostAuditEv != nil {
+		m.recordBestEffortAudit(*expiredPostAuditEv)
+	}
+
+	return !expiredPostAudit && !invalidPostAudit
+}
+
+func (m *leaseManager) maybeEvictExhaustedLocked(lease *activeLease, now time.Time) *LeaseEventInput {
+	if lease == nil || lease.revoked || lease.publishing {
+		return nil
+	}
+
+	if lease.usedCalls >= lease.maxCalls && lease.inFlight == 0 {
+		ev := lease.auditEvent(now, LeaseEventExhausted, "call_cap_exhausted")
+		lease.revoked = true
+		lease.wipe()
+
+		if cur, ok := m.leasesByFamily[lease.sid]; ok && cur == lease {
+			delete(m.leasesByFamily, lease.sid)
+		}
+
+		if cur, ok := m.leasesByID[lease.leaseID]; ok && cur == lease {
+			delete(m.leasesByID, lease.leaseID)
+		}
+
+		return &ev
+	}
+
+	return nil
+}
+
+func (m *leaseManager) revokeSpecificLease(normTenant TenantKey, leaseID string, leaseRev uint64, reason string) {
+	if m == nil || leaseID == "" {
+		return
+	}
+
+	var (
+		ev      LeaseEventInput
+		evicted bool
+	)
+
+	m.mu.Lock()
 	now := m.now()
+
+	lease, ok := m.leasesByID[leaseID]
+	if ok && lease != nil && lease.tenant == normTenant && lease.revision == leaseRev && !lease.revoked {
+		ev = lease.auditEvent(now, LeaseEventRevoked, reason)
+		lease.revoked = true
+		_ = lease.cancelAllInFlight()
+		lease.wipe()
+		delete(m.leasesByID, leaseID)
+
+		if cur, famOK := m.leasesByFamily[lease.sid]; famOK && cur == lease {
+			delete(m.leasesByFamily, lease.sid)
+		}
+
+		evicted = true
+	}
+	m.mu.Unlock()
+
+	if evicted {
+		m.recordBestEffortAudit(ev)
+	}
+}
+
+func (m *leaseManager) reverifyLeaseBackingState(ctx context.Context, normTenant TenantKey, claims TokenClaims) (string, uint64, error) {
+	familyID := claims.SessionID
 
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return errLeaseUnlockRequired
+		return "", 0, errLeaseUnlockRequired
 	}
 
+	now := m.now()
 	expiredEvents := m.pruneLocked(now)
 	leaseSnapshot, ok := m.leasesByFamily[familyID]
 
@@ -2448,14 +3038,19 @@ func (m *leaseManager) reverifyLeaseBackingState(ctx context.Context, normTenant
 		wantGrantID    []byte
 		wantGeneration int64
 		leaseID        string
+		leaseRev       uint64
 	)
 
-	if ok && leaseSnapshot != nil && !leaseSnapshot.publishing && !leaseSnapshot.revoked {
+	if ok && leaseSnapshot != nil && !leaseSnapshot.publishing && !leaseSnapshot.revoked &&
+		leaseSnapshot.tenant == normTenant &&
+		leaseSnapshot.clientID == claims.ClientID &&
+		leaseSnapshot.sid == familyID {
 		wantVaultID = cloneBytes(leaseSnapshot.vaultID)
 		wantEpoch = leaseSnapshot.epoch
 		wantGrantID = cloneBytes(leaseSnapshot.grantID)
 		wantGeneration = leaseSnapshot.generation
 		leaseID = leaseSnapshot.leaseID
+		leaseRev = leaseSnapshot.revision
 	} else {
 		ok = false
 	}
@@ -2466,26 +3061,28 @@ func (m *leaseManager) reverifyLeaseBackingState(ctx context.Context, normTenant
 	}
 
 	if !ok {
-		return errLeaseUnlockRequired
+		return "", 0, errLeaseUnlockRequired
 	}
 
 	if m.vaultStore != nil {
 		curVault, vErr := m.vaultStore.GetVaultByOwner(ctx, normTenant)
 		if vErr != nil || !bytes.Equal(curVault.VaultID, wantVaultID) || curVault.Epoch != wantEpoch {
-			m.RevokeByID(normTenant, leaseID, "vault_epoch_changed")
-			return errLeaseUnlockRequired
+			m.revokeSpecificLease(normTenant, leaseID, leaseRev, "vault_epoch_changed")
+			return "", 0, errLeaseUnlockRequired
 		}
 	}
 
 	if m.grantStore != nil {
 		curHead, hErr := m.grantStore.GetGrant(ctx, normTenant, wantGrantID)
-		if hErr != nil || curHead.State != GrantStateCurrent || curHead.Epoch != wantEpoch || curHead.Generation != wantGeneration || curHead.ExpiresAt <= now.Unix() {
-			m.RevokeByID(normTenant, leaseID, "grant_changed")
-			return errLeaseUnlockRequired
+		freshNow := m.now()
+
+		if hErr != nil || curHead.State != GrantStateCurrent || curHead.Epoch != wantEpoch || curHead.Generation != wantGeneration || curHead.ExpiresAt <= freshNow.Unix() {
+			m.revokeSpecificLease(normTenant, leaseID, leaseRev, "grant_changed")
+			return "", 0, errLeaseUnlockRequired
 		}
 	}
 
-	return nil
+	return leaseID, leaseRev, nil
 }
 
 func (m *leaseManager) rollbackDispatchReservation(
@@ -2504,12 +3101,275 @@ func (m *leaseManager) rollbackDispatchReservation(
 	delete(lease.inFlightCancels, dispatchID)
 	delete(lease.inFlightDone, dispatchID)
 
+	if lease.inFlight > 0 {
+		lease.inFlight--
+	}
+
 	if !lease.revoked && lease.usedCalls >= callCount {
 		lease.usedCalls -= callCount
 	}
+
+	exhaustedEv := m.maybeEvictExhaustedLocked(lease, m.now())
 	m.mu.Unlock()
 
 	close(doneCh)
+
+	if exhaustedEv != nil {
+		m.recordBestEffortAudit(*exhaustedEv)
+	}
+}
+
+func isCanonicalLeaseIdentifier(val string) bool {
+	if val == "" {
+		return false
+	}
+
+	for i := range len(val) {
+		ch := val[i]
+
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if !isAlphaNum && ch != '_' && ch != '-' && ch != '.' {
+			return false
+		}
+	}
+
+	return true
+}
+
+func isCanonicalLeaseLabel(val string) bool {
+	if val == "" {
+		return false
+	}
+
+	for i := range len(val) {
+		ch := val[i]
+
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if !isAlphaNum && ch != '_' && ch != '-' && ch != '.' && ch != '/' {
+			return false
+		}
+	}
+
+	return true
+}
+
+func isCanonicalDriveFolderQuery(query, folderID string) bool {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" || !isCanonicalLeaseIdentifier(folderID) {
+		return false
+	}
+
+	return trimmed == fmt.Sprintf("'%s' in parents and trashed = false", folderID) ||
+		trimmed == fmt.Sprintf("'%s' in parents", folderID)
+}
+
+func matchesCanonicalGmailLabelQuery(query, wantLabel string) bool {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" || !isCanonicalLeaseLabel(wantLabel) {
+		return false
+	}
+
+	// Reject boolean alternation or grouped sub-expressions that can bypass a label scope.
+	if strings.ContainsAny(trimmed, "{}|()") {
+		return false
+	}
+
+	wantToken := "label:" + wantLabel
+	tokens := strings.Fields(trimmed)
+	foundLabel := false
+
+	for _, tok := range tokens {
+		upper := strings.ToUpper(tok)
+		if upper == "OR" || strings.HasPrefix(strings.ToLower(tok), "-label:") {
+			return false
+		}
+
+		if tok == wantToken {
+			foundLabel = true
+		}
+	}
+
+	return foundLabel
+}
+
+func canonicalCatalogTargetParam(op *catalogOp) string {
+	if op == nil {
+		return ""
+	}
+
+	for _, candidate := range []string{
+		"fileId",
+		"driveId",
+		"documentId",
+		leaseParamSpreadsheetID,
+		"presentationId",
+		"eventId",
+		"ruleId",
+		"messageId",
+		"id",
+		"resourceName",
+		"task",
+		"tasklist",
+	} {
+		if _, ok := op.paramsByName[candidate]; ok {
+			return candidate
+		}
+	}
+
+	return ""
+}
+
+func (m *leaseManager) opSupportsConstraint(provider Provider, op string, key string) bool {
+	switch key {
+	case custodyConstraintProvider, custodyConstraintAccount:
+		return true
+	}
+
+	switch provider {
+	case ProviderM365:
+		switch op {
+		case toolM365OutlookSearch:
+			return key == leaseConstraintQuery || key == leaseConstraintMaxLimit
+		case toolM365OutlookGet:
+			return key == leaseConstraintTarget
+		case toolM365CalendarEvents:
+			return key == leaseConstraintMaxLimit
+		case toolM365CalendarFreeBusy:
+			return key == leaseConstraintTarget || key == leaseConstraintMaxLimit
+		default:
+			return false
+		}
+	case ProviderGoogle:
+		switch op {
+		case toolDriveList:
+			return key == leaseConstraintFolder || key == leaseConstraintQuery || key == leaseConstraintMaxLimit
+		case toolDriveSearch:
+			return key == leaseConstraintQuery || key == leaseConstraintMaxLimit
+		case toolDriveGet:
+			return key == leaseConstraintTarget
+		case toolGmailSearch:
+			return key == leaseConstraintLabel || key == leaseConstraintQuery || key == leaseConstraintMaxLimit
+		case toolGmailGet:
+			return key == leaseConstraintTarget
+		case toolCalendarListEvents:
+			return key == leaseConstraintCalendarID || key == leaseConstraintMaxLimit
+		}
+
+		if m.catalog == nil {
+			return false
+		}
+
+		spec, ok := m.catalog.lookup(op)
+		if !ok {
+			return false
+		}
+
+		switch key {
+		case leaseConstraintCalendarID:
+			_, hasCal := spec.paramsByName["calendarId"]
+			return hasCal
+		case leaseConstraintQuery:
+			_, hasQ := spec.paramsByName["q"]
+			_, hasQuery := spec.paramsByName["query"]
+
+			return hasQ || hasQuery
+		case leaseConstraintLabel:
+			_, hasLabelIDs := spec.paramsByName["labelIds"]
+			_, hasLabelID := spec.paramsByName["labelId"]
+
+			return hasLabelIDs || hasLabelID
+		case leaseConstraintFolder:
+			return spec.ID == "drive.files.list"
+		case leaseConstraintTarget:
+			return canonicalCatalogTargetParam(spec) != ""
+		case leaseConstraintMaxLimit:
+			return spec.PageSizeParam != ""
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+func (m *leaseManager) validateProposalConstraintsForOps(
+	provider Provider,
+	ops []string,
+	constraints map[string]string,
+) error {
+	for key := range constraints {
+		if key == custodyConstraintProvider || key == custodyConstraintAccount {
+			continue
+		}
+
+		for _, op := range ops {
+			if !m.opSupportsConstraint(provider, op, key) {
+				return fmt.Errorf("%w: constraint %q is not supported by operation %q", errLeaseProposalInvalid, key, op)
+			}
+		}
+	}
+
+	if wantFolder, hasFolder := constraints[leaseConstraintFolder]; hasFolder {
+		if wantQuery, hasQuery := constraints[leaseConstraintQuery]; hasQuery {
+			if !isCanonicalDriveFolderQuery(wantQuery, wantFolder) {
+				return fmt.Errorf("%w: query constraint must match canonical folder filter for %q", errLeaseProposalInvalid, wantFolder)
+			}
+		}
+	}
+
+	if wantLabel, hasLabel := constraints[leaseConstraintLabel]; hasLabel {
+		if wantQuery, hasQuery := constraints[leaseConstraintQuery]; hasQuery {
+			if slices.Contains(ops, toolGmailSearch) && !matchesCanonicalGmailLabelQuery(wantQuery, wantLabel) {
+				return fmt.Errorf("%w: query constraint must satisfy label %q for gmail_search", errLeaseProposalInvalid, wantLabel)
+			}
+		}
+	}
+
+	if wantLimRaw, hasLim := constraints[leaseConstraintMaxLimit]; hasLim && slices.Contains(ops, toolM365CalendarFreeBusy) {
+		parsed, err := strconv.ParseInt(wantLimRaw, 10, 64)
+		if err != nil || parsed < 1 || parsed > leaseMaxFreeBusySchedules {
+			return fmt.Errorf("%w: max_limit for m365_calendar_freebusy must be between 1 and %d", errLeaseProposalInvalid, leaseMaxFreeBusySchedules)
+		}
+	}
+
+	return nil
+}
+
+func decodeStrictLeaseArgs[T any](raw json.RawMessage) (T, error) {
+	var dst T
+
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return dst, nil
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(&dst); err != nil {
+		return dst, fmt.Errorf("%w: invalid canonical arguments: %w", errLeaseOperationDenied, err)
+	}
+
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return dst, fmt.Errorf("%w: trailing JSON data in arguments", errLeaseOperationDenied)
+	}
+
+	return dst, nil
+}
+
+func parseLeaseMaxLimit(constraints map[string]string) (int64, bool, error) {
+	raw, ok := constraints[leaseConstraintMaxLimit]
+	if !ok {
+		return 0, false, nil
+	}
+
+	maxLim, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || maxLim < 1 {
+		return 0, false, fmt.Errorf("%w: invalid max_limit constraint", errLeaseOperationDenied)
+	}
+
+	return maxLim, true, nil
 }
 
 func (m *leaseManager) validateLeaseToolCallLocked(
@@ -2521,73 +3381,567 @@ func (m *leaseManager) validateLeaseToolCallLocked(
 		return nil, 0, fmt.Errorf("%w: tool %q is forbidden", errLeaseOperationDenied, toolName)
 	}
 
+	if toolName == toolDriveRead {
+		return nil, 0, fmt.Errorf("%w: tool %q requires multiple upstream calls and is not permitted on delegated leases", errLeaseOperationDenied, toolName)
+	}
+
 	if rawArgsHasGenericURL(rawArgs) {
 		return nil, 0, fmt.Errorf("%w: generic URLs are prohibited on delegated leases", errLeaseOperationDenied)
 	}
 
 	if toolName == toolNameWorkitRead {
-		if lease.provider != ProviderGoogle {
-			return nil, 0, fmt.Errorf("%w: workit_read requires a google lease", errLeaseOperationDenied)
-		}
-
-		var env readEnvelopeRequest
-		if len(bytes.TrimSpace(rawArgs)) == 0 || json.Unmarshal(rawArgs, &env) != nil {
-			return nil, 0, fmt.Errorf("%w: invalid workit_read payload", errLeaseOperationDenied)
-		}
-
-		if len(env.Calls) == 0 || len(env.Calls) > maxWorkitReadCalls {
-			return nil, 0, fmt.Errorf("%w: batch size must be between 1 and %d", errLeaseOperationDenied, maxWorkitReadCalls)
-		}
-
-		if acct := normalizeAccount(env.Account); acct != "" && acct != lease.account {
-			return nil, 0, fmt.Errorf("%w: account mismatch", errLeaseOperationDenied)
-		}
-
-		ops := make([]string, 0, len(env.Calls))
-		for _, call := range env.Calls {
-			op := strings.TrimSpace(call.Op)
-			if op == "" || !slices.Contains(lease.allowedOps, op) {
-				return nil, 0, fmt.Errorf("%w: operation %q not authorized by lease", errLeaseOperationDenied, op)
-			}
-
-			if m.catalog == nil {
-				return nil, 0, fmt.Errorf("%w: read catalog unavailable", errLeaseOperationDenied)
-			}
-
-			if _, ok := m.catalog.lookup(op); !ok {
-				return nil, 0, fmt.Errorf("%w: unknown catalog operation %q", errLeaseOperationDenied, op)
-			}
-
-			if err := checkLeaseResourceConstraints(lease.resourceConstraints, op, call.Args); err != nil {
-				return nil, 0, err
-			}
-
-			ops = append(ops, op)
-		}
-
-		return ops, int64(len(env.Calls)), nil
+		return m.validateLeaseWorkitReadLocked(lease, rawArgs)
 	}
 
 	if !slices.Contains(lease.allowedOps, toolName) {
 		return nil, 0, fmt.Errorf("%w: tool %q not authorized by lease", errLeaseOperationDenied, toolName)
 	}
 
-	var argsMap map[string]any
-	if len(bytes.TrimSpace(rawArgs)) > 0 {
-		if err := json.Unmarshal(rawArgs, &argsMap); err != nil {
-			return nil, 0, fmt.Errorf("%w: invalid tool arguments", errLeaseOperationDenied)
-		}
-	}
-
-	if acct, _ := argsMap["account"].(string); normalizeAccount(acct) != "" && normalizeAccount(acct) != lease.account {
-		return nil, 0, fmt.Errorf("%w: account mismatch", errLeaseOperationDenied)
-	}
-
-	if err := checkLeaseResourceConstraints(lease.resourceConstraints, toolName, argsMap); err != nil {
+	if err := validateLeaseDedicatedToolArgs(lease, toolName, rawArgs); err != nil {
 		return nil, 0, err
 	}
 
 	return []string{toolName}, 1, nil
+}
+
+func (m *leaseManager) validateLeaseWorkitReadLocked(
+	lease *activeLease,
+	rawArgs json.RawMessage,
+) ([]string, int64, error) {
+	if lease.provider != ProviderGoogle {
+		return nil, 0, fmt.Errorf("%w: workit_read requires a google lease", errLeaseOperationDenied)
+	}
+
+	if len(bytes.TrimSpace(rawArgs)) == 0 {
+		return nil, 0, fmt.Errorf("%w: invalid workit_read payload", errLeaseOperationDenied)
+	}
+
+	env, err := decodeStrictLeaseArgs[readEnvelopeRequest](rawArgs)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	if len(env.Calls) == 0 || len(env.Calls) > maxWorkitReadCalls {
+		return nil, 0, fmt.Errorf("%w: batch size must be between 1 and %d", errLeaseOperationDenied, maxWorkitReadCalls)
+	}
+
+	if acct := normalizeAccount(env.Account); acct != "" && acct != lease.account {
+		return nil, 0, fmt.Errorf("%w: account mismatch", errLeaseOperationDenied)
+	}
+
+	ops := make([]string, 0, len(env.Calls))
+
+	for _, call := range env.Calls {
+		op := strings.TrimSpace(call.Op)
+		if op == "" || !slices.Contains(lease.allowedOps, op) {
+			return nil, 0, fmt.Errorf("%w: operation %q not authorized by lease", errLeaseOperationDenied, op)
+		}
+
+		if m.catalog == nil {
+			return nil, 0, fmt.Errorf("%w: read catalog unavailable", errLeaseOperationDenied)
+		}
+
+		spec, ok := m.catalog.lookup(op)
+		if !ok {
+			return nil, 0, fmt.Errorf("%w: unknown catalog operation %q", errLeaseOperationDenied, op)
+		}
+
+		if err := validateLeaseCatalogCallArgs(lease.resourceConstraints, spec, call.Args); err != nil {
+			return nil, 0, err
+		}
+
+		ops = append(ops, op)
+	}
+
+	return ops, int64(len(env.Calls)), nil
+}
+
+func validateLeaseAccountArg(lease *activeLease, rawAccount string) error {
+	if acct := normalizeAccount(rawAccount); acct != "" && acct != lease.account {
+		return fmt.Errorf("%w: account mismatch", errLeaseOperationDenied)
+	}
+
+	return nil
+}
+
+func validateLeaseDedicatedToolArgs(lease *activeLease, toolName string, rawArgs json.RawMessage) error {
+	maxLim, hasMaxLim, limErr := parseLeaseMaxLimit(lease.resourceConstraints)
+	if limErr != nil {
+		return limErr
+	}
+
+	switch toolName {
+	case toolDriveList, toolDriveSearch, toolDriveGet:
+		return validateLeaseDriveDedicatedToolArgs(lease, toolName, rawArgs, maxLim, hasMaxLim)
+	case toolGmailSearch, toolGmailGet, toolCalendarListEvents:
+		return validateLeaseGoogleDedicatedToolArgs(lease, toolName, rawArgs, maxLim, hasMaxLim)
+	case toolM365OutlookSearch, toolM365OutlookGet, toolM365CalendarEvents, toolM365CalendarFreeBusy:
+		return validateLeaseM365DedicatedToolArgs(lease, toolName, rawArgs, maxLim, hasMaxLim)
+	default:
+		return fmt.Errorf("%w: unsupported delegated tool %q", errLeaseOperationDenied, toolName)
+	}
+}
+
+func validateLeaseDriveDedicatedToolArgs(
+	lease *activeLease,
+	toolName string,
+	rawArgs json.RawMessage,
+	maxLim int64,
+	hasMaxLim bool,
+) error {
+	c := lease.resourceConstraints
+
+	switch toolName {
+	case toolDriveList:
+		args, err := decodeStrictLeaseArgs[toolDriveListArgs](rawArgs)
+		if err != nil {
+			return err
+		}
+
+		if err := validateLeaseAccountArg(lease, args.Account); err != nil {
+			return err
+		}
+
+		effectiveQuery := strings.TrimSpace(args.Query)
+		if effectiveQuery == "" {
+			effectiveQuery = "trashed = false"
+		}
+
+		if wantFolder, ok := c[leaseConstraintFolder]; ok {
+			if !isCanonicalDriveFolderQuery(effectiveQuery, wantFolder) {
+				return fmt.Errorf("%w: drive_list query must match canonical folder constraint", errLeaseOperationDenied)
+			}
+		}
+
+		if wantQuery, ok := c[leaseConstraintQuery]; ok && effectiveQuery != wantQuery {
+			return fmt.Errorf("%w: query constraint mismatch", errLeaseOperationDenied)
+		}
+
+		if hasMaxLim && (args.PageSize < 1 || args.PageSize > maxLim) {
+			return fmt.Errorf("%w: page_size must be explicitly between 1 and %d", errLeaseOperationDenied, maxLim)
+		}
+
+		return nil
+
+	case toolDriveSearch:
+		args, err := decodeStrictLeaseArgs[toolDriveSearchArgs](rawArgs)
+		if err != nil {
+			return err
+		}
+
+		if err := validateLeaseAccountArg(lease, args.Account); err != nil {
+			return err
+		}
+
+		q := strings.TrimSpace(args.Query)
+		if q == "" {
+			return fmt.Errorf("%w: drive_search query is required", errLeaseOperationDenied)
+		}
+
+		if _, hasFolder := c[leaseConstraintFolder]; hasFolder {
+			return fmt.Errorf("%w: folder constraint is not supported for drive_search", errLeaseOperationDenied)
+		}
+
+		if wantQuery, ok := c[leaseConstraintQuery]; ok {
+			if q != wantQuery || canonicalDriveSearchQuery(q) != canonicalDriveSearchQuery(wantQuery) {
+				return fmt.Errorf("%w: query constraint mismatch", errLeaseOperationDenied)
+			}
+		}
+
+		if hasMaxLim && (args.PageSize < 1 || args.PageSize > maxLim) {
+			return fmt.Errorf("%w: page_size must be explicitly between 1 and %d", errLeaseOperationDenied, maxLim)
+		}
+
+		return nil
+
+	case toolDriveGet:
+		args, err := decodeStrictLeaseArgs[toolDriveGetArgs](rawArgs)
+		if err != nil {
+			return err
+		}
+
+		if err := validateLeaseAccountArg(lease, args.Account); err != nil {
+			return err
+		}
+
+		fileID := strings.TrimSpace(args.FileID)
+		if fileID == "" {
+			return fmt.Errorf("%w: file_id is required", errLeaseOperationDenied)
+		}
+
+		if wantTarget, ok := c[leaseConstraintTarget]; ok && fileID != wantTarget {
+			return fmt.Errorf("%w: target resource constraint mismatch", errLeaseOperationDenied)
+		}
+
+		return nil
+
+	default:
+		return fmt.Errorf("%w: unsupported delegated tool %q", errLeaseOperationDenied, toolName)
+	}
+}
+
+func validateLeaseGoogleDedicatedToolArgs(
+	lease *activeLease,
+	toolName string,
+	rawArgs json.RawMessage,
+	maxLim int64,
+	hasMaxLim bool,
+) error {
+	c := lease.resourceConstraints
+
+	switch toolName {
+	case toolGmailSearch:
+		args, err := decodeStrictLeaseArgs[toolGmailSearchArgs](rawArgs)
+		if err != nil {
+			return err
+		}
+
+		if err := validateLeaseAccountArg(lease, args.Account); err != nil {
+			return err
+		}
+
+		if args.IncludeMetadata != nil && *args.IncludeMetadata {
+			return fmt.Errorf("%w: include_metadata=true is not permitted on delegated leases", errLeaseOperationDenied)
+		}
+
+		q := strings.TrimSpace(args.Query)
+		if wantQuery, ok := c[leaseConstraintQuery]; ok && q != wantQuery {
+			return fmt.Errorf("%w: query constraint mismatch", errLeaseOperationDenied)
+		}
+
+		if wantLabel, ok := c[leaseConstraintLabel]; ok && !matchesCanonicalGmailLabelQuery(q, wantLabel) {
+			return fmt.Errorf("%w: label constraint mismatch", errLeaseOperationDenied)
+		}
+
+		if hasMaxLim && (args.MaxResults < 1 || args.MaxResults > maxLim) {
+			return fmt.Errorf("%w: max_results must be explicitly between 1 and %d", errLeaseOperationDenied, maxLim)
+		}
+
+		return nil
+
+	case toolGmailGet:
+		args, err := decodeStrictLeaseArgs[toolGmailGetArgs](rawArgs)
+		if err != nil {
+			return err
+		}
+
+		if err := validateLeaseAccountArg(lease, args.Account); err != nil {
+			return err
+		}
+
+		msgID := strings.TrimSpace(args.MessageID)
+		if msgID == "" {
+			return fmt.Errorf("%w: message_id is required", errLeaseOperationDenied)
+		}
+
+		if wantTarget, ok := c[leaseConstraintTarget]; ok && msgID != wantTarget {
+			return fmt.Errorf("%w: target resource constraint mismatch", errLeaseOperationDenied)
+		}
+
+		return nil
+
+	case toolCalendarListEvents:
+		args, err := decodeStrictLeaseArgs[toolCalendarListEventsArgs](rawArgs)
+		if err != nil {
+			return err
+		}
+
+		if err := validateLeaseAccountArg(lease, args.Account); err != nil {
+			return err
+		}
+
+		calID := strings.TrimSpace(args.CalendarID)
+		if calID == "" {
+			calID = "primary"
+		}
+
+		if wantCal, ok := c[leaseConstraintCalendarID]; ok && calID != wantCal {
+			return fmt.Errorf("%w: calendar_id constraint mismatch", errLeaseOperationDenied)
+		}
+
+		if hasMaxLim && (args.MaxResults < 1 || args.MaxResults > maxLim) {
+			return fmt.Errorf("%w: max_results must be explicitly between 1 and %d", errLeaseOperationDenied, maxLim)
+		}
+
+		return nil
+
+	default:
+		return fmt.Errorf("%w: unsupported delegated tool %q", errLeaseOperationDenied, toolName)
+	}
+}
+
+func validateLeaseM365DedicatedToolArgs(
+	lease *activeLease,
+	toolName string,
+	rawArgs json.RawMessage,
+	maxLim int64,
+	hasMaxLim bool,
+) error {
+	c := lease.resourceConstraints
+
+	switch toolName {
+	case toolM365OutlookSearch:
+		args, err := decodeStrictLeaseArgs[toolM365OutlookSearchArgs](rawArgs)
+		if err != nil {
+			return err
+		}
+
+		if err := validateLeaseAccountArg(lease, args.Account); err != nil {
+			return err
+		}
+
+		if wantQuery, ok := c[leaseConstraintQuery]; ok && strings.TrimSpace(args.Query) != wantQuery {
+			return fmt.Errorf("%w: query constraint mismatch", errLeaseOperationDenied)
+		}
+
+		if hasMaxLim && (args.Top < 1 || int64(args.Top) > maxLim) {
+			return fmt.Errorf("%w: top must be explicitly between 1 and %d", errLeaseOperationDenied, maxLim)
+		}
+
+		return nil
+
+	case toolM365OutlookGet:
+		args, err := decodeStrictLeaseArgs[toolM365OutlookGetArgs](rawArgs)
+		if err != nil {
+			return err
+		}
+
+		if err := validateLeaseAccountArg(lease, args.Account); err != nil {
+			return err
+		}
+
+		msgID := strings.TrimSpace(args.MessageID)
+		if msgID == "" {
+			return fmt.Errorf("%w: message_id is required", errLeaseOperationDenied)
+		}
+
+		if wantTarget, ok := c[leaseConstraintTarget]; ok && msgID != wantTarget {
+			return fmt.Errorf("%w: target resource constraint mismatch", errLeaseOperationDenied)
+		}
+
+		return nil
+
+	case toolM365CalendarEvents:
+		args, err := decodeStrictLeaseArgs[toolM365CalendarEventsArgs](rawArgs)
+		if err != nil {
+			return err
+		}
+
+		if err := validateLeaseAccountArg(lease, args.Account); err != nil {
+			return err
+		}
+
+		if hasMaxLim && (args.Top < 1 || int64(args.Top) > maxLim) {
+			return fmt.Errorf("%w: top must be explicitly between 1 and %d", errLeaseOperationDenied, maxLim)
+		}
+
+		return nil
+
+	case toolM365CalendarFreeBusy:
+		args, err := decodeStrictLeaseArgs[toolM365CalendarFreeBusyArgs](rawArgs)
+		if err != nil {
+			return err
+		}
+
+		if err := validateLeaseAccountArg(lease, args.Account); err != nil {
+			return err
+		}
+
+		cleaned := make([]string, 0, len(args.Users))
+		seen := make(map[string]struct{}, len(args.Users))
+
+		for _, rawUser := range args.Users {
+			trimmed := strings.TrimSpace(rawUser)
+			if trimmed == "" || containsDisallowedConstraintChars(trimmed) || containsGenericURL(trimmed) {
+				return fmt.Errorf("%w: invalid schedule entry in m365_calendar_freebusy users", errLeaseOperationDenied)
+			}
+
+			normUser := normalizeAccount(trimmed)
+			if _, dup := seen[normUser]; dup {
+				return fmt.Errorf("%w: duplicate schedule entry in m365_calendar_freebusy users", errLeaseOperationDenied)
+			}
+
+			seen[normUser] = struct{}{}
+			cleaned = append(cleaned, normUser)
+		}
+
+		maxSchedules := int64(leaseMaxFreeBusySchedules)
+		if hasMaxLim && maxLim < maxSchedules {
+			maxSchedules = maxLim
+		}
+
+		if len(cleaned) == 0 || int64(len(cleaned)) > maxSchedules {
+			return fmt.Errorf("%w: m365_calendar_freebusy users must contain between 1 and %d schedules", errLeaseOperationDenied, maxSchedules)
+		}
+
+		if wantTarget, ok := c[leaseConstraintTarget]; ok {
+			if len(cleaned) != 1 || cleaned[0] != normalizeAccount(wantTarget) {
+				return fmt.Errorf("%w: m365_calendar_freebusy users must match target constraint", errLeaseOperationDenied)
+			}
+		}
+
+		return nil
+
+	default:
+		return fmt.Errorf("%w: unsupported delegated tool %q", errLeaseOperationDenied, toolName)
+	}
+}
+
+func validateLeaseCatalogCallArgs(constraints map[string]string, spec *catalogOp, args map[string]any) error {
+	for argName := range args {
+		if _, declared := spec.paramsByName[argName]; !declared {
+			return fmt.Errorf("%w: undeclared parameter %q for %s", errLeaseOperationDenied, argName, spec.ID)
+		}
+	}
+
+	if len(constraints) == 0 {
+		return nil
+	}
+
+	if wantCal, ok := constraints[leaseConstraintCalendarID]; ok {
+		gotCal, hasCal := exactArgString(args, "calendarId")
+		if !hasCal || gotCal != wantCal {
+			return fmt.Errorf("%w: calendar_id constraint mismatch", errLeaseOperationDenied)
+		}
+	}
+
+	if wantQuery, ok := constraints[leaseConstraintQuery]; ok {
+		paramName := "q"
+		if _, hasQ := spec.paramsByName["q"]; !hasQ {
+			paramName = paramLocQuery
+		}
+
+		gotQuery, hasQuery := exactArgString(args, paramName)
+		if !hasQuery || gotQuery != wantQuery {
+			return fmt.Errorf("%w: query constraint mismatch", errLeaseOperationDenied)
+		}
+	}
+
+	if wantLabel, ok := constraints[leaseConstraintLabel]; ok {
+		if _, hasLabelIDs := spec.paramsByName["labelIds"]; hasLabelIDs {
+			if !matchesExactCatalogLabelIDs(args["labelIds"], wantLabel) {
+				return fmt.Errorf("%w: label constraint mismatch", errLeaseOperationDenied)
+			}
+		} else if _, hasLabelID := spec.paramsByName["labelId"]; hasLabelID {
+			gotLabel, has := exactArgString(args, "labelId")
+			if !has || gotLabel != wantLabel {
+				return fmt.Errorf("%w: label constraint mismatch", errLeaseOperationDenied)
+			}
+		} else {
+			return fmt.Errorf("%w: label constraint unsupported for %s", errLeaseOperationDenied, spec.ID)
+		}
+	}
+
+	if wantFolder, ok := constraints[leaseConstraintFolder]; ok {
+		if spec.ID != "drive.files.list" {
+			return fmt.Errorf("%w: folder constraint unsupported for %s", errLeaseOperationDenied, spec.ID)
+		}
+
+		gotQ, hasQ := exactArgString(args, "q")
+		if !hasQ || !isCanonicalDriveFolderQuery(gotQ, wantFolder) {
+			return fmt.Errorf("%w: folder constraint mismatch", errLeaseOperationDenied)
+		}
+	}
+
+	if wantTarget, ok := constraints[leaseConstraintTarget]; ok {
+		targetParam := canonicalCatalogTargetParam(spec)
+		if targetParam == "" {
+			return fmt.Errorf("%w: target constraint unsupported for %s", errLeaseOperationDenied, spec.ID)
+		}
+
+		gotTarget, hasTarget := exactArgString(args, targetParam)
+		if !hasTarget || gotTarget != wantTarget {
+			return fmt.Errorf("%w: target resource constraint mismatch", errLeaseOperationDenied)
+		}
+	}
+
+	maxLim, hasMaxLim, limErr := parseLeaseMaxLimit(constraints)
+	if limErr != nil {
+		return limErr
+	}
+
+	if hasMaxLim {
+		if spec.PageSizeParam == "" {
+			return fmt.Errorf("%w: max_limit constraint unsupported for %s", errLeaseOperationDenied, spec.ID)
+		}
+
+		gotLim, hasLim := exactArgInt64(args, spec.PageSizeParam)
+		if !hasLim || gotLim < 1 || gotLim > maxLim {
+			return fmt.Errorf("%w: %s must be explicitly between 1 and %d", errLeaseOperationDenied, spec.PageSizeParam, maxLim)
+		}
+	}
+
+	return nil
+}
+
+func exactArgString(args map[string]any, key string) (string, bool) {
+	if args == nil {
+		return "", false
+	}
+
+	raw, ok := args[key]
+	if !ok {
+		return "", false
+	}
+
+	s, isStr := raw.(string)
+	if !isStr {
+		return "", false
+	}
+
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return "", false
+	}
+
+	return trimmed, true
+}
+
+func exactArgInt64(args map[string]any, key string) (int64, bool) {
+	if args == nil {
+		return 0, false
+	}
+
+	raw, ok := args[key]
+	if !ok {
+		return 0, false
+	}
+
+	switch v := raw.(type) {
+	case float64:
+		if v == math.Trunc(v) && v >= 0 && v <= math.MaxInt64 {
+			return int64(v), true
+		}
+	case int64:
+		return v, true
+	case int:
+		return int64(v), true
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n, true
+		}
+	}
+
+	return 0, false
+}
+
+func matchesExactCatalogLabelIDs(raw any, wantLabel string) bool {
+	switch lv := raw.(type) {
+	case string:
+		return strings.TrimSpace(lv) == wantLabel
+	case []any:
+		if len(lv) != 1 {
+			return false
+		}
+
+		s, okStr := lv[0].(string)
+
+		return okStr && strings.TrimSpace(s) == wantLabel
+	case []string:
+		return len(lv) == 1 && strings.TrimSpace(lv[0]) == wantLabel
+	default:
+		return false
+	}
 }
 
 func rawArgsHasGenericURL(rawArgs json.RawMessage) bool {
@@ -2624,163 +3978,6 @@ func anyValueHasGenericURL(v any) bool {
 	return false
 }
 
-func checkLeaseResourceConstraints(constraints map[string]string, op string, args map[string]any) error {
-	if len(constraints) == 0 {
-		return nil
-	}
-
-	if wantCal, ok := constraints[leaseConstraintCalendarID]; ok {
-		gotCal := firstNonEmptyArgString(args, "calendar_id", "calendarId")
-		if gotCal == "" {
-			gotCal = "primary"
-		}
-
-		if gotCal != wantCal {
-			return fmt.Errorf("%w: calendar_id constraint mismatch", errLeaseOperationDenied)
-		}
-	}
-
-	if wantQuery, ok := constraints[leaseConstraintQuery]; ok {
-		gotQuery := firstNonEmptyArgString(args, "query", "q")
-		if gotQuery != wantQuery {
-			return fmt.Errorf("%w: query constraint mismatch", errLeaseOperationDenied)
-		}
-	}
-
-	if wantLabel, ok := constraints[leaseConstraintLabel]; ok {
-		if !matchesLabelConstraint(op, args, wantLabel) {
-			return fmt.Errorf("%w: label constraint mismatch", errLeaseOperationDenied)
-		}
-	}
-
-	if wantFolder, ok := constraints[leaseConstraintFolder]; ok {
-		if !matchesFolderConstraint(args, wantFolder) {
-			return fmt.Errorf("%w: folder constraint mismatch", errLeaseOperationDenied)
-		}
-	}
-
-	if wantTarget, ok := constraints[leaseConstraintTarget]; ok {
-		gotTarget := firstNonEmptyArgString(
-			args,
-			"file_id",
-			"fileId",
-			"message_id",
-			"id",
-			"threadId",
-			"eventId",
-			"event_id",
-			"spreadsheetId",
-			"documentId",
-			"presentationId",
-			"tasklist",
-			"task",
-			"resourceName",
-		)
-		if gotTarget != wantTarget {
-			return fmt.Errorf("%w: target resource constraint mismatch", errLeaseOperationDenied)
-		}
-	}
-
-	if wantLimitRaw, ok := constraints[leaseConstraintMaxLimit]; ok {
-		maxLim, err := strconv.ParseInt(wantLimitRaw, 10, 64)
-		if err != nil || maxLim < 1 {
-			return fmt.Errorf("%w: invalid max_limit constraint", errLeaseOperationDenied)
-		}
-
-		gotLim, hasLim := firstArgInt64(args, "max_results", "maxResults", "page_size", "pageSize", "top")
-		if !hasLim || gotLim < 1 || gotLim > maxLim {
-			return fmt.Errorf("%w: limit must be explicitly between 1 and %d", errLeaseOperationDenied, maxLim)
-		}
-	}
-
-	return nil
-}
-
-func firstNonEmptyArgString(args map[string]any, keys ...string) string {
-	for _, k := range keys {
-		if raw, ok := args[k]; ok {
-			if s, isStr := raw.(string); isStr {
-				if trimmed := strings.TrimSpace(s); trimmed != "" {
-					return trimmed
-				}
-			}
-		}
-	}
-
-	return ""
-}
-
-func firstArgInt64(args map[string]any, keys ...string) (int64, bool) {
-	for _, k := range keys {
-		raw, ok := args[k]
-		if !ok {
-			continue
-		}
-
-		switch v := raw.(type) {
-		case float64:
-			if v == math.Trunc(v) && v >= 0 && v <= math.MaxInt64 {
-				return int64(v), true
-			}
-		case int64:
-			return v, true
-		case int:
-			return int64(v), true
-		case json.Number:
-			if n, err := v.Int64(); err == nil {
-				return n, true
-			}
-		}
-	}
-
-	return 0, false
-}
-
-func matchesLabelConstraint(op string, args map[string]any, wantLabel string) bool {
-	if rawLabels, ok := args["labelIds"]; ok {
-		switch lv := rawLabels.(type) {
-		case string:
-			return strings.TrimSpace(lv) == wantLabel
-		case []any:
-			if len(lv) != 1 {
-				return false
-			}
-
-			s, okStr := lv[0].(string)
-
-			return okStr && strings.TrimSpace(s) == wantLabel
-		case []string:
-			return len(lv) == 1 && strings.TrimSpace(lv[0]) == wantLabel
-		default:
-			return false
-		}
-	}
-
-	if lbl := firstNonEmptyArgString(args, "label"); lbl != "" {
-		return lbl == wantLabel
-	}
-
-	if op == toolGmailSearch {
-		q := firstNonEmptyArgString(args, "query", "q")
-		return strings.Contains(q, "label:"+wantLabel)
-	}
-
-	return false
-}
-
-func matchesFolderConstraint(args map[string]any, wantFolder string) bool {
-	if folder := firstNonEmptyArgString(args, "folder", "folder_id", "folderId"); folder != "" {
-		return folder == wantFolder
-	}
-
-	q := firstNonEmptyArgString(args, "query", "q")
-	if q != "" && strings.Contains(q, "'"+wantFolder+"' in parents") {
-		return true
-	}
-
-	return false
-}
-
 func minTime(first time.Time, rest ...time.Time) time.Time {
 	best := first.UTC()
 
@@ -2801,9 +3998,17 @@ func minTime(first time.Time, rest ...time.Time) time.Time {
 type leaseUnauthorizedTransport struct {
 	base           http.RoundTripper
 	onUnauthorized func()
+	maxRequests    int64
+	usedRequests   atomic.Int64
 }
 
 func (t *leaseUnauthorizedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.maxRequests > 0 {
+		if t.usedRequests.Add(1) > t.maxRequests {
+			return nil, errLeaseHTTPBudgetExceeded
+		}
+	}
+
 	base := t.base
 	if base == nil {
 		base = http.DefaultTransport

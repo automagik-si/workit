@@ -6,6 +6,8 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -48,12 +50,15 @@ type leaseTestHarness struct {
 	googleReadDelay     time.Duration
 	googleAccessToken   string
 	googleRefreshToken  string
+	lastGoogleURL       string
 
 	m365Mu          sync.Mutex
 	m365AccessExp   int64
 	m365Return401   bool
 	m365ReadCount   atomic.Int64
 	m365AccessToken string
+	lastM365URL     string
+	lastM365Body    string
 
 	sub      string
 	tenant   TenantKey
@@ -134,10 +139,12 @@ func newLeaseTestHarness(ctx context.Context, t *testing.T, backend string, enab
 			_ = json.NewEncoder(w).Encode(map[string]any{"email": "lease-alice@example.test"})
 		case strings.Contains(r.URL.Path, "/gmail/v1/users/me/messages") ||
 			strings.Contains(r.URL.Path, "/calendar/v3/") ||
-			strings.Contains(r.URL.Path, "/drive/v3/"):
+			strings.Contains(r.URL.Path, "/drive/v3/") ||
+			strings.HasPrefix(r.URL.Path, "/files"):
 			h.googleMu.Lock()
 			ret401 := h.googleReturn401
 			delay := h.googleReadDelay
+			h.lastGoogleURL = r.URL.RequestURI()
 			h.googleMu.Unlock()
 
 			if delay > 0 {
@@ -188,9 +195,15 @@ func newLeaseTestHarness(ctx context.Context, t *testing.T, backend string, enab
 			})
 		case r.URL.Path == "/v1.0/me":
 			_ = json.NewEncoder(w).Encode(map[string]any{"mail": "lease-m365@example.test"})
-		case strings.Contains(r.URL.Path, "/v1.0/me/messages"):
+		case strings.Contains(r.URL.Path, "/v1.0/me/messages") ||
+			strings.Contains(r.URL.Path, "/v1.0/me/calendarView") ||
+			strings.Contains(r.URL.Path, "/v1.0/me/calendar/getSchedule"):
+			bodyBytes, _ := io.ReadAll(r.Body)
+
 			h.m365Mu.Lock()
 			ret401 := h.m365Return401
+			h.lastM365URL = r.URL.RequestURI()
+			h.lastM365Body = string(bodyBytes)
 			h.m365Mu.Unlock()
 
 			if ret401 {
@@ -201,6 +214,15 @@ func newLeaseTestHarness(ctx context.Context, t *testing.T, backend string, enab
 			}
 
 			h.m365ReadCount.Add(1)
+
+			if strings.Contains(r.URL.Path, "/getSchedule") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"value": []map[string]any{{"scheduleId": "lease-m365@example.test", "scheduleItems": []any{}}},
+				})
+
+				return
+			}
+
 			_ = json.NewEncoder(w).Encode(map[string]any{"value": []map[string]any{{"id": "m365-msg-1", "subject": "Hello"}}})
 		default:
 			http.NotFound(w, r)
@@ -472,6 +494,90 @@ func (h *leaseTestHarness) enrollVaultAndGoogleGrant(ctx context.Context) {
 	h.grantGen = unl.Grants[0].Generation
 }
 
+func (h *leaseTestHarness) enrollM365Grant(ctx context.Context) {
+	h.t.Helper()
+
+	flags := byte(vaultWebAuthnFlagUP | vaultWebAuthnFlagUV | vaultWebAuthnFlagBE | vaultWebAuthnFlagBS)
+	ro := true
+	permitConnect := issueTestVaultPermit(ctx, h.t, h.srv, h.resourceURL, h.cookie, h.csrf, vaultActionConnect, 1, 1, nil, h.credID, h.edPriv, vaultCOSEAlgEdDSA, flags, 0)
+	startBody, _ := json.Marshal(vaultGrantStartHTTPRequest{
+		PermitID:         permitConnect,
+		ExpectedEpoch:    1,
+		ExpectedRevision: 1,
+		Provider:         string(ProviderM365),
+		Readonly:         &ro,
+	})
+	sReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/grants/start", bytes.NewReader(startBody))
+	sReq.Header.Set("Origin", h.resourceURL)
+	sReq.Header.Set(vaultCSRFHeader, h.csrf)
+	sReq.AddCookie(h.cookie)
+
+	sRec := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(sRec, sReq)
+
+	if sRec.Code != http.StatusOK {
+		h.t.Fatalf("vault m365 grants/start = %d, body = %s", sRec.Code, sRec.Body.String())
+	}
+
+	var startResp vaultGrantStartHTTPResponse
+	if err := json.Unmarshal(sRec.Body.Bytes(), &startResp); err != nil {
+		h.t.Fatalf("decode m365 startResp: %v", err)
+	}
+
+	cbRec, _ := runConnectionConsentFlow(ctx, h.t, h.srv, ProviderM365, startResp.AuthorizeURL, "m365-auth-code-1")
+	if cbRec.Code != http.StatusOK {
+		h.t.Fatalf("m365 callback = %d, body = %s", cbRec.Code, cbRec.Body.String())
+	}
+
+	pUnl := issueTestVaultPermit(ctx, h.t, h.srv, h.resourceURL, h.cookie, h.csrf, vaultActionUnlock, 1, 1, nil, h.credID, h.edPriv, vaultCOSEAlgEdDSA, flags, 0)
+	uBody, _ := json.Marshal(vaultUnlockHTTPRequest{PermitID: pUnl, Action: vaultActionUnlock, ExpectedEpoch: 1, ExpectedRevision: 1})
+	uReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/unlock", bytes.NewReader(uBody))
+	uReq.Header.Set("Origin", h.resourceURL)
+	uReq.Header.Set(vaultCSRFHeader, h.csrf)
+	uReq.AddCookie(h.cookie)
+
+	uRec := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(uRec, uReq)
+
+	if uRec.Code != http.StatusOK {
+		h.t.Fatalf("unlock m365 = %d, body = %s", uRec.Code, uRec.Body.String())
+	}
+
+	var unl vaultUnlockHTTPResponse
+	_ = json.Unmarshal(uRec.Body.Bytes(), &unl)
+
+	for _, g := range unl.Grants {
+		if g.Provider == ProviderM365 && g.State == GrantStatePending {
+			bHash, _ := decodeCanonicalBase64URL(g.BlobHash, grantHashLen)
+			pAck := issueTestVaultPermit(ctx, h.t, h.srv, h.resourceURL, h.cookie, h.csrf, vaultActionConnect, 1, 1, bHash, h.credID, h.edPriv, vaultCOSEAlgEdDSA, flags, 0)
+			ackBody, _ := json.Marshal(vaultGrantAckHTTPRequest{
+				PermitID:         pAck,
+				GrantID:          g.GrantID,
+				Epoch:            1,
+				ExpectedRevision: g.Revision,
+				Generation:       g.Generation,
+				BlobHash:         g.BlobHash,
+				BindingHash:      g.BindingHash,
+			})
+			aReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/grants/ack", bytes.NewReader(ackBody))
+			aReq.Header.Set("Origin", h.resourceURL)
+			aReq.Header.Set(vaultCSRFHeader, h.csrf)
+			aReq.AddCookie(h.cookie)
+
+			aRec := httptest.NewRecorder()
+			h.srv.Handler().ServeHTTP(aRec, aReq)
+
+			if aRec.Code != http.StatusOK {
+				h.t.Fatalf("m365 grants/ack = %d, body = %s", aRec.Code, aRec.Body.String())
+			}
+
+			return
+		}
+	}
+
+	h.t.Fatal("pending m365 vault grant not found")
+}
+
 func (h *leaseTestHarness) issueBrokerFamily(ctx context.Context, clientID string, scopes []string, refreshTTL time.Duration) (string, string, string) {
 	h.t.Helper()
 
@@ -598,6 +704,14 @@ func (h *leaseTestHarness) approveProposalEndToEnd(ctx context.Context, pairingR
 		h.t.Fatalf("decode lookupResp: %v", err)
 	}
 
+	if lookupResp.SID == "" || lookupResp.MaxExpiresAt.IsZero() || len(lookupResp.DataCategories) == 0 {
+		h.t.Fatalf("lookup response missing verifiable sid/max_expires_at/data_categories: %+v", lookupResp)
+	}
+
+	if !strings.Contains(lookupResp.DisclosureSummary, lookupResp.ClientID) {
+		h.t.Fatalf("disclosure_summary missing recipient client_id %q: %q", lookupResp.ClientID, lookupResp.DisclosureSummary)
+	}
+
 	digestBytes, err := decodeCanonicalBase64URL(lookupResp.ProposalDigest, grantseal.DigestSize)
 	if err != nil {
 		h.t.Fatalf("decode proposal_digest: %v", err)
@@ -657,6 +771,14 @@ func (h *leaseTestHarness) approveProposalEndToEnd(ctx context.Context, pairingR
 
 	var offerResp leaseOfferHTTPResponse
 	_ = json.Unmarshal(oRec.Body.Bytes(), &offerResp)
+
+	if offerResp.Proposal.SID != lookupResp.SID {
+		h.t.Fatalf("offer Q.SID = %q, want reviewed lookup SID %q", offerResp.Proposal.SID, lookupResp.SID)
+	}
+
+	if offerResp.Proposal.Deadline > uint64(lookupResp.MaxExpiresAt.Unix()) {
+		h.t.Fatalf("offer Q.Deadline = %d exceeds reviewed lookup max_expires_at %d", offerResp.Proposal.Deadline, lookupResp.MaxExpiresAt.Unix())
+	}
 
 	// 4. Open DEK locally and seal guest-use frame bound to exact Q and T.
 	dek, bind, err := grantseal.OpenGrantDEK(h.xPriv, blobBytes)
@@ -726,6 +848,142 @@ func (h *leaseTestHarness) approveProposalEndToEnd(ctx context.Context, pairingR
 	_ = json.Unmarshal(appRec.Body.Bytes(), &summary)
 
 	return summary, appRec.Code, appRec.Body.String()
+}
+
+func (h *leaseTestHarness) executeInteractiveVaultRead(ctx context.Context, grantID string, epoch, revision int64) (vaultExecuteHTTPResponse, int, string) {
+	h.t.Helper()
+
+	flags := byte(vaultWebAuthnFlagUP | vaultWebAuthnFlagUV | vaultWebAuthnFlagBE | vaultWebAuthnFlagBS)
+
+	pUnl := issueTestVaultPermit(ctx, h.t, h.srv, h.resourceURL, h.cookie, h.csrf, vaultActionUnlock, epoch, revision, nil, h.credID, h.edPriv, vaultCOSEAlgEdDSA, flags, 0)
+	uBody, _ := json.Marshal(vaultUnlockHTTPRequest{PermitID: pUnl, Action: vaultActionUnlock, ExpectedEpoch: epoch, ExpectedRevision: revision})
+	uReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/unlock", bytes.NewReader(uBody))
+	uReq.Header.Set("Origin", h.resourceURL)
+	uReq.Header.Set(vaultCSRFHeader, h.csrf)
+	uReq.AddCookie(h.cookie)
+
+	uRec := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(uRec, uReq)
+
+	if uRec.Code != http.StatusOK {
+		return vaultExecuteHTTPResponse{}, uRec.Code, uRec.Body.String()
+	}
+
+	var unl vaultUnlockHTTPResponse
+	_ = json.Unmarshal(uRec.Body.Bytes(), &unl)
+
+	var blobBytes []byte
+
+	for _, g := range unl.Grants {
+		if g.GrantID == grantID {
+			blobBytes, _ = decodeCanonicalBase64URLRange(g.Blob, 1, grantseal.MaxSealedGrantBlobBytes)
+			break
+		}
+	}
+
+	if len(blobBytes) == 0 {
+		h.t.Fatalf("missing unlocked grant blob %s", grantID)
+	}
+
+	reqRaw := json.RawMessage(`{"tool":"gmail_search","arguments":{"account":"lease-alice@example.test","query":"interactive","include_metadata":false}}`)
+	reqDigest := sha256.Sum256(reqRaw)
+	deadline := uint64(h.currentTime().Add(60 * time.Second).Unix())
+
+	proposal := custodyProposalHTTP{
+		Action:     "mcp_read",
+		ClientID:   vaultExecuteClientID,
+		AllowedOps: []string{toolGmailSearch},
+		ResourceConstraints: map[string]string{
+			custodyConstraintProvider: string(ProviderGoogle),
+			custodyConstraintAccount:  "lease-alice@example.test",
+			custodyConstraintTool:     toolGmailSearch,
+		},
+		MaxCalls:    1,
+		Deadline:    deadline,
+		RequestHash: encodeCanonicalBase64URL(reqDigest[:]),
+	}
+
+	pOffer := issueTestVaultPermit(ctx, h.t, h.srv, h.resourceURL, h.cookie, h.csrf, vaultActionExecute, epoch, revision, reqDigest[:], h.credID, h.edPriv, vaultCOSEAlgEdDSA, flags, 0)
+	offBody, _ := json.Marshal(vaultGrantOfferHTTPRequest{
+		PermitID:         pOffer,
+		ExpectedEpoch:    epoch,
+		ExpectedRevision: revision,
+		Proposal:         proposal,
+	})
+	oReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/grants/"+grantID+"/offer", bytes.NewReader(offBody))
+	oReq.Header.Set("Origin", h.resourceURL)
+	oReq.Header.Set(vaultCSRFHeader, h.csrf)
+	oReq.AddCookie(h.cookie)
+
+	oRec := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(oRec, oReq)
+
+	if oRec.Code != http.StatusOK {
+		return vaultExecuteHTTPResponse{}, oRec.Code, oRec.Body.String()
+	}
+
+	var offResp vaultGrantOfferHTTPResponse
+	_ = json.Unmarshal(oRec.Body.Bytes(), &offResp)
+
+	dek, bind, err := grantseal.OpenGrantDEK(h.xPriv, blobBytes)
+	if err != nil {
+		h.t.Fatalf("OpenGrantDEK interactive: %v", err)
+	}
+	defer clear(dek)
+
+	bootID, _ := decodeCanonicalBase64URL(offResp.BootID, grantseal.IDSize)
+	ch, _ := decodeCanonicalBase64URL(offResp.Challenge, grantseal.ChallengeSize)
+	gPubRaw, _ := decodeCanonicalBase64URL(offResp.GuestPublicKey, grantseal.PublicKeySize)
+	gPub, _ := grantseal.ParsePublicKey(gPubRaw)
+
+	tBytes, err := (grantseal.GuestOfferTranscript{
+		Binding:    bind,
+		BlobDigest: sha256.Sum256(blobBytes),
+		Proposal: grantseal.OperationProposal{
+			Action:              proposal.Action,
+			ClientID:            proposal.ClientID,
+			SID:                 "",
+			AllowedOps:          proposal.AllowedOps,
+			ResourceConstraints: proposal.ResourceConstraints,
+			MaxCalls:            proposal.MaxCalls,
+			Deadline:            proposal.Deadline,
+			RequestHash:         reqDigest,
+		},
+		BootID:         bootID,
+		Challenge:      ch,
+		GuestPublicKey: gPub,
+		OfferExpiry:    offResp.OfferExpiry,
+	}).MarshalBinary()
+	if err != nil {
+		h.t.Fatalf("MarshalBinary interactive T: %v", err)
+	}
+
+	frame, err := grantseal.SealGuestUse(gPub, dek, tBytes)
+	if err != nil {
+		h.t.Fatalf("SealGuestUse interactive: %v", err)
+	}
+
+	pExec := issueTestVaultPermit(ctx, h.t, h.srv, h.resourceURL, h.cookie, h.csrf, vaultActionExecute, epoch, revision, reqDigest[:], h.credID, h.edPriv, vaultCOSEAlgEdDSA, flags, 0)
+	exBody, _ := json.Marshal(vaultExecuteHTTPRequest{
+		PermitID:         pExec,
+		ExpectedEpoch:    epoch,
+		ExpectedRevision: revision,
+		OfferID:          offResp.OfferID,
+		GuestFrame:       encodeCanonicalBase64URL(frame),
+		Request:          reqRaw,
+	})
+	exReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/execute", bytes.NewReader(exBody))
+	exReq.Header.Set("Origin", h.resourceURL)
+	exReq.Header.Set(vaultCSRFHeader, h.csrf)
+	exReq.AddCookie(h.cookie)
+
+	exRec := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(exRec, exReq)
+
+	var out vaultExecuteHTTPResponse
+	_ = json.Unmarshal(exRec.Body.Bytes(), &out)
+
+	return out, exRec.Code, exRec.Body.String()
 }
 
 func (h *leaseTestHarness) mcpInit(ctx context.Context, bearer string) string {
@@ -990,5 +1248,272 @@ func TestLeaseHTTPProposalValidationAndDirectBoundaries(t *testing.T) {
 
 	if ownerDelRec.Code != http.StatusNoContent {
 		t.Fatalf("owner DELETE /leases/v1/{id} = %d, want 204", ownerDelRec.Code)
+	}
+}
+
+func TestLeaseHTTP_ProposalLimitPresenceAndBounds(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	h := newLeaseTestHarness(ctx, t, "memory", true)
+	h.enrollVaultAndGoogleGrant(ctx)
+
+	cases := []struct {
+		name         string
+		httpBody     string
+		toolArgs     map[string]any
+		wantOK       bool
+		wantDurSec   int64
+		wantMaxCalls int64
+	}{
+		{
+			name:         "omitted_uses_defaults",
+			httpBody:     `{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"]}`,
+			toolArgs:     map[string]any{"provider": "google", "account": "lease-alice@example.test", "allowed_ops": []string{"gmail_search"}},
+			wantOK:       true,
+			wantDurSec:   3600,
+			wantMaxCalls: 100,
+		},
+		{
+			name:     "explicit_zero_duration_rejected",
+			httpBody: `{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":0}`,
+			toolArgs: map[string]any{"provider": "google", "account": "lease-alice@example.test", "allowed_ops": []string{"gmail_search"}, "duration_s": 0},
+			wantOK:   false,
+		},
+		{
+			name:     "explicit_zero_max_calls_rejected",
+			httpBody: `{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"max_calls":0}`,
+			toolArgs: map[string]any{"provider": "google", "account": "lease-alice@example.test", "allowed_ops": []string{"gmail_search"}, "max_calls": 0},
+			wantOK:   false,
+		},
+		{
+			name:     "explicit_null_duration_rejected",
+			httpBody: `{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":null}`,
+			toolArgs: map[string]any{"provider": "google", "account": "lease-alice@example.test", "allowed_ops": []string{"gmail_search"}, "duration_s": nil},
+			wantOK:   false,
+		},
+		{
+			name:     "negative_duration_rejected",
+			httpBody: `{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":-1}`,
+			toolArgs: map[string]any{"provider": "google", "account": "lease-alice@example.test", "allowed_ops": []string{"gmail_search"}, "duration_s": -1},
+			wantOK:   false,
+		},
+		{
+			name:     "negative_max_calls_rejected",
+			httpBody: `{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"max_calls":-1}`,
+			toolArgs: map[string]any{"provider": "google", "account": "lease-alice@example.test", "allowed_ops": []string{"gmail_search"}, "max_calls": -1},
+			wantOK:   false,
+		},
+		{
+			name:         "min_bounds_1_and_1",
+			httpBody:     `{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":1,"max_calls":1}`,
+			toolArgs:     map[string]any{"provider": "google", "account": "lease-alice@example.test", "allowed_ops": []string{"gmail_search"}, "duration_s": 1, "max_calls": 1},
+			wantOK:       true,
+			wantDurSec:   1,
+			wantMaxCalls: 1,
+		},
+		{
+			name:         "max_bounds_3600_and_100",
+			httpBody:     `{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":3600,"max_calls":100}`,
+			toolArgs:     map[string]any{"provider": "google", "account": "lease-alice@example.test", "allowed_ops": []string{"gmail_search"}, "duration_s": 3600, "max_calls": 100},
+			wantOK:       true,
+			wantDurSec:   3600,
+			wantMaxCalls: 100,
+		},
+		{
+			name:     "over_limit_duration_3601_rejected",
+			httpBody: `{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"duration_s":3601}`,
+			toolArgs: map[string]any{"provider": "google", "account": "lease-alice@example.test", "allowed_ops": []string{"gmail_search"}, "duration_s": 3601},
+			wantOK:   false,
+		},
+		{
+			name:     "over_limit_max_calls_101_rejected",
+			httpBody: `{"provider":"google","account":"lease-alice@example.test","allowed_ops":["gmail_search"],"max_calls":101}`,
+			toolArgs: map[string]any{"provider": "google", "account": "lease-alice@example.test", "allowed_ops": []string{"gmail_search"}, "max_calls": 101},
+			wantOK:   false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("http_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			jwt, _, famID := h.issueBrokerFamily(ctx, "cli-lim-http-"+tc.name, []string{scopeRead}, 24*time.Hour)
+			defer h.srv.leases.RevokeByFamily(famID, "cleanup")
+
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals", strings.NewReader(tc.httpBody))
+			req.Header.Set("Authorization", "Bearer "+jwt)
+
+			rec := httptest.NewRecorder()
+			h.srv.Handler().ServeHTTP(rec, req)
+
+			if tc.wantOK {
+				if rec.Code != http.StatusCreated {
+					t.Fatalf("HTTP %s = %d (%s), want 201", tc.name, rec.Code, rec.Body.String())
+				}
+
+				var resp leaseProposalCreateHTTPResponse
+				if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+					t.Fatalf("decode response: %v", err)
+				}
+
+				if resp.RequestedDurationS != tc.wantDurSec || resp.MaxCalls != tc.wantMaxCalls {
+					t.Fatalf("HTTP %s limits = (%d, %d), want (%d, %d)", tc.name, resp.RequestedDurationS, resp.MaxCalls, tc.wantDurSec, tc.wantMaxCalls)
+				}
+			} else if rec.Code != http.StatusBadRequest {
+				t.Fatalf("HTTP %s = %d (%s), want 400", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+
+		t.Run("mcp_tool_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			jwt, _, famID := h.issueBrokerFamily(ctx, "cli-lim-tool-"+tc.name, []string{scopeRead}, 24*time.Hour)
+			defer h.srv.leases.RevokeByFamily(famID, "cleanup")
+
+			sessID := h.mcpInit(ctx, jwt)
+			_, rpc := h.mcpCall(ctx, jwt, sessID, toolNameWorkitLeaseRequest, tc.toolArgs)
+
+			if tc.wantOK {
+				if rpc.Error != nil {
+					t.Fatalf("tool %s rpc error: %+v", tc.name, rpc.Error)
+				}
+
+				rawRes, _ := json.Marshal(rpc.Result)
+
+				var callRes mcpToolResult
+				if err := json.Unmarshal(rawRes, &callRes); err != nil {
+					t.Fatalf("unmarshal tool result: %v", err)
+				}
+
+				if callRes.IsError {
+					t.Fatalf("tool %s returned isError=true: %+v", tc.name, callRes)
+				}
+
+				rawStruct, _ := json.Marshal(callRes.StructuredContent)
+
+				var resp leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(rawStruct, &resp)
+
+				if resp.RequestedDurationS != tc.wantDurSec || resp.MaxCalls != tc.wantMaxCalls {
+					t.Fatalf("tool %s limits = (%d, %d), want (%d, %d)", tc.name, resp.RequestedDurationS, resp.MaxCalls, tc.wantDurSec, tc.wantMaxCalls)
+				}
+			} else if rpc.Error == nil {
+				rawRes, _ := json.Marshal(rpc.Result)
+
+				var callRes mcpToolResult
+				_ = json.Unmarshal(rawRes, &callRes)
+
+				if !callRes.IsError {
+					t.Fatalf("tool %s succeeded unexpectedly: %+v", tc.name, callRes)
+				}
+			}
+		})
+	}
+}
+
+func TestLeaseManager_CreateProposalConcurrentCloseRace(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+
+	// Exercise concurrent CreateProposal vs RevokeByFamily and Close() under -race (Finding 9).
+	for iter := range 16 {
+		h := newLeaseTestHarness(ctx, t, "memory", true)
+		h.enrollVaultAndGoogleGrant(ctx)
+
+		_, _, famID := h.issueBrokerFamily(ctx, "cli-race", []string{scopeRead}, 24*time.Hour)
+		claims := TokenClaims{
+			Issuer:         h.resourceURL,
+			Subject:        h.sub,
+			ClientID:       "cli-race",
+			SessionID:      famID,
+			Scopes:         []string{scopeRead},
+			UpstreamIssuer: h.planeA.issuer,
+		}
+
+		start := make(chan struct{})
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		var gotDigest [sha256.Size]byte
+		var gotErr error
+
+		go func() {
+			defer wg.Done()
+
+			<-start
+
+			prop, _, err := h.srv.leases.CreateProposal(ctx, claims, leaseProposalInput{
+				Provider:   ProviderGoogle,
+				Account:    "lease-alice@example.test",
+				AllowedOps: []string{toolGmailSearch},
+			})
+			gotErr = err
+
+			if prop != nil {
+				gotDigest = prop.proposalDigest
+			}
+		}()
+
+		go func() {
+			defer wg.Done()
+
+			<-start
+
+			if iter%2 == 0 {
+				h.srv.leases.RevokeByFamily(famID, "concurrent_revoke")
+			} else {
+				h.srv.leases.Close()
+			}
+		}()
+
+		close(start)
+		wg.Wait()
+
+		if gotErr == nil && gotDigest == ([sha256.Size]byte{}) {
+			t.Fatalf("iter %d: CreateProposal returned zeroed proposalDigest after concurrent cleanup!", iter)
+		}
+	}
+}
+
+func TestLeaseUnauthorizedTransport_HardBudget(t *testing.T) {
+	t.Parallel()
+
+	var upstreamHits atomic.Int64
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	rt := &leaseUnauthorizedTransport{
+		base:        srv.Client().Transport,
+		maxRequests: 1,
+	}
+
+	req1, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/first", nil)
+
+	resp1, err1 := rt.RoundTrip(req1)
+	if err1 != nil {
+		t.Fatalf("1st RoundTrip failed: %v", err1)
+	}
+	_ = resp1.Body.Close()
+
+	req2, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/second", nil)
+
+	resp2, err2 := rt.RoundTrip(req2)
+	if resp2 != nil {
+		_ = resp2.Body.Close()
+	}
+
+	if !errors.Is(err2, errLeaseHTTPBudgetExceeded) {
+		t.Fatalf("2nd RoundTrip err = %v, want %v", err2, errLeaseHTTPBudgetExceeded)
+	}
+
+	if upstreamHits.Load() != 1 {
+		t.Fatalf("upstreamHits = %d, want 1", upstreamHits.Load())
 	}
 }

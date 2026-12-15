@@ -450,6 +450,9 @@ func NewServer(cfg Config) (*Server, error) {
 			vaultGrants.onGrantDeleted = func(tenant TenantKey, grantID []byte) {
 				leaseMgr.RevokeByGrant(tenant, grantID, "grant_deleted")
 			}
+			vaultGrants.onGrantReplaced = func(tenant TenantKey, grantID []byte, newGen int64, ownerOpSeq uint64) {
+				leaseMgr.NotifyGrantReplaced(tenant, grantID, newGen, ownerOpSeq)
+			}
 		}
 
 		if custodyEngine != nil {

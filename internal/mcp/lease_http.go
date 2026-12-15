@@ -28,8 +28,8 @@ type leaseProposalCreateHTTPRequest struct {
 	Account             string            `json:"account"`
 	AllowedOps          []string          `json:"allowed_ops"`
 	ResourceConstraints map[string]string `json:"resource_constraints,omitempty"`
-	DurationS           int64             `json:"duration_s,omitempty"`
-	MaxCalls            int64             `json:"max_calls,omitempty"`
+	DurationS           optionalInt64     `json:"duration_s,omitempty"`
+	MaxCalls            optionalInt64     `json:"max_calls,omitempty"`
 }
 
 type leaseProposalCreateHTTPResponse struct {
@@ -55,14 +55,17 @@ type leaseProposalLookupHTTPResponse struct {
 	PairingRef          string                         `json:"pairing_ref"`
 	ProposalDigest      string                         `json:"proposal_digest"`
 	ClientID            string                         `json:"client_id"`
+	SID                 string                         `json:"sid"`
 	Provider            Provider                       `json:"provider"`
 	Account             string                         `json:"account"`
 	AllowedOps          []string                       `json:"allowed_ops"`
 	ResourceConstraints map[string]string              `json:"resource_constraints"`
 	RequestedDurationS  int64                          `json:"requested_duration_s"`
 	MaxCalls            int64                          `json:"max_calls"`
+	DataCategories      []string                       `json:"data_categories"`
 	DisclosureSummary   string                         `json:"disclosure_summary"`
 	ExpiresAt           time.Time                      `json:"expires_at"`
+	MaxExpiresAt        time.Time                      `json:"max_expires_at"`
 	Grant               *vaultManifestGrantSummaryHTTP `json:"grant,omitempty"`
 }
 
@@ -211,25 +214,30 @@ func (s *Server) handleLeaseProposalLookup(w http.ResponseWriter, r *http.Reques
 	}
 	defer clear(refBytes)
 
-	prop, grantSummary, err := s.leases.LookupProposal(r.Context(), sess, refBytes)
+	lookupRes, err := s.leases.LookupProposal(r.Context(), sess, refBytes)
 	if err != nil {
 		writeLeaseHTTPError(w, err)
 		return
 	}
 
+	prop := lookupRes.proposal
+
 	writeJSONResponse(w, http.StatusOK, leaseProposalLookupHTTPResponse{
 		PairingRef:          req.PairingRef,
 		ProposalDigest:      encodeCanonicalBase64URL(prop.proposalDigest[:]),
 		ClientID:            prop.clientID,
+		SID:                 prop.sid,
 		Provider:            prop.provider,
 		Account:             prop.account,
 		AllowedOps:          cloneStringSlice(prop.allowedOps),
 		ResourceConstraints: cloneStringMap(prop.resourceConstraints),
 		RequestedDurationS:  int64(prop.requestedDuration / time.Second),
 		MaxCalls:            prop.maxCalls,
+		DataCategories:      cloneStringSlice(prop.dataCategories),
 		DisclosureSummary:   prop.disclosureSummary,
 		ExpiresAt:           prop.expiresAt,
-		Grant:               grantSummary,
+		MaxExpiresAt:        lookupRes.maxExpiresAt,
+		Grant:               lookupRes.grant,
 	})
 }
 
@@ -286,7 +294,7 @@ func (s *Server) handleLeaseProposalOffer(w http.ResponseWriter, r *http.Request
 	}
 
 	// Look up the immutable proposal digest first so the one-use lease_approve permit is cryptographically bound to it.
-	prop, _, lookupErr := s.leases.LookupProposal(r.Context(), sess, refBytes)
+	lookupRes, lookupErr := s.leases.LookupProposal(r.Context(), sess, refBytes)
 	if lookupErr != nil {
 		writeLeaseHTTPError(w, lookupErr)
 		return
@@ -299,7 +307,7 @@ func (s *Server) handleLeaseProposalOffer(w http.ResponseWriter, r *http.Request
 		leaseActionApprove,
 		req.ExpectedEpoch,
 		req.ExpectedRevision,
-		prop.proposalDigest[:],
+		lookupRes.proposal.proposalDigest[:],
 	); permitErr != nil {
 		writeVaultPermitError(w, permitErr)
 		return
@@ -371,7 +379,7 @@ func (s *Server) handleLeaseApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	prop, _, lookupErr := s.leases.LookupProposal(r.Context(), sess, refBytes)
+	lookupRes, lookupErr := s.leases.LookupProposal(r.Context(), sess, refBytes)
 	if lookupErr != nil {
 		writeLeaseHTTPError(w, lookupErr)
 		return
@@ -385,7 +393,7 @@ func (s *Server) handleLeaseApprove(w http.ResponseWriter, r *http.Request) {
 		leaseActionApprove,
 		req.ExpectedEpoch,
 		req.ExpectedRevision,
-		prop.proposalDigest[:],
+		lookupRes.proposal.proposalDigest[:],
 	); permitErr != nil {
 		writeVaultPermitError(w, permitErr)
 		return
