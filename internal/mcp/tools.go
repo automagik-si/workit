@@ -46,6 +46,7 @@ const (
 	doctorStatusUnavailable      = "unavailable"
 	doctorStatusNotConnected     = "not_connected"
 	doctorStatusAmbiguousAccount = "ambiguous_account"
+	doctorStatusLocked           = "locked"
 	doctorWritesDisabledReadOnly = "disabled_readonly_server"
 	doctorWritesMissingScope     = "missing_write_scope"
 	doctorWritesAllowedUntested  = "allowed, not tested"
@@ -970,6 +971,15 @@ func (r *toolRegistry) toolConnectionStatus(ctx context.Context, claims TokenCla
 		"providers":   r.connections.providerAvailability(),
 	}
 
+	sealedHeads, sealedErr := r.connections.listGrantHeads(ctx, claims.TenantKey())
+	if sealedErr != nil {
+		return nil, sealedErr
+	}
+
+	if sealedGrants := redactSealedGrantHeads(sealedHeads); len(sealedGrants) > 0 {
+		out["sealed_grants"] = sealedGrants
+	}
+
 	if !args.Check {
 		return out, nil
 	}
@@ -987,7 +997,18 @@ func (r *toolRegistry) toolConnectionStatus(ctx context.Context, claims TokenCla
 	)
 
 	if r.providerConfigured(ProviderGoogle) {
-		targetAccount, status := selectDoctorAccount(list, ProviderGoogle, args.Account)
+		targetAccount, status, resolveErr := r.resolveDoctorAccount(
+			ctx,
+			claims.TenantKey(),
+			list,
+			sealedHeads,
+			ProviderGoogle,
+			args.Account,
+		)
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+
 		if status != "" {
 			googleResult = status
 		} else {
@@ -1002,7 +1023,18 @@ func (r *toolRegistry) toolConnectionStatus(ctx context.Context, claims TokenCla
 	}
 
 	if r.providerConfigured(ProviderM365) {
-		targetAccount, status := selectDoctorAccount(list, ProviderM365, args.Account)
+		targetAccount, status, resolveErr := r.resolveDoctorAccount(
+			ctx,
+			claims.TenantKey(),
+			list,
+			sealedHeads,
+			ProviderM365,
+			args.Account,
+		)
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+
 		if status != "" {
 			m365Result = status
 		} else {
@@ -1047,15 +1079,26 @@ func (r *toolRegistry) toolConnectionStatus(ctx context.Context, claims TokenCla
 	return out, nil
 }
 
-func selectDoctorAccount(connections []redactedConnection, provider Provider, requested string) (string, string) {
-	var matched []redactedConnection
-
-	otherProviderMatch := false
+func (r *toolRegistry) resolveDoctorAccount(
+	ctx context.Context,
+	tenant TenantKey,
+	connections []redactedConnection,
+	sealedHeads []GrantHead,
+	provider Provider,
+	requested string,
+) (string, string, error) {
 	reqTrimmed := strings.TrimSpace(requested)
+
+	var (
+		providerShared      []redactedConnection
+		providerSealedCount int
+		otherSealedProvs    = make(map[Provider]struct{})
+		otherProviderMatch  bool
+	)
 
 	for _, conn := range connections {
 		if conn.Provider == provider {
-			matched = append(matched, conn)
+			providerShared = append(providerShared, conn)
 			continue
 		}
 
@@ -1064,27 +1107,73 @@ func selectDoctorAccount(connections []redactedConnection, provider Provider, re
 		}
 	}
 
-	if len(matched) == 0 {
-		return "", doctorStatusNotConnected
+	for _, head := range sealedHeads {
+		if head.Provider == provider {
+			providerSealedCount++
+			continue
+		}
+
+		otherSealedProvs[head.Provider] = struct{}{}
+	}
+
+	if reqTrimmed != "" && providerSealedCount > 0 {
+		matchedSealed, err := r.connections.hasSealedGrantForAccount(ctx, tenant, provider, reqTrimmed)
+		if err != nil {
+			return "", "", err
+		}
+
+		if matchedSealed {
+			return "", doctorStatusLocked, nil
+		}
 	}
 
 	if reqTrimmed != "" {
-		for _, conn := range matched {
+		for _, conn := range providerShared {
 			if strings.EqualFold(strings.TrimSpace(conn.Account), reqTrimmed) {
-				return conn.Account, ""
+				return conn.Account, "", nil
 			}
 		}
 
 		if !otherProviderMatch {
-			return "", doctorStatusNotConnected
+			for otherProv := range otherSealedProvs {
+				matchedOther, err := r.connections.hasSealedGrantForAccount(ctx, tenant, otherProv, reqTrimmed)
+				if err != nil {
+					return "", "", err
+				}
+
+				if matchedOther {
+					otherProviderMatch = true
+					break
+				}
+			}
+		}
+
+		if !otherProviderMatch {
+			if len(providerShared) == 0 && providerSealedCount > 0 {
+				return "", doctorStatusLocked, nil
+			}
+
+			return "", doctorStatusNotConnected, nil
 		}
 	}
 
-	if len(matched) > 1 {
-		return "", doctorStatusAmbiguousAccount
+	if providerSealedCount > 0 {
+		if len(providerShared) > 0 {
+			return "", doctorStatusAmbiguousAccount, nil
+		}
+
+		return "", doctorStatusLocked, nil
 	}
 
-	return matched[0].Account, ""
+	if len(providerShared) == 0 {
+		return "", doctorStatusNotConnected, nil
+	}
+
+	if len(providerShared) > 1 {
+		return "", doctorStatusAmbiguousAccount, nil
+	}
+
+	return providerShared[0].Account, "", nil
 }
 
 func (r *toolRegistry) probeGoogleDoctor(ctx context.Context, tenant TenantKey, account string) (any, error) {
@@ -1098,7 +1187,9 @@ func (r *toolRegistry) probeGoogleDoctor(ctx context.Context, tenant TenantKey, 
 		}
 
 		switch {
-		case errors.Is(err, errNoConnectedAccount), errors.Is(err, ErrCredentialNotFound):
+		case errors.Is(err, errSealedGrantUnlockRequired):
+			return doctorStatusLocked, nil
+		case errors.Is(err, errNoConnectedAccount), errors.Is(err, ErrCredentialNotFound), errors.Is(err, errSharedCustodyDisabled):
 			return doctorStatusNotConnected, nil
 		case errors.Is(err, errMultipleConnectedAccounts):
 			return doctorStatusAmbiguousAccount, nil
@@ -1242,7 +1333,9 @@ func (r *toolRegistry) probeM365Doctor(ctx context.Context, tenant TenantKey, ac
 		}
 
 		switch {
-		case errors.Is(err, errNoConnectedAccount), errors.Is(err, ErrCredentialNotFound):
+		case errors.Is(err, errSealedGrantUnlockRequired):
+			return doctorStatusLocked, nil
+		case errors.Is(err, errNoConnectedAccount), errors.Is(err, ErrCredentialNotFound), errors.Is(err, errSharedCustodyDisabled):
 			return doctorStatusNotConnected, nil
 		case errors.Is(err, errMultipleConnectedAccounts):
 			return doctorStatusAmbiguousAccount, nil
@@ -1495,6 +1588,8 @@ func doctorNextStep(googleResult, m365Result any, canWriteScope, readOnly bool, 
 			}
 
 			return "Call workit_connect_provider to link a Google Workspace account."
+		case doctorStatusLocked:
+			return "Unlock the sealed Google Workspace connection before calling workspace tools."
 		case doctorStatusAmbiguousAccount:
 			return "Specify account in workit_connection_status to test a specific linked account."
 		}
@@ -1545,6 +1640,8 @@ func doctorNextStep(googleResult, m365Result any, canWriteScope, readOnly bool, 
 			}
 
 			return "Call workit_connect_provider to link a Microsoft 365 account."
+		case doctorStatusLocked:
+			return "Unlock the sealed Microsoft 365 connection before calling workspace tools."
 		case doctorStatusAmbiguousAccount:
 			return "Specify account in workit_connection_status to test a specific linked account."
 		}

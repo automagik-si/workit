@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -78,6 +79,8 @@ type connectionManagerConfig struct {
 	BaseURL            string
 	MasterKey          []byte
 	TokenStore         ProviderTokenStore
+	GrantStore         GrantStore
+	CustodyPolicy      CustodyPolicy
 	GoogleClientID     string
 	GoogleClientSecret string
 	GoogleAuthURL      string
@@ -91,10 +94,17 @@ type connectionManagerConfig struct {
 	Now                func() time.Time
 }
 
+type disconnectWatermark struct {
+	at  time.Time
+	seq uint64
+}
+
 type connectionManager struct {
 	baseURL            string
 	masterKey          []byte
 	store              ProviderTokenStore
+	grants             GrantStore
+	policy             CustodyPolicy
 	providers          *providerFactory
 	googleClientID     string
 	googleClientSecret string
@@ -108,8 +118,14 @@ type connectionManager struct {
 	httpClient         *http.Client
 	nowFn              func() time.Time
 
-	mu         sync.Mutex
-	usedNonces map[string]time.Time
+	mu                sync.Mutex
+	usedNonces        map[string]time.Time
+	sealedBeginTxs    map[string]SealedPendingTx
+	sealedCallbackTxs map[string]SealedPendingTx
+	sealedGrantLocks  map[string]*sync.Mutex
+	canceledGrants    map[string]time.Time
+	disconnectSeq     uint64
+	disconnectedAt    map[memoryCredKey]disconnectWatermark
 }
 
 type connectionStartTicket struct {
@@ -119,6 +135,8 @@ type connectionStartTicket struct {
 	Readonly  *bool     `json:"readonly,omitempty"`
 	Scopes    []string  `json:"scopes"`
 	Nonce     string    `json:"nonce"`
+	StartedAt time.Time `json:"started_at"`
+	StartSeq  uint64    `json:"start_seq"`
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
@@ -129,6 +147,8 @@ type connectionPendingState struct {
 	Scopes       []string  `json:"scopes"`
 	BindingHash  string    `json:"binding_hash"`
 	Nonce        string    `json:"nonce"`
+	StartedAt    time.Time `json:"started_at"`
+	StartSeq     uint64    `json:"start_seq"`
 	ExpiresAt    time.Time `json:"expires_at"`
 }
 
@@ -148,6 +168,38 @@ type redactedConnection struct {
 	Account   string    `json:"account"`
 	Scopes    []string  `json:"scopes,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type redactedSealedGrant struct {
+	GrantID    string      `json:"grant_id"`
+	Provider   Provider    `json:"provider"`
+	Mode       CustodyMode `json:"mode"`
+	State      GrantState  `json:"state"`
+	Generation int64       `json:"generation"`
+	ExpiresAt  time.Time   `json:"expires_at"`
+}
+
+// SealedStartRequest initiates a sealed-custody (client or vault) provider OAuth flow.
+type SealedStartRequest struct {
+	GrantID       []byte
+	Mode          CustodyMode
+	VaultID       []byte
+	Epoch         int64
+	Tenant        TenantKey
+	Provider      Provider
+	RecipientHash []byte
+	Services      []string
+	Readonly      *bool
+	Sink          GrantSink
+}
+
+// SealedStartResponse returns the opaque begin handle and consent URL for a sealed flow.
+type SealedStartResponse struct {
+	GrantID     []byte
+	BeginHandle string
+	AuthURL     string
+	ExpiresAt   time.Time
+	Scopes      []string
 }
 
 func newConnectionManager(cfg connectionManagerConfig) (*connectionManager, error) {
@@ -200,6 +252,8 @@ func newConnectionManager(cfg connectionManagerConfig) (*connectionManager, erro
 		baseURL:            strings.TrimRight(cfg.BaseURL, "/"),
 		masterKey:          connKey,
 		store:              cfg.TokenStore,
+		grants:             cfg.GrantStore,
+		policy:             cfg.CustodyPolicy,
 		googleClientID:     strings.TrimSpace(cfg.GoogleClientID),
 		googleClientSecret: strings.TrimSpace(cfg.GoogleClientSecret),
 		googleAuthURL:      googleAuthURL,
@@ -212,6 +266,11 @@ func newConnectionManager(cfg connectionManagerConfig) (*connectionManager, erro
 		httpClient:         httpClient,
 		nowFn:              nowFn,
 		usedNonces:         make(map[string]time.Time),
+		sealedBeginTxs:     make(map[string]SealedPendingTx),
+		sealedCallbackTxs:  make(map[string]SealedPendingTx),
+		sealedGrantLocks:   make(map[string]*sync.Mutex),
+		canceledGrants:     make(map[string]time.Time),
+		disconnectedAt:     make(map[memoryCredKey]disconnectWatermark),
 	}, nil
 }
 
@@ -242,6 +301,10 @@ func (m *connectionManager) providerAvailability() map[string]string {
 }
 
 func (m *connectionManager) listConnections(ctx context.Context, tenant TenantKey) ([]redactedConnection, error) {
+	if m.policy.SealedOnly {
+		return []redactedConnection{}, nil
+	}
+
 	creds, err := m.store.List(ctx, tenant)
 	if err != nil {
 		return nil, fmt.Errorf("list tenant connections: %w", err)
@@ -260,11 +323,361 @@ func (m *connectionManager) listConnections(ctx context.Context, tenant TenantKe
 	return out, nil
 }
 
+func (m *connectionManager) listGrantHeads(ctx context.Context, tenant TenantKey) ([]GrantHead, error) {
+	if m.grants == nil {
+		return nil, nil
+	}
+
+	heads, err := m.grants.ListGrantsByOwner(ctx, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("list sealed grant heads: %w", err)
+	}
+
+	return heads, nil
+}
+
+func redactSealedGrantHeads(heads []GrantHead) []redactedSealedGrant {
+	if len(heads) == 0 {
+		return nil
+	}
+
+	out := make([]redactedSealedGrant, 0, len(heads))
+	for _, head := range heads {
+		out = append(out, redactedSealedGrant{
+			GrantID:    base64.RawURLEncoding.EncodeToString(head.GrantID),
+			Provider:   head.Provider,
+			Mode:       head.Mode,
+			State:      head.State,
+			Generation: head.Generation,
+			ExpiresAt:  time.Unix(head.ExpiresAt, 0).UTC(),
+		})
+	}
+
+	return out
+}
+
+func (m *connectionManager) hasSealedGrantForAccount(
+	ctx context.Context,
+	tenant TenantKey,
+	provider Provider,
+	account string,
+) (bool, error) {
+	if m.grants == nil {
+		return false, nil
+	}
+
+	trimmed := strings.TrimSpace(account)
+	if trimmed == "" {
+		return false, nil
+	}
+
+	_, err := m.grants.GetGrantByAccount(ctx, tenant, provider, trimmed)
+	if err == nil {
+		return true, nil
+	}
+
+	if errors.Is(err, errGrantNotFound) {
+		return false, nil
+	}
+
+	return false, fmt.Errorf("check sealed grant for %s: %w", provider, err)
+}
+
+func (m *connectionManager) startSealedConnection(req SealedStartRequest) (SealedStartResponse, error) {
+	normTenant := req.Tenant.normalized()
+	if err := normTenant.Validate(); err != nil {
+		return SealedStartResponse{}, err
+	}
+
+	if err := req.Provider.Validate(); err != nil {
+		return SealedStartResponse{}, err
+	}
+
+	if err := validateSealedModeVaultEpoch(req.Mode, req.VaultID, req.Epoch); err != nil {
+		return SealedStartResponse{}, err
+	}
+
+	if len(req.RecipientHash) != grantHashLen {
+		return SealedStartResponse{}, fmt.Errorf("%w: recipient_hash must be %d bytes", errSealedTxInvalid, grantHashLen)
+	}
+
+	if req.Sink == nil {
+		return SealedStartResponse{}, fmt.Errorf("%w: sink is required", errSealedTxInvalid)
+	}
+
+	grantID := cloneBytes(req.GrantID)
+	if len(grantID) == 0 {
+		var genErr error
+
+		grantID, genErr = randomGrantID()
+		if genErr != nil {
+			return SealedStartResponse{}, genErr
+		}
+	} else if len(grantID) != grantIDLen {
+		return SealedStartResponse{}, fmt.Errorf("%w: grant_id must be %d bytes", errSealedTxInvalid, grantIDLen)
+	}
+
+	scopes, err := m.resolveProviderScopes(req.Provider, req.Services, req.Readonly)
+	if err != nil {
+		return SealedStartResponse{}, err
+	}
+
+	rawHandle, err := randomURLToken(sealedPendingHandleBytes)
+	if err != nil {
+		return SealedStartResponse{}, err
+	}
+
+	nonce, err := randomURLToken(16)
+	if err != nil {
+		return SealedStartResponse{}, err
+	}
+
+	now := m.nowFn().UTC()
+	expiresAt := now.Add(defaultSealedPendingTTL)
+	beginHandle := sealedBeginPrefix + rawHandle
+
+	tx := SealedPendingTx{
+		GrantID:         grantID,
+		Mode:            req.Mode,
+		VaultID:         cloneBytes(req.VaultID),
+		Epoch:           req.Epoch,
+		Tenant:          normTenant,
+		Provider:        req.Provider,
+		RecipientHash:   cloneBytes(req.RecipientHash),
+		Services:        cloneStringSlice(req.Services),
+		RequestedScopes: cloneStringSlice(scopes),
+		Readonly:        cloneBoolPtr(req.Readonly),
+		Nonce:           nonce,
+		CreatedAt:       now,
+		ExpiresAt:       expiresAt,
+		Sink:            req.Sink,
+	}
+
+	m.mu.Lock()
+	m.pruneSealedMapsLocked(now)
+	tx.StartSeq = m.disconnectSeq
+	m.sealedBeginTxs[beginHandle] = cloneSealedPendingTx(tx)
+	m.mu.Unlock()
+
+	beginURL := fmt.Sprintf(
+		"%s/connections/%s/begin?ticket=%s",
+		m.baseURL,
+		string(req.Provider),
+		url.QueryEscape(beginHandle),
+	)
+
+	return SealedStartResponse{
+		GrantID:     cloneBytes(grantID),
+		BeginHandle: beginHandle,
+		AuthURL:     beginURL,
+		ExpiresAt:   expiresAt,
+		Scopes:      scopes,
+	}, nil
+}
+
+func (m *connectionManager) sealedGrantLock(grantID []byte) *sync.Mutex {
+	grantHex := hex.EncodeToString(grantID)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.sealedGrantLocks == nil {
+		m.sealedGrantLocks = make(map[string]*sync.Mutex)
+	}
+
+	lock, ok := m.sealedGrantLocks[grantHex]
+	if !ok {
+		lock = &sync.Mutex{}
+		m.sealedGrantLocks[grantHex] = lock
+	}
+
+	return lock
+}
+
+func (m *connectionManager) cancelSealedGrant(tenant TenantKey, grantID []byte) {
+	if len(grantID) != grantIDLen {
+		return
+	}
+
+	grantLock := m.sealedGrantLock(grantID)
+	grantLock.Lock()
+	defer grantLock.Unlock()
+
+	normTenant := tenant.normalized()
+	grantHex := hex.EncodeToString(grantID)
+	now := m.nowFn().UTC()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.pruneSealedMapsLocked(now)
+
+	for handle, tx := range m.sealedBeginTxs {
+		if tx.Tenant == normTenant && hex.EncodeToString(tx.GrantID) == grantHex {
+			delete(m.sealedBeginTxs, handle)
+		}
+	}
+
+	for handle, tx := range m.sealedCallbackTxs {
+		if tx.Tenant == normTenant && hex.EncodeToString(tx.GrantID) == grantHex {
+			delete(m.sealedCallbackTxs, handle)
+		}
+	}
+
+	m.canceledGrants[grantHex] = now.Add(defaultConnStateTTL)
+}
+
+func (m *connectionManager) recordDisconnect(tenant TenantKey, provider Provider, account string) {
+	normTenant := tenant.normalized()
+
+	normAccount := normalizeAccount(account)
+	if normTenant.Validate() != nil || provider.Validate() != nil || normAccount == "" {
+		return
+	}
+
+	key := memoryCredKey{
+		issuer:   normTenant.Issuer,
+		subject:  normTenant.Subject,
+		provider: provider,
+		account:  normAccount,
+	}
+	now := m.nowFn().UTC()
+
+	m.mu.Lock()
+	m.pruneSealedMapsLocked(now)
+	m.disconnectSeq++
+	m.disconnectedAt[key] = disconnectWatermark{
+		at:  now,
+		seq: m.disconnectSeq,
+	}
+	m.mu.Unlock()
+}
+
+func (m *connectionManager) pruneSealedMapsLocked(now time.Time) {
+	for h, tx := range m.sealedBeginTxs {
+		if now.After(tx.ExpiresAt) {
+			delete(m.sealedBeginTxs, h)
+		}
+	}
+
+	for h, tx := range m.sealedCallbackTxs {
+		if now.After(tx.ExpiresAt) {
+			delete(m.sealedCallbackTxs, h)
+		}
+	}
+
+	for id, exp := range m.canceledGrants {
+		if now.After(exp) {
+			delete(m.canceledGrants, id)
+		}
+	}
+
+	cutoff := now.Add(-2 * defaultConnStateTTL)
+	for k, wm := range m.disconnectedAt {
+		if wm.at.Before(cutoff) {
+			delete(m.disconnectedAt, k)
+		}
+	}
+}
+
+func (m *connectionManager) isAccountDisconnectedSince(
+	tenant TenantKey,
+	provider Provider,
+	account string,
+	startedAt time.Time,
+	startSeq uint64,
+) bool {
+	normTenant := tenant.normalized()
+	key := memoryCredKey{
+		issuer:   normTenant.Issuer,
+		subject:  normTenant.Subject,
+		provider: provider,
+		account:  normalizeAccount(account),
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	wm, disconnected := m.disconnectedAt[key]
+	if !disconnected {
+		return false
+	}
+
+	if wm.seq > startSeq {
+		return true
+	}
+
+	if !startedAt.IsZero() && wm.at.After(startedAt) {
+		return true
+	}
+
+	return false
+}
+
+func (m *connectionManager) isSealedTxAborted(tx SealedPendingTx, provider Provider, account string) bool {
+	grantHex := hex.EncodeToString(tx.GrantID)
+	normTenant := tx.Tenant.normalized()
+	key := memoryCredKey{
+		issuer:   normTenant.Issuer,
+		subject:  normTenant.Subject,
+		provider: provider,
+		account:  normalizeAccount(account),
+	}
+	now := m.nowFn().UTC()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if exp, canceled := m.canceledGrants[grantHex]; canceled && !now.After(exp) {
+		return true
+	}
+
+	if wm, disconnected := m.disconnectedAt[key]; disconnected {
+		if wm.seq > tx.StartSeq || wm.at.After(tx.CreatedAt) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (m *connectionManager) resolveProviderScopes(provider Provider, services []string, readonly *bool) ([]string, error) {
+	switch provider {
+	case ProviderGoogle:
+		if !m.providerConfigured(ProviderGoogle) {
+			return nil, providerNotConfiguredErr(ProviderGoogle)
+		}
+
+		return resolveGoogleConnectionScopes(services, readonly)
+	case ProviderM365:
+		if !m.providerConfigured(ProviderM365) {
+			return nil, providerNotConfiguredErr(ProviderM365)
+		}
+
+		if readonly != nil && !*readonly {
+			return nil, errM365ReadOnlyRequired
+		}
+
+		scopes, err := msauth.OAuthScopes(true)
+		if err != nil {
+			return nil, fmt.Errorf("resolve m365 scopes: %w", err)
+		}
+
+		return scopes, nil
+	default:
+		return nil, fmt.Errorf("%w: %q", ErrInvalidProvider, string(provider))
+	}
+}
+
 func (m *connectionManager) startConnection(
 	tenant TenantKey,
 	provider Provider,
 	req startConnectionRequest,
 ) (startConnectionResponse, error) {
+	if m.policy.SealedOnly {
+		return startConnectionResponse{}, errSharedCustodyDisabled
+	}
+
 	if err := tenant.normalized().Validate(); err != nil {
 		return startConnectionResponse{}, err
 	}
@@ -278,34 +691,17 @@ func (m *connectionManager) startConnection(
 		return startConnectionResponse{}, err
 	}
 
-	expiresAt := m.nowFn().UTC().Add(defaultConnStateTTL)
+	now := m.nowFn().UTC()
+	expiresAt := now.Add(defaultConnStateTTL)
 
-	var scopes []string
-
-	switch provider {
-	case ProviderGoogle:
-		if !m.providerConfigured(ProviderGoogle) {
-			return startConnectionResponse{}, providerNotConfiguredErr(ProviderGoogle)
-		}
-
-		scopes, err = resolveGoogleConnectionScopes(req.Services, req.Readonly)
-		if err != nil {
-			return startConnectionResponse{}, err
-		}
-	case ProviderM365:
-		if !m.providerConfigured(ProviderM365) {
-			return startConnectionResponse{}, providerNotConfiguredErr(ProviderM365)
-		}
-
-		if req.Readonly != nil && !*req.Readonly {
-			return startConnectionResponse{}, errM365ReadOnlyRequired
-		}
-
-		scopes, err = msauth.OAuthScopes(true)
-		if err != nil {
-			return startConnectionResponse{}, fmt.Errorf("resolve m365 scopes: %w", err)
-		}
+	scopes, err := m.resolveProviderScopes(provider, req.Services, req.Readonly)
+	if err != nil {
+		return startConnectionResponse{}, err
 	}
+
+	m.mu.Lock()
+	startSeq := m.disconnectSeq
+	m.mu.Unlock()
 
 	ticket := connectionStartTicket{
 		Tenant:    tenant.normalized(),
@@ -314,6 +710,8 @@ func (m *connectionManager) startConnection(
 		Readonly:  req.Readonly,
 		Scopes:    scopes,
 		Nonce:     nonce,
+		StartedAt: now,
+		StartSeq:  startSeq,
 		ExpiresAt: expiresAt,
 	}
 
@@ -484,12 +882,14 @@ func (m *connectionManager) handleStartConnection(
 
 	resp, err := m.startConnection(claims.TenantKey(), provider, req)
 	if err != nil {
-		status := http.StatusBadRequest
-		if errors.Is(err, errProviderNotConfigured) {
-			status = http.StatusServiceUnavailable
+		switch {
+		case errors.Is(err, errSharedCustodyDisabled):
+			writeOAuthError(w, http.StatusForbidden, "shared_custody_disabled", err.Error())
+		case errors.Is(err, errProviderNotConfigured):
+			writeOAuthError(w, http.StatusServiceUnavailable, errCodeInvalidRequest, err.Error())
+		default:
+			writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, err.Error())
 		}
-
-		writeOAuthError(w, status, errCodeInvalidRequest, err.Error())
 
 		return
 	}
@@ -520,12 +920,51 @@ func (m *connectionManager) handleBeginGet(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	if isSealedBeginHandle(rawTicket) {
+		m.handleSealedBeginGet(w, provider, rawTicket)
+		return
+	}
+
+	if m.policy.SealedOnly {
+		writeConnectionHTML(w, http.StatusForbidden, "Shared Custody Disabled", "Shared custody connections are disabled on this server.")
+		return
+	}
+
 	ticket, err := m.openTicket(provider, rawTicket, false)
 	if err != nil {
 		writeConnectionHTML(w, http.StatusBadRequest, "Expired Connection Link", "This connection link has expired or was already used.")
 		return
 	}
 
+	m.issueBeginCookiesAndRender(w, provider, ticket, rawTicket)
+}
+
+func (m *connectionManager) handleSealedBeginGet(w http.ResponseWriter, provider Provider, rawHandle string) {
+	tx, err := m.peekSealedBeginTx(provider, rawHandle)
+	if err != nil {
+		writeConnectionHTML(w, http.StatusBadRequest, "Expired Connection Link", "This connection link has expired or was already used.")
+		return
+	}
+
+	ticket := connectionStartTicket{
+		Tenant:    tx.Tenant,
+		Provider:  tx.Provider,
+		Services:  cloneStringSlice(tx.Services),
+		Readonly:  cloneBoolPtr(tx.Readonly),
+		Scopes:    cloneStringSlice(tx.RequestedScopes),
+		Nonce:     tx.Nonce,
+		ExpiresAt: tx.ExpiresAt,
+	}
+
+	m.issueBeginCookiesAndRender(w, provider, ticket, rawHandle)
+}
+
+func (m *connectionManager) issueBeginCookiesAndRender(
+	w http.ResponseWriter,
+	provider Provider,
+	ticket connectionStartTicket,
+	rawTicket string,
+) {
 	bindSecret, err := randomURLToken(32)
 	if err != nil {
 		writeConnectionHTML(w, http.StatusInternalServerError, "Server Error", "Failed to initialize browser binding.")
@@ -587,6 +1026,16 @@ func (m *connectionManager) handleBeginPost(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	if isSealedBeginHandle(rawTicket) {
+		m.handleSealedBeginPost(w, r, provider, rawTicket, bindCookie.Value)
+		return
+	}
+
+	if m.policy.SealedOnly {
+		writeConnectionHTML(w, http.StatusForbidden, "Shared Custody Disabled", "Shared custody connections are disabled on this server.")
+		return
+	}
+
 	ticket, err := m.openTicket(provider, rawTicket, true)
 	if err != nil {
 		writeConnectionHTML(w, http.StatusBadRequest, "Expired Connection Link", "This connection link has expired or was already used.")
@@ -626,6 +1075,11 @@ func (m *connectionManager) handleBeginPost(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	startedAt := ticket.StartedAt
+	if startedAt.IsZero() {
+		startedAt = m.nowFn().UTC()
+	}
+
 	pending := connectionPendingState{
 		Tenant:       ticket.Tenant,
 		Provider:     provider,
@@ -633,6 +1087,8 @@ func (m *connectionManager) handleBeginPost(w http.ResponseWriter, r *http.Reque
 		Scopes:       ticket.Scopes,
 		BindingHash:  sha256Base64URL(bindCookie.Value),
 		Nonce:        stateNonce,
+		StartedAt:    startedAt,
+		StartSeq:     ticket.StartSeq,
 		ExpiresAt:    m.nowFn().UTC().Add(defaultConnStateTTL),
 	}
 
@@ -643,6 +1099,84 @@ func (m *connectionManager) handleBeginPost(w http.ResponseWriter, r *http.Reque
 	}
 
 	authURL := m.buildProviderAuthURL(provider, ticket.Scopes, sealedState, challenge)
+	redirectAfterConsent(w, r, authURL, "Connection approved", "Continue to "+providerDisplayName(provider))
+}
+
+func (m *connectionManager) handleSealedBeginPost(
+	w http.ResponseWriter,
+	r *http.Request,
+	provider Provider,
+	rawHandle string,
+	bindCookieValue string,
+) {
+	tx, err := m.consumeSealedBeginTx(provider, rawHandle)
+	if err != nil {
+		writeConnectionHTML(w, http.StatusBadRequest, "Expired Connection Link", "This connection link has expired or was already used.")
+		return
+	}
+
+	isHTTPS := strings.HasPrefix(strings.ToLower(m.baseURL), "https://")
+
+	http.SetCookie(w, &http.Cookie{ //nolint:gosec // Secure matches HTTPS baseURL; SameSite=Lax required for OAuth flow.
+		Name:     connCSRFCookieName,
+		Value:    "",
+		Path:     "/connections/" + string(provider) + "/begin",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   isHTTPS,
+		SameSite: http.SameSiteLaxMode,
+	})
+
+	if strings.EqualFold(strings.TrimSpace(r.Form.Get("decision")), "cancel") {
+		m.cancelSealedGrant(tx.Tenant, tx.GrantID)
+		writeBrowserPage(w, http.StatusOK, "connection-result", connectionResultPage{
+			pageHeading: pageHeading{Title: "Connection Cancelled"},
+			Message:     "No account was connected.",
+			Guidance:    "You can close this tab and start a new connection any time.",
+		}, true)
+
+		return
+	}
+
+	verifier, challenge, err := newPKCEPair()
+	if err != nil {
+		writeConnectionHTML(w, http.StatusInternalServerError, "Server Error", "Failed to initialize PKCE.")
+		return
+	}
+
+	stateNonce, err := randomURLToken(16)
+	if err != nil {
+		writeConnectionHTML(w, http.StatusInternalServerError, "Server Error", "Failed to initialize OAuth state.")
+		return
+	}
+
+	rawCallbackHandle, err := randomURLToken(sealedPendingHandleBytes)
+	if err != nil {
+		writeConnectionHTML(w, http.StatusInternalServerError, "Server Error", "Failed to initialize OAuth state.")
+		return
+	}
+
+	now := m.nowFn().UTC()
+
+	cbExpiry := now.Add(defaultSealedPendingTTL)
+	if tx.ExpiresAt.Before(cbExpiry) {
+		cbExpiry = tx.ExpiresAt
+	}
+
+	cbTx := cloneSealedPendingTx(tx)
+	cbTx.PKCEVerifier = verifier
+	cbTx.BrowserBindHash = sha256Base64URL(bindCookieValue)
+	cbTx.Nonce = stateNonce
+	cbTx.ExpiresAt = cbExpiry
+
+	callbackHandle := sealedCallbackPrefix + rawCallbackHandle
+
+	m.mu.Lock()
+	m.pruneSealedMapsLocked(now)
+	m.sealedCallbackTxs[callbackHandle] = cloneSealedPendingTx(cbTx)
+	m.mu.Unlock()
+
+	authURL := m.buildProviderAuthURL(provider, cbTx.RequestedScopes, callbackHandle, challenge)
 	redirectAfterConsent(w, r, authURL, "Connection approved", "Continue to "+providerDisplayName(provider))
 }
 
@@ -704,6 +1238,16 @@ func (m *connectionManager) handleCallback(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	if isSealedCallbackHandle(rawState) {
+		m.handleSealedCallback(w, r, provider, rawState, code, bindCookie.Value)
+		return
+	}
+
+	if m.policy.SealedOnly {
+		writeConnectionHTML(w, http.StatusForbidden, "Shared Custody Disabled", "Shared custody connections are disabled on this server.")
+		return
+	}
+
 	pending, err := m.openAndConsumeState(provider, rawState, bindCookie.Value)
 	if err != nil {
 		writeConnectionHTML(w, http.StatusBadRequest, "Invalid or Expired State", "The authorization session expired, mismatched browser binding, or was already used.")
@@ -722,26 +1266,7 @@ func (m *connectionManager) handleCallback(w http.ResponseWriter, r *http.Reques
 		SameSite: http.SameSiteLaxMode,
 	})
 
-	var (
-		accountEmail    string
-		refreshToken    string
-		confirmedScopes []string
-	)
-
-	switch provider {
-	case ProviderGoogle:
-		var res googleCodeExchangeResult
-
-		res, err = m.exchangeGoogleCode(r.Context(), code, pending.PKCEVerifier)
-		if err == nil {
-			accountEmail = res.Email
-			refreshToken = res.RefreshToken
-			confirmedScopes = intersectConfirmedScopes(pending.Scopes, res.Scopes)
-		}
-	case ProviderM365:
-		accountEmail, refreshToken, err = m.exchangeM365Code(r.Context(), code, pending.PKCEVerifier)
-	}
-
+	accountEmail, refreshToken, confirmedScopes, err := m.exchangeProviderCode(r.Context(), provider, code, pending.PKCEVerifier, pending.Scopes)
 	if err != nil {
 		writeConnectionHTML(w, http.StatusBadGateway, "Token Exchange Failed", "Could not complete provider connection.")
 		return
@@ -759,12 +1284,27 @@ func (m *connectionManager) handleCallback(w http.ResponseWriter, r *http.Reques
 
 	lock := m.providers.credentialLock(cred.Tenant, provider, cred.Account)
 	lock.Lock()
-	err = m.store.Put(r.Context(), cred)
+
+	if m.isAccountDisconnectedSince(cred.Tenant, provider, cred.Account, pending.StartedAt, pending.StartSeq) {
+		err = errSealedTxCanceled
+	} else {
+		err = m.store.Put(r.Context(), cred)
+	}
 
 	lock.Unlock()
 
 	if err != nil {
-		writeConnectionHTML(w, http.StatusInternalServerError, "Storage Failed", "Could not store encrypted credential.")
+		switch {
+		case errors.Is(err, errSealedTxCanceled):
+			writeConnectionHTML(w, http.StatusConflict, "Connection Cancelled", "This connection was cancelled or disconnected before completion.")
+		case errors.Is(err, errCustodyModeConflict):
+			writeConnectionHTML(w, http.StatusConflict, "Custody Mode Conflict", "This account is already connected using another custody mode. Disconnect it before reconnecting.")
+		case errors.Is(err, errSharedCustodyDisabled):
+			writeConnectionHTML(w, http.StatusForbidden, "Shared Custody Disabled", "Shared custody connections are disabled on this server.")
+		default:
+			writeConnectionHTML(w, http.StatusInternalServerError, "Storage Failed", "Could not store encrypted credential.")
+		}
+
 		return
 	}
 
@@ -775,6 +1315,157 @@ func (m *connectionManager) handleCallback(w http.ResponseWriter, r *http.Reques
 		Account:      accountEmail,
 		Guidance:     "You can close this tab and return to your terminal or assistant.",
 	}, true)
+}
+
+func (m *connectionManager) exchangeProviderCode(
+	ctx context.Context,
+	provider Provider,
+	code string,
+	pkceVerifier string,
+	requestedScopes []string,
+) (string, string, []string, error) {
+	switch provider {
+	case ProviderGoogle:
+		res, err := m.exchangeGoogleCode(ctx, code, pkceVerifier)
+		if err != nil {
+			return "", "", nil, err
+		}
+
+		return res.Email, res.RefreshToken, intersectConfirmedScopes(requestedScopes, res.Scopes), nil
+	case ProviderM365:
+		accountEmail, refreshToken, err := m.exchangeM365Code(ctx, code, pkceVerifier)
+		if err != nil {
+			return "", "", nil, err
+		}
+
+		return accountEmail, refreshToken, nil, nil
+	default:
+		return "", "", nil, fmt.Errorf("%w: %q", ErrInvalidProvider, string(provider))
+	}
+}
+
+func (m *connectionManager) handleSealedCallback(
+	w http.ResponseWriter,
+	r *http.Request,
+	provider Provider,
+	rawHandle string,
+	code string,
+	bindCookieValue string,
+) {
+	tx, err := m.consumeSealedCallbackTx(provider, rawHandle, bindCookieValue)
+	if err != nil {
+		writeConnectionHTML(w, http.StatusBadRequest, "Invalid or Expired State", "The authorization session expired, mismatched browser binding, or was already used.")
+		return
+	}
+
+	isHTTPS := strings.HasPrefix(strings.ToLower(m.baseURL), "https://")
+
+	http.SetCookie(w, &http.Cookie{ //nolint:gosec // Secure matches HTTPS baseURL; SameSite=Lax required for OAuth callback.
+		Name:     connBindCookieName,
+		Value:    "",
+		Path:     "/connections/" + string(provider),
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   isHTTPS,
+		SameSite: http.SameSiteLaxMode,
+	})
+
+	accountEmail, refreshToken, confirmedScopes, err := m.exchangeProviderCode(
+		r.Context(),
+		provider,
+		code,
+		tx.PKCEVerifier,
+		tx.RequestedScopes,
+	)
+	if err != nil {
+		writeConnectionHTML(w, http.StatusBadGateway, "Token Exchange Failed", "Could not complete provider connection.")
+		return
+	}
+
+	normAccount := normalizeAccount(accountEmail)
+
+	lock := m.providers.credentialLock(tx.Tenant, provider, normAccount)
+	lock.Lock()
+
+	grantLock := m.sealedGrantLock(tx.GrantID)
+	grantLock.Lock()
+
+	var deliveryErr error
+
+	if m.isSealedTxAborted(tx, provider, normAccount) {
+		deliveryErr = errSealedTxCanceled
+	} else {
+		hasShared, checkErr := m.hasExistingSharedCredential(r.Context(), tx.Tenant, provider, normAccount)
+		switch {
+		case checkErr != nil:
+			deliveryErr = checkErr
+		case hasShared:
+			deliveryErr = errCustodyModeConflict
+		default:
+			deliveryErr = tx.Sink.HandleSealedCallback(r.Context(), SealedCallbackResult{
+				Transaction:     cloneSealedPendingTx(tx),
+				Provider:        provider,
+				Account:         normAccount,
+				RefreshToken:    refreshToken,
+				RequestedScopes: cloneStringSlice(tx.RequestedScopes),
+				ConfirmedScopes: cloneStringSlice(confirmedScopes),
+				CompletedAt:     m.nowFn().UTC(),
+			})
+		}
+	}
+
+	grantLock.Unlock()
+	lock.Unlock()
+
+	if deliveryErr != nil {
+		switch {
+		case errors.Is(deliveryErr, errSealedTxCanceled):
+			writeConnectionHTML(w, http.StatusConflict, "Connection Cancelled", "This connection was cancelled or disconnected before completion.")
+		case errors.Is(deliveryErr, errCustodyModeConflict):
+			writeConnectionHTML(w, http.StatusConflict, "Custody Mode Conflict", "This account is already connected using another custody mode. Disconnect it before reconnecting.")
+		default:
+			writeConnectionHTML(w, http.StatusInternalServerError, "Delivery Failed", "Could not complete sealed grant delivery.")
+		}
+
+		return
+	}
+
+	name := providerDisplayName(provider)
+	writeBrowserPage(w, http.StatusOK, "connection-result", connectionResultPage{
+		pageHeading:  pageHeading{Title: name + " authorized"},
+		ProviderName: name,
+		Guidance:     "Authorization completed. Return to your client to finish claiming the sealed grant.",
+	}, true)
+}
+
+func (m *connectionManager) hasExistingSharedCredential(
+	ctx context.Context,
+	tenant TenantKey,
+	provider Provider,
+	account string,
+) (bool, error) {
+	if m.store == nil {
+		return false, nil
+	}
+
+	if checker, ok := m.store.(sharedCredentialExistenceChecker); ok {
+		return checker.hasSharedCredential(ctx, tenant, provider, account)
+	}
+
+	if m.policy.SealedOnly {
+		return false, fmt.Errorf("%w: metadata existence check unsupported", errSharedCustodyDisabled)
+	}
+
+	_, err := m.store.Get(ctx, tenant, provider, account)
+	if err == nil {
+		return true, nil
+	}
+
+	if errors.Is(err, ErrCredentialNotFound) {
+		return false, nil
+	}
+
+	return false, fmt.Errorf("check shared credential existence: %w", err)
 }
 
 func (m *connectionManager) handleDeleteConnection(
@@ -790,22 +1481,61 @@ func (m *connectionManager) handleDeleteConnection(
 		return
 	}
 
-	lock := m.providers.credentialLock(claims.TenantKey(), provider, account)
+	if err := provider.Validate(); err != nil {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, err.Error())
+		return
+	}
+
+	normAccount := normalizeAccount(account)
+	if normAccount == "" {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, ErrMissingAccount.Error())
+		return
+	}
+
+	tenant := claims.TenantKey()
+	lock := m.providers.credentialLock(tenant, provider, normAccount)
 	lock.Lock()
-	err := m.store.Delete(r.Context(), claims.TenantKey(), provider, account)
-	if err == nil && beforeNoContent != nil {
+
+	m.recordDisconnect(tenant, provider, normAccount)
+
+	var (
+		deleted   bool
+		deleteErr error
+	)
+
+	if m.grants != nil {
+		grantErr := m.grants.DeleteGrantByAccount(r.Context(), tenant, provider, normAccount)
+		switch {
+		case grantErr == nil:
+			deleted = true
+		case !errors.Is(grantErr, errGrantNotFound):
+			deleteErr = grantErr
+		}
+	}
+
+	if deleteErr == nil {
+		sharedErr := m.store.Delete(r.Context(), tenant, provider, normAccount)
+		switch {
+		case sharedErr == nil:
+			deleted = true
+		case !errors.Is(sharedErr, ErrCredentialNotFound):
+			deleteErr = sharedErr
+		}
+	}
+
+	if deleteErr == nil && deleted && beforeNoContent != nil {
 		beforeNoContent()
 	}
 
 	lock.Unlock()
-	if err != nil {
-		if errors.Is(err, ErrCredentialNotFound) {
-			writeOAuthError(w, http.StatusNotFound, "not_found", "connection not found")
-			return
-		}
 
-		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, err.Error())
+	if deleteErr != nil {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, deleteErr.Error())
+		return
+	}
 
+	if !deleted {
+		writeOAuthError(w, http.StatusNotFound, "not_found", "connection not found")
 		return
 	}
 
@@ -864,6 +1594,10 @@ func (m *connectionManager) handleConnectionToken(
 		writeJSONResponse(w, http.StatusConflict, map[string]any{
 			"error": "account_required", "accounts": conflict.accounts,
 		})
+	case errors.Is(err, errSealedGrantUnlockRequired):
+		writeOAuthError(w, http.StatusForbidden, "sealed_custody_export_denied", "raw provider token export is not permitted for sealed custody accounts")
+	case errors.Is(err, errSharedCustodyDisabled):
+		writeOAuthError(w, http.StatusForbidden, "shared_custody_disabled", errSharedCustodyDisabled.Error())
 	case errors.Is(err, errNoConnectedAccount), errors.Is(err, ErrCredentialNotFound):
 		writeOAuthError(w, http.StatusNotFound, "not_found", "connection not found")
 	case errors.Is(err, errWriteGrant):
@@ -981,6 +1715,10 @@ func (m *connectionManager) sealTicket(t connectionStartTicket) (string, error) 
 }
 
 func (m *connectionManager) openTicket(provider Provider, token string, consume bool) (connectionStartTicket, error) {
+	if isSealedBeginHandle(token) || isSealedCallbackHandle(token) {
+		return connectionStartTicket{}, errReplayState
+	}
+
 	ct, err := base64.RawURLEncoding.DecodeString(token)
 	if err != nil {
 		return connectionStartTicket{}, errReplayState
@@ -1040,6 +1778,10 @@ func (m *connectionManager) sealState(st connectionPendingState) (string, error)
 }
 
 func (m *connectionManager) openAndConsumeState(provider Provider, token, bindCookieValue string) (connectionPendingState, error) {
+	if isSealedBeginHandle(token) || isSealedCallbackHandle(token) {
+		return connectionPendingState{}, errReplayState
+	}
+
 	ct, err := base64.RawURLEncoding.DecodeString(token)
 	if err != nil {
 		return connectionPendingState{}, errReplayState
@@ -1083,6 +1825,97 @@ func (m *connectionManager) openAndConsumeState(provider Provider, token, bindCo
 	m.usedNonces[st.Nonce] = st.ExpiresAt
 
 	return st, nil
+}
+
+func (m *connectionManager) peekSealedBeginTx(provider Provider, rawHandle string) (SealedPendingTx, error) {
+	if !isSealedBeginHandle(rawHandle) {
+		return SealedPendingTx{}, errSealedTxNotFound
+	}
+
+	now := m.nowFn().UTC()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.pruneSealedMapsLocked(now)
+
+	tx, ok := m.sealedBeginTxs[rawHandle]
+	if !ok || tx.Provider != provider || now.After(tx.ExpiresAt) {
+		return SealedPendingTx{}, errSealedTxNotFound
+	}
+
+	if exp, canceled := m.canceledGrants[hex.EncodeToString(tx.GrantID)]; canceled && !now.After(exp) {
+		delete(m.sealedBeginTxs, rawHandle)
+		return SealedPendingTx{}, errSealedTxCanceled
+	}
+
+	return cloneSealedPendingTx(tx), nil
+}
+
+func (m *connectionManager) consumeSealedBeginTx(provider Provider, rawHandle string) (SealedPendingTx, error) {
+	if !isSealedBeginHandle(rawHandle) {
+		return SealedPendingTx{}, errSealedTxNotFound
+	}
+
+	now := m.nowFn().UTC()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.pruneSealedMapsLocked(now)
+
+	tx, ok := m.sealedBeginTxs[rawHandle]
+	if !ok {
+		return SealedPendingTx{}, errSealedTxNotFound
+	}
+
+	if tx.Provider != provider || now.After(tx.ExpiresAt) {
+		return SealedPendingTx{}, errSealedTxNotFound
+	}
+
+	delete(m.sealedBeginTxs, rawHandle)
+
+	if exp, canceled := m.canceledGrants[hex.EncodeToString(tx.GrantID)]; canceled && !now.After(exp) {
+		return SealedPendingTx{}, errSealedTxCanceled
+	}
+
+	return cloneSealedPendingTx(tx), nil
+}
+
+func (m *connectionManager) consumeSealedCallbackTx(
+	provider Provider,
+	rawHandle string,
+	bindCookieValue string,
+) (SealedPendingTx, error) {
+	if !isSealedCallbackHandle(rawHandle) {
+		return SealedPendingTx{}, errSealedTxNotFound
+	}
+
+	now := m.nowFn().UTC()
+	actualBindHash := sha256Base64URL(bindCookieValue)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.pruneSealedMapsLocked(now)
+
+	tx, ok := m.sealedCallbackTxs[rawHandle]
+	if !ok || tx.Provider != provider || now.After(tx.ExpiresAt) {
+		return SealedPendingTx{}, errSealedTxNotFound
+	}
+
+	if tx.BrowserBindHash == "" ||
+		subtle.ConstantTimeCompare([]byte(tx.BrowserBindHash), []byte(actualBindHash)) != 1 {
+		return SealedPendingTx{}, errSealedTxNotFound
+	}
+
+	delete(m.sealedCallbackTxs, rawHandle)
+
+	if exp, canceled := m.canceledGrants[hex.EncodeToString(tx.GrantID)]; canceled && !now.After(exp) {
+		return SealedPendingTx{}, errSealedTxCanceled
+	}
+
+	return cloneSealedPendingTx(tx), nil
 }
 
 type googleCodeExchangeResult struct {

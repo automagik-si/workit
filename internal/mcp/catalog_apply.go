@@ -398,6 +398,16 @@ func classifySnapshotCredentialError(err error, service string) applyErrorDetail
 			Code:    applyErrTimeout,
 			Message: "Request timed out before write dispatch; write was not sent.",
 		}
+	case errors.Is(err, errSealedGrantUnlockRequired):
+		return applyErrorDetail{
+			Code:    "unlock_required",
+			Message: "Connected Google account uses sealed custody and requires unlock before execution.",
+		}
+	case errors.Is(err, errSharedCustodyDisabled):
+		return applyErrorDetail{
+			Code:    applyErrNoAccount,
+			Message: "Shared custody is disabled on this server; connect or unlock a sealed Google account.",
+		}
 	case errors.Is(err, errMultipleConnectedAccounts):
 		return applyErrorDetail{
 			Code:    applyErrMultipleAccounts,

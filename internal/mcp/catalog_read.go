@@ -239,11 +239,16 @@ func (r *toolRegistry) resolveGoogleGrantStatus(
 
 	cred, err := r.providers.resolveCredential(ctx, tenant, ProviderGoogle, account)
 	if err != nil {
-		if errors.Is(err, errMultipleConnectedAccounts) {
+		switch {
+		case errors.Is(err, errSealedGrantUnlockRequired):
+			return googleGrantStatus{connected: false, reason: "unlock_required"}
+		case errors.Is(err, errSharedCustodyDisabled):
+			return googleGrantStatus{connected: false, reason: "shared_custody_disabled"}
+		case errors.Is(err, errMultipleConnectedAccounts):
 			return googleGrantStatus{connected: false, reason: "multiple_connected_accounts"}
+		default:
+			return googleGrantStatus{connected: false, reason: "no_connected_account"}
 		}
-
-		return googleGrantStatus{connected: false, reason: "no_connected_account"}
 	}
 
 	return googleGrantStatus{

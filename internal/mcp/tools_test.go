@@ -2271,6 +2271,212 @@ func TestWorkitConnectionStatus_DoctorMode(t *testing.T) {
 		if !ok || gMap["drive"] != "ok" || gMap["gmail"] != "missing_scope" || gMap["calendar"] != "missing_scope" {
 			t.Fatalf("expected targeted google probe result, got %+v", targetedSC["google"])
 		}
+
+		t.Run("mixed_shared_and_sealed_custody", func(t *testing.T) {
+			now := time.Now().UTC()
+
+			// 1. Google sealed-only + M365 shared-only.
+			daveTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "dave-mixed-1"}
+			daveSealedGoogle := makeTestGrantHead(CustodyClient, 0xe1, 0x11, 0x22, 0x33, now.Add(time.Hour).Unix(), now.Add(5*time.Minute).Unix())
+
+			davePending, err := store.CreatePendingGrant(context.Background(), daveTenant, "dave-sealed@example.com", daveSealedGoogle)
+			if err != nil {
+				t.Fatalf("CreatePendingGrant dave: %v", err)
+			}
+
+			if _, commitErr := store.CommitGrant(context.Background(), expectedFromHead(daveTenant, davePending), davePending.BlobHash, davePending.BindingHash); commitErr != nil {
+				t.Fatalf("CommitGrant dave: %v", commitErr)
+			}
+
+			if putErr := store.Put(context.Background(), StoredCredential{
+				Tenant:       daveTenant,
+				Provider:     ProviderM365,
+				Account:      "dave@contoso.com",
+				Scopes:       []string{"offline_access", "User.Read", "Mail.Read", "Calendars.Read"},
+				RefreshToken: "tok-6",
+			}); putErr != nil {
+				t.Fatalf("Put dave m365: %v", putErr)
+			}
+
+			tokDave := mintTestDirectToken(t, priv, daveTenant.Subject, DefaultResourceURL, "workit:read workit:write")
+			sessDave := initializeTestSession(t, srv, tokDave)
+
+			// Omitted account: Google sealed-only => locked, M365 shared-only => ok.
+			daveOmit := decodeStructuredResult(t, callMCPTool(t, srv, tokDave, sessDave, "workit_connection_status", map[string]any{
+				"check": true,
+			}))
+			if daveOmit["google"] != doctorStatusLocked {
+				t.Fatalf("dave omitted account google = %v, want %q", daveOmit["google"], doctorStatusLocked)
+			}
+
+			if mMap, ok := daveOmit["m365"].(map[string]any); !ok || mMap["outlook"] != doctorStatusOK || mMap["calendar"] != doctorStatusOK {
+				t.Fatalf("dave omitted account m365 = %+v, want ok map", daveOmit["m365"])
+			}
+
+			// Explicit M365 account: M365 => ok, Google sealed-only => locked.
+			daveExplicitM365 := decodeStructuredResult(t, callMCPTool(t, srv, tokDave, sessDave, "workit_connection_status", map[string]any{
+				"check":   true,
+				"account": "dave@contoso.com",
+			}))
+			if daveExplicitM365["google"] != doctorStatusLocked {
+				t.Fatalf("dave explicit m365 google = %v, want %q", daveExplicitM365["google"], doctorStatusLocked)
+			}
+
+			if mMap, ok := daveExplicitM365["m365"].(map[string]any); !ok || mMap["outlook"] != doctorStatusOK {
+				t.Fatalf("dave explicit m365 = %+v, want ok map", daveExplicitM365["m365"])
+			}
+
+			// Explicit Google sealed account: Google => locked, M365 sole shared => ok.
+			daveExplicitSealed := decodeStructuredResult(t, callMCPTool(t, srv, tokDave, sessDave, "workit_connection_status", map[string]any{
+				"check":   true,
+				"account": "dave-sealed@example.com",
+			}))
+			if daveExplicitSealed["google"] != doctorStatusLocked {
+				t.Fatalf("dave explicit sealed google = %v, want %q", daveExplicitSealed["google"], doctorStatusLocked)
+			}
+
+			if mMap, ok := daveExplicitSealed["m365"].(map[string]any); !ok || mMap["outlook"] != doctorStatusOK {
+				t.Fatalf("dave explicit sealed m365 = %+v, want ok map", daveExplicitSealed["m365"])
+			}
+
+			// 2. Google shared + Google sealed (same provider!) + M365 shared.
+			erinTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "erin-mixed-2"}
+			erinSealedGoogle := makeTestGrantHead(CustodyClient, 0xe2, 0x11, 0x22, 0x33, now.Add(time.Hour).Unix(), now.Add(5*time.Minute).Unix())
+
+			erinPending, err := store.CreatePendingGrant(context.Background(), erinTenant, "erin-sealed@example.com", erinSealedGoogle)
+			if err != nil {
+				t.Fatalf("CreatePendingGrant erin: %v", err)
+			}
+
+			if _, commitErr := store.CommitGrant(context.Background(), expectedFromHead(erinTenant, erinPending), erinPending.BlobHash, erinPending.BindingHash); commitErr != nil {
+				t.Fatalf("CommitGrant erin: %v", commitErr)
+			}
+
+			if putErr := store.Put(context.Background(), StoredCredential{
+				Tenant:       erinTenant,
+				Provider:     ProviderGoogle,
+				Account:      "erin-shared@example.com",
+				Scopes:       []string{googleDriveFileScope},
+				RefreshToken: "tok-7",
+			}); putErr != nil {
+				t.Fatalf("Put erin google shared: %v", putErr)
+			}
+
+			if putErr := store.Put(context.Background(), StoredCredential{
+				Tenant:       erinTenant,
+				Provider:     ProviderM365,
+				Account:      "erin@contoso.com",
+				Scopes:       []string{"offline_access", "User.Read", "Mail.Read", "Calendars.Read"},
+				RefreshToken: "tok-8",
+			}); putErr != nil {
+				t.Fatalf("Put erin m365 shared: %v", putErr)
+			}
+
+			tokErin := mintTestDirectToken(t, priv, erinTenant.Subject, DefaultResourceURL, "workit:read workit:write")
+			sessErin := initializeTestSession(t, srv, tokErin)
+
+			// Omitted account: Google has shared + sealed => ambiguous_account (NEVER silently picks shared sibling!).
+			erinOmit := decodeStructuredResult(t, callMCPTool(t, srv, tokErin, sessErin, "workit_connection_status", map[string]any{
+				"check": true,
+			}))
+			if erinOmit["google"] != doctorStatusAmbiguousAccount {
+				t.Fatalf("erin omitted account google = %v, want %q", erinOmit["google"], doctorStatusAmbiguousAccount)
+			}
+
+			if mMap, ok := erinOmit["m365"].(map[string]any); !ok || mMap["outlook"] != doctorStatusOK {
+				t.Fatalf("erin omitted account m365 = %+v, want ok map", erinOmit["m365"])
+			}
+
+			// Explicit M365 account: Google MUST STILL be ambiguous_account (NEVER silently selects Google shared sibling!).
+			erinOtherProv := decodeStructuredResult(t, callMCPTool(t, srv, tokErin, sessErin, "workit_connection_status", map[string]any{
+				"check":   true,
+				"account": "erin@contoso.com",
+			}))
+			if erinOtherProv["google"] != doctorStatusAmbiguousAccount {
+				t.Fatalf("erin explicit m365 google = %v, want %q", erinOtherProv["google"], doctorStatusAmbiguousAccount)
+			}
+
+			if mMap, ok := erinOtherProv["m365"].(map[string]any); !ok || mMap["outlook"] != doctorStatusOK {
+				t.Fatalf("erin explicit m365 = %+v, want ok map", erinOtherProv["m365"])
+			}
+
+			// Explicit Google shared account: probes Google shared cleanly.
+			erinExplicitShared := decodeStructuredResult(t, callMCPTool(t, srv, tokErin, sessErin, "workit_connection_status", map[string]any{
+				"check":   true,
+				"account": "erin-shared@example.com",
+			}))
+			if gMap, ok := erinExplicitShared["google"].(map[string]any); !ok || gMap["drive"] != doctorStatusOK {
+				t.Fatalf("erin explicit google shared = %+v, want drive=ok", erinExplicitShared["google"])
+			}
+
+			// Explicit Google sealed account: returns locked.
+			erinExplicitSealed := decodeStructuredResult(t, callMCPTool(t, srv, tokErin, sessErin, "workit_connection_status", map[string]any{
+				"check":   true,
+				"account": "erin-sealed@example.com",
+			}))
+			if erinExplicitSealed["google"] != doctorStatusLocked {
+				t.Fatalf("erin explicit google sealed = %v, want %q", erinExplicitSealed["google"], doctorStatusLocked)
+			}
+
+			// 3. Reverse direction: M365 shared + M365 sealed (same provider!) + Google shared.
+			frankTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "frank-mixed-3"}
+			frankSealedM365 := makeTestGrantHead(CustodyClient, 0xe3, 0x11, 0x22, 0x33, now.Add(time.Hour).Unix(), now.Add(5*time.Minute).Unix())
+			frankSealedM365.Provider = ProviderM365
+
+			frankPending, err := store.CreatePendingGrant(context.Background(), frankTenant, "frank-sealed@contoso.com", frankSealedM365)
+			if err != nil {
+				t.Fatalf("CreatePendingGrant frank: %v", err)
+			}
+
+			if _, commitErr := store.CommitGrant(context.Background(), expectedFromHead(frankTenant, frankPending), frankPending.BlobHash, frankPending.BindingHash); commitErr != nil {
+				t.Fatalf("CommitGrant frank: %v", commitErr)
+			}
+
+			if putErr := store.Put(context.Background(), StoredCredential{
+				Tenant:       frankTenant,
+				Provider:     ProviderM365,
+				Account:      "frank-shared@contoso.com",
+				Scopes:       []string{"offline_access", "User.Read", "Mail.Read", "Calendars.Read"},
+				RefreshToken: "tok-9",
+			}); putErr != nil {
+				t.Fatalf("Put frank m365 shared: %v", putErr)
+			}
+
+			if putErr := store.Put(context.Background(), StoredCredential{
+				Tenant:       frankTenant,
+				Provider:     ProviderGoogle,
+				Account:      "frank@example.com",
+				Scopes:       []string{googleDriveFileScope},
+				RefreshToken: "tok-10",
+			}); putErr != nil {
+				t.Fatalf("Put frank google shared: %v", putErr)
+			}
+
+			tokFrank := mintTestDirectToken(t, priv, frankTenant.Subject, DefaultResourceURL, "workit:read workit:write")
+			sessFrank := initializeTestSession(t, srv, tokFrank)
+
+			// Explicit Google account: M365 has shared + sealed => ambiguous_account (NEVER silently selects M365 shared!).
+			frankOtherProv := decodeStructuredResult(t, callMCPTool(t, srv, tokFrank, sessFrank, "workit_connection_status", map[string]any{
+				"check":   true,
+				"account": "frank@example.com",
+			}))
+			if frankOtherProv["m365"] != doctorStatusAmbiguousAccount {
+				t.Fatalf("frank explicit google m365 = %v, want %q", frankOtherProv["m365"], doctorStatusAmbiguousAccount)
+			}
+
+			if gMap, ok := frankOtherProv["google"].(map[string]any); !ok || gMap["drive"] != doctorStatusOK {
+				t.Fatalf("frank explicit google = %+v, want drive=ok", frankOtherProv["google"])
+			}
+
+			// Explicit M365 sealed account => locked.
+			frankSealed := decodeStructuredResult(t, callMCPTool(t, srv, tokFrank, sessFrank, "workit_connection_status", map[string]any{
+				"check":   true,
+				"account": "frank-sealed@contoso.com",
+			}))
+			if frankSealed["m365"] != doctorStatusLocked {
+				t.Fatalf("frank explicit m365 sealed = %v, want %q", frankSealed["m365"], doctorStatusLocked)
+			}
+		})
 	})
 
 	t.Run("respects_context_cancellation", func(t *testing.T) {
