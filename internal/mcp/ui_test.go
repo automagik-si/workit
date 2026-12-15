@@ -817,6 +817,8 @@ func TestBrowserPrivacyPolicyDisclosures(t *testing.T) {
 	}
 
 	srv := newGEOTestServer(t, "https://workit.automagik.si", "https://workit.automagik.si")
+	t.Cleanup(func() { _ = srv.Close() })
+
 	rec := tokenBrokerRequest(srv, http.MethodGet, "/privacy", "")
 	assertBrowserPage(t, rec, http.StatusOK, false)
 
@@ -825,36 +827,58 @@ func TestBrowserPrivacyPolicyDisclosures(t *testing.T) {
 		`<title>Privacy Policy for `+DefaultAppName+`</title>`,
 		`Operated by `+DefaultOperatorName,
 		`href="mailto:`+DefaultSupportEmail+`"`,
+		`returns tool outputs directly to the calling MCP client or CLI`,
+		`that client may forward tool outputs to its AI provider under that provider's terms and privacy policy`,
+		`use and transfer to any other app of information received from Google APIs will adhere to the`,
 		`https://developers.google.com/terms/api-services-user-data-policy`,
 		`Google API Services User Data Policy`,
-		`Limited Use`,
-		`processed by that client's AI provider under its own terms and privacy policy`,
+		`including the Limited Use requirements`,
+		`requested scopes`,
 		`mcp_tokens.db`,
 		`AES-256-GCM`,
+		`until you disconnect the account in `+DefaultAppName,
 		`mcp_oauth_clients`,
 		`10,000 entries`,
 		`2 minutes`,
 		`10 minutes`,
+		`indexed by a SHA-256 digest`,
+		`encrypted record payloads at rest, with family IDs, expiry timestamps, and usage flags stored as separate columns`,
 		`30-day`,
 		`5 minutes`,
 		`300 seconds`,
 		`30 seconds`,
 		`330 seconds`,
-		`30 minutes`,
+		`30-minute access lifetime`,
+		`new opens stop at expiry or immediately on account disconnect/invalidation`,
+		`physical file removal on disk is asynchronous`,
+		`deferred while active readers finish`,
+		`background reaping`,
+		`marked artifact directory on restart`,
 		`workit_artifact_fetch`,
 		`workit_docx_*`,
 		`DELETE /connections/{provider}/{account}`,
 		`wk auth connections disconnect`,
+		`does not itself delete `+DefaultAppName+`'s stored copy`,
 		`DELETE /oauth/sessions`,
 		`wk auth sessions revoke`,
 		`workit:write`,
+		`Operational copies such as infrastructure logs or backups`,
 		`https://automagik.si/privacy/`,
 		`class="document-nav"`,
 	)
 
-	for _, forbidden := range []string{"<script", "<style", " style="} {
+	for _, forbidden := range []string{
+		"<script",
+		"<style",
+		" style=",
+		"granted scopes",
+		"SHA-256 keyed",
+		"metadata encrypted",
+		"retained for up to 30 minutes",
+		"until you disconnect or revoke it",
+	} {
 		if strings.Contains(body, forbidden) {
-			t.Errorf("/privacy contains forbidden markup %q", forbidden)
+			t.Errorf("/privacy contains forbidden or stale text %q", forbidden)
 		}
 	}
 
@@ -864,6 +888,12 @@ func TestBrowserPrivacyPolicyDisclosures(t *testing.T) {
 func TestBrowserPrivacyPolicyCustomOperator(t *testing.T) {
 	t.Parallel()
 
+	const (
+		appName      = `Acme <Workspace> & "Docs"`
+		operatorName = `Acme <Security> & "Ops" Team`
+		supportEmail = "privacy@acme.example"
+	)
+
 	store, err := NewMemoryTokenStore(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -872,9 +902,9 @@ func TestBrowserPrivacyPolicyCustomOperator(t *testing.T) {
 	srv, err := NewServer(Config{
 		BaseURL:              "https://workit.selfhost.example",
 		ResourceURL:          "https://workit.selfhost.example",
-		AppName:              "Acme Workspace",
-		OperatorName:         "Acme Security Team",
-		SupportEmail:         "privacy@acme.example",
+		AppName:              appName,
+		OperatorName:         operatorName,
+		SupportEmail:         supportEmail,
 		UpstreamClientSecret: testSentinelUpstreamSecret,
 		MasterKey:            testMasterKey(t),
 		TokenStore:           store,
@@ -883,20 +913,26 @@ func TestBrowserPrivacyPolicyCustomOperator(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Cleanup(func() { _ = srv.Close() })
+
 	rec := tokenBrokerRequest(srv, http.MethodGet, "/privacy", "")
 	assertBrowserPage(t, rec, http.StatusOK, false)
 
 	body := rec.Body.String()
+	escapedApp := html.EscapeString(appName)
+	escapedOperator := html.EscapeString(operatorName)
 	assertBrowserBody(t, body,
-		`<title>Privacy Policy for Acme Workspace</title>`,
-		`Operated by Acme Security Team`,
-		`href="mailto:privacy@acme.example"`,
-		`Contact <a href="mailto:privacy@acme.example">privacy@acme.example</a>`,
+		`<title>Privacy Policy for `+escapedApp+`</title>`,
+		`<span class="product">`+escapedApp+`</span>`,
+		`Operated by `+escapedOperator,
+		`until you disconnect the account in `+escapedApp,
+		`href="mailto:`+supportEmail+`"`,
+		`Contact <a href="mailto:`+supportEmail+`">`+supportEmail+`</a>`,
 	)
 
-	for _, forbidden := range []string{"<script", "<style", " style="} {
+	for _, forbidden := range []string{"<script", "<style", " style=", appName, operatorName} {
 		if strings.Contains(body, forbidden) {
-			t.Errorf("custom /privacy contains forbidden markup %q", forbidden)
+			t.Errorf("custom /privacy contains unescaped or forbidden markup %q", forbidden)
 		}
 	}
 
@@ -918,6 +954,9 @@ func TestRepoSecurityPolicyFile(t *testing.T) {
 		"security@automagik.dev",
 		"https://github.com/automagik-si/workit/security/advisories/new",
 		"Rules of Engagement",
+		"MUST be performed against a local instance",
+		"NEVER",
+		"live production",
 		"https://workit.automagik.si",
 		"https://id.automagik.si",
 		"EdDSA",
@@ -925,9 +964,24 @@ func TestRepoSecurityPolicyFile(t *testing.T) {
 		"RS256",
 		"AES-256-GCM",
 		"HMAC-SHA-256",
-		"direct_token_required",
-		"DELETE /oauth/sessions",
+		"OAuth record payloads",
+		"family IDs, expiry timestamps, and usage flags as separate columns",
+		"indexed by a SHA-256 digest",
 		"POST /connections/{provider}/token",
+		"POST /connections/{provider}/{account}/token",
+		"insufficient_scope",
+		"DELETE /oauth/sessions",
+		"direct_token_required",
+		"GET /connections",
+		"POST /connections/{provider}/start",
+		"DELETE /connections/{provider}/{account}",
+		"workit:read",
+		"workit:write",
+		"30-minute access lifetime",
+		"asynchronous and deferred while active readers finish",
+		"background reaping",
+		"marked artifact directory on restart",
+		"does not itself delete Workit's stored copy",
 		"default-src 'none'",
 		"Current Trust Boundary",
 		"go test -race -shuffle=on -run '^TestSecurityMutation' ./internal/mcp",
@@ -946,9 +1000,15 @@ func TestRepoSecurityPolicyFile(t *testing.T) {
 		".local",
 		"BEGIN PRIVATE KEY",
 		"BEGIN RSA PRIVATE KEY",
+		"restricted to MCP tool execution",
+		"limited to MCP tool execution",
+		"retained for up to 30 minutes",
+		"OAuth metadata",
+		"SHA-256 keyed",
+		"granted scopes",
 	} {
 		if strings.Contains(content, forbidden) {
-			t.Errorf("SECURITY.md contains forbidden private/secret string %q", forbidden)
+			t.Errorf("SECURITY.md contains forbidden or stale string %q", forbidden)
 		}
 	}
 
