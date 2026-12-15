@@ -1,6 +1,6 @@
 {
   "name": "workit",
-  "version": "0.12.0",
+  "version": "2.261214.4",
   "description": "Agent-native Go CLI (wk) and hosted Streamable HTTP MCP server for Google Workspace (18+ services), Microsoft 365 (read-only pilot), and local DOCX editing. Zero GCP setup, OAuth 2.1, JSON-first output.",
   "author": { "name": "Automagik" },
   "repository": "https://github.com/automagik-si/workit",
@@ -22,34 +22,7 @@
     "ai-agents"
   ],
   "skills": [
-    "skills/workit/SKILL.md",
-    "skills/workit/safety.md",
-    "skills/workit/setup.md",
-    "skills/workit/gmail.md",
-    "skills/workit/calendar.md",
-    "skills/workit/drive.md",
-    "skills/workit/sync.md",
-    "skills/workit/docs.md",
-    "skills/workit/sheets.md",
-    "skills/workit/slides.md",
-    "skills/workit/chat.md",
-    "skills/workit/classroom.md",
-    "skills/workit/tasks.md",
-    "skills/workit/contacts.md",
-    "skills/workit/people.md",
-    "skills/workit/keep.md",
-    "skills/workit/groups.md",
-    "skills/workit/forms.md",
-    "skills/workit/appscript.md",
-    "skills/workit/docx-read.md",
-    "skills/workit/docx-edit.md",
-    "skills/workit/docx-create.md",
-    "skills/workit/docx-track.md",
-    "skills/workit/docx-tables.md",
-    "skills/workit/docx-convert.md",
-    "skills/workit/agent.md",
-    "skills/workit/config.md",
-    "skills/workit/templates.md"
+    "./plugins/workit/skills"
   ],
   "commands": [
     "/docx-read",
@@ -58,5 +31,11 @@
     "/docx-track",
     "/docx-tables",
     "/docx-convert"
-  ]
+  ],
+  "mcpServers": {
+    "workit": {
+      "type": "http",
+      "url": "https://workit.automagik.si/mcp"
+    }
+  }
 }

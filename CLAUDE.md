@@ -27,7 +27,7 @@ Guidance for contributors and coding agents working in `automagik-si/workit`.
 - `internal/googleapi/`, `internal/googleauth/` — Google Workspace clients and local OAuth helpers.
 - `internal/msauth/`, `internal/msgraph/` — Microsoft 365 OAuth helpers and read-only pilot Graph client (Outlook mail & calendar).
 - `internal/docx/`, `internal/sync/`, `internal/config/`, `internal/secrets/` — Local DOCX editing, Drive sync, JSON5 config, and keyring backends.
-- `plugins/workit/` — Agent plugin and 28 skill files.
+- `plugins/workit/` — Agent plugin and 29 skill files.
 - `docs/` — User and operator documentation (`auth.md`, `apps-id-contract.md`, `google-oauth-verification.md`, `commands.md`, `agent.md`, `development.md`, `RELEASING.md`).
 
 ## Build, Test & Verification

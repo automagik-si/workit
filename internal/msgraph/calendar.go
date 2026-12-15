@@ -235,3 +235,9 @@ func (c *Client) GetFreeBusy(ctx context.Context, users []string, from, to strin
 
 	return out, nil
 }
+
+// ProbeCalendar runs a lightweight, metadata-only reachability check against M365 calendar,
+// discarding any event identifiers or content.
+func (c *Client) ProbeCalendar(ctx context.Context) error {
+	return c.doJSON(ctx, http.MethodGet, "/me/events?$top=1&$select=id", nil, nil, nil)
+}

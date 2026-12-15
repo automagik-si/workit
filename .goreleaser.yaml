@@ -11,6 +11,7 @@ before:
     - mkdir -p _plugin_dist/stage
     - cp -R plugins/workit _plugin_dist/stage/workit
     - cp LICENSE NOTICE _plugin_dist/stage/workit/
+    - .github/scripts/stamp-plugin-version.sh "{{ .Version }}" _plugin_dist/stage/workit
     - tar -czf _plugin_dist/workit-plugin_{{ .Version }}.tar.gz -C _plugin_dist/stage workit
     - rm -rf _plugin_dist/stage
 

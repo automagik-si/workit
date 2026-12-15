@@ -132,3 +132,9 @@ func (c *Client) GetMessage(ctx context.Context, id string) (*MailMessage, error
 
 	return &converted, nil
 }
+
+// ProbeMail runs a lightweight, metadata-only reachability check against Outlook mail,
+// discarding any message identifiers or content.
+func (c *Client) ProbeMail(ctx context.Context) error {
+	return c.doJSON(ctx, http.MethodGet, "/me/messages?$top=1&$select=id", nil, nil, nil)
+}
