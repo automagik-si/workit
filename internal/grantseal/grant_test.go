@@ -416,6 +416,12 @@ func TestSealGrantPreflightAllocationOrder(t *testing.T) {
 	hugeScopeBinding := clientBinding
 	hugeScopeBinding.RequestedScopes = makeSortedTestScopes(600, 96) // > 50 KiB
 
+	hugeUppercaseAccountBinding := clientBinding
+	hugeUppercaseAccountBinding.Account = strings.Repeat("a", 131071) + "A"
+
+	hugeUnsupportedModeBinding := clientBinding
+	hugeUnsupportedModeBinding.Mode = strings.Repeat("x", 131072)
+
 	largeBlobBinding := sampleGrantBinding(t, ownerPub, ModeVault)
 	largeBlobBinding.RequestedScopes = makeSortedTestScopes(200, 96)
 
@@ -478,6 +484,30 @@ func TestSealGrantPreflightAllocationOrder(t *testing.T) {
 			wantErr: ErrBlobTooLarge,
 			call: func() error {
 				badBlob, badDEK, sealErr := SealGrant(ownerPub, largeBlobBinding, overBlobPayload)
+				if badBlob != nil || badDEK != nil {
+					t.Fatalf("expected nil blob and nil DEK on rejection")
+				}
+
+				return sealErr
+			},
+		},
+		{
+			name:    "128KiB_uppercase_account",
+			wantErr: ErrInvalidBinding,
+			call: func() error {
+				badBlob, badDEK, sealErr := SealGrant(ownerPub, hugeUppercaseAccountBinding, smallToken)
+				if badBlob != nil || badDEK != nil {
+					t.Fatalf("expected nil blob and nil DEK on rejection")
+				}
+
+				return sealErr
+			},
+		},
+		{
+			name:    "128KiB_unsupported_mode",
+			wantErr: ErrInvalidBinding,
+			call: func() error {
+				badBlob, badDEK, sealErr := SealGrant(ownerPub, hugeUnsupportedModeBinding, smallToken)
 				if badBlob != nil || badDEK != nil {
 					t.Fatalf("expected nil blob and nil DEK on rejection")
 				}

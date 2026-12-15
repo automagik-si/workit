@@ -12,6 +12,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -325,7 +326,7 @@ func (b GrantBinding) Validate() error {
 			return fmt.Errorf("%w: vault mode requires epoch > 0", ErrInvalidBinding)
 		}
 	default:
-		return fmt.Errorf("%w: unsupported mode %q", ErrInvalidBinding, b.Mode)
+		return fmt.Errorf("%w: unsupported mode", ErrInvalidBinding)
 	}
 
 	if len(b.GrantID) != IDSize {
@@ -631,11 +632,11 @@ func (q OperationProposal) Validate() error {
 
 	for k, v := range q.ResourceConstraints {
 		if err := validateASCIILabel(k, false); err != nil {
-			return fmt.Errorf("%w: resource_constraints key %q: %w", ErrInvalidProposal, k, err)
+			return fmt.Errorf("%w: resource_constraints key: %w", ErrInvalidProposal, err)
 		}
 
 		if err := validateStrictUTF8(v, false); err != nil {
-			return fmt.Errorf("%w: resource_constraints value for %q: %w", ErrInvalidProposal, k, err)
+			return fmt.Errorf("%w: resource_constraints value: %w", ErrInvalidProposal, err)
 		}
 	}
 
@@ -1090,8 +1091,10 @@ func validateCanonicalLowerUTF8(s string) error {
 		return err
 	}
 
-	if strings.ToLower(s) != s {
-		return fmt.Errorf("%w: value must be canonical lowercase", ErrInvalidUTF8)
+	for _, r := range s {
+		if unicode.ToLower(r) != r {
+			return fmt.Errorf("%w: value must be canonical lowercase", ErrInvalidUTF8)
+		}
 	}
 
 	return nil
