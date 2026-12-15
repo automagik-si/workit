@@ -160,14 +160,16 @@ func (c *SlidesReplaceSlideCmd) Run(ctx context.Context, flags *RootFlags) error
 
 	// Optionally update notes in the same batch.
 	if updateNotes {
+		var notesPage *slides.Page
 		var notesObjectID string
 		slide := pres.Slides[slideIndex]
-		if np := slide.SlideProperties.NotesPage; np != nil {
-			if np.NotesProperties != nil {
-				notesObjectID = np.NotesProperties.SpeakerNotesObjectId
+		if slide.SlideProperties != nil && slide.SlideProperties.NotesPage != nil {
+			notesPage = slide.SlideProperties.NotesPage
+			if notesPage.NotesProperties != nil {
+				notesObjectID = notesPage.NotesProperties.SpeakerNotesObjectId
 			}
 			if notesObjectID == "" {
-				for _, el := range np.PageElements {
+				for _, el := range notesPage.PageElements {
 					if el.Shape != nil && el.Shape.Placeholder != nil &&
 						el.Shape.Placeholder.Type == placeholderTypeBody {
 						notesObjectID = el.ObjectId
@@ -180,14 +182,16 @@ func (c *SlidesReplaceSlideCmd) Run(ctx context.Context, flags *RootFlags) error
 			return fmt.Errorf("could not find speaker notes placeholder on slide %s", slideID)
 		}
 
-		requests = append(requests, &slides.Request{
-			DeleteText: &slides.DeleteTextRequest{
-				ObjectId: notesObjectID,
-				TextRange: &slides.Range{
-					Type: "ALL",
+		if speakerNotesHasText(notesPage, notesObjectID) {
+			requests = append(requests, &slides.Request{
+				DeleteText: &slides.DeleteTextRequest{
+					ObjectId: notesObjectID,
+					TextRange: &slides.Range{
+						Type: "ALL",
+					},
 				},
-			},
-		})
+			})
+		}
 		if notes != "" {
 			requests = append(requests, &slides.Request{
 				InsertText: &slides.InsertTextRequest{
