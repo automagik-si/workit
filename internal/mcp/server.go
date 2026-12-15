@@ -441,26 +441,57 @@ func (s *Server) providerConfigured(provider Provider) bool {
 	return s.connections != nil && s.connections.providerConfigured(provider)
 }
 
-func (s *Server) initializeInstructions(profile string) string {
-	parts := []string{
-		"Call workit_connection_status first to check linked accounts and available providers.",
-		"If no account is linked, call workit_connect_provider and share the authorization link with the user.",
+func (s *Server) initializeInstructions(profile string, claims TokenClaims) string {
+	googleEnabled := s.providerConfigured(ProviderGoogle)
+	m365Enabled := s.providerConfigured(ProviderM365)
+	isCore := profile == mcpProfileCore
+
+	if !googleEnabled && !m365Enabled {
+		parts := []string{
+			"No workspace providers are enabled on this server; contact the server operator to configure a provider.",
+		}
+
+		if !isCore {
+			parts = append(parts, "Staged DOCX inspection and tracked-replacement tools remain available.")
+		}
+
+		if s.cfg.ReadOnly {
+			parts = append(parts, "This server is running in read-only mode; remote workspace write tools are disabled.")
+		}
+
+		return strings.Join(parts, " ")
 	}
 
-	switch {
-	case s.providerConfigured(ProviderGoogle):
-		if profile == mcpProfileCore {
+	canWrite := claims.HasScope(scopeWrite)
+	parts := []string{
+		"Call workit_connection_status first to check linked accounts and available providers.",
+	}
+
+	if canWrite {
+		parts = append(parts, "If no account is linked, call workit_connect_provider and share the authorization link with the user.")
+	} else {
+		parts = append(parts, "Linking a new account requires the workit:write scope.")
+	}
+
+	if googleEnabled {
+		if isCore {
 			parts = append(parts, "Use workit_read to batch up to 8 Google Workspace reads and workit_describe to discover compiled operations.")
 		} else {
 			parts = append(parts, "Use dedicated tools for simple requests, workit_read to batch up to 8 Google Workspace reads, and workit_describe to discover compiled operations.")
 		}
-	case s.providerConfigured(ProviderM365):
-		parts = append(parts, "Use the Microsoft 365 Outlook and Calendar tools to read mail and schedule availability.")
+	}
+
+	if m365Enabled {
+		if isCore {
+			parts = append(parts, "Microsoft 365 tools require the default/full profile and are hidden in ?profile=core.")
+		} else {
+			parts = append(parts, "Use the Microsoft 365 Outlook and Calendar tools to read mail and schedule availability.")
+		}
 	}
 
 	if s.cfg.ReadOnly {
 		parts = append(parts, "This server is running in read-only mode; remote workspace write tools are disabled.")
-	} else if s.providerConfigured(ProviderGoogle) && profile != mcpProfileCore {
+	} else if googleEnabled && !isCore && canWrite {
 		parts = append(parts, "Ask the user before sending email, creating calendar events, or uploading files.")
 	}
 
@@ -876,7 +907,7 @@ func (s *Server) handleMCPPost(w http.ResponseWriter, r *http.Request, claims To
 					"name":    s.cfg.AppName,
 					"version": s.serverVersion(),
 				},
-				"instructions": s.initializeInstructions(profile),
+				"instructions": s.initializeInstructions(profile, claims),
 			},
 		})
 

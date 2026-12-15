@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  Agent-native Go CLI (<code>wk</code>) and hosted Streamable HTTP MCP server (<code>https://workit.automagik.si/mcp</code>) for Google Workspace, Microsoft 365 (read-only pilot), and local DOCX editing — zero Google Cloud setup required.
+  Agent-native Go CLI (<code>wk</code>) and hosted Streamable HTTP MCP server (<code>https://workit.automagik.si/mcp</code>) for Google Workspace (hosted), optional self-hosted Microsoft 365 (read-only pilot), and local DOCX editing — zero Google Cloud setup required.
 </p>
 
 <p align="center">
@@ -41,7 +41,7 @@ Both share the same Automagik ID identity (`https://id.automagik.si`) and encryp
 | | |
 |---|---|
 | **CLI + Hosted MCP** | Use the `wk` binary in your shell or connect directly to `https://workit.automagik.si/mcp` over Streamable HTTP (MCP 2025-03-26+) |
-| **Zero GCP setup** | Sign in with [Automagik ID](https://id.automagik.si) and connect Google (or Microsoft 365 read-only pilot) through Workit — no OAuth app or Cloud Console needed |
+| **Zero GCP setup** | Sign in with [Automagik ID](https://id.automagik.si) and connect Google Workspace on the public hosted server (or the Microsoft 365 read-only pilot on a self-hosted server configured with `WK_M365_CLIENT_ID`) — no OAuth app or Cloud Console needed |
 | **Standards-based OAuth 2.1** | RFC 9728 Protected Resource Metadata, RFC 8414 AS Metadata, RFC 7591 DCR, CIMD, and mandatory `S256` PKCE |
 | **Headless ready** | Device-code login and `--no-browser` provider consent work on any server or container without tunnels |
 | **18+ services + DOCX** | Gmail, Calendar, Drive, Docs, Sheets, Slides, Chat, Classroom, Tasks, Contacts, Keep, M365 read-only pilot, and offline DOCX editing |
@@ -208,9 +208,10 @@ wk auth connect google --no-browser
 
 ### 2. Optional: Connect Microsoft 365 (read-only pilot, self-hosted)
 
-> **Note:** Microsoft 365 is not enabled on the public hosted server (`https://workit.automagik.si`) yet. It is available for self-hosted `wk mcp serve` deployments configured with `WK_M365_CLIENT_ID`.
+> **Note:** Microsoft 365 is not enabled on the public hosted server (`https://workit.automagik.si`) yet. It is available for self-hosted `wk mcp serve` deployments configured with `WK_M365_CLIENT_ID`. Sign in against your self-hosted server resource first (add `--issuer <url>` if your deployment uses a custom OIDC issuer):
 
 ```bash
+wk auth id-login --resource https://workit.example.org
 wk auth connect m365
 wk m365 outlook search --read-only --query invoice
 wk m365 calendar events --read-only
