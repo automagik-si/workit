@@ -448,8 +448,14 @@ func (s *Server) handleRootOrNotFound(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	if !requireReadOnlyMethod(w, r) {
+		return
+	}
+
+	w.Header().Set("Vary", "Accept")
+
+	if prefersMarkdown(strings.Join(r.Header.Values("Accept"), ", ")) {
+		s.writeHomeMarkdown(w, r)
 		return
 	}
 

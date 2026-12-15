@@ -213,9 +213,40 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 		`"serverUrl":"https://mcp.example.com/mcp"`,
 		`"url":"https://mcp.example.com/mcp"`,
 		"VS Code",
+		"~/.cursor/mcp.json",
+		"~/.gemini/antigravity-cli/mcp_config.json",
+		".vscode/mcp.json",
+		"Hosted MCP — Read",
+		"51 compiled Google Workspace ops",
+		"workit_describe",
+		"workit_read",
+		"slides.presentations.get",
+		"slides.presentations.pages.get",
 		"Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, People",
 		"Microsoft 365 (read-only pilot)",
+		"Hosted MCP — Write",
+		"gmail_send",
+		"calendar_create_event",
+		"workit_docx_track_replace",
+		"workit_artifact_upload",
+		"workit_connect_provider",
+		"NOT yet exposed as hosted MCP write tools",
+		"Native CLI (`wk`) — Full Read & Write",
+		"`wk slides`",
+		"`create-from-markdown`",
+		"`list-slides`",
+		"`read-slide`",
+		"`add-slide`",
+		"`replace-slide`",
+		"`update-notes`",
+		"`delete-slide`",
+		"`export`",
 		"OOXML DOCX",
+		"RFC 8628",
+		"wk auth id-login --device-code",
+		"at+jwt",
+		"resource=https://mcp.example.com",
+		"Authorization: Bearer <token>",
 		"https://raw.githubusercontent.com/automagik-si/workit/dev/install.sh",
 		"wk auth id-login",
 		"wk auth connect google",
@@ -255,6 +286,11 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 		"WK_MCP_RESOURCE_URL",
 		"WK_MCP_MASTER_KEY",
 		"WK_MCP_SECRETS_DIR",
+		"Hosted MCP — Read",
+		"Hosted MCP — Write",
+		"Native CLI (`wk`) — Full Read & Write",
+		"wk auth id-login --device-code",
+		"resource=https://mcp.example.com",
 	} {
 		if !strings.Contains(fullBody, want) {
 			t.Errorf("/llms-full.txt missing %q", want)
@@ -614,6 +650,8 @@ func TestGEO_LandingHeadJSONLDAndCSP(t *testing.T) {
 		assertBrowserBody(t, pageBody,
 			`<meta name="description" content="`,
 			`<link rel="canonical" href="https://workit.automagik.si`+path+`">`,
+			`<link rel="alternate" type="text/markdown" href="/llms.txt" title="LLM Documentation">`,
+			`<link rel="service-desc" type="application/json" href="/.well-known/mcp.json" title="MCP Server Card">`,
 			`<meta property="og:title" content="`,
 		)
 
@@ -624,6 +662,136 @@ func TestGEO_LandingHeadJSONLDAndCSP(t *testing.T) {
 		if strings.Contains(pageBody, "noindex") {
 			t.Errorf("%s should not include noindex", path)
 		}
+	}
+}
+
+func TestGEO_HomeContentNegotiationAndDiscoveryLinks(t *testing.T) {
+	t.Parallel()
+
+	srv := newGEOTestServer(t, "https://workit.automagik.si", "https://workit.automagik.si")
+
+	llmsRec := tokenBrokerRequest(srv, http.MethodGet, "/llms.txt", "")
+	if llmsRec.Code != http.StatusOK {
+		t.Fatalf("GET /llms.txt = %d, want 200", llmsRec.Code)
+	}
+
+	wantMarkdownBody := llmsRec.Body.String()
+
+	homeRequest := func(method string, acceptHeaders ...string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/", nil)
+		for _, hdr := range acceptHeaders {
+			req.Header.Add("Accept", hdr)
+		}
+
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+
+		return rec
+	}
+
+	// 1. Default and browser Accept headers return HTML with Vary: Accept and <link> discovery tags.
+	htmlCases := []struct {
+		name   string
+		accept []string
+	}{
+		{name: "no accept header"},
+		{name: "browser default", accept: []string{"text/html,application/xhtml+xml,*/*;q=0.8"}},
+		{name: "wildcard only", accept: []string{"*/*"}},
+		{name: "text wildcard only", accept: []string{"text/*"}},
+		{name: "html higher weight than markdown", accept: []string{"text/html;q=1.0, text/markdown;q=0.5"}},
+		{name: "xhtml higher weight than markdown", accept: []string{"application/xhtml+xml;q=0.9, text/markdown;q=0.5"}},
+		{name: "markdown rejected with q=0", accept: []string{"text/markdown;q=0"}},
+		{name: "markdown invalid q ignored", accept: []string{"text/markdown;q=invalid"}},
+		{name: "markdown q above 1 ignored", accept: []string{"text/markdown;q=1.5"}},
+		{name: "markdown negative q ignored", accept: []string{"text/markdown;q=-0.5"}},
+		{name: "markdown NaN q ignored", accept: []string{"text/markdown;q=NaN"}},
+	}
+
+	for _, tc := range htmlCases {
+		t.Run("html/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			rec := homeRequest(http.MethodGet, tc.accept...)
+			assertBrowserPage(t, rec, http.StatusOK, false)
+
+			if gotVary := rec.Header().Get("Vary"); gotVary != "Accept" {
+				t.Errorf("Vary = %q, want %q", gotVary, "Accept")
+			}
+
+			body := rec.Body.String()
+			assertBrowserBody(t, body,
+				`<link rel="alternate" type="text/markdown" href="/llms.txt" title="LLM Documentation">`,
+				`<link rel="service-desc" type="application/json" href="/.well-known/mcp.json" title="MCP Server Card">`,
+			)
+
+			if strings.Contains(body, "noindex") {
+				t.Error("HTML home response must not include noindex")
+			}
+
+			assertNoSecretLeakage(t, "GET / (html)", body)
+		})
+	}
+
+	// 2. Explicit text/markdown requests with q >= html q return /llms.txt body as text/markdown.
+	markdownCases := []struct {
+		name   string
+		accept []string
+	}{
+		{name: "exact text/markdown", accept: []string{"text/markdown"}},
+		{name: "markdown preferred over html", accept: []string{"text/markdown;q=0.9, text/html;q=0.5"}},
+		{name: "equal weight markdown and html", accept: []string{"text/markdown, text/html"}},
+		{name: "markdown with html q=0", accept: []string{"text/markdown;q=0.5, text/html;q=0"}},
+		{name: "uppercase media type and params", accept: []string{"TEXT/MARKDOWN; charset=utf-8; Q=0.8, text/html;q=0.7"}},
+		{name: "multiple accept headers", accept: []string{"text/html;q=0.5", "text/markdown;q=0.9"}},
+		{name: "highest markdown q wins", accept: []string{"text/markdown;q=0.2, text/markdown;q=0.9, text/html;q=0.8"}},
+	}
+
+	for _, tc := range markdownCases {
+		t.Run("markdown/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			rec := homeRequest(http.MethodGet, tc.accept...)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET / (markdown) = %d, want 200", rec.Code)
+			}
+
+			assertBrowserHeaders(t, rec.Header(), map[string]string{
+				"Content-Type":           "text/markdown; charset=utf-8",
+				"X-Content-Type-Options": "nosniff",
+				"Cache-Control":          homeMarkdownCacheValue,
+				"Vary":                   "Accept",
+			})
+
+			body := rec.Body.String()
+			if body != wantMarkdownBody {
+				t.Errorf("GET / markdown body does not match /llms.txt (got %d bytes, want %d bytes)", len(body), len(wantMarkdownBody))
+			}
+
+			assertNoSecretLeakage(t, "GET / (markdown)", body)
+		})
+	}
+
+	// 3. HEAD / with Accept: text/markdown returns 200, markdown headers, Vary: Accept, and empty body.
+	headRec := homeRequest(http.MethodHead, "text/markdown")
+	if headRec.Code != http.StatusOK {
+		t.Fatalf("HEAD / (markdown) = %d, want 200", headRec.Code)
+	}
+
+	assertBrowserHeaders(t, headRec.Header(), map[string]string{
+		"Content-Type":           "text/markdown; charset=utf-8",
+		"X-Content-Type-Options": "nosniff",
+		"Cache-Control":          homeMarkdownCacheValue,
+		"Vary":                   "Accept",
+	})
+
+	if headRec.Body.Len() != 0 {
+		t.Errorf("HEAD / (markdown) body len = %d, want 0", headRec.Body.Len())
+	}
+
+	// 4. POST / returns 405 Method Not Allowed with Allow: GET, HEAD.
+	postRec := homeRequest(http.MethodPost, "text/markdown")
+	if postRec.Code != http.StatusMethodNotAllowed || postRec.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST / = %d Allow=%q, want 405 Allow=GET, HEAD", postRec.Code, postRec.Header().Get("Allow"))
 	}
 }
 
@@ -702,6 +870,18 @@ func TestGEO_AuthPagesNoIndex(t *testing.T) {
 	cbRec := tokenBrokerRequest(srv, http.MethodGet, "/connections/google/callback?error=access_denied", "")
 	assertBrowserPage(t, cbRec, http.StatusBadRequest, true)
 	assertBrowserBody(t, cbRec.Body.String(), `<meta name="robots" content="noindex, nofollow">`)
+
+	for name, body := range map[string]string{
+		"/oauth/authorize":             authRec.Body.String(),
+		"/connections/google/begin":    beginRec.Body.String(),
+		"/connections/google/callback": cbRec.Body.String(),
+	} {
+		for _, forbidden := range []string{`rel="alternate"`, `rel="service-desc"`} {
+			if strings.Contains(body, forbidden) {
+				t.Errorf("%s noindex auth page must not emit %s", name, forbidden)
+			}
+		}
+	}
 }
 
 func TestGEO_RepoMetadataAndLicense(t *testing.T) {

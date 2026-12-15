@@ -8,6 +8,8 @@
   <title>{{.Title}}</title>
   {{if .Description}}<meta name="description" content="{{.Description}}">{{end}}
   {{if .CanonicalURL}}<link rel="canonical" href="{{.CanonicalURL}}">
+  <link rel="alternate" type="text/markdown" href="/llms.txt" title="LLM Documentation">
+  <link rel="service-desc" type="application/json" href="/.well-known/mcp.json" title="MCP Server Card">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Workit by Automagik">
   <meta property="og:title" content="{{.Title}}">

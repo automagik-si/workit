@@ -23,9 +23,13 @@ const (
 	privacyDescription             = "Privacy policy and Google API Services Limited Use disclosure for Workit by Automagik."
 	termsDescription               = "Terms of service for Workit by Automagik MCP server and workspace connections."
 	geoPublicCacheValue            = "public, max-age=300"
+	homeMarkdownCacheValue         = "public, max-age=3600"
 	protectedResourceWellKnownPath = "/.well-known/oauth-protected-resource"
 	defaultAccountLoginURL         = "https://id.automagik.si/account"
 	httpsScheme                    = "https"
+	mimeTypeTextMarkdown           = "text/markdown"
+	mimeTypeTextHTML               = "text/html"
+	mimeTypeXHTML                  = "application/xhtml+xml"
 )
 
 type sitemapURLSet struct {
@@ -322,6 +326,131 @@ func writeGEOResponse(w http.ResponseWriter, r *http.Request, contentType string
 	}
 }
 
+// parseAcceptQValue parses an RFC 9110 quality weight in [0, 1].
+func parseAcceptQValue(raw string) (float64, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, false
+	}
+
+	dots := 0
+	digits := 0
+
+	for i := range len(trimmed) {
+		ch := trimmed[i]
+
+		switch {
+		case ch >= '0' && ch <= '9':
+			digits++
+		case ch == '.':
+			dots++
+			if dots > 1 {
+				return 0, false
+			}
+		default:
+			return 0, false
+		}
+	}
+
+	if digits == 0 || trimmed[0] == '.' {
+		return 0, false
+	}
+
+	q, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil || q < 0 || q > 1 {
+		return 0, false
+	}
+
+	return q, true
+}
+
+func parseAcceptMediaRange(item string) (string, float64, bool) {
+	trimmed := strings.TrimSpace(item)
+	if trimmed == "" {
+		return "", 0, false
+	}
+
+	mediaRaw, params, hasParams := strings.Cut(trimmed, ";")
+
+	mediaType := strings.ToLower(strings.TrimSpace(mediaRaw))
+	if mediaType == "" {
+		return "", 0, false
+	}
+
+	q := 1.0
+	if !hasParams {
+		return mediaType, q, true
+	}
+
+	for param := range strings.SplitSeq(params, ";") {
+		param = strings.TrimSpace(param)
+		if param == "" {
+			continue
+		}
+
+		key, val, hasEq := strings.Cut(param, "=")
+		if !hasEq {
+			continue
+		}
+
+		if strings.ToLower(strings.TrimSpace(key)) == "q" {
+			parsedQ, ok := parseAcceptQValue(val)
+			if !ok {
+				return "", 0, false
+			}
+
+			q = parsedQ
+
+			break
+		}
+	}
+
+	return mediaType, q, true
+}
+
+// prefersMarkdown reports whether an RFC 9110 Accept header explicitly
+// requests text/markdown with q > 0 at a weight greater than or equal to
+// any explicit text/html or application/xhtml+xml weight.
+func prefersMarkdown(acceptHeader string) bool {
+	if strings.TrimSpace(acceptHeader) == "" {
+		return false
+	}
+
+	markdownQ := -1.0
+	htmlQ := -1.0
+
+	for item := range strings.SplitSeq(acceptHeader, ",") {
+		mediaType, q, ok := parseAcceptMediaRange(item)
+		if !ok {
+			continue
+		}
+
+		switch mediaType {
+		case mimeTypeTextMarkdown:
+			if q > markdownQ {
+				markdownQ = q
+			}
+		case mimeTypeTextHTML, mimeTypeXHTML:
+			if q > htmlQ {
+				htmlQ = q
+			}
+		}
+	}
+
+	return markdownQ > 0 && markdownQ >= htmlQ
+}
+
+func (s *Server) writeHomeMarkdown(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", homeMarkdownCacheValue)
+	w.WriteHeader(http.StatusOK)
+
+	if r.Method == http.MethodGet {
+		_, _ = w.Write([]byte(s.renderLLMsTxt()))
+	}
+}
+
 func (s *Server) handleRobotsTxt(w http.ResponseWriter, r *http.Request) {
 	if !requireReadOnlyMethod(w, r) {
 		return
@@ -388,6 +517,7 @@ func (s *Server) handleSitemapXML(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) renderLLMsTxt() string {
 	baseURL := strings.TrimRight(s.cfg.BaseURL, "/")
+	resourceURL := strings.TrimRight(s.cfg.ResourceURL, "/")
 	endpoint := s.mcpEndpointURL()
 
 	var b strings.Builder
@@ -400,7 +530,8 @@ func (s *Server) renderLLMsTxt() string {
 	b.WriteString("## Hosted Streamable HTTP MCP Server\n\n")
 	fmt.Fprintf(&b, "- **Endpoint**: `%s`\n", endpoint)
 	b.WriteString("- **Protocol**: MCP 2025-03-26+ (`streamable-http`)\n")
-	b.WriteString("- **Authentication**: OAuth 2.1 with RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration (DCR), Client ID Metadata Documents (CIMD), and mandatory `S256` PKCE federated via Automagik ID (`https://id.automagik.si`) — zero Google Cloud project setup required.\n")
+	b.WriteString("- **Authentication (Interactive Desktop / IDE Clients)**: OAuth 2.1 Authorization Code + mandatory `S256` PKCE, RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration (DCR), and Client ID Metadata Documents (CIMD) federated via Automagik ID (`https://id.automagik.si`) — zero Google Cloud project setup required.\n")
+	fmt.Fprintf(&b, "- **Authentication (Headless / Server Agents — RFC 8628 Device Flow)**: No local browser callback required. Run `wk auth id-login --device-code` followed by `wk auth connect google` via Automagik ID (`https://id.automagik.si`). This issues a direct `at+jwt` Bearer token scoped to `resource=%s` that works BOTH for the native `wk` CLI AND directly as `Authorization: Bearer <token>` on `POST %s`.\n", resourceURL, endpoint)
 	fmt.Fprintf(&b, "- **Protected Resource Metadata**: `%s`\n", s.protectedResourceMetadataURL())
 	fmt.Fprintf(&b, "- **Authorization Server Metadata**: `%s/.well-known/oauth-authorization-server`\n", baseURL)
 	fmt.Fprintf(&b, "- **MCP Server Card**: `%s/.well-known/mcp.json`\n\n", baseURL)
@@ -420,26 +551,38 @@ func (s *Server) renderLLMsTxt() string {
 	fmt.Fprintf(&b, "codex mcp add workit --url %s\n", endpoint)
 	b.WriteString("```\n\n")
 
-	b.WriteString("### Antigravity\n\n```json\n")
+	b.WriteString("### Antigravity\n\n")
+	b.WriteString("Config file: `~/.gemini/antigravity-cli/mcp_config.json` (or `~/.gemini/config/mcp_config.json`).\n\n```json\n")
 	fmt.Fprintf(&b, "{\"mcpServers\":{\"workit\":{\"serverUrl\":\"%s\"}}}\n", endpoint)
 	b.WriteString("```\n\n")
 
-	b.WriteString("### Cursor\n\n```json\n")
+	b.WriteString("### Cursor\n\n")
+	b.WriteString("Config file: `~/.cursor/mcp.json` (or project `.cursor/mcp.json`).\n\n```json\n")
 	fmt.Fprintf(&b, "{\"mcpServers\":{\"workit\":{\"url\":\"%s\"}}}\n", endpoint)
 	b.WriteString("```\n\n")
 
-	b.WriteString("### VS Code\n\n```json\n")
+	b.WriteString("### VS Code\n\n")
+	b.WriteString("Config file: `.vscode/mcp.json` (or user `mcp.json`).\n\n```json\n")
 	fmt.Fprintf(&b, "{\"servers\":{\"workit\":{\"type\":\"http\",\"url\":\"%s\"}}}\n", endpoint)
 	b.WriteString("```\n\n")
 
-	b.WriteString("## Capabilities\n\n")
-	b.WriteString("- **Google Workspace**: Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, People, plus 18+ CLI services (Chat, Classroom, Forms, Apps Script, Contacts, Keep, Groups, Drive Sync, Templates, Time).\n")
-	b.WriteString("- **Microsoft 365 (read-only pilot)**: Outlook mail search/read and Calendar events/free-busy via Microsoft Graph.\n")
-	b.WriteString("- **Offline OOXML DOCX editing**: Local read, find/replace, paragraph insertion, tracked changes (review mode), comments, tables, Markdown rewrite, and PDF conversion with zero network or Google account required.\n\n")
+	b.WriteString("## Headless Agent Self-Connect (RFC 8628 Device Flow)\n\n")
+	b.WriteString("Interactive desktop/IDE clients use OAuth 2.1 Authorization Code + PKCE (`S256`) + Dynamic Client Registration (`/.well-known/oauth-authorization-server`).\n\n")
+	b.WriteString("Headless / server agents without a local browser callback authenticate directly via Automagik ID RFC 8628 Device Authorization Grant:\n\n```bash\n")
+	b.WriteString("wk auth id-login --device-code\n")
+	b.WriteString("wk auth connect google\n")
+	b.WriteString("```\n\n")
+	fmt.Fprintf(&b, "This issues a direct `at+jwt` Bearer token scoped to `resource=%s` that works BOTH for the native `wk` CLI AND directly as `Authorization: Bearer <token>` on `POST %s`.\n\n", resourceURL, endpoint)
+
+	b.WriteString("## Capabilities (Hosted MCP vs Native CLI)\n\n")
+	b.WriteString("- **Hosted MCP — Read (51 compiled Google Workspace ops + Microsoft 365 (read-only pilot))**: `workit_describe` + `workit_read` across Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, People (including `slides.presentations.get` and `slides.presentations.pages.get`), plus legacy read tools (`drive_list`, `drive_search`, `drive_get`, `drive_read`, `gmail_search`, `gmail_get`, `calendar_list_events`, `workit_connection_status`, `workit_artifact_fetch`, `workit_docx_inspect`) and Microsoft 365 Outlook/Calendar read tools (`m365_outlook_search`, `m365_outlook_get`, `m365_calendar_events`, `m365_calendar_freebusy`).\n")
+	b.WriteString("- **Hosted MCP — Write (exact supported list)**: `gmail_send`, `calendar_create_event`, `workit_docx_track_replace` (tracked changes on staged DOCX artifacts), `workit_artifact_upload` (creates a NEW Google Drive file; never overwrites), and `workit_connect_provider`. Slides, Docs, Sheets, and Tasks mutations are NOT yet exposed as hosted MCP write tools — use the native `wk` CLI for extended services and write operations.\n")
+	b.WriteString("- **Native CLI (`wk`) — Full Read & Write (18+ services + offline OOXML DOCX editing)**: includes `wk slides` (`create`, `create-from-markdown`, `list-slides`, `read-slide`, `add-slide`, `replace-slide`, `update-notes`, `delete-slide`, `export`), `wk docs`, `wk sheets`, `wk drive`, `wk gmail`, `wk calendar`, `wk tasks`, `wk contacts`, `wk docx` (offline OOXML DOCX read, find/replace, paragraph insertion, tracked changes, comments, tables, Markdown rewrite, and PDF conversion with zero network or Google account required), plus extended services (Chat, Classroom, Forms, Apps Script, Keep, Groups, Drive Sync, Templates, Time).\n\n")
 
 	b.WriteString("## CLI Install & Quick Start\n\n```bash\n")
 	b.WriteString("curl -sSL https://raw.githubusercontent.com/automagik-si/workit/dev/install.sh | sh\n")
-	b.WriteString("wk auth id-login\n")
+	b.WriteString("wk auth id-login                 # interactive browser login\n")
+	b.WriteString("wk auth id-login --device-code   # headless / server agents (RFC 8628)\n")
 	b.WriteString("wk auth connect google\n")
 	b.WriteString("```\n\n")
 
@@ -448,6 +591,7 @@ func (s *Server) renderLLMsTxt() string {
 
 	b.WriteString("## FAQ\n\n")
 	b.WriteString("- **Do I need a Google Cloud project?** No. Hosted Workit handles OAuth 2.1 via Automagik ID with zero GCP setup. Local BYO OAuth credentials remain optional in the CLI.\n")
+	b.WriteString("- **How do headless agents authenticate without a local browser callback?** Run `wk auth id-login --device-code` followed by `wk auth connect google` (RFC 8628 Device Flow) to obtain a direct `at+jwt` Bearer token usable for both the `wk` CLI and `Authorization: Bearer <token>` MCP requests.\n")
 	b.WriteString("- **How is multi-tenant data isolated?** Provider refresh tokens are encrypted at rest with AES-256-GCM bound to each authenticated `(issuer, subject)` tenant and never shared across tenants.\n")
 	b.WriteString("- **What license is Workit under?** Apache License 2.0 (`LICENSE` and `NOTICE` in the repository).\n")
 	b.WriteString("- **Does Workit work offline for DOCX files?** Yes. `wk docx` edits local OOXML files including tracked changes without any cloud account.\n\n")
@@ -473,12 +617,9 @@ func (s *Server) handleLLMsTxt(w http.ResponseWriter, r *http.Request) {
 	writeGEOResponse(w, r, "text/plain; charset=utf-8", []byte(s.renderLLMsTxt()), false)
 }
 
-func (s *Server) handleLLMsFullTxt(w http.ResponseWriter, r *http.Request) {
-	if !requireReadOnlyMethod(w, r) {
-		return
-	}
-
+func (s *Server) renderLLMsFullTxt() string {
 	var b strings.Builder
+
 	b.WriteString(s.renderLLMsTxt())
 	b.WriteString("\n## Registered MCP Tools\n\n")
 
@@ -514,7 +655,15 @@ func (s *Server) handleLLMsFullTxt(w http.ResponseWriter, r *http.Request) {
 	b.WriteString("- `WK_CLIENT_ID` / `WK_CLIENT_SECRET`: Google OAuth 2.0 client credentials.\n")
 	b.WriteString("- `WK_M365_CLIENT_ID` / `WK_M365_TENANT_ID`: Optional Microsoft 365 read-only pilot app credentials.\n")
 
-	writeGEOResponse(w, r, "text/plain; charset=utf-8", []byte(b.String()), false)
+	return b.String()
+}
+
+func (s *Server) handleLLMsFullTxt(w http.ResponseWriter, r *http.Request) {
+	if !requireReadOnlyMethod(w, r) {
+		return
+	}
+
+	writeGEOResponse(w, r, "text/plain; charset=utf-8", []byte(s.renderLLMsFullTxt()), false)
 }
 
 func (s *Server) publicTools() []mcpPublicTool {
