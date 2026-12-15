@@ -19,6 +19,25 @@ import (
 )
 
 func replaceSlidePresResponse() map[string]any {
+	return replaceSlidePresResponseWithNotes(ptrString("Old notes\n"))
+}
+
+func replaceSlidePresResponseWithNotes(content *string) map[string]any {
+	notesShape := map[string]any{
+		"placeholder": map[string]any{"type": "BODY"},
+	}
+	if content != nil {
+		notesShape["text"] = map[string]any{
+			"textElements": []any{
+				map[string]any{
+					"textRun": map[string]any{
+						"content": *content,
+					},
+				},
+			},
+		}
+	}
+
 	return map[string]any{
 		"presentationId": "pres1",
 		"pageSize": map[string]any{
@@ -36,9 +55,7 @@ func replaceSlidePresResponse() map[string]any {
 						"pageElements": []any{
 							map[string]any{
 								"objectId": "notes_body_1",
-								"shape": map[string]any{
-									"placeholder": map[string]any{"type": "BODY"},
-								},
+								"shape":    notesShape,
 							},
 						},
 					},
@@ -751,5 +768,192 @@ func TestSlidesReplaceSlide_WithNotes_MissingPlaceholderFails(t *testing.T) {
 	err = cmd.Run(ctx, flags)
 	if err == nil || !strings.Contains(err.Error(), "could not find speaker notes placeholder") {
 		t.Fatalf("expected missing-notes-placeholder error, got: %v", err)
+	}
+}
+
+func TestSlidesReplaceSlide_NotesStates(t *testing.T) {
+	tests := []struct {
+		name         string
+		existingText *string
+		newNotes     string
+		wantDelete   bool
+		wantInsert   bool
+	}{
+		{
+			name:         "empty notes shape (Text == nil) with new notes skips DeleteText",
+			existingText: nil,
+			newNotes:     "New notes on empty slide",
+			wantDelete:   false,
+			wantInsert:   true,
+		},
+		{
+			name:         "single trailing newline with new notes skips DeleteText",
+			existingText: ptrString("\n"),
+			newNotes:     "New notes on empty slide",
+			wantDelete:   false,
+			wantInsert:   true,
+		},
+		{
+			name:         "non-empty notes with new notes emits DeleteText and InsertText",
+			existingText: ptrString("Old notes\n"),
+			newNotes:     "Updated notes",
+			wantDelete:   true,
+			wantInsert:   true,
+		},
+		{
+			name:         "multi-newline notes with new notes emits DeleteText and InsertText",
+			existingText: ptrString("\n\n"),
+			newNotes:     "Updated notes",
+			wantDelete:   true,
+			wantInsert:   true,
+		},
+		{
+			name:         "clear already-empty notes (Text == nil) emits ReplaceImage only",
+			existingText: nil,
+			newNotes:     "",
+			wantDelete:   false,
+			wantInsert:   false,
+		},
+		{
+			name:         "clear already-empty notes (single newline) emits ReplaceImage only",
+			existingText: ptrString("\n"),
+			newNotes:     "",
+			wantDelete:   false,
+			wantInsert:   false,
+		},
+		{
+			name:         "clear non-empty notes emits ReplaceImage and DeleteText",
+			existingText: ptrString("Old notes\n"),
+			newNotes:     "",
+			wantDelete:   true,
+			wantInsert:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			origSlides := newSlidesService
+			origDrive := newDriveService
+			t.Cleanup(func() {
+				newSlidesService = origSlides
+				newDriveService = origDrive
+			})
+
+			var capturedRequests []*slides.Request
+
+			slidesSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+
+				switch {
+				case strings.HasSuffix(r.URL.Path, ":batchUpdate") && r.Method == http.MethodPost:
+					var req slides.BatchUpdatePresentationRequest
+					if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+						capturedRequests = req.Requests
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"presentationId": "pres1",
+						"replies":        []any{},
+					})
+				case strings.Contains(r.URL.Path, "/presentations/pres1") && r.Method == http.MethodGet:
+					_ = json.NewEncoder(w).Encode(replaceSlidePresResponseWithNotes(tc.existingText))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer slidesSrv.Close()
+
+			driveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+
+				switch {
+				case strings.Contains(r.URL.Path, "/upload/") && r.Method == http.MethodPost:
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id":             "new_img_notes_state",
+						"webContentLink": "https://drive.google.com/uc?id=new_img_notes_state",
+					})
+				case strings.Contains(r.URL.Path, "/files/new_img_notes_state/permissions") && r.Method == http.MethodPost:
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": "perm1"})
+				case strings.Contains(r.URL.Path, "/files/new_img_notes_state") && r.Method == http.MethodDelete:
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer driveSrv.Close()
+
+			slidesSvc, err := slides.NewService(context.Background(),
+				option.WithoutAuthentication(),
+				option.WithHTTPClient(slidesSrv.Client()),
+				option.WithEndpoint(slidesSrv.URL+"/"),
+			)
+			if err != nil {
+				t.Fatalf("slides.NewService: %v", err)
+			}
+			newSlidesService = func(context.Context, string) (*slides.Service, error) { return slidesSvc, nil }
+
+			driveSvc, err := drive.NewService(context.Background(),
+				option.WithoutAuthentication(),
+				option.WithHTTPClient(driveSrv.Client()),
+				option.WithEndpoint(driveSrv.URL+"/"),
+			)
+			if err != nil {
+				t.Fatalf("drive.NewService: %v", err)
+			}
+			newDriveService = func(context.Context, string) (*drive.Service, error) { return driveSvc, nil }
+
+			imgPath := newTestImage(t, "replacement.png")
+			flags := &RootFlags{Account: "a@b.com"}
+			u, uiErr := ui.New(ui.Options{Stdout: io.Discard, Stderr: io.Discard, Color: "never"})
+			if uiErr != nil {
+				t.Fatalf("ui.New: %v", uiErr)
+			}
+			ctx := ui.WithUI(context.Background(), u)
+
+			cmd := &SlidesReplaceSlideCmd{
+				PresentationID: "pres1",
+				SlideID:        "slide_1",
+				Image:          imgPath,
+				Notes:          ptrString(tc.newNotes),
+			}
+			if runErr := cmd.Run(ctx, flags); runErr != nil {
+				t.Fatalf("Run: %v", runErr)
+			}
+
+			wantLen := 1 // ReplaceImage
+			if tc.wantDelete {
+				wantLen++
+			}
+			if tc.wantInsert {
+				wantLen++
+			}
+			if len(capturedRequests) != wantLen {
+				t.Fatalf("request count = %d, want %d", len(capturedRequests), wantLen)
+			}
+			if capturedRequests[0].ReplaceImage == nil {
+				t.Fatal("requests[0]: expected ReplaceImage")
+			}
+
+			idx := 1
+			if tc.wantDelete {
+				if capturedRequests[idx].DeleteText == nil {
+					t.Fatalf("requests[%d]: expected DeleteText", idx)
+				}
+				if capturedRequests[idx].DeleteText.ObjectId != "notes_body_1" {
+					t.Errorf("DeleteText.ObjectId = %q, want notes_body_1", capturedRequests[idx].DeleteText.ObjectId)
+				}
+				idx++
+			}
+			if tc.wantInsert {
+				if capturedRequests[idx].InsertText == nil {
+					t.Fatalf("requests[%d]: expected InsertText", idx)
+				}
+				if capturedRequests[idx].InsertText.ObjectId != "notes_body_1" {
+					t.Errorf("InsertText.ObjectId = %q, want notes_body_1", capturedRequests[idx].InsertText.ObjectId)
+				}
+				if capturedRequests[idx].InsertText.Text != tc.newNotes {
+					t.Errorf("InsertText.Text = %q, want %q", capturedRequests[idx].InsertText.Text, tc.newNotes)
+				}
+			}
+		})
 	}
 }
