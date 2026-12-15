@@ -1,8 +1,11 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -1024,4 +1027,140 @@ func TestRepoSecurityPolicyFile(t *testing.T) {
 	}
 
 	assertNoSecretLeakage(t, "SECURITY.md", content)
+}
+
+func TestBrowserVaultIsolatedShellAndZeroJSBoundaries(t *testing.T) {
+	t.Parallel()
+
+	masterKey := bytes.Repeat([]byte{0x42}, masterKeyLen)
+
+	store, err := NewMemoryTokenStore(masterKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Default EnableBrowserVault=false: vault UI and hashed script MUST return 404.
+	disabledSrv, err := NewServer(Config{
+		BaseURL:     "https://workit.automagik.si",
+		ResourceURL: "https://workit.automagik.si",
+		MasterKey:   masterKey,
+		TokenStore:  store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = disabledSrv.Close() }()
+
+	for _, path := range []string{"/vault", "/unlock", vaultBundle.assetPath, "/assets/vault.js"} {
+		rec := tokenBrokerRequest(disabledSrv, http.MethodGet, path, "")
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("disabled GET %s = %d, want 404", path, rec.Code)
+		}
+	}
+
+	// Enabled server: existing pages stay strictly zero-JS browserCSP while /vault & /unlock get CSP3 external hash.
+	enabledSrv, err := NewServer(Config{
+		BaseURL:            "https://workit.automagik.si",
+		ResourceURL:        "https://workit.automagik.si",
+		MasterKey:          masterKey,
+		TokenStore:         store,
+		EnableBrowserVault: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = enabledSrv.Close() }()
+
+	for _, legacyPath := range []string{"/", "/privacy", "/terms"} {
+		rec := tokenBrokerRequest(enabledSrv, http.MethodGet, legacyPath, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", legacyPath, rec.Code)
+		}
+
+		if gotCSP := rec.Header().Get("Content-Security-Policy"); gotCSP != browserCSP {
+			t.Fatalf("GET %s CSP = %q, want exact zero-JS browserCSP %q", legacyPath, gotCSP, browserCSP)
+		}
+
+		if strings.Contains(rec.Header().Get("Content-Security-Policy"), "sha384-") {
+			t.Fatalf("legacy page %s CSP unexpectedly contains sha384 hash", legacyPath)
+		}
+	}
+
+	// Verify served vault.js bytes match SHA-384 integrity and immutable headers.
+	jsRec := tokenBrokerRequest(enabledSrv, http.MethodGet, vaultBundle.assetPath, "")
+	if jsRec.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d, want 200", vaultBundle.assetPath, jsRec.Code)
+	}
+
+	assertBrowserHeaders(t, jsRec.Header(), map[string]string{
+		"Content-Type":           "text/javascript; charset=utf-8",
+		"X-Content-Type-Options": "nosniff",
+		"Cache-Control":          "public, max-age=31536000, immutable",
+	})
+
+	if jsRec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatal("vault.js must never emit CORS headers")
+	}
+
+	sum384 := sha512.Sum384(jsRec.Body.Bytes())
+	wantIntegrity := "sha384-" + base64.StdEncoding.EncodeToString(sum384[:])
+	wantCSP := "default-src 'none'; script-src '" + wantIntegrity + "'; script-src-attr 'none'; " +
+		"style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; " +
+		"worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
+	// Wrong digest or raw /assets/vault.js MUST return 404.
+	for _, badAsset := range []string{"/assets/vault.js", "/assets/vault.0000000000000000.js", "/assets/../assets/vault.js"} {
+		rec := tokenBrokerRequest(enabledSrv, http.MethodGet, badAsset, "")
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s = %d, want 404", badAsset, rec.Code)
+		}
+	}
+
+	for _, vaultPath := range []string{"/vault", "/unlock"} {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			rec := tokenBrokerRequest(enabledSrv, method, vaultPath, "")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s %s = %d, want 200", method, vaultPath, rec.Code)
+			}
+
+			assertBrowserHeaders(t, rec.Header(), map[string]string{
+				"Content-Security-Policy":    wantCSP,
+				"Cache-Control":              "no-store",
+				"Referrer-Policy":            "no-referrer",
+				"X-Content-Type-Options":     "nosniff",
+				"X-Frame-Options":            "DENY",
+				"Cross-Origin-Opener-Policy": "same-origin",
+				"Permissions-Policy":         "publickey-credentials-get=(self)",
+				"Content-Type":               "text/html; charset=utf-8",
+			})
+
+			if rec.Header().Get("Access-Control-Allow-Origin") != "" {
+				t.Fatalf("%s %s must never emit CORS headers", method, vaultPath)
+			}
+
+			if method == http.MethodGet {
+				body := rec.Body.String()
+
+				wantTag := `<script src="` + vaultBundle.assetPath + `" integrity="` + wantIntegrity + `" defer></script>`
+				if !strings.Contains(body, wantTag) {
+					t.Fatalf("%s missing exact hashed script tag %q", vaultPath, wantTag)
+				}
+
+				if strings.Count(body, "<script") != 1 {
+					t.Fatalf("%s must contain exactly 1 <script> tag", vaultPath)
+				}
+
+				for _, forbidden := range []string{"onclick=", "onload=", "onerror=", "javascript:"} {
+					if strings.Contains(strings.ToLower(body), forbidden) {
+						t.Fatalf("%s contains forbidden inline handler %q", vaultPath, forbidden)
+					}
+				}
+			}
+		}
+
+		postRec := tokenBrokerRequest(enabledSrv, http.MethodPost, vaultPath, "")
+		if postRec.Code != http.StatusMethodNotAllowed || postRec.Header().Get("Allow") != "GET, HEAD" {
+			t.Fatalf("POST %s = %d, Allow = %q", vaultPath, postRec.Code, postRec.Header().Get("Allow"))
+		}
+	}
 }

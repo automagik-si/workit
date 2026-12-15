@@ -694,6 +694,10 @@ func initSQLiteTokenSchema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 
+	if err := ensureVaultSchema(ctx, db); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -1509,6 +1513,10 @@ type MemoryTokenStore struct {
 	entries            map[memoryCredKey]memoryCredEntry
 	grants             map[string]GrantHead
 	grantByAccount     map[memoryGrantAccountKey]string
+	vaults             map[string]VaultRecord
+	vaultByOwner       map[string]string
+	vaultSlots         map[string]map[string]VaultSlot
+	vaultGrants        map[string]VaultGrantBody
 	oauthState         *memoryOAuthStateStore
 	nowFn              func() time.Time
 }
@@ -1558,6 +1566,10 @@ func NewMemoryTokenStore(masterKey []byte) (*MemoryTokenStore, error) {
 		entries:            make(map[memoryCredKey]memoryCredEntry),
 		grants:             make(map[string]GrantHead),
 		grantByAccount:     make(map[memoryGrantAccountKey]string),
+		vaults:             make(map[string]VaultRecord),
+		vaultByOwner:       make(map[string]string),
+		vaultSlots:         make(map[string]map[string]VaultSlot),
+		vaultGrants:        make(map[string]VaultGrantBody),
 		oauthState:         newMemoryOAuthStateStore(),
 	}, nil
 }

@@ -1,0 +1,401 @@
+// Code generated from internal/mcp/ui/vault/shell.js; DO NOT EDIT.
+"use strict";
+(() => {
+const IDLE_TIMEOUT_MS = 120000;
+
+const ALLOWED_VERIFY_KEYS = Object.freeze([
+  "challenge_id",
+  "raw_id",
+  "client_data_json",
+  "authenticator_data",
+  "signature",
+  "user_handle",
+]);
+
+function toUint8Array(input) {
+  if (input instanceof Uint8Array) {
+    return input;
+  }
+  if (input instanceof ArrayBuffer) {
+    return new Uint8Array(input);
+  }
+  if (ArrayBuffer.isView(input)) {
+    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  }
+  throw new TypeError("expected ArrayBuffer or Uint8Array");
+}
+
+function encodeBase64URL(input) {
+  const bytes = toUint8Array(input);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  let std;
+  if (typeof btoa === "function") {
+    std = btoa(binary);
+  } else if (typeof Buffer !== "undefined") {
+    std = Buffer.from(bytes).toString("base64");
+  } else {
+    throw new Error("base64 encoder unavailable");
+  }
+  return std.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function decodeBase64URL(encoded) {
+  if (typeof encoded !== "string" || encoded.length === 0) {
+    throw new TypeError("base64url input must be a non-empty string");
+  }
+  if (!/^[A-Za-z0-9_-]+$/.test(encoded)) {
+    throw new TypeError("non-canonical base64url input");
+  }
+  const padLen = (4 - (encoded.length % 4)) % 4;
+  const std = encoded.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat(padLen);
+  let out;
+  if (typeof atob === "function") {
+    const bin = atob(std);
+    out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      out[i] = bin.charCodeAt(i);
+    }
+  } else if (typeof Buffer !== "undefined") {
+    const buf = Buffer.from(std, "base64");
+    out = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  } else {
+    throw new Error("base64 decoder unavailable");
+  }
+  if (encodeBase64URL(out) !== encoded) {
+    throw new TypeError("non-canonical base64url encoding");
+  }
+  return out;
+}
+
+function buildVerifyPayload(challengeId, assertion) {
+  if (typeof challengeId !== "string" || challengeId.length === 0) {
+    throw new TypeError("challenge_id is required");
+  }
+  if (!assertion || typeof assertion !== "object" || !assertion.response) {
+    throw new TypeError("valid WebAuthn assertion is required");
+  }
+  const resp = assertion.response;
+  const payload = Object.create(null);
+  payload.challenge_id = challengeId;
+  payload.raw_id = encodeBase64URL(assertion.rawId);
+  payload.client_data_json = encodeBase64URL(resp.clientDataJSON);
+  payload.authenticator_data = encodeBase64URL(resp.authenticatorData);
+  payload.signature = encodeBase64URL(resp.signature);
+
+  if (resp.userHandle !== null && resp.userHandle !== undefined) {
+    const handleBytes = toUint8Array(resp.userHandle);
+    if (handleBytes.length > 0) {
+      payload.user_handle = encodeBase64URL(handleBytes);
+    }
+  }
+
+  for (const key of Object.keys(payload)) {
+    if (!ALLOWED_VERIFY_KEYS.includes(key)) {
+      throw new Error("unexpected verify payload key: " + key);
+    }
+  }
+  return payload;
+}
+
+function createVaultShell(env) {
+  const doc = env.document;
+  const win = env.window;
+  const fetchFn = env.fetch;
+  const nav = env.navigator;
+  const setTimer = env.setTimeout || setTimeout;
+  const clearTimer = env.clearTimeout || clearTimeout;
+
+  let csrfToken = null;
+  let sessionSubject = "";
+  let rpId = "automagik.si";
+  let activePermit = null;
+  let locked = false;
+  let restoredFromBFCache = false;
+  let idleTimerId = null;
+  const trackedBuffers = [];
+
+  function setText(id, text) {
+    if (!doc || typeof doc.getElementById !== "function") {
+      return;
+    }
+    const el = doc.getElementById(id);
+    if (el) {
+      el.textContent = String(text);
+    }
+  }
+
+  function trackBuffer(buf) {
+    if (buf instanceof Uint8Array) {
+      trackedBuffers.push(buf);
+    }
+    return buf;
+  }
+
+  function wipeBuffers() {
+    while (trackedBuffers.length > 0) {
+      const buf = trackedBuffers.pop();
+      if (buf instanceof Uint8Array) {
+        buf.fill(0);
+      }
+    }
+  }
+
+  function stopIdleTimer() {
+    if (idleTimerId !== null) {
+      clearTimer(idleTimerId);
+      idleTimerId = null;
+    }
+  }
+
+  function resetIdleTimer() {
+    stopIdleTimer();
+    if (locked || restoredFromBFCache || !csrfToken) {
+      return;
+    }
+    idleTimerId = setTimer(() => {
+      clearSensitiveState("idle");
+    }, IDLE_TIMEOUT_MS);
+  }
+
+  function clearSensitiveState(reason) {
+    stopIdleTimer();
+    wipeBuffers();
+    csrfToken = null;
+    sessionSubject = "";
+    activePermit = null;
+    locked = true;
+
+    setText("vault-subject", "");
+    setText("vault-meta", "");
+    setText("vault-permit", "");
+    if (reason === "bfcache-restored") {
+      setText("vault-status", "Page restored from cache. Reload and sign in again.");
+    } else if (reason === "idle") {
+      setText("vault-status", "Vault locked after inactivity.");
+    } else if (reason === "pagehide" || reason === "hidden") {
+      setText("vault-status", "Vault state cleared.");
+    } else if (reason === "logout") {
+      setText("vault-status", "Signed out.");
+    } else {
+      setText("vault-status", "Vault locked.");
+    }
+  }
+
+  function sameOriginFetchOptions(method, extraHeaders, body) {
+    const headers = Object.assign({ Accept: "application/json" }, extraHeaders || {});
+    const opts = {
+      method,
+      credentials: "same-origin",
+      mode: "same-origin",
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+      headers,
+    };
+    if (body !== undefined) {
+      opts.body = body;
+    }
+    return opts;
+  }
+
+  async function loadSession() {
+    if (restoredFromBFCache) {
+      clearSensitiveState("bfcache-restored");
+      return null;
+    }
+    const resp = await fetchFn("/vault/v1/session", sameOriginFetchOptions("GET"));
+    if (!resp.ok) {
+      clearSensitiveState("unauthenticated");
+      setText("vault-status", "Sign in with Automagik ID to access your browser vault.");
+      return null;
+    }
+    const data = await resp.json();
+    if (!data || data.authenticated !== true || typeof data.csrf_token !== "string" || !data.csrf_token) {
+      clearSensitiveState("invalid-session");
+      return null;
+    }
+    locked = false;
+    csrfToken = data.csrf_token;
+    sessionSubject = typeof data.subject === "string" ? data.subject : "";
+    rpId = typeof data.rp_id === "string" && data.rp_id ? data.rp_id : "automagik.si";
+    setText("vault-subject", sessionSubject);
+    setText(
+      "vault-meta",
+      data.has_vault ? "Vault epoch " + String(data.vault_epoch) + " (rev " + String(data.vault_revision) + ")" : "No vault enrolled yet",
+    );
+    setText("vault-status", "Authenticated");
+    resetIdleTimer();
+    return data;
+  }
+
+  async function verifyAction(action, options) {
+    if (restoredFromBFCache) {
+      throw new Error("restored page cannot perform vault operations");
+    }
+    if (locked || !csrfToken) {
+      throw new Error("vault session is locked or unauthenticated");
+    }
+    if (!nav || !nav.credentials || typeof nav.credentials.get !== "function") {
+      throw new Error("WebAuthn credentials API unavailable");
+    }
+    resetIdleTimer();
+
+    const opts = options || {};
+    const chReq = { action };
+    if (typeof opts.epoch === "number") {
+      chReq.epoch = opts.epoch;
+    }
+    if (typeof opts.revision === "number") {
+      chReq.revision = opts.revision;
+    }
+    if (typeof opts.proposalDigest === "string" && opts.proposalDigest) {
+      chReq.proposal_digest = opts.proposalDigest;
+    }
+    if (typeof opts.credentialId === "string" && opts.credentialId) {
+      chReq.credential_id = opts.credentialId;
+    }
+
+    const chResp = await fetchFn(
+      "/vault/v1/challenge",
+      sameOriginFetchOptions(
+        "POST",
+        {
+          "Content-Type": "application/json",
+          "X-Workit-Vault-CSRF": csrfToken,
+        },
+        JSON.stringify(chReq),
+      ),
+    );
+    if (!chResp.ok) {
+      throw new Error("challenge request failed: " + String(chResp.status));
+    }
+    const chData = await chResp.json();
+    const challengeBytes = trackBuffer(decodeBase64URL(chData.challenge));
+
+    const publicKey = {
+      challenge: challengeBytes,
+      rpId: typeof chData.rp_id === "string" && chData.rp_id ? chData.rp_id : rpId,
+      userVerification: "required",
+    };
+    if (opts.allowCredentials) {
+      publicKey.allowCredentials = opts.allowCredentials;
+    }
+    if (opts.prfFirstInput instanceof Uint8Array) {
+      publicKey.extensions = { prf: { eval: { first: opts.prfFirstInput } } };
+    }
+
+    const assertion = await nav.credentials.get({ publicKey });
+    const verifyBody = buildVerifyPayload(chData.challenge_id, assertion);
+
+    const verResp = await fetchFn(
+      "/vault/v1/verify",
+      sameOriginFetchOptions(
+        "POST",
+        {
+          "Content-Type": "application/json",
+          "X-Workit-Vault-CSRF": csrfToken,
+        },
+        JSON.stringify(verifyBody),
+      ),
+    );
+    if (!verResp.ok) {
+      throw new Error("verify request failed: " + String(verResp.status));
+    }
+    const permit = await verResp.json();
+    activePermit = permit;
+    setText("vault-permit", "Verified action: " + String(permit.action || action));
+    resetIdleTimer();
+    return permit;
+  }
+
+  async function logout() {
+    const token = csrfToken;
+    clearSensitiveState("logout");
+    if (!token) {
+      return;
+    }
+    await fetchFn(
+      "/vault/auth/logout",
+      sameOriginFetchOptions("POST", { "X-Workit-Vault-CSRF": token }),
+    );
+  }
+
+  function installLifecycleGuards() {
+    if (win && typeof win.addEventListener === "function") {
+      win.addEventListener("pagehide", () => {
+        clearSensitiveState("pagehide");
+      });
+      win.addEventListener("pageshow", (event) => {
+        if (event && event.persisted === true) {
+          restoredFromBFCache = true;
+          clearSensitiveState("bfcache-restored");
+        }
+      });
+    }
+    if (doc && typeof doc.addEventListener === "function") {
+      doc.addEventListener("visibilitychange", () => {
+        if (doc.visibilityState === "hidden") {
+          clearSensitiveState("hidden");
+        }
+      });
+      for (const evtName of ["pointerdown", "keydown"]) {
+        doc.addEventListener(evtName, () => {
+          resetIdleTimer();
+        });
+      }
+    }
+    if (doc && typeof doc.getElementById === "function") {
+      const lockBtn = doc.getElementById("vault-lock-btn");
+      if (lockBtn && typeof lockBtn.addEventListener === "function") {
+        lockBtn.addEventListener("click", () => {
+          clearSensitiveState("locked");
+        });
+      }
+      const logoutBtn = doc.getElementById("vault-logout-btn");
+      if (logoutBtn && typeof logoutBtn.addEventListener === "function") {
+        logoutBtn.addEventListener("click", () => {
+          void logout();
+        });
+      }
+    }
+  }
+
+  return {
+    loadSession,
+    verifyAction,
+    logout,
+    lock: () => clearSensitiveState("locked"),
+    trackBuffer,
+    clearSensitiveState,
+    installLifecycleGuards,
+    getState: () => ({
+      locked,
+      restoredFromBFCache,
+      hasCsrfToken: Boolean(csrfToken),
+      hasActivePermit: Boolean(activePermit),
+      trackedBufferCount: trackedBuffers.length,
+    }),
+  };
+}
+
+  if (typeof window !== "undefined" && typeof document !== "undefined") {
+    const shell = createVaultShell({
+      window,
+      document,
+      fetch: window.fetch.bind(window),
+      navigator: window.navigator,
+      setTimeout: window.setTimeout.bind(window),
+      clearTimeout: window.clearTimeout.bind(window),
+    });
+    shell.installLifecycleGuards();
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", () => {
+        void shell.loadSession();
+      }, { once: true });
+    } else {
+      void shell.loadSession();
+    }
+  }
+})();

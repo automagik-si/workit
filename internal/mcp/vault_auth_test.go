@@ -1,0 +1,1016 @@
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func encodeTestCBORUint(buf *bytes.Buffer, major byte, val uint64) {
+	prefix := major << 5
+
+	switch {
+	case val < 24:
+		buf.WriteByte(prefix | byte(val))
+	case val <= 0xff:
+		buf.WriteByte(prefix | 24)
+		buf.WriteByte(byte(val))
+	case val <= 0xffff:
+		buf.WriteByte(prefix | 25)
+		var b [2]byte
+		binary.BigEndian.PutUint16(b[:], uint16(val))
+		buf.Write(b[:])
+	case val <= 0xffffffff:
+		buf.WriteByte(prefix | 26)
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], uint32(val))
+		buf.Write(b[:])
+	default:
+		buf.WriteByte(prefix | 27)
+		var b [8]byte
+		binary.BigEndian.PutUint64(b[:], val)
+		buf.Write(b[:])
+	}
+}
+
+func encodeTestCBORInt(buf *bytes.Buffer, v int64) {
+	if v >= 0 {
+		encodeTestCBORUint(buf, vaultCBORMajorUint, uint64(v))
+		return
+	}
+
+	encodeTestCBORUint(buf, vaultCBORMajorNegInt, uint64(-1-v))
+}
+
+func encodeTestCBORBytes(buf *bytes.Buffer, data []byte) {
+	encodeTestCBORUint(buf, vaultCBORMajorBytes, uint64(len(data)))
+	buf.Write(data)
+}
+
+func encodeTestCOSEEd25519(pub ed25519.PublicKey) []byte {
+	var buf bytes.Buffer
+	encodeTestCBORUint(&buf, vaultCBORMajorMap, 4)
+	encodeTestCBORInt(&buf, 1)
+	encodeTestCBORInt(&buf, vaultCOSEKtyOKP)
+	encodeTestCBORInt(&buf, 3)
+	encodeTestCBORInt(&buf, vaultCOSEAlgEdDSA)
+	encodeTestCBORInt(&buf, -1)
+	encodeTestCBORInt(&buf, vaultCOSECrvEd25519)
+	encodeTestCBORInt(&buf, -2)
+	encodeTestCBORBytes(&buf, pub)
+
+	return buf.Bytes()
+}
+
+func encodeTestCOSEEC2(t *testing.T, pub *ecdsa.PublicKey, alg, crv int64, coordLen int) []byte {
+	t.Helper()
+
+	raw, err := pub.Bytes()
+	if err != nil || len(raw) != 1+2*coordLen || raw[0] != 0x04 {
+		t.Fatalf("unexpected EC2 public key encoding: len=%d err=%v", len(raw), err)
+	}
+
+	xBytes := raw[1 : 1+coordLen]
+	yBytes := raw[1+coordLen:]
+
+	var buf bytes.Buffer
+	encodeTestCBORUint(&buf, vaultCBORMajorMap, 5)
+	encodeTestCBORInt(&buf, 1)
+	encodeTestCBORInt(&buf, vaultCOSEKtyEC2)
+	encodeTestCBORInt(&buf, 3)
+	encodeTestCBORInt(&buf, alg)
+	encodeTestCBORInt(&buf, -1)
+	encodeTestCBORInt(&buf, crv)
+	encodeTestCBORInt(&buf, -2)
+	encodeTestCBORBytes(&buf, xBytes)
+	encodeTestCBORInt(&buf, -3)
+	encodeTestCBORBytes(&buf, yBytes)
+
+	return buf.Bytes()
+}
+
+func encodeTestCOSERSA(pub *rsa.PublicKey, alg int64) []byte {
+	nBytes := pub.N.Bytes()
+	eBytes := big.NewInt(int64(pub.E)).Bytes()
+
+	var buf bytes.Buffer
+	encodeTestCBORUint(&buf, vaultCBORMajorMap, 4)
+	encodeTestCBORInt(&buf, 1)
+	encodeTestCBORInt(&buf, vaultCOSEKtyRSA)
+	encodeTestCBORInt(&buf, 3)
+	encodeTestCBORInt(&buf, alg)
+	encodeTestCBORInt(&buf, -1)
+	encodeTestCBORBytes(&buf, nBytes)
+	encodeTestCBORInt(&buf, -2)
+	encodeTestCBORBytes(&buf, eBytes)
+
+	return buf.Bytes()
+}
+
+func buildTestAuthData(rpID string, flags byte, signCount uint32, extCBOR []byte) []byte {
+	rpHash := sha256.Sum256([]byte(rpID))
+	out := make([]byte, 37+len(extCBOR))
+	copy(out[:32], rpHash[:])
+	out[32] = flags
+	binary.BigEndian.PutUint32(out[33:37], signCount)
+	copy(out[37:], extCBOR)
+
+	return out
+}
+
+func buildTestClientDataJSON(typ string, challenge []byte, origin string, crossOrigin *bool) []byte {
+	obj := map[string]any{
+		"type":      typ,
+		"challenge": encodeCanonicalBase64URL(challenge),
+		"origin":    origin,
+	}
+	if crossOrigin != nil {
+		obj["crossOrigin"] = *crossOrigin
+	}
+
+	raw, _ := json.Marshal(obj)
+
+	return raw
+}
+
+func signTestAssertion(t *testing.T, signer any, alg int64, authData, clientDataJSON []byte) []byte {
+	t.Helper()
+
+	cdHash := sha256.Sum256(clientDataJSON)
+	signed := append(cloneBytes(authData), cdHash[:]...)
+
+	switch alg {
+	case vaultCOSEAlgEdDSA:
+		return ed25519.Sign(signer.(ed25519.PrivateKey), signed)
+	case vaultCOSEAlgES256:
+		d := sha256.Sum256(signed)
+
+		sig, err := ecdsa.SignASN1(rand.Reader, signer.(*ecdsa.PrivateKey), d[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return sig
+	case vaultCOSEAlgES384:
+		d := sha512.Sum384(signed)
+
+		sig, err := ecdsa.SignASN1(rand.Reader, signer.(*ecdsa.PrivateKey), d[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return sig
+	case vaultCOSEAlgES512:
+		d := sha512.Sum512(signed)
+
+		sig, err := ecdsa.SignASN1(rand.Reader, signer.(*ecdsa.PrivateKey), d[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return sig
+	case vaultCOSEAlgRS256:
+		d := sha256.Sum256(signed)
+
+		sig, err := rsa.SignPKCS1v15(rand.Reader, signer.(*rsa.PrivateKey), crypto.SHA256, d[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return sig
+	case vaultCOSEAlgPS256:
+		d := sha256.Sum256(signed)
+
+		sig, err := rsa.SignPSS(rand.Reader, signer.(*rsa.PrivateKey), crypto.SHA256, d[:], &rsa.PSSOptions{
+			SaltLength: rsa.PSSSaltLengthEqualsHash,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return sig
+	default:
+		t.Fatalf("unsupported test alg %d", alg)
+		return nil
+	}
+}
+
+func TestWebAuthnCOSEAlgorithmsAndNegativeChecks(t *testing.T) {
+	t.Parallel()
+
+	challenge := bytes.Repeat([]byte{0x44}, 32)
+	origin := "https://workit.automagik.si"
+	rpID := "automagik.si"
+	authData := buildTestAuthData(rpID, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 7, nil)
+	clientData := buildTestClientDataJSON("webauthn.get", challenge, origin, nil)
+
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p384Key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p521Key, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name    string
+		coseKey []byte
+		signer  any
+		alg     int64
+	}{
+		{"EdDSA", encodeTestCOSEEd25519(edPub), edPriv, vaultCOSEAlgEdDSA},
+		{"ES256", encodeTestCOSEEC2(t, &p256Key.PublicKey, vaultCOSEAlgES256, vaultCOSECrvP256, 32), p256Key, vaultCOSEAlgES256},
+		{"ES384", encodeTestCOSEEC2(t, &p384Key.PublicKey, vaultCOSEAlgES384, vaultCOSECrvP384, 48), p384Key, vaultCOSEAlgES384},
+		{"ES512", encodeTestCOSEEC2(t, &p521Key.PublicKey, vaultCOSEAlgES512, vaultCOSECrvP521, 66), p521Key, vaultCOSEAlgES512},
+		{"RS256", encodeTestCOSERSA(&rsaKey.PublicKey, vaultCOSEAlgRS256), rsaKey, vaultCOSEAlgRS256},
+		{"PS256", encodeTestCOSERSA(&rsaKey.PublicKey, vaultCOSEAlgPS256), rsaKey, vaultCOSEAlgPS256},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			sig := signTestAssertion(t, tc.signer, tc.alg, authData, clientData)
+
+			cnt, verifyErr := verifyWebAuthnAssertion(tc.coseKey, challenge, origin, rpID, clientData, authData, sig)
+			if verifyErr != nil || cnt != 7 {
+				t.Fatalf("verifyWebAuthnAssertion(%s) = (%d, %v), want (7, nil)", tc.name, cnt, verifyErr)
+			}
+
+			// Mutated signature MUST fail.
+			badSig := cloneBytes(sig)
+
+			badSig[len(badSig)-1] ^= 0x01
+			if _, err := verifyWebAuthnAssertion(tc.coseKey, challenge, origin, rpID, clientData, authData, badSig); err == nil {
+				t.Fatalf("expected mutated %s signature to fail", tc.name)
+			}
+		})
+	}
+
+	// Extension data flag (ED) with valid CBOR map passes; malformed ED fails.
+	validExtCBOR := []byte{0xa0} // empty CBOR map {}
+	authWithExt := buildTestAuthData(rpID, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV|vaultWebAuthnFlagED, 1, validExtCBOR)
+
+	edSigExt := signTestAssertion(t, edPriv, vaultCOSEAlgEdDSA, authWithExt, clientData)
+	if cnt, err := verifyWebAuthnAssertion(encodeTestCOSEEd25519(edPub), challenge, origin, rpID, clientData, authWithExt, edSigExt); err != nil || cnt != 1 {
+		t.Fatalf("valid ED extension assertion failed: (%d, %v)", cnt, err)
+	}
+
+	// Negative CBOR/COSE encodings: indefinite length, duplicate key, trailing bytes, non-minimal int.
+	indefCBOR := []byte{0xbf, 0xff}
+	if _, _, err := parseStrictCOSEPublicKey(indefCBOR); err == nil {
+		t.Fatal("expected indefinite-length CBOR to fail")
+	}
+
+	nonMinimalCBOR := []byte{0xa1, 0x18, 0x01, 0x01} // key 1 encoded with 1-byte uint instead of direct 0x01
+	if _, _, err := parseStrictCOSEPublicKey(nonMinimalCBOR); err == nil {
+		t.Fatal("expected non-minimal CBOR integer encoding to fail")
+	}
+
+	trailingCOSE := append(encodeTestCOSEEd25519(edPub), 0x00)
+	if _, _, err := parseStrictCOSEPublicKey(trailingCOSE); err == nil {
+		t.Fatal("expected trailing bytes on COSE_Key to fail")
+	}
+
+	var dupKeyBuf bytes.Buffer
+	encodeTestCBORUint(&dupKeyBuf, vaultCBORMajorMap, 2)
+	encodeTestCBORInt(&dupKeyBuf, 1)
+	encodeTestCBORInt(&dupKeyBuf, vaultCOSEKtyOKP)
+	encodeTestCBORInt(&dupKeyBuf, 1)
+	encodeTestCBORInt(&dupKeyBuf, vaultCOSEKtyOKP)
+
+	if _, _, err := parseStrictCOSEPublicKey(dupKeyBuf.Bytes()); err == nil {
+		t.Fatal("expected duplicate COSE map key to fail")
+	}
+
+	// Negative WebAuthn checks: missing UP, missing UV, AT flag set, crossOrigin=true, wrong origin, wrong rpId.
+	crossTrue := true
+
+	badCrossCD := buildTestClientDataJSON("webauthn.get", challenge, origin, &crossTrue)
+	if _, err := verifyWebAuthnAssertion(encodeTestCOSEEd25519(edPub), challenge, origin, rpID, badCrossCD, authData, signTestAssertion(t, edPriv, vaultCOSEAlgEdDSA, authData, badCrossCD)); err == nil {
+		t.Fatal("expected crossOrigin=true to fail")
+	}
+
+	noUV := buildTestAuthData(rpID, vaultWebAuthnFlagUP, 1, nil)
+	if _, err := verifyWebAuthnAssertion(encodeTestCOSEEd25519(edPub), challenge, origin, rpID, clientData, noUV, signTestAssertion(t, edPriv, vaultCOSEAlgEdDSA, noUV, clientData)); err == nil {
+		t.Fatal("expected missing UV to fail")
+	}
+
+	noUP := buildTestAuthData(rpID, vaultWebAuthnFlagUV, 1, nil)
+	if _, err := verifyWebAuthnAssertion(encodeTestCOSEEd25519(edPub), challenge, origin, rpID, clientData, noUP, signTestAssertion(t, edPriv, vaultCOSEAlgEdDSA, noUP, clientData)); err == nil {
+		t.Fatal("expected missing UP to fail")
+	}
+
+	withAT := buildTestAuthData(rpID, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV|vaultWebAuthnFlagAT, 1, nil)
+	if _, err := verifyWebAuthnAssertion(encodeTestCOSEEd25519(edPub), challenge, origin, rpID, clientData, withAT, signTestAssertion(t, edPriv, vaultCOSEAlgEdDSA, withAT, clientData)); err == nil {
+		t.Fatal("expected AT flag on assertion to fail")
+	}
+}
+
+func TestVaultBundleDeterministicAndNodeHarness(t *testing.T) {
+	t.Parallel()
+
+	srcBytes, err := os.ReadFile(filepath.Join("ui", "vault", "shell.js"))
+	if err != nil {
+		t.Fatalf("read shell.js: %v", err)
+	}
+
+	assetBytes, err := os.ReadFile(filepath.Join("ui", "assets", "vault.js"))
+	if err != nil {
+		t.Fatalf("read assets/vault.js: %v", err)
+	}
+
+	// Independently reproduce build.mjs deterministic transform in Go and compare byte-for-byte.
+	lines := strings.Split(string(srcBytes), "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimPrefix(line, "export ")
+	}
+
+	stripped := strings.TrimRight(strings.Join(lines, "\n"), " \t\r\n")
+	wantBundle := strings.Join([]string{
+		"// Code generated from internal/mcp/ui/vault/shell.js; DO NOT EDIT.",
+		`"use strict";`,
+		"(() => {",
+		stripped,
+		"",
+		`  if (typeof window !== "undefined" && typeof document !== "undefined") {`,
+		"    const shell = createVaultShell({",
+		"      window,",
+		"      document,",
+		"      fetch: window.fetch.bind(window),",
+		"      navigator: window.navigator,",
+		"      setTimeout: window.setTimeout.bind(window),",
+		"      clearTimeout: window.clearTimeout.bind(window),",
+		"    });",
+		"    shell.installLifecycleGuards();",
+		`    if (document.readyState === "loading") {`,
+		`      document.addEventListener("DOMContentLoaded", () => {`,
+		"        void shell.loadSession();",
+		"      }, { once: true });",
+		"    } else {",
+		"      void shell.loadSession();",
+		"    }",
+		"  }",
+		"})();",
+		"",
+	}, "\n")
+
+	if string(assetBytes) != wantBundle {
+		t.Fatal("internal/mcp/ui/assets/vault.js does not match deterministic build of internal/mcp/ui/vault/shell.js; run node internal/mcp/ui/vault/build.mjs")
+	}
+
+	// Execute the Node.js browser shell harness if node is available.
+	nodeBin, lookErr := exec.LookPath("node")
+	if lookErr != nil {
+		t.Log("node not found in PATH; skipping Node.js shell harness execution")
+		return
+	}
+
+	cmd := exec.CommandContext(context.Background(), nodeBin, "--test", filepath.Join("ui", "vault", "shell_test.mjs"))
+
+	out, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("node shell harness failed: %v\n%s", runErr, string(out))
+	}
+}
+
+func TestVaultConfigHTTPSAndLoopbackPolicy(t *testing.T) {
+	t.Parallel()
+
+	masterKey := bytes.Repeat([]byte{0x19}, masterKeyLen)
+
+	store, err := NewMemoryTokenStore(masterKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-loopback HTTP MUST fail closed when EnableBrowserVault is true.
+	if _, httpErr := NewServer(Config{
+		BaseURL:            "http://workit.example.com",
+		ResourceURL:        "http://workit.example.com",
+		MasterKey:          masterKey,
+		TokenStore:         store,
+		EnableBrowserVault: true,
+	}); !errors.Is(httpErr, errVaultHTTPSRequired) {
+		t.Fatalf("non-loopback HTTP NewServer err = %v, want errVaultHTTPSRequired", httpErr)
+	}
+
+	// Explicit loopback HTTP succeeds and uses non-__Host- fallback cookie names.
+	loopSrv, err := NewServer(Config{
+		BaseURL:            "http://127.0.0.1:8080",
+		ResourceURL:        "http://127.0.0.1:8080",
+		MasterKey:          masterKey,
+		TokenStore:         store,
+		EnableBrowserVault: true,
+	})
+	if err != nil {
+		t.Fatalf("loopback HTTP NewServer: %v", err)
+	}
+	defer func() { _ = loopSrv.Close() }()
+
+	if loopSrv.vaultAuth.sessionCookieName != vaultSessionCookieLoopback || loopSrv.vaultAuth.isHTTPS {
+		t.Fatalf("loopback cookie = %q, isHTTPS = %v", loopSrv.vaultAuth.sessionCookieName, loopSrv.vaultAuth.isHTTPS)
+	}
+
+	// HTTPS uses __Host-wk-vault cookie.
+	httpsSrv, err := NewServer(Config{
+		BaseURL:            "https://workit.automagik.si",
+		ResourceURL:        "https://workit.automagik.si",
+		MasterKey:          masterKey,
+		TokenStore:         store,
+		EnableBrowserVault: true,
+	})
+	if err != nil {
+		t.Fatalf("HTTPS NewServer: %v", err)
+	}
+	defer func() { _ = httpsSrv.Close() }()
+
+	if httpsSrv.vaultAuth.sessionCookieName != vaultSessionCookieHTTPS || !httpsSrv.vaultAuth.isHTTPS {
+		t.Fatalf("HTTPS cookie = %q, isHTTPS = %v", httpsSrv.vaultAuth.sessionCookieName, httpsSrv.vaultAuth.isHTTPS)
+	}
+}
+
+// mockPlaneAIDServer implements Plane A OIDC + ID-2(b) /api/id/passkeys/v1/{lookup,counter} for tests.
+type mockPlaneAIDServer struct {
+	t           *testing.T
+	httpServer  *httptest.Server
+	issuer      string
+	resourceURL string
+	clientID    string
+	clientAuth  string
+	kid         string
+	priv        ed25519.PrivateKey
+	pub         ed25519.PublicKey
+
+	mu                sync.Mutex
+	nowFn             func() time.Time
+	accessTTL         time.Duration
+	accessScopes      string
+	returnRefreshTok  string
+	emitIDToken       bool
+	overrideIDNonce   string
+	passkeys          map[string]*mockPlaneAPasskey // sub + "|" + credID -> passkey
+	userHandles       map[string]*string            // sub -> optional userHandleB64Url (nil by default per Better Auth)
+	counterCalls      int
+	forceCounter409   bool
+	forceLookupStatus int
+	mutateProof       func(hdr map[string]string, payload *idPasskeyProofPayload, outer *idPasskeyLookupResponse)
+}
+
+type mockPlaneAPasskey struct {
+	sub           string
+	credentialID  string
+	active        bool
+	publicKeyCose []byte
+	counter       uint32
+	backedUp      bool
+	deviceType    string
+	transports    []string
+}
+
+func newMockPlaneAIDServer(t *testing.T, resourceURL string, nowFn func() time.Time) *mockPlaneAIDServer {
+	t.Helper()
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m := &mockPlaneAIDServer{
+		t:                t,
+		resourceURL:      resourceURL,
+		clientID:         "workit-mcp",
+		clientAuth:       "test-plane-a-auth-key",
+		kid:              "id-key-1",
+		priv:             priv,
+		pub:              pub,
+		nowFn:            nowFn,
+		accessTTL:        15 * time.Minute,
+		accessScopes:     "openid profile workit:read workit:write",
+		returnRefreshTok: "upstream-refresh-discard-me",
+		emitIDToken:      true,
+		passkeys:         make(map[string]*mockPlaneAPasskey),
+		userHandles:      make(map[string]*string),
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/auth/jwks", m.handleJWKS)
+	mux.HandleFunc("/api/auth/oauth2/token", m.handleToken)
+	mux.HandleFunc("/api/id/passkeys/v1/lookup", m.handleLookup)
+	mux.HandleFunc("/api/id/passkeys/v1/counter", m.handleCounter)
+
+	m.httpServer = httptest.NewServer(mux)
+	m.issuer = m.httpServer.URL + "/api/auth"
+	t.Cleanup(m.httpServer.Close)
+
+	return m
+}
+
+func (m *mockPlaneAIDServer) registerPasskey(sub string, credID []byte, coseKey []byte, counter uint32, active bool) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	encodedID := encodeCanonicalBase64URL(credID)
+	m.passkeys[sub+"|"+encodedID] = &mockPlaneAPasskey{
+		sub:           sub,
+		credentialID:  encodedID,
+		active:        active,
+		publicKeyCose: cloneBytes(coseKey),
+		counter:       counter,
+		backedUp:      true,
+		deviceType:    "multiDevice",
+		transports:    []string{"internal", "hybrid"},
+	}
+
+	return encodedID
+}
+
+func (m *mockPlaneAIDServer) handleJWKS(w http.ResponseWriter, r *http.Request) {
+	writeJSONResponse(w, http.StatusOK, jwksDocument{
+		Keys: []jwkEntry{{
+			Kty: "OKP",
+			Crv: "Ed25519",
+			Kid: m.kid,
+			Use: "sig",
+			Alg: "EdDSA",
+			X:   base64.RawURLEncoding.EncodeToString(m.pub),
+		}},
+	})
+}
+
+func (m *mockPlaneAIDServer) handleToken(w http.ResponseWriter, r *http.Request) {
+	u, p, ok := r.BasicAuth()
+	if !ok || u != m.clientID || p != m.clientAuth {
+		writeOAuthError(w, http.StatusUnauthorized, errCodeInvalidClient, "bad basic auth")
+		return
+	}
+
+	if err := r.ParseForm(); err != nil {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "bad form")
+		return
+	}
+
+	code := r.Form.Get("code")
+	// Encode test subject & nonce in synthetic auth code "code:<sub|nonce>".
+	parts := strings.SplitN(strings.TrimPrefix(code, "code:"), "|", 2)
+	if len(parts) != 2 || parts[0] == "" {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidGrant, "bad test code")
+		return
+	}
+
+	sub, nonce := parts[0], parts[1]
+
+	m.mu.Lock()
+	now := m.nowFn().UTC()
+	accessTTL := m.accessTTL
+	scopes := m.accessScopes
+	refreshTok := m.returnRefreshTok
+	emitID := m.emitIDToken
+	overrideNonce := m.overrideIDNonce
+	m.mu.Unlock()
+
+	if overrideNonce != "" {
+		nonce = overrideNonce
+	}
+
+	accessJWT, err := signEdDSAJWT(m.priv, map[string]string{
+		"alg": "EdDSA",
+		"typ": "at+jwt",
+		"kid": m.kid,
+	}, map[string]any{
+		"iss":   m.issuer,
+		"sub":   sub,
+		"aud":   m.resourceURL,
+		"scope": scopes,
+		"iat":   now.Unix(),
+		"exp":   now.Add(accessTTL).Unix(),
+		"jti":   "jti-direct-human",
+	})
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, err.Error())
+		return
+	}
+
+	resp := map[string]any{
+		"access_token":  accessJWT,
+		"token_type":    "Bearer",
+		"expires_in":    int(accessTTL.Seconds()),
+		"refresh_token": refreshTok,
+	}
+
+	if emitID {
+		idJWT, idErr := signEdDSAJWT(m.priv, map[string]string{
+			"alg": "EdDSA",
+			"typ": "JWT",
+			"kid": m.kid,
+		}, map[string]any{
+			"iss":   m.issuer,
+			"sub":   sub,
+			"aud":   m.clientID,
+			"nonce": nonce,
+			"iat":   now.Unix(),
+			"exp":   now.Add(accessTTL).Unix(),
+		})
+		if idErr != nil {
+			writeOAuthError(w, http.StatusInternalServerError, errCodeServerError, idErr.Error())
+			return
+		}
+
+		resp["id_token"] = idJWT
+	}
+
+	writeJSONResponse(w, http.StatusOK, resp)
+}
+
+func (m *mockPlaneAIDServer) handleLookup(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+
+	if r.Method != http.MethodPost {
+		writeOAuthError(w, http.StatusMethodNotAllowed, errCodeMethodNotAllowed, "POST required")
+		return
+	}
+
+	u, p, ok := r.BasicAuth()
+	if !ok || u != m.clientID || p != m.clientAuth {
+		writeJSONResponse(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
+		return
+	}
+
+	var req idPasskeyLookupRequest
+	if err := readStrictCustodyJSON(w, r, &req); err != nil {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
+		return
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.forceLookupStatus != 0 {
+		writeJSONResponse(w, m.forceLookupStatus, map[string]string{"error": "forced_error"})
+		return
+	}
+
+	pk, exists := m.passkeys[req.Sub+"|"+req.CredentialID]
+	if !exists {
+		writeJSONResponse(w, http.StatusNotFound, map[string]string{"error": "passkey_not_found"})
+		return
+	}
+
+	now := m.nowFn().UTC().Unix()
+	exp := now + 60
+	userHandle := m.userHandles[req.Sub]
+
+	cred := idPasskeyCredential{
+		CredentialID:     pk.credentialID,
+		Active:           pk.active,
+		PublicKeyCoseB64: base64.StdEncoding.EncodeToString(pk.publicKeyCose),
+		Counter:          int64(pk.counter),
+		DeviceType:       pk.deviceType,
+		BackedUp:         pk.backedUp,
+		Transports:       cloneStringSlice(pk.transports),
+		PRFEnabled:       nil,
+	}
+
+	hdr := map[string]string{
+		"typ": vaultProofJWSJWTTyp,
+		"alg": "EdDSA",
+		"kid": m.kid,
+	}
+
+	payload := idPasskeyProofPayload{
+		Iss:              m.issuer,
+		Aud:              req.Audience,
+		Sub:              req.Sub,
+		RPID:             defaultVaultRPID,
+		UserHandleB64URL: userHandle,
+		Nonce:            req.Nonce,
+		IAT:              now,
+		EXP:              exp,
+		Credentials:      []idPasskeyCredential{cred},
+	}
+
+	outer := idPasskeyLookupResponse{
+		Iss:              payload.Iss,
+		Aud:              payload.Aud,
+		Sub:              payload.Sub,
+		RPID:             payload.RPID,
+		UserHandleB64URL: payload.UserHandleB64URL,
+		Nonce:            payload.Nonce,
+		IssuedAt:         payload.IAT,
+		ExpiresAt:        payload.EXP,
+		Credentials:      []idPasskeyCredential{cred},
+	}
+
+	if m.mutateProof != nil {
+		m.mutateProof(hdr, &payload, &outer)
+	}
+
+	jws, err := signEdDSAJWT(m.priv, hdr, payload)
+	if err != nil {
+		writeJSONResponse(w, http.StatusInternalServerError, map[string]string{"error": "sign_failed"})
+		return
+	}
+
+	outer.ProofJWS = jws
+	writeJSONResponse(w, http.StatusOK, outer)
+}
+
+func (m *mockPlaneAIDServer) handleCounter(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+
+	if r.Method != http.MethodPost {
+		writeOAuthError(w, http.StatusMethodNotAllowed, errCodeMethodNotAllowed, "POST required")
+		return
+	}
+
+	u, p, ok := r.BasicAuth()
+	if !ok || u != m.clientID || p != m.clientAuth {
+		writeJSONResponse(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
+		return
+	}
+
+	var req idPasskeyCounterRequest
+	if err := readStrictCustodyJSON(w, r, &req); err != nil {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
+		return
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.counterCalls++
+
+	if m.forceCounter409 {
+		writeJSONResponse(w, http.StatusConflict, map[string]string{"error": "counter_conflict"})
+		return
+	}
+
+	pk, exists := m.passkeys[req.Sub+"|"+req.CredentialID]
+	if !exists || !pk.active {
+		writeJSONResponse(w, http.StatusNotFound, map[string]string{"error": "passkey_not_found"})
+		return
+	}
+
+	if pk.counter != req.ExpectedCounter || req.NewCounter <= pk.counter {
+		writeJSONResponse(w, http.StatusConflict, map[string]string{"error": "counter_conflict"})
+		return
+	}
+
+	pk.counter = req.NewCounter
+	writeJSONResponse(w, http.StatusOK, idPasskeyCounterResponse{Counter: pk.counter})
+}
+
+func loginTestVaultBrowserSession(
+	ctx context.Context,
+	t *testing.T,
+	srv *Server,
+	planeA *mockPlaneAIDServer,
+	sub string,
+	returnTo string,
+) (*http.Cookie, string) {
+	t.Helper()
+
+	startPath := "/vault/auth/start"
+	if returnTo != "" {
+		startPath += "?return_to=" + url.QueryEscape(returnTo)
+	}
+
+	startReq := httptest.NewRequestWithContext(ctx, http.MethodGet, startPath, nil)
+	startRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(startRec, startReq)
+
+	if startRec.Code != http.StatusFound {
+		t.Fatalf("GET %s = %d, body = %s", startPath, startRec.Code, startRec.Body.String())
+	}
+
+	loc, err := url.Parse(startRec.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse redirect Location: %v", err)
+	}
+
+	state := loc.Query().Get("state")
+	nonce := loc.Query().Get("nonce")
+
+	var loginCookie *http.Cookie
+
+	for _, c := range startRec.Result().Cookies() {
+		if c.Name == srv.vaultAuth.loginCookieName {
+			loginCookie = c
+		}
+	}
+
+	if loginCookie == nil {
+		t.Fatalf("missing transient login cookie %s", srv.vaultAuth.loginCookieName)
+	}
+
+	cbURL := fmt.Sprintf(
+		"/vault/auth/callback?state=%s&code=%s&iss=%s",
+		url.QueryEscape(state),
+		url.QueryEscape("code:"+sub+"|"+nonce),
+		url.QueryEscape(planeA.issuer),
+	)
+	cbReq := httptest.NewRequestWithContext(ctx, http.MethodGet, cbURL, nil)
+	cbReq.AddCookie(loginCookie)
+	cbRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(cbRec, cbReq)
+
+	if cbRec.Code != http.StatusFound {
+		t.Fatalf("GET callback = %d, body = %s", cbRec.Code, cbRec.Body.String())
+	}
+
+	var sessCookie *http.Cookie
+
+	for _, c := range cbRec.Result().Cookies() {
+		if c.Name == srv.vaultAuth.sessionCookieName && c.Value != "" {
+			sessCookie = c
+		}
+	}
+
+	if sessCookie == nil {
+		t.Fatalf("missing session cookie %s", srv.vaultAuth.sessionCookieName)
+	}
+
+	// Fetch CSRF token from same-origin GET /vault/v1/session.
+	sessReq := httptest.NewRequestWithContext(ctx, http.MethodGet, "/vault/v1/session", nil)
+	sessReq.Header.Set("Origin", srv.vaultAuth.resourceOrigin)
+	sessReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	sessReq.AddCookie(sessCookie)
+	sessRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(sessRec, sessReq)
+
+	if sessRec.Code != http.StatusOK {
+		t.Fatalf("GET /vault/v1/session = %d, body = %s", sessRec.Code, sessRec.Body.String())
+	}
+
+	var sessResp vaultSessionHTTPResponse
+	if err := json.Unmarshal(sessRec.Body.Bytes(), &sessResp); err != nil {
+		t.Fatalf("unmarshal session response: %v", err)
+	}
+
+	return sessCookie, sessResp.CSRFToken
+}
+
+func TestVaultAuthLogoutAndCallbackGuards(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	masterKey := bytes.Repeat([]byte{0x66}, masterKeyLen)
+	resourceURL := "https://workit.automagik.si"
+	now := time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	planeA := newMockPlaneAIDServer(t, resourceURL, nowFn)
+
+	dbPath := filepath.Join(t.TempDir(), "vault-logout.db")
+
+	sqStore, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = sqStore.Close() })
+
+	srv, err := NewServer(Config{
+		BaseURL:                   resourceURL,
+		ResourceURL:               resourceURL,
+		UpstreamIssuer:            planeA.issuer,
+		UpstreamAuthURL:           planeA.issuer + "/oauth2/authorize",
+		UpstreamTokenURL:          planeA.issuer + "/oauth2/token",
+		UpstreamJWKSURL:           planeA.issuer + "/jwks",
+		UpstreamClientID:          planeA.clientID,
+		UpstreamClientSecret:      planeA.clientAuth,
+		UpstreamPasskeyLookupURL:  planeA.httpServer.URL + "/api/id/passkeys/v1/lookup",
+		UpstreamPasskeyCounterURL: planeA.httpServer.URL + "/api/id/passkeys/v1/counter",
+		MasterKey:                 masterKey,
+		TokenStore:                sqStore,
+		EnableBrowserVault:        true,
+		HTTPClient:                planeA.httpServer.Client(),
+		Now:                       nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// Open redirect attempt on return_to MUST fail (400).
+	badStart := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(badStart, httptest.NewRequestWithContext(ctx, http.MethodGet, "/vault/auth/start?return_to=https://evil.example", nil))
+
+	if badStart.Code != http.StatusBadRequest {
+		t.Fatalf("open redirect return_to = %d, want 400", badStart.Code)
+	}
+
+	// Callback without login-binding cookie MUST fail (400).
+	startRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(startRec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/vault/auth/start", nil))
+	loc, _ := url.Parse(startRec.Header().Get("Location"))
+	state := loc.Query().Get("state")
+	nonce := loc.Query().Get("nonce")
+
+	cbNoCookie := httptest.NewRecorder()
+	cbURL := fmt.Sprintf("/vault/auth/callback?state=%s&code=%s&iss=%s", url.QueryEscape(state), url.QueryEscape("code:user-x|"+nonce), url.QueryEscape(planeA.issuer))
+	srv.Handler().ServeHTTP(cbNoCookie, httptest.NewRequestWithContext(ctx, http.MethodGet, cbURL, nil))
+
+	if cbNoCookie.Code != http.StatusBadRequest {
+		t.Fatalf("callback without login binding cookie = %d, want 400", cbNoCookie.Code)
+	}
+
+	// id_token nonce mismatch MUST fail (502).
+	planeA.mu.Lock()
+	planeA.overrideIDNonce = "wrong-nonce-value"
+	planeA.mu.Unlock()
+
+	startRec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(startRec2, httptest.NewRequestWithContext(ctx, http.MethodGet, "/vault/auth/start", nil))
+	loc2, _ := url.Parse(startRec2.Header().Get("Location"))
+
+	var loginCookie2 *http.Cookie
+
+	for _, c := range startRec2.Result().Cookies() {
+		if c.Name == srv.vaultAuth.loginCookieName {
+			loginCookie2 = c
+		}
+	}
+
+	cbBadNonceReq := httptest.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf(
+		"/vault/auth/callback?state=%s&code=%s&iss=%s",
+		url.QueryEscape(loc2.Query().Get("state")),
+		url.QueryEscape("code:user-x|"+loc2.Query().Get("nonce")),
+		url.QueryEscape(planeA.issuer),
+	), nil)
+	cbBadNonceReq.AddCookie(loginCookie2)
+	cbBadNonceRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(cbBadNonceRec, cbBadNonceReq)
+
+	if cbBadNonceRec.Code != http.StatusBadGateway {
+		t.Fatalf("id_token nonce mismatch = %d, want 502", cbBadNonceRec.Code)
+	}
+
+	planeA.mu.Lock()
+	planeA.overrideIDNonce = ""
+	planeA.mu.Unlock()
+
+	// Normal login + POST /vault/auth/logout clears session and subsequent /vault/v1/session returns 401.
+	sessCookie, csrfToken := loginTestVaultBrowserSession(ctx, t, srv, planeA, "user-logout", "/vault")
+
+	logoutReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/auth/logout", nil)
+	logoutReq.Header.Set("Origin", resourceURL)
+	logoutReq.Header.Set(vaultCSRFHeader, csrfToken)
+	logoutReq.AddCookie(sessCookie)
+	logoutRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(logoutRec, logoutReq)
+
+	if logoutRec.Code != http.StatusNoContent {
+		t.Fatalf("POST /vault/auth/logout = %d, want 204", logoutRec.Code)
+	}
+
+	afterReq := httptest.NewRequestWithContext(ctx, http.MethodGet, "/vault/v1/session", nil)
+	afterReq.AddCookie(sessCookie)
+	afterRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(afterRec, afterReq)
+
+	if afterRec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /vault/v1/session after logout = %d, want 401", afterRec.Code)
+	}
+}

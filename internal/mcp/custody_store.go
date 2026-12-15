@@ -248,6 +248,9 @@ func normalizeSQLiteDDL(raw string) string {
 		{" > ", ">"},
 		{" >", ">"},
 		{"> ", ">"},
+		{" <= ", "<="},
+		{" <=", "<="},
+		{"<= ", "<="},
 	} {
 		for strings.Contains(s, repl[0]) {
 			s = strings.ReplaceAll(s, repl[0], repl[1])
@@ -2262,6 +2265,7 @@ func (m *MemoryTokenStore) DeleteGrant(ctx context.Context, expected GrantExpect
 
 	delete(m.grants, idKey)
 	delete(m.grantByAccount, makeMemoryGrantAccountKey(cur.OwnerTag, cur.Provider, cur.AccountTag))
+	delete(m.vaultGrants, idKey)
 
 	return nil
 }
@@ -2313,6 +2317,7 @@ func (m *MemoryTokenStore) DeleteGrantByAccount(
 
 	delete(m.grantByAccount, accKey)
 	delete(m.grants, idKey)
+	delete(m.vaultGrants, idKey)
 
 	return nil
 }
@@ -2493,6 +2498,7 @@ func (m *MemoryTokenStore) PurgeExpiredPendingGrants(ctx context.Context, now ti
 
 		delete(m.grants, idKey)
 		delete(m.grantByAccount, makeMemoryGrantAccountKey(head.OwnerTag, head.Provider, head.AccountTag))
+		delete(m.vaultGrants, idKey)
 
 		total++
 	}
@@ -2517,6 +2523,7 @@ func (m *MemoryTokenStore) PurgeExpiredGrants(ctx context.Context, now time.Time
 		if head.ExpiresAt < nowSec {
 			delete(m.grants, idKey)
 			delete(m.grantByAccount, makeMemoryGrantAccountKey(head.OwnerTag, head.Provider, head.AccountTag))
+			delete(m.vaultGrants, idKey)
 
 			total++
 
@@ -2536,6 +2543,7 @@ func (m *MemoryTokenStore) PurgeExpiredGrants(ctx context.Context, now time.Time
 
 			delete(m.grants, idKey)
 			delete(m.grantByAccount, makeMemoryGrantAccountKey(head.OwnerTag, head.Provider, head.AccountTag))
+			delete(m.vaultGrants, idKey)
 
 			total++
 		}

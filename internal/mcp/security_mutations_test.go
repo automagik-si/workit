@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -10213,4 +10216,854 @@ func TestClientCustodyFinding4_ShutdownDuringInFlightRefreshLeavesRAMEmpty(t *te
 			})
 		}
 	}
+}
+
+// TestSecurityMutation_25_VaultStoreAuthCSPandWebAuthnVerify is Blue-Team Case 25:
+// proves strict feature gating, zero-JS preservation on legacy pages, CSP3 external
+// hash integrity on /vault & /unlock, dedicated OAuth+PKCE browser login with
+// __Host-wk-vault + CSRF + exact Origin + 5m cap + discarded refresh token, real
+// WebAuthn L3 assertion verification against Plane A ID-2(b) (ES256, EdDSA, synced
+// zero-counter, atomic /counter CAS, null & non-null userHandle, negative proofs,
+// PRF rejection), synchronized Close/Sweep RAM hygiene, and SQLite/Memory VaultStore parity.
+func TestSecurityMutation_25_VaultStoreAuthCSPandWebAuthnVerify(t *testing.T) {
+	ctx := context.Background()
+	masterKey := bytes.Repeat([]byte{0x5a}, masterKeyLen)
+	resourceURL := "https://workit.automagik.si"
+
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 15, 14, 30, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+
+		return curTime
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		curTime = curTime.Add(d)
+		clockMu.Unlock()
+	}
+
+	planeA := newMockPlaneAIDServer(t, resourceURL, nowFn)
+
+	// 1 & 2. Disabled gate (EnableBrowserVault == false): all vault routes return 404,
+	// existing pages stay strictly zero-JS browserCSP.
+	t.Run("disabled_gate_and_legacy_zero_js", func(t *testing.T) {
+		memStore, err := NewMemoryTokenStore(masterKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		srv, err := NewServer(Config{
+			BaseURL:              resourceURL,
+			ResourceURL:          resourceURL,
+			UpstreamIssuer:       planeA.issuer,
+			UpstreamAuthURL:      planeA.issuer + "/oauth2/authorize",
+			UpstreamTokenURL:     planeA.issuer + "/oauth2/token",
+			UpstreamJWKSURL:      planeA.issuer + "/jwks",
+			UpstreamClientID:     planeA.clientID,
+			UpstreamClientSecret: planeA.clientAuth,
+			MasterKey:            masterKey,
+			TokenStore:           memStore,
+			EnableBrowserVault:   false,
+			Now:                  nowFn,
+		})
+		if err != nil {
+			// Hosted mode requires SQLite when UpstreamClientID is set; construct with SQLite.
+			dbPath := filepath.Join(t.TempDir(), "case25-disabled.db")
+
+			sqStore, sqErr := NewSQLiteTokenStore(ctx, dbPath, masterKey)
+			if sqErr != nil {
+				t.Fatal(sqErr)
+			}
+
+			t.Cleanup(func() { _ = sqStore.Close() })
+
+			srv, err = NewServer(Config{
+				BaseURL:              resourceURL,
+				ResourceURL:          resourceURL,
+				UpstreamIssuer:       planeA.issuer,
+				UpstreamAuthURL:      planeA.issuer + "/oauth2/authorize",
+				UpstreamTokenURL:     planeA.issuer + "/oauth2/token",
+				UpstreamJWKSURL:      planeA.issuer + "/jwks",
+				UpstreamClientID:     planeA.clientID,
+				UpstreamClientSecret: planeA.clientAuth,
+				MasterKey:            masterKey,
+				TokenStore:           sqStore,
+				EnableBrowserVault:   false,
+				Now:                  nowFn,
+			})
+			if err != nil {
+				t.Fatalf("NewServer disabled: %v", err)
+			}
+		}
+		defer func() { _ = srv.Close() }()
+
+		for _, ep := range []struct{ method, path string }{
+			{http.MethodGet, "/vault"},
+			{http.MethodGet, "/unlock"},
+			{http.MethodGet, "/vault/auth/start"},
+			{http.MethodGet, "/vault/auth/callback"},
+			{http.MethodPost, "/vault/auth/logout"},
+			{http.MethodGet, "/vault/v1/session"},
+			{http.MethodPost, "/vault/v1/challenge"},
+			{http.MethodPost, "/vault/v1/verify"},
+			{http.MethodGet, vaultBundle.assetPath},
+			{http.MethodGet, "/assets/vault.js"},
+		} {
+			req := httptest.NewRequestWithContext(ctx, ep.method, ep.path, nil)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("disabled %s %s = %d, want 404", ep.method, ep.path, rec.Code)
+			}
+		}
+
+		for _, legacy := range []string{"/", "/privacy", "/terms"} {
+			rec := tokenBrokerRequest(srv, http.MethodGet, legacy, "")
+			if rec.Code != http.StatusOK || rec.Header().Get("Content-Security-Policy") != browserCSP {
+				t.Fatalf("legacy %s = (%d, %q), want (200, browserCSP)", legacy, rec.Code, rec.Header().Get("Content-Security-Policy"))
+			}
+
+			if strings.Contains(rec.Header().Get("Content-Security-Policy"), "sha384-") {
+				t.Fatalf("legacy %s CSP must never include sha384 hash", legacy)
+			}
+		}
+	})
+
+	// Build enabled hosted SQLite server for subtests 3..6.
+	dbPath := filepath.Join(t.TempDir(), "case25-enabled.db")
+
+	sqStore, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = sqStore.Close() })
+
+	srv, err := NewServer(Config{
+		BaseURL:                   resourceURL,
+		ResourceURL:               resourceURL,
+		UpstreamIssuer:            planeA.issuer,
+		UpstreamAuthURL:           planeA.issuer + "/oauth2/authorize",
+		UpstreamTokenURL:          planeA.issuer + "/oauth2/token",
+		UpstreamJWKSURL:           planeA.issuer + "/jwks",
+		UpstreamClientID:          planeA.clientID,
+		UpstreamClientSecret:      planeA.clientAuth,
+		UpstreamPasskeyLookupURL:  planeA.httpServer.URL + "/api/id/passkeys/v1/lookup",
+		UpstreamPasskeyCounterURL: planeA.httpServer.URL + "/api/id/passkeys/v1/counter",
+		MasterKey:                 masterKey,
+		TokenStore:                sqStore,
+		EnableBrowserVault:        true,
+		VaultRPID:                 defaultVaultRPID,
+		HTTPClient:                planeA.httpServer.Client(),
+		Now:                       nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewServer enabled: %v", err)
+	}
+
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// 3. Enabled CSP3 external hash + SRI + strict security headers + zero CORS + legacy pages untouched.
+	t.Run("enabled_csp3_headers_and_script_integrity", func(t *testing.T) {
+		jsRec := tokenBrokerRequest(srv, http.MethodGet, vaultBundle.assetPath, "")
+		if jsRec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d", vaultBundle.assetPath, jsRec.Code)
+		}
+
+		sum := sha512.Sum384(jsRec.Body.Bytes())
+		wantSRI := "sha384-" + base64.StdEncoding.EncodeToString(sum[:])
+		wantCSP := "default-src 'none'; script-src '" + wantSRI + "'; script-src-attr 'none'; " +
+			"style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; " +
+			"worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
+		for _, path := range []string{"/vault", "/unlock"} {
+			rec := tokenBrokerRequest(srv, http.MethodGet, path, "")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s = %d", path, rec.Code)
+			}
+
+			if rec.Header().Get("Content-Security-Policy") != wantCSP {
+				t.Fatalf("%s CSP mismatch:\ngot:  %s\nwant: %s", path, rec.Header().Get("Content-Security-Policy"), wantCSP)
+			}
+
+			for k, want := range map[string]string{
+				"Cache-Control":              "no-store",
+				"Referrer-Policy":            "no-referrer",
+				"X-Content-Type-Options":     "nosniff",
+				"X-Frame-Options":            "DENY",
+				"Cross-Origin-Opener-Policy": "same-origin",
+				"Permissions-Policy":         "publickey-credentials-get=(self)",
+			} {
+				if rec.Header().Get(k) != want {
+					t.Fatalf("%s header %s = %q, want %q", path, k, rec.Header().Get(k), want)
+				}
+			}
+
+			if rec.Header().Get("Access-Control-Allow-Origin") != "" {
+				t.Fatalf("%s emitted forbidden CORS header", path)
+			}
+
+			if !strings.Contains(rec.Body.String(), `integrity="`+wantSRI+`"`) {
+				t.Fatalf("%s missing matching SRI attribute %q", path, wantSRI)
+			}
+		}
+
+		// Legacy pages remain zero-JS browserCSP.
+		for _, legacy := range []string{"/", "/privacy", "/terms"} {
+			rec := tokenBrokerRequest(srv, http.MethodGet, legacy, "")
+			if rec.Header().Get("Content-Security-Policy") != browserCSP {
+				t.Fatalf("enabled legacy %s CSP changed: %q", legacy, rec.Header().Get("Content-Security-Policy"))
+			}
+		}
+	})
+
+	// 4. Browser OAuth login + PKCE S256 + __Host-wk-vault + discarded refresh + 5m cap + mutation guards.
+	t.Run("oauth_login_session_cap_csrf_origin_and_broker_rejection", func(t *testing.T) {
+		sessCookie, csrfToken := loginTestVaultBrowserSession(ctx, t, srv, planeA, "user-case25-auth", "/vault")
+
+		if sessCookie.Name != "__Host-wk-vault" || !sessCookie.Secure || !sessCookie.HttpOnly || sessCookie.SameSite != http.SameSiteStrictMode || sessCookie.Path != "/" {
+			t.Fatalf("unexpected vault session cookie attributes: %+v", sessCookie)
+		}
+
+		// Verify 5-minute session cap even though upstream access token TTL was 15m, and refresh token was discarded!
+		srv.vaultAuth.mu.Lock()
+		ramSess := srv.vaultAuth.sessions[sessCookie.Value]
+		srv.vaultAuth.mu.Unlock()
+
+		if ramSess == nil {
+			t.Fatal("expected active RAM session")
+		}
+
+		if ramSess.ExpiresAt.Sub(ramSess.CreatedAt) != 5*time.Minute {
+			t.Fatalf("session TTL = %v, want 5m cap", ramSess.ExpiresAt.Sub(ramSess.CreatedAt))
+		}
+
+		// Missing Origin -> 403.
+		reqNoOrig := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/challenge", strings.NewReader(`{"action":"vault_unlock"}`))
+		reqNoOrig.Header.Set(vaultCSRFHeader, csrfToken)
+		reqNoOrig.AddCookie(sessCookie)
+		recNoOrig := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recNoOrig, reqNoOrig)
+
+		if recNoOrig.Code != http.StatusForbidden {
+			t.Fatalf("missing Origin = %d, want 403", recNoOrig.Code)
+		}
+
+		// Wrong / sibling Origin -> 403.
+		reqBadOrig := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/challenge", strings.NewReader(`{"action":"vault_unlock"}`))
+		reqBadOrig.Header.Set("Origin", "https://evil.automagik.si")
+		reqBadOrig.Header.Set(vaultCSRFHeader, csrfToken)
+		reqBadOrig.AddCookie(sessCookie)
+		recBadOrig := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recBadOrig, reqBadOrig)
+
+		if recBadOrig.Code != http.StatusForbidden {
+			t.Fatalf("sibling Origin = %d, want 403", recBadOrig.Code)
+		}
+
+		// Cookie-only POST (missing CSRF) -> 403.
+		reqNoCSRF := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/challenge", strings.NewReader(`{"action":"vault_unlock"}`))
+		reqNoCSRF.Header.Set("Origin", resourceURL)
+		reqNoCSRF.AddCookie(sessCookie)
+		recNoCSRF := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recNoCSRF, reqNoCSRF)
+
+		if recNoCSRF.Code != http.StatusForbidden {
+			t.Fatalf("cookie-only POST = %d, want 403", recNoCSRF.Code)
+		}
+
+		// Wrong CSRF -> 403.
+		reqBadCSRF := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/challenge", strings.NewReader(`{"action":"vault_unlock"}`))
+		reqBadCSRF.Header.Set("Origin", resourceURL)
+		reqBadCSRF.Header.Set(vaultCSRFHeader, "wrong-csrf-token")
+		reqBadCSRF.AddCookie(sessCookie)
+		recBadCSRF := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recBadCSRF, reqBadCSRF)
+
+		if recBadCSRF.Code != http.StatusForbidden {
+			t.Fatalf("wrong CSRF = %d, want 403", recBadCSRF.Code)
+		}
+
+		// Broker Authorization header rejected -> 403.
+		reqBroker := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/challenge", strings.NewReader(`{"action":"vault_unlock"}`))
+		reqBroker.Header.Set("Origin", resourceURL)
+		reqBroker.Header.Set(vaultCSRFHeader, csrfToken)
+		reqBroker.Header.Set("Authorization", "Bearer fake-broker-jwt")
+		reqBroker.AddCookie(sessCookie)
+		recBroker := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recBroker, reqBroker)
+
+		if recBroker.Code != http.StatusForbidden {
+			t.Fatalf("broker token on /vault/v1/challenge = %d, want 403", recBroker.Code)
+		}
+
+		// Read-only session cannot request state-changing action (vault_create) -> 403 insufficient_scope.
+		planeA.mu.Lock()
+		planeA.accessScopes = "openid profile workit:read"
+		planeA.mu.Unlock()
+
+		roCookie, roCSRF := loginTestVaultBrowserSession(ctx, t, srv, planeA, "user-case25-ro", "/vault")
+
+		planeA.mu.Lock()
+		planeA.accessScopes = "openid profile workit:read workit:write"
+		planeA.mu.Unlock()
+
+		reqROWrite := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/challenge", strings.NewReader(`{"action":"vault_create"}`))
+		reqROWrite.Header.Set("Origin", resourceURL)
+		reqROWrite.Header.Set(vaultCSRFHeader, roCSRF)
+		reqROWrite.AddCookie(roCookie)
+		recROWrite := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recROWrite, reqROWrite)
+
+		if recROWrite.Code != http.StatusForbidden {
+			t.Fatalf("read-only vault_create = %d, want 403", recROWrite.Code)
+		}
+
+		// Expired session (> 5m) -> 401.
+		advanceClock(6 * time.Minute)
+		reqExp := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/challenge", strings.NewReader(`{"action":"vault_unlock"}`))
+		reqExp.Header.Set("Origin", resourceURL)
+		reqExp.Header.Set(vaultCSRFHeader, csrfToken)
+		reqExp.AddCookie(sessCookie)
+		recExp := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recExp, reqExp)
+
+		if recExp.Code != http.StatusUnauthorized {
+			t.Fatalf("expired session = %d, want 401", recExp.Code)
+		}
+	})
+
+	// 5. Full WebAuthn assertion verification against mock Plane A ID-2(b).
+	t.Run("webauthn_verify_plane_a_contract_and_negative_cases", func(t *testing.T) {
+		sub := "user-case25-webauthn"
+		sessCookie, csrfToken := loginTestVaultBrowserSession(ctx, t, srv, planeA, sub, "/unlock")
+
+		// Register ES256 (P-256) counter-based passkey (counter=42) and EdDSA synced passkey (counter=0).
+		p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		esCredRaw := bytes.Repeat([]byte{0x61}, 20)
+		esCredID := planeA.registerPasskey(sub, esCredRaw, encodeTestCOSEEC2(t, &p256Key.PublicKey, vaultCOSEAlgES256, vaultCOSECrvP256, 32), 42, true)
+
+		edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		edCredRaw := bytes.Repeat([]byte{0x62}, 20)
+		edCredID := planeA.registerPasskey(sub, edCredRaw, encodeTestCOSEEd25519(edPub), 0, true)
+
+		revokedRaw := bytes.Repeat([]byte{0x63}, 20)
+		revokedID := planeA.registerPasskey(sub, revokedRaw, encodeTestCOSEEd25519(edPub), 0, false)
+
+		issueChallengeWithMeta := func(action string, epoch, revision int64, proposalDigest []byte) vaultChallengeHTTPResponse {
+			t.Helper()
+
+			chPayload := vaultChallengeHTTPRequest{
+				Action:   action,
+				Epoch:    epoch,
+				Revision: revision,
+			}
+			if len(proposalDigest) > 0 {
+				chPayload.ProposalDigest = encodeCanonicalBase64URL(proposalDigest)
+			}
+
+			bodyBytes, _ := json.Marshal(chPayload)
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/challenge", bytes.NewReader(bodyBytes))
+			req.Header.Set("Origin", resourceURL)
+			req.Header.Set(vaultCSRFHeader, csrfToken)
+			req.AddCookie(sessCookie)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST /vault/v1/challenge(%s) = %d, body = %s", action, rec.Code, rec.Body.String())
+			}
+
+			var out vaultChallengeHTTPResponse
+			if unmErr := json.Unmarshal(rec.Body.Bytes(), &out); unmErr != nil {
+				t.Fatal(unmErr)
+			}
+
+			return out
+		}
+
+		issueChallenge := func(action string) vaultChallengeHTTPResponse {
+			t.Helper()
+
+			return issueChallengeWithMeta(action, 1, 1, nil)
+		}
+
+		postVerifyRaw := func(rawBody string) *httptest.ResponseRecorder {
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/verify", strings.NewReader(rawBody))
+			req.Header.Set("Origin", resourceURL)
+			req.Header.Set(vaultCSRFHeader, csrfToken)
+			req.AddCookie(sessCookie)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+
+			return rec
+		}
+
+		buildVerifyJSON := func(ch vaultChallengeHTTPResponse, credID string, signer any, alg int64, flags byte, signCount uint32, origin string, rpID string, crossOrigin *bool, userHandle *string) string {
+			chBytes, decErr := decodeCanonicalBase64URL(ch.Challenge, vaultChallengeBytes)
+			if decErr != nil {
+				t.Fatal(decErr)
+			}
+
+			cd := buildTestClientDataJSON("webauthn.get", chBytes, origin, crossOrigin)
+			ad := buildTestAuthData(rpID, flags, signCount, nil)
+			sig := signTestAssertion(t, signer, alg, ad, cd)
+
+			payload := vaultVerifyHTTPRequest{
+				ChallengeID:       ch.ChallengeID,
+				RawID:             credID,
+				ClientDataJSON:    encodeCanonicalBase64URL(cd),
+				AuthenticatorData: encodeCanonicalBase64URL(ad),
+				Signature:         encodeCanonicalBase64URL(sig),
+				UserHandle:        userHandle,
+			}
+			raw, _ := json.Marshal(payload)
+
+			return string(raw)
+		}
+
+		// 5a. ES256 passkey with counter 42 -> 43 + random Better Auth userHandle while userHandleB64Url == null PASSES!
+		randomBetterAuthHandle := encodeCanonicalBase64URL(bytes.Repeat([]byte{0x77}, 24))
+		chES := issueChallenge("vault_create")
+
+		recES := postVerifyRaw(buildVerifyJSON(chES, esCredID, p256Key, vaultCOSEAlgES256, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 43, resourceURL, defaultVaultRPID, nil, &randomBetterAuthHandle))
+		if recES.Code != http.StatusOK {
+			t.Fatalf("ES256 verify = %d, body = %s", recES.Code, recES.Body.String())
+		}
+
+		var permitES vaultVerifyHTTPResponse
+		if unmErr := json.Unmarshal(recES.Body.Bytes(), &permitES); unmErr != nil {
+			t.Fatal(unmErr)
+		}
+
+		// Verify /counter was atomically incremented to 43!
+		planeA.mu.Lock()
+		gotCounter := planeA.passkeys[sub+"|"+esCredID].counter
+		gotCalls := planeA.counterCalls
+		planeA.mu.Unlock()
+
+		if gotCounter != 43 || gotCalls != 1 {
+			t.Fatalf("after ES256 verify: counter=%d calls=%d, want (43, 1)", gotCounter, gotCalls)
+		}
+
+		// Challenge replay MUST fail closed (410).
+		if replayRec := postVerifyRaw(buildVerifyJSON(chES, esCredID, p256Key, vaultCOSEAlgES256, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 44, resourceURL, defaultVaultRPID, nil, nil)); replayRec.Code != http.StatusGone {
+			t.Fatalf("challenge replay = %d, want 410", replayRec.Code)
+		}
+
+		// Permit binding checks: wrong action fails (and consumes permit!), then fresh permit succeeds once and rejects replay!
+		tenant := TenantKey{Issuer: planeA.issuer, Subject: sub}
+		if _, misErr := srv.vaultAuth.consumePermit(tenant, sessCookie.Value, permitES.PermitID, "vault_reset", 1, 1, nil); !errors.Is(misErr, errVaultPermitMismatch) {
+			t.Fatalf("wrong-action consumePermit err = %v, want errVaultPermitMismatch", misErr)
+		}
+
+		// 5b. Synced EdDSA zero-counter passkey (counter=0, signCount=0) PASSES WITHOUT calling /counter!
+		propDigest := bytes.Repeat([]byte{0xab}, grantHashLen)
+		chEd := issueChallengeWithMeta("vault_unlock", 2, 3, propDigest)
+
+		recEd := postVerifyRaw(buildVerifyJSON(chEd, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, resourceURL, defaultVaultRPID, nil, nil))
+		if recEd.Code != http.StatusOK {
+			t.Fatalf("EdDSA synced verify = %d, body = %s", recEd.Code, recEd.Body.String())
+		}
+
+		planeA.mu.Lock()
+		callsAfterSynced := planeA.counterCalls
+		planeA.mu.Unlock()
+
+		if callsAfterSynced != 1 {
+			t.Fatalf("synced zero-counter passkey must NOT call /counter; calls = %d", callsAfterSynced)
+		}
+
+		var permitEd vaultVerifyHTTPResponse
+		if unmErr := json.Unmarshal(recEd.Body.Bytes(), &permitEd); unmErr != nil {
+			t.Fatal(unmErr)
+		}
+
+		gotCred, err := srv.vaultAuth.consumePermit(tenant, sessCookie.Value, permitEd.PermitID, "vault_unlock", 2, 3, propDigest)
+		if err != nil || !bytes.Equal(gotCred, edCredRaw) {
+			t.Fatalf("consumePermit valid = (%x, %v)", gotCred, err)
+		}
+
+		if _, repErr := srv.vaultAuth.consumePermit(tenant, sessCookie.Value, permitEd.PermitID, "vault_unlock", 2, 3, propDigest); !errors.Is(repErr, errVaultPermitNotFound) {
+			t.Fatalf("permit replay err = %v, want errVaultPermitNotFound", repErr)
+		}
+
+		// 5c. Regressed counter (43 <= 43) FAILS CLOSED!
+		chReg := issueChallenge("vault_unlock")
+		if rec := postVerifyRaw(buildVerifyJSON(chReg, esCredID, p256Key, vaultCOSEAlgES256, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 43, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
+			t.Fatalf("counter regression = %d, want 403", rec.Code)
+		}
+
+		// 5d. Plane A 409 counter_conflict FAILS CLOSED!
+		planeA.mu.Lock()
+		planeA.forceCounter409 = true
+		planeA.mu.Unlock()
+
+		chConf := issueChallenge("vault_unlock")
+		if rec := postVerifyRaw(buildVerifyJSON(chConf, esCredID, p256Key, vaultCOSEAlgES256, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 44, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusConflict {
+			t.Fatalf("counter 409 conflict = %d, want 409", rec.Code)
+		}
+
+		planeA.mu.Lock()
+		planeA.forceCounter409 = false
+		planeA.mu.Unlock()
+
+		// 5e. Non-null userHandleB64Url mismatch FAILS CLOSED; exact match PASSES!
+		expectedHandle := encodeCanonicalBase64URL(bytes.Repeat([]byte{0x88}, 16))
+		wrongHandle := encodeCanonicalBase64URL(bytes.Repeat([]byte{0x99}, 16))
+
+		planeA.mu.Lock()
+		planeA.userHandles[sub] = &expectedHandle
+		planeA.mu.Unlock()
+
+		chUHBad := issueChallenge("vault_unlock")
+		if rec := postVerifyRaw(buildVerifyJSON(chUHBad, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, resourceURL, defaultVaultRPID, nil, &wrongHandle)); rec.Code != http.StatusForbidden {
+			t.Fatalf("non-null userHandle mismatch = %d, want 403", rec.Code)
+		}
+
+		chUHOK := issueChallenge("vault_unlock")
+		if rec := postVerifyRaw(buildVerifyJSON(chUHOK, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, resourceURL, defaultVaultRPID, nil, &expectedHandle)); rec.Code != http.StatusOK {
+			t.Fatalf("non-null userHandle exact match = %d, want 200", rec.Code)
+		}
+
+		planeA.mu.Lock()
+		planeA.userHandles[sub] = nil
+		planeA.mu.Unlock()
+
+		// 5f. PRF / clientExtensionResults / extra fields in /vault/v1/verify MUST FAIL CLOSED (400)!
+		chPRF := issueChallenge("vault_unlock")
+		validJSON := buildVerifyJSON(chPRF, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, resourceURL, defaultVaultRPID, nil, nil)
+
+		for _, badField := range []string{
+			`,"prf":{"results":{"first":"AAAA"}}`,
+			`,"clientExtensionResults":{"prf":{}}`,
+			`,"extensions":{"prf":{}}`,
+		} {
+			mutated := strings.TrimSuffix(validJSON, "}") + badField + "}"
+			if rec := postVerifyRaw(mutated); rec.Code != http.StatusBadRequest {
+				t.Fatalf("verify with %s = %d, want 400", badField, rec.Code)
+			}
+		}
+
+		// 5g. Revoked credential, unknown credential, missing UV, missing UP, wrong rpId, wrong origin, crossOrigin=true ALL FAIL CLOSED!
+		chRev := issueChallenge("vault_unlock")
+		if rec := postVerifyRaw(buildVerifyJSON(chRev, revokedID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
+			t.Fatalf("revoked credential = %d, want 403", rec.Code)
+		}
+
+		chMiss := issueChallenge("vault_unlock")
+		if rec := postVerifyRaw(buildVerifyJSON(chMiss, encodeCanonicalBase64URL(bytes.Repeat([]byte{0xfe}, 16)), edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
+			t.Fatalf("unknown/404 credential = %d, want 403", rec.Code)
+		}
+
+		chNoUV := issueChallenge("vault_unlock")
+		if rec := postVerifyRaw(buildVerifyJSON(chNoUV, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP, 0, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
+			t.Fatalf("missing UV = %d, want 403", rec.Code)
+		}
+
+		chNoUP := issueChallenge("vault_unlock")
+		if rec := postVerifyRaw(buildVerifyJSON(chNoUP, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUV, 0, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
+			t.Fatalf("missing UP = %d, want 403", rec.Code)
+		}
+
+		chBadRP := issueChallenge("vault_unlock")
+		if rec := postVerifyRaw(buildVerifyJSON(chBadRP, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, resourceURL, "evil.example", nil, nil)); rec.Code != http.StatusForbidden {
+			t.Fatalf("wrong rpIdHash = %d, want 403", rec.Code)
+		}
+
+		chBadOrig := issueChallenge("vault_unlock")
+		if rec := postVerifyRaw(buildVerifyJSON(chBadOrig, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, "https://other.automagik.si", defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
+			t.Fatalf("wrong clientData origin = %d, want 403", rec.Code)
+		}
+
+		crossTrue := true
+
+		chCross := issueChallenge("vault_unlock")
+		if rec := postVerifyRaw(buildVerifyJSON(chCross, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, resourceURL, defaultVaultRPID, &crossTrue, nil)); rec.Code != http.StatusForbidden {
+			t.Fatalf("crossOrigin=true = %d, want 403", rec.Code)
+		}
+
+		// 5h. Tampered proofJws (typ, iss, aud, nonce, exp, outer mismatch) ALL FAIL CLOSED!
+		proofCases := []struct {
+			name   string
+			mutate func(hdr map[string]string, payload *idPasskeyProofPayload, outer *idPasskeyLookupResponse)
+		}{
+			{"bad_typ", func(hdr map[string]string, _ *idPasskeyProofPayload, _ *idPasskeyLookupResponse) { hdr["typ"] = "JWT" }},
+			{"bad_iss", func(_ map[string]string, p *idPasskeyProofPayload, o *idPasskeyLookupResponse) {
+				p.Iss = "https://evil.example/api/auth"
+				o.Iss = p.Iss
+			}},
+			{"bad_aud", func(_ map[string]string, p *idPasskeyProofPayload, o *idPasskeyLookupResponse) {
+				p.Aud = "https://other.automagik.si"
+				o.Aud = p.Aud
+			}},
+			{"bad_nonce", func(_ map[string]string, p *idPasskeyProofPayload, o *idPasskeyLookupResponse) {
+				p.Nonce = "wrong-nonce"
+				o.Nonce = p.Nonce
+			}},
+			{"expired_proof", func(_ map[string]string, p *idPasskeyProofPayload, o *idPasskeyLookupResponse) {
+				p.IAT -= 120
+				p.EXP -= 120
+				o.IssuedAt = p.IAT
+				o.ExpiresAt = p.EXP
+			}},
+			{"outer_mismatch", func(_ map[string]string, _ *idPasskeyProofPayload, o *idPasskeyLookupResponse) {
+				o.Sub = "other-user"
+			}},
+		}
+
+		for _, pc := range proofCases {
+			planeA.mu.Lock()
+			planeA.mutateProof = pc.mutate
+			planeA.mu.Unlock()
+
+			chMut := issueChallenge("vault_unlock")
+			if rec := postVerifyRaw(buildVerifyJSON(chMut, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
+				t.Fatalf("proof mutation %s = %d, want 403", pc.name, rec.Code)
+			}
+		}
+
+		planeA.mu.Lock()
+		planeA.mutateProof = nil
+		planeA.mu.Unlock()
+
+		// 5i. Expired permit (> 60s) FAILS CLOSED!
+		chExpPermit := issueChallenge("vault_unlock")
+
+		recExpPermit := postVerifyRaw(buildVerifyJSON(chExpPermit, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, resourceURL, defaultVaultRPID, nil, nil))
+		if recExpPermit.Code != http.StatusOK {
+			t.Fatalf("verify before permit expiry = %d", recExpPermit.Code)
+		}
+
+		var expPermit vaultVerifyHTTPResponse
+		if unmErr := json.Unmarshal(recExpPermit.Body.Bytes(), &expPermit); unmErr != nil {
+			t.Fatal(unmErr)
+		}
+
+		advanceClock(65 * time.Second)
+
+		if _, expErr := srv.vaultAuth.consumePermit(tenant, sessCookie.Value, expPermit.PermitID, "vault_unlock", 1, 1, nil); !errors.Is(expErr, errVaultPermitNotFound) {
+			t.Fatalf("expired permit consume err = %v, want errVaultPermitNotFound", expErr)
+		}
+	})
+
+	// 6. Synchronized Sweep() and Close() leave ZERO RAM loginStates/sessions/challenges/permits!
+	t.Run("synchronized_sweep_and_close_ram_hygiene", func(t *testing.T) {
+		// Create a pending login state, session, challenge, and permit, then advance clock and Sweep().
+		startReq := httptest.NewRequestWithContext(ctx, http.MethodGet, "/vault/auth/start", nil)
+		srv.Handler().ServeHTTP(httptest.NewRecorder(), startReq)
+
+		advanceClock(10 * time.Minute)
+		srv.vaultAuth.Sweep(nowFn())
+
+		srv.vaultAuth.mu.Lock()
+		afterSweep := len(srv.vaultAuth.loginStates) + len(srv.vaultAuth.sessions) + len(srv.vaultAuth.challenges) + len(srv.vaultAuth.permits)
+		srv.vaultAuth.mu.Unlock()
+
+		if afterSweep != 0 {
+			t.Fatalf("expected 0 RAM entries after Sweep, got %d", afterSweep)
+		}
+
+		// Create fresh live entries, then Close() server and verify 0 entries + closed rejection!
+		sessCookie, csrfToken := loginTestVaultBrowserSession(ctx, t, srv, planeA, "user-case25-close", "/vault")
+		chReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/challenge", strings.NewReader(`{"action":"vault_unlock"}`))
+		chReq.Header.Set("Origin", resourceURL)
+		chReq.Header.Set(vaultCSRFHeader, csrfToken)
+		chReq.AddCookie(sessCookie)
+		srv.Handler().ServeHTTP(httptest.NewRecorder(), chReq)
+
+		if closeErr := srv.Close(); closeErr != nil {
+			t.Fatalf("srv.Close: %v", closeErr)
+		}
+
+		srv.vaultAuth.mu.Lock()
+		gotClosed := srv.vaultAuth.closed
+		gotLogins := len(srv.vaultAuth.loginStates)
+		gotSessions := len(srv.vaultAuth.sessions)
+		gotChallenges := len(srv.vaultAuth.challenges)
+		gotPermits := len(srv.vaultAuth.permits)
+		gotTimerNil := srv.vaultAuth.sweepTimer == nil
+		srv.vaultAuth.mu.Unlock()
+
+		if !gotClosed || gotLogins != 0 || gotSessions != 0 || gotChallenges != 0 || gotPermits != 0 || !gotTimerNil {
+			t.Fatalf("post-Close vaultAuth RAM not clean: closed=%v logins=%d sessions=%d challenges=%d permits=%d timerNil=%v",
+				gotClosed, gotLogins, gotSessions, gotChallenges, gotPermits, gotTimerNil)
+		}
+
+		// Late auth start after Close() must fail closed (503).
+		lateRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(lateRec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/vault/auth/start", nil))
+
+		if lateRec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("GET /vault/auth/start after Close() = %d, want 503", lateRec.Code)
+		}
+	})
+
+	// 7. VaultStore SQLite + Memory parity: migration idempotency, foreign_key_check,
+	// cascade delete, idx_one_recovery, rejecting client-mode head, CAS conflict, epoch reset.
+	t.Run("vault_store_sqlite_and_memory_parity", func(t *testing.T) {
+		alice := TenantKey{Issuer: planeA.issuer, Subject: "user-case25-store"}
+		now := time.Now().UTC()
+		pendingUntil := now.Add(3 * time.Minute).Unix()
+		expiresAt := now.Add(24 * time.Hour).Unix()
+
+		for _, fx := range openVaultStoreFixtures(ctx, t) {
+			if fx.sqlite != nil {
+				if migErr := ensureVaultSchema(ctx, fx.sqlite.db); migErr != nil {
+					t.Fatalf("sqlite idempotent ensureVaultSchema: %v", migErr)
+				}
+			}
+
+			vRec := sampleVaultRecord(0x81)
+
+			created, createErr := fx.vaults.CreateVault(ctx, alice, vRec, samplePasskeySlot(vRec.VaultID, 1, 0x82), sampleRecoverySlot(vRec.VaultID, 1, 0x83))
+			if createErr != nil {
+				t.Fatalf("%s CreateVault: %v", fx.name, createErr)
+			}
+
+			// idx_one_recovery rejects a second recovery slot.
+			if _, recErr := fx.vaults.AddVaultSlot(ctx, VaultExpected{
+				VaultID:  created.VaultID,
+				Tenant:   alice,
+				Epoch:    1,
+				Revision: 1,
+			}, sampleRecoverySlot(created.VaultID, 1, 0x84)); !errors.Is(recErr, errVaultRecoverySlotConflict) {
+				t.Fatalf("%s second recovery slot err = %v, want errVaultRecoverySlotConflict", fx.name, recErr)
+			}
+
+			// CAS revision conflict on stale revision.
+			updated, addErr := fx.vaults.AddVaultSlot(ctx, VaultExpected{
+				VaultID:  created.VaultID,
+				Tenant:   alice,
+				Epoch:    1,
+				Revision: 1,
+			}, samplePasskeySlot(created.VaultID, 1, 0x85))
+			if addErr != nil || updated.Revision != 2 || updated.Epoch != 1 {
+				t.Fatalf("%s AddVaultSlot = (%+v, %v)", fx.name, updated, addErr)
+			}
+
+			if _, staleErr := fx.vaults.AddVaultSlot(ctx, VaultExpected{
+				VaultID:  created.VaultID,
+				Tenant:   alice,
+				Epoch:    1,
+				Revision: 1,
+			}, samplePasskeySlot(created.VaultID, 1, 0x86)); !errors.Is(staleErr, errVaultCASConflict) {
+				t.Fatalf("%s stale revision err = %v, want errVaultCASConflict", fx.name, staleErr)
+			}
+
+			// Client-mode grant head MUST be rejected by PutVaultGrant!
+			cBlob := bytes.Repeat([]byte{0x12}, 64)
+			cHash := sha256.Sum256(cBlob)
+			cGrantID := bytes.Repeat([]byte{0xc5}, grantIDLen)
+
+			if _, cliHeadErr := fx.grants.CreatePendingGrant(ctx, alice, "c@example.test", GrantHead{
+				GrantID:       cGrantID,
+				Provider:      ProviderGoogle,
+				Mode:          CustodyClient,
+				Epoch:         0,
+				RecipientHash: bytes.Repeat([]byte{0x22}, grantHashLen),
+				Generation:    1,
+				BlobHash:      cHash[:],
+				BindingHash:   bytes.Repeat([]byte{0x23}, grantHashLen),
+				ExpiresAt:     expiresAt,
+				State:         GrantStatePending,
+				PendingUntil:  &pendingUntil,
+				Revision:      1,
+			}); cliHeadErr != nil {
+				t.Fatalf("%s client head: %v", fx.name, cliHeadErr)
+			}
+
+			if putCliErr := fx.vaults.PutVaultGrant(ctx, alice, 1, VaultGrantBody{
+				GrantID:    cGrantID,
+				VaultID:    created.VaultID,
+				Generation: 1,
+				Blob:       cBlob,
+				SignerID:   []byte("signer-a"),
+				Receipt:    bytes.Repeat([]byte{0x44}, vaultReceiptLen),
+			}); !errors.Is(putCliErr, errVaultGrantModeMismatch) {
+				t.Fatalf("%s client head PutVaultGrant = %v, want errVaultGrantModeMismatch", fx.name, putCliErr)
+			}
+
+			// Vault-mode grant head + body + epoch reset deletes vault grant heads/bodies!
+			vBlob := bytes.Repeat([]byte{0x34}, 96)
+			vHash := sha256.Sum256(vBlob)
+			vGrantID := bytes.Repeat([]byte{0xd5}, grantIDLen)
+
+			if _, vHeadErr := fx.grants.CreatePendingGrant(ctx, alice, "v@example.test", GrantHead{
+				GrantID:       vGrantID,
+				Provider:      ProviderGoogle,
+				Mode:          CustodyVault,
+				VaultID:       created.VaultID,
+				Epoch:         1,
+				RecipientHash: bytes.Repeat([]byte{0x24}, grantHashLen),
+				Generation:    1,
+				BlobHash:      vHash[:],
+				BindingHash:   bytes.Repeat([]byte{0x25}, grantHashLen),
+				ExpiresAt:     expiresAt,
+				State:         GrantStatePending,
+				PendingUntil:  &pendingUntil,
+				Revision:      1,
+			}); vHeadErr != nil {
+				t.Fatalf("%s vault head: %v", fx.name, vHeadErr)
+			}
+
+			if putVErr := fx.vaults.PutVaultGrant(ctx, alice, 1, VaultGrantBody{
+				GrantID:    vGrantID,
+				VaultID:    created.VaultID,
+				Generation: 1,
+				Blob:       vBlob,
+				SignerID:   []byte("signer-a"),
+				Receipt:    bytes.Repeat([]byte{0x45}, vaultReceiptLen),
+			}); putVErr != nil {
+				t.Fatalf("%s PutVaultGrant: %v", fx.name, putVErr)
+			}
+
+			resetRec, resetErr := fx.vaults.ResetVaultEpoch(ctx, VaultResetInput{
+				Expected: VaultExpected{
+					VaultID:  created.VaultID,
+					Tenant:   alice,
+					Epoch:    1,
+					Revision: 2,
+				},
+				RecipientPK:  bytes.Repeat([]byte{0x95}, vaultRecipientPKLen),
+				SeedSalt:     bytes.Repeat([]byte{0x96}, vaultSaltLen),
+				WrappedSeed:  bytes.Repeat([]byte{0x97}, vaultWrappedKeyLen),
+				PasskeySlot:  samplePasskeySlot(created.VaultID, 2, 0x98),
+				RecoverySlot: sampleRecoverySlot(created.VaultID, 2, 0x99),
+			})
+			if resetErr != nil || resetRec.Epoch != 2 || resetRec.Revision != 3 {
+				t.Fatalf("%s ResetVaultEpoch = (%+v, %v)", fx.name, resetRec, resetErr)
+			}
+
+			if _, goneErr := fx.vaults.GetVaultGrant(ctx, alice, vGrantID); !errors.Is(goneErr, errVaultGrantNotFound) {
+				t.Fatalf("%s GetVaultGrant after reset = %v, want errVaultGrantNotFound", fx.name, goneErr)
+			}
+
+			if fx.sqlite != nil {
+				conn, connErr := fx.sqlite.db.Conn(ctx)
+				if connErr != nil {
+					t.Fatal(connErr)
+				}
+
+				if fkErr := verifySQLiteForeignKeyCheck(ctx, conn); fkErr != nil {
+					_ = conn.Close()
+
+					t.Fatalf("sqlite foreign_key_check: %v", fkErr)
+				}
+
+				_ = conn.Close()
+			}
+		}
+	})
 }

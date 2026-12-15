@@ -1,0 +1,42 @@
+{{define "vault-shell"}}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>{{.Title}}</title>
+  <link rel="icon" href="/assets/icon.png">
+  <link rel="stylesheet" href="{{.StylesheetHref}}">
+  <script src="{{.ScriptSrc}}" {{.ScriptIntegrityAttr}} defer></script>
+</head>
+<body>
+  <div class="shell">
+    <div class="column">
+      <header class="brand">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="/assets/automagik-lockup-three-colours-cream-header.svg">
+          <img src="/assets/automagik-lockup-three-colours-ink-header.svg" width="1632" height="264" alt="Automagik">
+        </picture>
+      </header>
+      <main class="middle">
+        <article class="card" aria-labelledby="page-title" data-vault-mode="{{.Mode}}">
+          <p class="product-context">Workit Browser Vault</p>
+          <h1 id="page-title">{{.Heading}}</h1>
+          <div class="view">
+            <p class="note" id="vault-status">Loading browser vault session...</p>
+            <p class="who" id="vault-subject"></p>
+            <p class="note" id="vault-meta"></p>
+            <p class="note" id="vault-permit"></p>
+            <div class="stack">
+              <a class="button primary" href="{{.SignInHref}}">Sign in with Automagik ID</a>
+              <button class="button secondary" id="vault-lock-btn" type="button">Lock vault</button>
+              <button class="button secondary" id="vault-logout-btn" type="button">Sign out</button>
+            </div>
+          </div>
+        </article>
+      </main>
+    </div>
+  </div>
+</body>
+</html>
+{{end}}
