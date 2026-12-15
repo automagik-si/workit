@@ -507,22 +507,22 @@ func (r *toolRegistry) toolDOCXInspect(_ context.Context, claims TokenClaims, ra
 		return nil, fmt.Errorf("%w: max_chars must be positive", errInvalidToolArgs)
 	}
 
-	meta, filePath, release, err := r.artifacts.OpenVerified(claims.TenantKey(), artifactID)
+	meta, origFile, release, err := r.artifacts.OpenVerified(claims.TenantKey(), artifactID)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
 
-	if zipErr := validateDOCXZipSafety(filePath); zipErr != nil {
+	if zipErr := validateDOCXZipSafety(origFile, meta.SizeBytes); zipErr != nil {
 		return nil, zipErr
 	}
 
-	valRes, err := docx.Validate(filePath)
+	valRes, err := docx.ValidateReaderAt(origFile, meta.SizeBytes)
 	if err != nil {
 		return nil, fmt.Errorf("validate docx: %w", err)
 	}
 
-	session, err := docx.Open(filePath)
+	session, err := docx.OpenReaderAt(origFile, meta.SizeBytes)
 	if err != nil {
 		return nil, fmt.Errorf("open docx: %w", err)
 	}
@@ -613,7 +613,7 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 
 	tenant := claims.TenantKey()
 
-	inputMeta, origPath, release, err := r.artifacts.OpenVerified(tenant, artifactID)
+	inputMeta, origFile, release, err := r.artifacts.OpenVerified(tenant, artifactID)
 	if err != nil {
 		return nil, err
 	}
@@ -624,11 +624,11 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 		return nil, budgetErr
 	}
 
-	if zipErr := validateDOCXZipSafety(origPath); zipErr != nil {
+	if zipErr := validateDOCXZipSafety(origFile, inputMeta.SizeBytes); zipErr != nil {
 		return nil, zipErr
 	}
 
-	tmpDir, workDirName, cleanupWorkDir, err := r.artifacts.createWorkDir()
+	workDirName, cleanupWorkDir, err := r.artifacts.createWorkDir()
 	if err != nil {
 		return nil, err
 	}
@@ -637,42 +637,16 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 	origRejected, err := extractRejectedSnapshot(
 		r.artifacts,
 		tenant,
-		origPath,
+		origFile,
 		inputMeta.SizeBytes,
-		tmpDir,
 		workDirName,
-		"orig-reject-src.docx",
 		"orig-reject-out.docx",
 	)
 	if err != nil {
 		return nil, fmt.Errorf("capture baseline text: %w", err)
 	}
 
-	workRel := filepath.Join(workDirName, "work.docx")
-	workPath := filepath.Join(tmpDir, "work.docx")
-
-	workRes, err := r.artifacts.reserveBytes(tenant, inputMeta.SizeBytes)
-	if err != nil {
-		return nil, err
-	}
-
-	workRemoved := false
-
-	removeWork := func() {
-		if workRemoved {
-			return
-		}
-
-		workRemoved = true
-		_ = r.artifacts.removeScratchFile(workRel, workRes)
-	}
-	defer removeWork()
-
-	if copyErr := r.artifacts.copyFileIntoWorkDir(origPath, workRel); copyErr != nil {
-		return nil, fmt.Errorf("copy artifact for editing: %w", copyErr)
-	}
-
-	session, err := docx.Open(workPath)
+	session, err := docx.OpenReaderAt(origFile, inputMeta.SizeBytes)
 	if err != nil {
 		return nil, fmt.Errorf("open working docx: %w", err)
 	}
@@ -763,7 +737,6 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 	}
 
 	editedRel := filepath.Join(workDirName, "edited.docx")
-	editedPath := filepath.Join(tmpDir, "edited.docx")
 
 	editedRes, err := r.artifacts.reserveUpTo(tenant, r.artifacts.maxArtifactBytes)
 	if err != nil {
@@ -782,7 +755,8 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 	}
 	defer removeEdited()
 
-	if saveErr := session.SaveBounded(editedPath, editedRes.reserved(), maxDOCXUncompressedBytes); saveErr != nil {
+	editedSize, saveErr := saveDOCXSessionInRoot(r.artifacts, session, editedRel, editedRes)
+	if saveErr != nil {
 		if errors.Is(saveErr, docx.ErrOutputTooLarge) {
 			return nil, fmt.Errorf("%w: %w", editedRes.limitErr, saveErr)
 		}
@@ -790,24 +764,20 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 		return nil, fmt.Errorf("save redlined docx: %w", saveErr)
 	}
 
-	editedInfo, err := r.artifacts.statInRoot(editedRel)
-	if err != nil {
-		return nil, fmt.Errorf("stat redlined docx: %w", err)
-	}
-
-	editedSize := editedInfo.Size()
-	editedRes.shrinkTo(editedSize)
-
 	_ = session.Close()
 	sessionClosed = true
 
-	removeWork()
+	editedFile, err := r.artifacts.openInRoot(editedRel)
+	if err != nil {
+		return nil, fmt.Errorf("open redlined docx: %w", err)
+	}
+	defer editedFile.Close()
 
-	if zipErr := validateDOCXZipSafety(editedPath); zipErr != nil {
+	if zipErr := validateDOCXZipSafety(editedFile, editedSize); zipErr != nil {
 		return nil, zipErr
 	}
 
-	diffVal, err := docx.ValidateDiff(origPath, editedPath)
+	diffVal, err := docx.ValidateDiffReaderAt(origFile, inputMeta.SizeBytes, editedFile, editedSize)
 	if err != nil {
 		return nil, fmt.Errorf("validate docx diff: %w", err)
 	}
@@ -819,9 +789,8 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 	if rtErr := verifyAcceptRejectRoundTrip(
 		r.artifacts,
 		tenant,
-		editedPath,
+		editedFile,
 		editedSize,
-		tmpDir,
 		workDirName,
 		origRejected,
 		expectedAcceptedBlocks,
@@ -829,18 +798,16 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 		return nil, rtErr
 	}
 
-	changedSpans, err := extractNewTrackedSpans(editedPath, beforeIDs)
+	changedSpans, err := extractNewTrackedSpans(editedFile, editedSize, beforeIDs)
 	if err != nil {
 		return nil, fmt.Errorf("extract changed spans: %w", err)
 	}
 
-	// Only edited.docx remains in tmpDir during final publication into the store;
-	// editedRes remains charged for editedSize until edited.docx is removed.
-	editedFile, err := r.artifacts.openInRoot(editedRel)
-	if err != nil {
-		return nil, fmt.Errorf("open redlined docx: %w", err)
+	// Only edited.docx remains in workDirName during final publication into the
+	// store; editedRes remains charged for editedSize until edited.docx is removed.
+	if _, seekErr := editedFile.Seek(0, io.SeekStart); seekErr != nil {
+		return nil, fmt.Errorf("rewind redlined docx: %w", seekErr)
 	}
-	defer editedFile.Close()
 
 	outFilename := deriveRedlinedFilename(inputMeta.Filename, args.Filename)
 
@@ -853,7 +820,7 @@ func (r *toolRegistry) toolDOCXTrackReplace(_ context.Context, claims TokenClaim
 		Filename:       outFilename,
 		MimeType:       docxMimeType,
 		DerivedFromID:  inputMeta.ID,
-	}, inputMeta.accountGen, editedFile)
+	}, inputMeta.accountGen, io.LimitReader(editedFile, editedSize))
 	if err != nil {
 		return nil, err
 	}
@@ -904,7 +871,7 @@ func (r *toolRegistry) toolArtifactUpload(ctx context.Context, claims TokenClaim
 		return nil, fmt.Errorf("%w: invalid parent_folder_id", errInvalidToolArgs)
 	}
 
-	meta, filePath, release, err := r.artifacts.OpenVerified(claims.TenantKey(), artifactID)
+	meta, artifactFile, release, err := r.artifacts.OpenVerified(claims.TenantKey(), artifactID)
 	if err != nil {
 		return nil, err
 	}
@@ -942,15 +909,9 @@ func (r *toolRegistry) toolArtifactUpload(ctx context.Context, claims TokenClaim
 		driveMeta.Parents = []string{parentFolderID}
 	}
 
-	f, err := os.Open(filePath) //nolint:gosec // filePath is verified artifact path inside private store dir.
-	if err != nil {
-		return nil, fmt.Errorf("open artifact for upload: %w", err)
-	}
-	defer f.Close()
-
 	// Always create a NEW Drive file so existing Drive files are never overwritten.
 	created, err := svc.Files.Create(driveMeta).
-		Media(f, gapi.ContentType(mimeType)).
+		Media(io.LimitReader(artifactFile, meta.SizeBytes), gapi.ContentType(mimeType)).
 		Fields("id, name, mimeType, webViewLink").
 		SupportsAllDrives(true).
 		Context(ctx).
@@ -1340,8 +1301,8 @@ func collectTrackedChangeIDs(session *docx.EditSession) (map[string]struct{}, er
 	return ids, nil
 }
 
-func extractNewTrackedSpans(editedPath string, beforeIDs map[string]struct{}) ([]trackedChangeEntry, error) {
-	session, err := docx.Open(editedPath)
+func extractNewTrackedSpans(edited io.ReaderAt, editedSize int64, beforeIDs map[string]struct{}) ([]trackedChangeEntry, error) {
+	session, err := docx.OpenReaderAt(edited, editedSize)
 	if err != nil {
 		return nil, fmt.Errorf("open edited docx for spans: %w", err)
 	}
@@ -1739,43 +1700,71 @@ func extractPlainDocumentBlocks(session *docx.EditSession) ([]string, error) {
 	return blocks, nil
 }
 
+func saveDOCXSessionInRoot(
+	store *artifactStore,
+	session *docx.EditSession,
+	relPath string,
+	res *artifactByteReservation,
+) (int64, error) {
+	dst, err := store.openFileInRoot(relPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return 0, fmt.Errorf("create docx scratch file: %w", err)
+	}
+
+	written, saveErr := session.SaveToWriterBounded(dst, res.reserved(), maxDOCXUncompressedBytes)
+	if saveErr != nil {
+		_ = dst.Close()
+
+		if info, statErr := store.statInRoot(relPath); statErr == nil {
+			res.shrinkTo(info.Size())
+		} else if written >= 0 {
+			res.shrinkTo(written)
+		}
+
+		return written, fmt.Errorf("write bounded docx: %w", saveErr)
+	}
+
+	syncErr := dst.Sync()
+	closeErr := dst.Close()
+
+	if syncErr != nil {
+		if info, statErr := store.statInRoot(relPath); statErr == nil {
+			res.shrinkTo(info.Size())
+		}
+
+		return written, fmt.Errorf("sync docx scratch file: %w", syncErr)
+	}
+
+	if closeErr != nil {
+		if info, statErr := store.statInRoot(relPath); statErr == nil {
+			res.shrinkTo(info.Size())
+		}
+
+		return written, fmt.Errorf("close docx scratch file: %w", closeErr)
+	}
+
+	info, err := store.statInRoot(relPath)
+	if err != nil {
+		return written, fmt.Errorf("stat docx scratch file: %w", err)
+	}
+
+	size := info.Size()
+	res.shrinkTo(size)
+
+	return size, nil
+}
+
 func extractRejectedSnapshot(
 	store *artifactStore,
 	tenant TenantKey,
-	srcPath string,
+	src io.ReaderAt,
 	srcSize int64,
-	tmpDir string,
 	workDirName string,
-	copyName string,
 	outName string,
 ) (docxTextSnapshot, error) {
-	copyRel := filepath.Join(workDirName, copyName)
-	copyPath := filepath.Join(tmpDir, copyName)
 	outRel := filepath.Join(workDirName, outName)
-	outPath := filepath.Join(tmpDir, outName)
 
-	copyRes, err := store.reserveBytes(tenant, srcSize)
-	if err != nil {
-		return docxTextSnapshot{}, err
-	}
-
-	copyRemoved := false
-
-	removeCopy := func() {
-		if copyRemoved {
-			return
-		}
-
-		copyRemoved = true
-		_ = store.removeScratchFile(copyRel, copyRes)
-	}
-	defer removeCopy()
-
-	if copyErr := store.copyFileIntoWorkDir(srcPath, copyRel); copyErr != nil {
-		return docxTextSnapshot{}, copyErr
-	}
-
-	session, err := docx.Open(copyPath)
+	session, err := docx.OpenReaderAt(src, srcSize)
 	if err != nil {
 		return docxTextSnapshot{}, fmt.Errorf("open docx for reject check: %w", err)
 	}
@@ -1809,7 +1798,8 @@ func extractRejectedSnapshot(
 	}
 	defer removeOut()
 
-	if saveErr := session.SaveBounded(outPath, outRes.reserved(), maxDOCXUncompressedBytes); saveErr != nil {
+	outSize, saveErr := saveDOCXSessionInRoot(store, session, outRel, outRes)
+	if saveErr != nil {
 		if errors.Is(saveErr, docx.ErrOutputTooLarge) {
 			return docxTextSnapshot{}, fmt.Errorf("%w: save rejected docx: %w", outRes.limitErr, saveErr)
 		}
@@ -1817,19 +1807,23 @@ func extractRejectedSnapshot(
 		return docxTextSnapshot{}, fmt.Errorf("save rejected docx: %w", saveErr)
 	}
 
-	outInfo, err := store.statInRoot(outRel)
-	if err != nil {
-		return docxTextSnapshot{}, fmt.Errorf("stat rejected docx: %w", err)
-	}
-
-	outRes.shrinkTo(outInfo.Size())
-
 	_ = session.Close()
 	sessionClosed = true
 
-	removeCopy()
+	outFile, err := store.openInRoot(outRel)
+	if err != nil {
+		return docxTextSnapshot{}, fmt.Errorf("open rejected docx: %w", err)
+	}
 
-	valRes, err := docx.Validate(outPath)
+	outFileClosed := false
+
+	defer func() {
+		if !outFileClosed {
+			_ = outFile.Close()
+		}
+	}()
+
+	valRes, err := docx.ValidateReaderAt(outFile, outSize)
 	if err != nil {
 		return docxTextSnapshot{}, fmt.Errorf("validate rejected docx: %w", err)
 	}
@@ -1838,7 +1832,7 @@ func extractRejectedSnapshot(
 		return docxTextSnapshot{}, fmt.Errorf("%w: rejected docx invalid: %s", errDOCXRoundTripFailed, strings.Join(valRes.Errors, "; "))
 	}
 
-	verifySession, err := docx.Open(outPath)
+	verifySession, err := docx.OpenReaderAt(outFile, outSize)
 	if err != nil {
 		return docxTextSnapshot{}, fmt.Errorf("reopen rejected docx: %w", err)
 	}
@@ -1864,6 +1858,9 @@ func extractRejectedSnapshot(
 	_ = verifySession.Close()
 	verifyClosed = true
 
+	_ = outFile.Close()
+	outFileClosed = true
+
 	removeOut()
 
 	return docxTextSnapshot{blocks: blocks, markdown: md}, nil
@@ -1872,9 +1869,8 @@ func extractRejectedSnapshot(
 func verifyAcceptRejectRoundTrip(
 	store *artifactStore,
 	tenant TenantKey,
-	editedPath string,
+	edited io.ReaderAt,
 	editedSize int64,
-	tmpDir string,
 	workDirName string,
 	origRejected docxTextSnapshot,
 	expectedAcceptedBlocks []string,
@@ -1883,11 +1879,9 @@ func verifyAcceptRejectRoundTrip(
 	editedRejected, err := extractRejectedSnapshot(
 		store,
 		tenant,
-		editedPath,
+		edited,
 		editedSize,
-		tmpDir,
 		workDirName,
-		"edited-reject-src.docx",
 		"edited-reject-out.docx",
 	)
 	if err != nil {
@@ -1903,33 +1897,9 @@ func verifyAcceptRejectRoundTrip(
 	}
 
 	// 2. Verify AcceptChanges produces structurally valid DOCX matching exact expected accepted text.
-	acceptSrcRel := filepath.Join(workDirName, "edited-accept-src.docx")
-	acceptSrc := filepath.Join(tmpDir, "edited-accept-src.docx")
 	acceptOutRel := filepath.Join(workDirName, "edited-accept-out.docx")
-	acceptOut := filepath.Join(tmpDir, "edited-accept-out.docx")
 
-	acceptCopyRes, err := store.reserveBytes(tenant, editedSize)
-	if err != nil {
-		return err
-	}
-
-	acceptCopyRemoved := false
-
-	removeAcceptCopy := func() {
-		if acceptCopyRemoved {
-			return
-		}
-
-		acceptCopyRemoved = true
-		_ = store.removeScratchFile(acceptSrcRel, acceptCopyRes)
-	}
-	defer removeAcceptCopy()
-
-	if copyErr := store.copyFileIntoWorkDir(editedPath, acceptSrcRel); copyErr != nil {
-		return fmt.Errorf("%w: copy for accept check: %w", errDOCXRoundTripFailed, copyErr)
-	}
-
-	acceptSession, err := docx.Open(acceptSrc)
+	acceptSession, err := docx.OpenReaderAt(edited, editedSize)
 	if err != nil {
 		return fmt.Errorf("%w: open for accept check: %w", errDOCXRoundTripFailed, err)
 	}
@@ -1963,7 +1933,8 @@ func verifyAcceptRejectRoundTrip(
 	}
 	defer removeAcceptOut()
 
-	if saveErr := acceptSession.SaveBounded(acceptOut, acceptOutRes.reserved(), maxDOCXUncompressedBytes); saveErr != nil {
+	acceptOutSize, saveErr := saveDOCXSessionInRoot(store, acceptSession, acceptOutRel, acceptOutRes)
+	if saveErr != nil {
 		if errors.Is(saveErr, docx.ErrOutputTooLarge) {
 			return fmt.Errorf("%w: save accepted docx: %w", acceptOutRes.limitErr, saveErr)
 		}
@@ -1971,19 +1942,23 @@ func verifyAcceptRejectRoundTrip(
 		return fmt.Errorf("%w: save accepted docx: %w", errDOCXRoundTripFailed, saveErr)
 	}
 
-	acceptInfo, err := store.statInRoot(acceptOutRel)
-	if err != nil {
-		return fmt.Errorf("%w: stat accepted docx: %w", errDOCXRoundTripFailed, err)
-	}
-
-	acceptOutRes.shrinkTo(acceptInfo.Size())
-
 	_ = acceptSession.Close()
 	acceptSessionClosed = true
 
-	removeAcceptCopy()
+	acceptOutFile, err := store.openInRoot(acceptOutRel)
+	if err != nil {
+		return fmt.Errorf("%w: open accepted docx: %w", errDOCXRoundTripFailed, err)
+	}
 
-	valRes, err := docx.Validate(acceptOut)
+	acceptOutClosed := false
+
+	defer func() {
+		if !acceptOutClosed {
+			_ = acceptOutFile.Close()
+		}
+	}()
+
+	valRes, err := docx.ValidateReaderAt(acceptOutFile, acceptOutSize)
 	if err != nil {
 		return fmt.Errorf("%w: validate accepted docx: %w", errDOCXRoundTripFailed, err)
 	}
@@ -1992,7 +1967,7 @@ func verifyAcceptRejectRoundTrip(
 		return fmt.Errorf("%w: accepted docx invalid: %s", errDOCXRoundTripFailed, strings.Join(valRes.Errors, "; "))
 	}
 
-	verifySession, err := docx.Open(acceptOut)
+	verifySession, err := docx.OpenReaderAt(acceptOutFile, acceptOutSize)
 	if err != nil {
 		return fmt.Errorf("%w: reopen accepted docx: %w", errDOCXRoundTripFailed, err)
 	}
@@ -2016,6 +1991,9 @@ func verifyAcceptRejectRoundTrip(
 
 	_ = verifySession.Close()
 	verifyClosed = true
+
+	_ = acceptOutFile.Close()
+	acceptOutClosed = true
 
 	removeAcceptOut()
 

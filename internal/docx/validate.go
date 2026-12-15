@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/beevik/etree"
@@ -27,25 +28,28 @@ var requiredParts = []string{
 	"_rels/.rels",
 }
 
-// Validate checks a DOCX file for structural correctness.
+// ValidateReaderAt checks a DOCX archive directly from an io.ReaderAt bounded
+// to size bytes for structural correctness.
 // Performs Go-native checks:
 //  1. ZIP is valid
 //  2. Required parts exist ([Content_Types].xml, word/document.xml, _rels/.rels)
 //  3. Content types reference actual parts
 //  4. document.xml parses as valid XML
 //  5. Basic OOXML structure (w:body exists, paragraphs have valid structure)
-func Validate(path string) (*ValidateResult, error) {
-	result := &ValidateResult{Valid: true}
-
-	// 1. Check ZIP is valid.
-	zr, err := zip.OpenReader(path)
+func ValidateReaderAt(r io.ReaderAt, size int64) (*ValidateResult, error) {
+	zr, err := zip.NewReader(r, size)
 	if err != nil {
-		result.Valid = false
+		result := &ValidateResult{Valid: false}
 		result.Errors = append(result.Errors, fmt.Sprintf("not a valid ZIP archive: %v", err))
 
 		return result, nil
 	}
-	defer zr.Close()
+
+	return validateZipReader(zr), nil
+}
+
+func validateZipReader(zr *zip.Reader) *ValidateResult {
+	result := &ValidateResult{Valid: true}
 
 	// Collect all entry names.
 	entryNames := make(map[string]bool, len(zr.File))
@@ -64,7 +68,7 @@ func Validate(path string) (*ValidateResult, error) {
 
 	// If critical parts are missing, we cannot continue deeper checks.
 	if !result.Valid {
-		return result, nil
+		return result
 	}
 
 	// 3. Check content types reference actual parts.
@@ -79,7 +83,7 @@ func Validate(path string) (*ValidateResult, error) {
 		result.Valid = false
 		result.Errors = append(result.Errors, fmt.Sprintf("cannot read word/document.xml: %v", err))
 
-		return result, nil
+		return result
 	}
 
 	doc := etree.NewDocument()
@@ -87,7 +91,7 @@ func Validate(path string) (*ValidateResult, error) {
 		result.Valid = false
 		result.Errors = append(result.Errors, fmt.Sprintf("word/document.xml is not valid XML: %v", err))
 
-		return result, nil
+		return result
 	}
 
 	// 5. Basic OOXML structure checks.
@@ -96,7 +100,7 @@ func Validate(path string) (*ValidateResult, error) {
 		result.Valid = false
 		result.Errors = append(result.Errors, "word/document.xml has no root element")
 
-		return result, nil
+		return result
 	}
 
 	if root.Tag != "document" {
@@ -116,22 +120,27 @@ func Validate(path string) (*ValidateResult, error) {
 		}
 	}
 
-	return result, nil
+	return result
 }
 
-// ValidateDiff compares validation results between original and edited DOCX.
-// Returns only NEW errors (present in edited but not in original).
-func ValidateDiff(originalPath, editedPath string) (*ValidateResult, error) {
-	origResult, err := Validate(originalPath)
+// ValidateDiffReaderAt compares validation results between original and edited
+// DOCX archives read directly from bounded io.ReaderAt handles, returning only
+// NEW errors/warnings present in edited but not in original.
+func ValidateDiffReaderAt(orig io.ReaderAt, origSize int64, edited io.ReaderAt, editedSize int64) (*ValidateResult, error) {
+	origResult, err := ValidateReaderAt(orig, origSize)
 	if err != nil {
 		return nil, fmt.Errorf("validate original: %w", err)
 	}
 
-	editResult, err := Validate(editedPath)
+	editResult, err := ValidateReaderAt(edited, editedSize)
 	if err != nil {
 		return nil, fmt.Errorf("validate edited: %w", err)
 	}
 
+	return diffValidateResults(origResult, editResult), nil
+}
+
+func diffValidateResults(origResult, editResult *ValidateResult) *ValidateResult {
 	// Build sets of original errors and warnings.
 	origErrors := make(map[string]bool, len(origResult.Errors))
 
@@ -161,11 +170,11 @@ func ValidateDiff(originalPath, editedPath string) (*ValidateResult, error) {
 		}
 	}
 
-	return diff, nil
+	return diff
 }
 
 // readZipEntry reads the raw bytes of a named entry from an opened zip reader.
-func readZipEntry(zr *zip.ReadCloser, name string) ([]byte, error) {
+func readZipEntry(zr *zip.Reader, name string) ([]byte, error) {
 	for _, f := range zr.File {
 		if f.Name == name {
 			rc, err := f.Open()
@@ -195,7 +204,7 @@ func readZipEntry(zr *zip.ReadCloser, name string) ([]byte, error) {
 
 // validateContentTypes checks that Override entries in [Content_Types].xml
 // reference parts that actually exist in the ZIP.
-func validateContentTypes(zr *zip.ReadCloser, entryNames map[string]bool) []string {
+func validateContentTypes(zr *zip.Reader, entryNames map[string]bool) []string {
 	data, err := readZipEntry(zr, "[Content_Types].xml")
 	if err != nil {
 		return []string{fmt.Sprintf("cannot read [Content_Types].xml: %v", err)}

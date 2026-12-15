@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/automagik-si/workit/internal/mcp"
 )
@@ -706,6 +709,143 @@ func TestMCPServe_ArtifactFlagsPrecedenceDryRunAndEphemeralValidation(t *testing
 					t.Fatalf("direct struct %q -> ArtifactMaxTotalBytes = %d, want %d", tc.raw, cfg.ArtifactMaxTotalBytes, tc.want)
 				}
 			})
+		}
+	})
+
+	t.Run("require-ephemeral-artifacts rejects symlink alias pointing to artifact dir with missing nested DB subdirs", func(t *testing.T) {
+		base := t.TempDir()
+		artDir := filepath.Join(base, "real-artifacts")
+		if err := os.MkdirAll(artDir, 0o700); err != nil {
+			t.Fatalf("mkdir artDir: %v", err)
+		}
+
+		aliasPath := filepath.Join(base, "alias-to-artifacts")
+		if err := os.Symlink(artDir, aliasPath); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+
+		nestedMissingDB := filepath.Join(aliasPath, "nested", "missing", "token.db")
+		_ = captureStderr(t, func() {
+			err := Execute([]string{
+				"mcp", "serve",
+				"--addr", "127.0.0.1:0",
+				"--require-ephemeral-artifacts",
+				"--artifact-dir", artDir,
+				"--db-path", nestedMissingDB,
+			})
+			if err == nil {
+				t.Fatal("expected overlap error for symlink alias with missing nested DB subdir")
+			}
+			if ExitCode(err) != 2 {
+				t.Fatalf("expected exit code 2, got %d (%v)", ExitCode(err), err)
+			}
+			if !strings.Contains(err.Error(), "artifact_ephemeral_required") {
+				t.Fatalf("expected artifact_ephemeral_required error, got %v", err)
+			}
+		})
+
+		if _, statErr := os.Stat(filepath.Join(artDir, "nested")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected nested dir inside artifact dir to remain absent, statErr=%v", statErr)
+		}
+
+		// Also verify a dangling symlink to an absent artifact dir is caught.
+		absentArtDir := filepath.Join(base, "absent-artifacts")
+		danglingAlias := filepath.Join(base, "dangling-alias")
+		if err := os.Symlink(absentArtDir, danglingAlias); err != nil {
+			t.Fatalf("create dangling symlink: %v", err)
+		}
+
+		danglingDB := filepath.Join(danglingAlias, "nested", "token.db")
+		_ = captureStderr(t, func() {
+			err := Execute([]string{
+				"mcp", "serve",
+				"--addr", "127.0.0.1:0",
+				"--require-ephemeral-artifacts",
+				"--artifact-dir", absentArtDir,
+				"--db-path", danglingDB,
+			})
+			if err == nil {
+				t.Fatal("expected overlap error for dangling symlink alias to absent artifact dir")
+			}
+			if ExitCode(err) != 2 {
+				t.Fatalf("expected exit code 2 for dangling alias, got %d (%v)", ExitCode(err), err)
+			}
+			if !strings.Contains(err.Error(), "artifact_ephemeral_required") {
+				t.Fatalf("expected artifact_ephemeral_required for dangling alias, got %v", err)
+			}
+		})
+	})
+
+	t.Run("plain filename mode=memory.db classifies as disk file matching SQLite PRAGMA database_list", func(t *testing.T) {
+		wd := t.TempDir()
+		t.Chdir(wd)
+
+		// 1. CLI dry-run treats plain filename "mode=memory.db" as a disk DB (db-sibling artifact dir).
+		req := runMCPServeDryRunJSON(t, "--db-path", "mode=memory.db")
+		if got := req["artifact_dir_source"]; got != "db-sibling" {
+			t.Fatalf("artifact_dir_source = %v, want db-sibling for plain mode=memory.db", got)
+		}
+
+		wantSibling := filepath.Clean(filepath.Join(wd, "artifacts"))
+		if got := req["artifact_dir"]; got != wantSibling {
+			t.Fatalf("artifact_dir = %v, want %q for plain mode=memory.db", got, wantSibling)
+		}
+
+		// 2. Cross-check ResolveSQLiteDBPath against real SQLite PRAGMA database_list.
+		cases := []struct {
+			dsn        string
+			wantMemory bool
+		}{
+			{dsn: "mode=memory.db", wantMemory: false},
+			{dsn: "file:mode=memory.db", wantMemory: false},
+			{dsn: ":memory:", wantMemory: true},
+			{dsn: "file::memory:?cache=shared", wantMemory: true},
+			{dsn: "file:named_mem.db?mode=memory&cache=shared", wantMemory: true},
+		}
+
+		for _, tc := range cases {
+			diskPath, inMemory, resolveErr := mcp.ResolveSQLiteDBPath(tc.dsn)
+			if resolveErr != nil {
+				t.Fatalf("ResolveSQLiteDBPath(%q): %v", tc.dsn, resolveErr)
+			}
+
+			if inMemory != tc.wantMemory {
+				t.Fatalf("ResolveSQLiteDBPath(%q) inMemory=%t, want %t (diskPath=%q)", tc.dsn, inMemory, tc.wantMemory, diskPath)
+			}
+
+			db, openErr := sql.Open("sqlite", tc.dsn)
+			if openErr != nil {
+				t.Fatalf("sql.Open(%q): %v", tc.dsn, openErr)
+			}
+
+			var (
+				seq      int
+				dbName   string
+				filePath string
+			)
+
+			scanErr := db.QueryRowContext(context.Background(), `PRAGMA database_list;`).Scan(&seq, &dbName, &filePath)
+			_ = db.Close()
+
+			if scanErr != nil {
+				t.Fatalf("PRAGMA database_list(%q): %v", tc.dsn, scanErr)
+			}
+
+			sqliteIsMemory := filePath == ""
+			if sqliteIsMemory != inMemory {
+				t.Fatalf("DSN %q classification mismatch: ResolveSQLiteDBPath inMemory=%t, SQLite PRAGMA database_list file=%q",
+					tc.dsn, inMemory, filePath)
+			}
+
+			if !tc.wantMemory {
+				wantAbs, _ := filepath.Abs(diskPath)
+				wantCanon, _ := filepath.EvalSymlinks(wantAbs)
+				gotCanon, _ := filepath.EvalSymlinks(filePath)
+				if wantCanon != gotCanon {
+					t.Fatalf("DSN %q resolved disk path %q (canon %q) != SQLite file %q (canon %q)",
+						tc.dsn, diskPath, wantCanon, filePath, gotCanon)
+				}
+			}
 		}
 	})
 }

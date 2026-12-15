@@ -300,29 +300,20 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 	}, nil
 }
 
-func isMemorySQLitePath(dbPath string) bool {
-	lower := strings.ToLower(strings.TrimSpace(dbPath))
-	return lower == ":memory:" || strings.Contains(lower, "mode=memory")
-}
-
 var errInvalidSQLiteURI = errors.New("mcp: invalid sqlite file URI")
 
 // ResolveSQLiteDBPath maps a SQLite DSN or path to the on-disk database file
 // path, reporting inMemory=true for in-memory or unnamed ephemeral DSNs.
 func ResolveSQLiteDBPath(raw string) (string, bool, error) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", false, nil
-	}
-
-	if isMemorySQLitePath(trimmed) {
+	if trimmed == "" || trimmed == ":memory:" {
 		return "", true, nil
 	}
 
-	name, _, _ := strings.Cut(trimmed, "?")
+	if rest, isURI := strings.CutPrefix(trimmed, "file:"); isURI {
+		uriBody, _, _ := strings.Cut(rest, "#")
+		name, query, hasQuery := strings.Cut(uriBody, "?")
 
-	if rest, isURI := strings.CutPrefix(name, "file:"); isURI {
-		name = rest
 		if strings.HasPrefix(name, "//") {
 			// file://<authority>/<path>: drop the (empty or localhost) authority.
 			slash := strings.IndexByte(name[2:], '/')
@@ -333,17 +324,35 @@ func ResolveSQLiteDBPath(raw string) (string, bool, error) {
 			name = name[2+slash:]
 		}
 
-		// SQLite decodes %HH escapes in the path of a file: URI. Plain
-		// filesystem paths are used as written.
+		// SQLite decodes %HH escapes in the path of a file: URI.
 		decoded, err := url.PathUnescape(name)
 		if err != nil {
 			return "", false, fmt.Errorf("%w %q: %w", errInvalidSQLiteURI, raw, err)
 		}
 
-		name = decoded
+		if hasQuery {
+			// ParseQuery keeps the pairs it could parse, so a malformed pair
+			// elsewhere does not hide mode=memory.
+			values, _ := url.ParseQuery(query)
+			for _, mode := range values["mode"] {
+				if strings.EqualFold(mode, "memory") {
+					return "", true, nil
+				}
+			}
+		}
+
+		if decoded == "" || decoded == ":memory:" {
+			return "", true, nil
+		}
+
+		return filepath.Clean(decoded), false, nil
 	}
 
-	if name == "" || strings.EqualFold(name, ":memory:") {
+	// Non-URI path (optionally with Go driver query parameters such as
+	// "?_pragma=busy_timeout(5000)"). Plain filenames like "mode=memory.db"
+	// resolve as regular disk files.
+	name, _, _ := strings.Cut(trimmed, "?")
+	if name == "" || name == ":memory:" {
 		return "", true, nil
 	}
 

@@ -146,7 +146,6 @@ func VerifyEphemeralArtifactDir(dir string, minCapacityBytes int64) error {
 type artifactEntry struct {
 	meta    artifactMeta
 	name    string
-	path    string
 	refs    int
 	removed bool
 }
@@ -491,7 +490,7 @@ func readRootDirEntries(root *os.Root) ([]os.DirEntry, error) {
 func validateArtifactMarker(root *os.Root) (artifactMarkerState, error) {
 	info, err := root.Lstat(artifactMarkerFilename)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return artifactMarkerMissing, nil
 		}
 
@@ -651,7 +650,7 @@ func sweepOwnedArtifactEntries(root *os.Root) error {
 			rmErr = root.Remove(entry.Name())
 		}
 
-		if rmErr != nil && !os.IsNotExist(rmErr) {
+		if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 			return fmt.Errorf("remove abandoned artifact entry %s: %w", entry.Name(), rmErr)
 		}
 	}
@@ -759,34 +758,6 @@ func (s *artifactStore) statInRoot(relPath string) (os.FileInfo, error) {
 	}
 
 	return info, nil
-}
-
-func (s *artifactStore) copyFileIntoWorkDir(srcPath, dstRelPath string) error {
-	src, err := os.Open(srcPath) //nolint:gosec // controlled artifact path.
-	if err != nil {
-		return fmt.Errorf("open source file: %w", err)
-	}
-	defer src.Close()
-
-	dst, err := s.openFileInRoot(dstRelPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return fmt.Errorf("create destination file: %w", err)
-	}
-
-	_, copyErr := io.Copy(dst, src)
-	closeErr := dst.Close()
-
-	if copyErr != nil {
-		_ = s.removeInRoot(dstRelPath, false)
-		return fmt.Errorf("copy file: %w", copyErr)
-	}
-
-	if closeErr != nil {
-		_ = s.removeInRoot(dstRelPath, false)
-		return fmt.Errorf("close destination file: %w", closeErr)
-	}
-
-	return nil
 }
 
 func (s *artifactStore) removeScratchFile(relPath string, res *artifactByteReservation) error {
@@ -1000,12 +971,12 @@ func (s *artifactStore) finalizeDirAndLock() error {
 	return retErr
 }
 
-func (s *artifactStore) createWorkDir() (string, string, func(), error) {
+func (s *artifactStore) createWorkDir() (string, func(), error) {
 	s.mu.Lock()
 
 	if s.closed {
 		s.mu.Unlock()
-		return "", "", nil, errArtifactStoreClosed
+		return "", nil, errArtifactStoreClosed
 	}
 
 	s.mu.Unlock()
@@ -1014,20 +985,20 @@ func (s *artifactStore) createWorkDir() (string, string, func(), error) {
 
 	if s.root == nil {
 		s.rootMu.RUnlock()
-		return "", "", nil, errArtifactStoreClosed
+		return "", nil, errArtifactStoreClosed
 	}
 
 	workName, err := createWorkDirInRoot(s.root)
 	if err != nil {
 		s.rootMu.RUnlock()
-		return "", "", nil, fmt.Errorf("create docx work dir: %w", err)
+		return "", nil, fmt.Errorf("create docx work dir: %w", err)
 	}
 
 	if chmodErr := s.root.Chmod(workName, 0o700); chmodErr != nil {
 		_ = s.root.RemoveAll(workName)
 		s.rootMu.RUnlock()
 
-		return "", "", nil, fmt.Errorf("chmod docx work dir: %w", chmodErr)
+		return "", nil, fmt.Errorf("chmod docx work dir: %w", chmodErr)
 	}
 
 	s.rootMu.RUnlock()
@@ -1038,13 +1009,11 @@ func (s *artifactStore) createWorkDir() (string, string, func(), error) {
 		s.mu.Unlock()
 		_ = s.removeInRoot(workName, true)
 
-		return "", "", nil, errArtifactStoreClosed
+		return "", nil, errArtifactStoreClosed
 	}
 
 	s.trackedWorkDirs[workName] = struct{}{}
 	s.mu.Unlock()
-
-	workPath := filepath.Join(s.dir, workName)
 
 	var once sync.Once
 	cleanup := func() {
@@ -1053,7 +1022,12 @@ func (s *artifactStore) createWorkDir() (string, string, func(), error) {
 			if rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
 				s.mu.Lock()
 				delete(s.trackedWorkDirs, workName)
+				hasPending := len(s.pendingRemovals) > 0
 				s.mu.Unlock()
+
+				if hasPending {
+					_ = s.drainPendingRemovals()
+				}
 
 				return
 			}
@@ -1071,7 +1045,7 @@ func (s *artifactStore) createWorkDir() (string, string, func(), error) {
 		})
 	}
 
-	return workPath, workName, cleanup, nil
+	return workName, cleanup, nil
 }
 
 func (s *artifactStore) CaptureGeneration(tenant TenantKey, provider Provider, account string) uint64 {
@@ -1331,6 +1305,32 @@ func (r *artifactByteReservation) releaseLocked() {
 	r.bytes = 0
 }
 
+func (s *artifactStore) acquireActiveRef() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed {
+		return errArtifactStoreClosed
+	}
+
+	s.activeRefs++
+
+	return nil
+}
+
+func (s *artifactStore) releaseActiveRef() {
+	s.mu.Lock()
+
+	s.activeRefs--
+	shouldFinalize := s.closed && s.activeRefs == 0
+
+	s.mu.Unlock()
+
+	if shouldFinalize {
+		_ = s.finalizeDirAndLock()
+	}
+}
+
 func (s *artifactStore) Put(tenant TenantKey, params artifactPutParams, expectedGen uint64, r io.Reader) (artifactMeta, error) {
 	if err := tenant.Validate(); err != nil {
 		return artifactMeta{}, err
@@ -1346,6 +1346,11 @@ func (s *artifactStore) Put(tenant TenantKey, params artifactPutParams, expected
 	if err != nil {
 		return artifactMeta{}, err
 	}
+
+	if refErr := s.acquireActiveRef(); refErr != nil {
+		return artifactMeta{}, refErr
+	}
+	defer s.releaseActiveRef()
 
 	res, err := s.reserveBytes(normTenant, 0)
 	if err != nil {
@@ -1367,7 +1372,6 @@ func (s *artifactStore) Put(tenant TenantKey, params artifactPutParams, expected
 	}()
 
 	finalName := id + ".bin"
-	finalPath := filepath.Join(s.dir, finalName)
 	acctKey := makeArtifactAccountKey(normTenant, params.Provider, params.Account)
 
 	if err := s.pruneAndDrain(); err != nil {
@@ -1437,7 +1441,6 @@ func (s *artifactStore) Put(tenant TenantKey, params artifactPutParams, expected
 	s.items[id] = &artifactEntry{
 		meta: meta,
 		name: finalName,
-		path: finalPath,
 	}
 
 	return meta, nil
@@ -1548,14 +1551,14 @@ func (s *artifactStore) writeBoundedTempFile(r io.Reader, res *artifactByteReser
 	return tmpName, written, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
-func (s *artifactStore) OpenVerified(tenant TenantKey, id string) (artifactMeta, string, func(), error) {
+func (s *artifactStore) OpenVerified(tenant TenantKey, id string) (artifactMeta, *os.File, func(), error) {
 	if err := tenant.Validate(); err != nil {
-		return artifactMeta{}, "", nil, err
+		return artifactMeta{}, nil, nil, err
 	}
 
 	trimmedID := strings.TrimSpace(id)
 	if !isValidArtifactID(trimmedID) {
-		return artifactMeta{}, "", nil, errArtifactNotFound
+		return artifactMeta{}, nil, nil, errArtifactNotFound
 	}
 
 	normTenant := tenant.normalized()
@@ -1564,7 +1567,7 @@ func (s *artifactStore) OpenVerified(tenant TenantKey, id string) (artifactMeta,
 
 	if s.closed {
 		s.mu.Unlock()
-		return artifactMeta{}, "", nil, errArtifactStoreClosed
+		return artifactMeta{}, nil, nil, errArtifactStoreClosed
 	}
 
 	now := s.nowFn().UTC()
@@ -1572,7 +1575,7 @@ func (s *artifactStore) OpenVerified(tenant TenantKey, id string) (artifactMeta,
 	entry, ok := s.items[trimmedID]
 	if !ok {
 		s.mu.Unlock()
-		return artifactMeta{}, "", nil, errArtifactNotFound
+		return artifactMeta{}, nil, nil, errArtifactNotFound
 	}
 
 	if !now.Before(entry.meta.ExpiresAt) {
@@ -1580,13 +1583,13 @@ func (s *artifactStore) OpenVerified(tenant TenantKey, id string) (artifactMeta,
 		s.mu.Unlock()
 		_ = s.drainPendingRemovals()
 
-		return artifactMeta{}, "", nil, errArtifactNotFound
+		return artifactMeta{}, nil, nil, errArtifactNotFound
 	}
 
 	// Strictly hide existence across tenants.
 	if entry.meta.Tenant != normTenant {
 		s.mu.Unlock()
-		return artifactMeta{}, "", nil, errArtifactNotFound
+		return artifactMeta{}, nil, nil, errArtifactNotFound
 	}
 
 	entry.refs++
@@ -1594,13 +1597,19 @@ func (s *artifactStore) OpenVerified(tenant TenantKey, id string) (artifactMeta,
 	meta := entry.meta
 	meta.accountGen = s.accountGen[makeArtifactAccountKey(entry.meta.Tenant, entry.meta.Provider, entry.meta.Account)]
 	fileName := entry.name
-	filePath := entry.path
 
 	s.mu.Unlock()
+
+	var verifiedFile *os.File
 
 	var releaseOnce sync.Once
 	release := func() {
 		releaseOnce.Do(func() {
+			if verifiedFile != nil {
+				_ = verifiedFile.Close()
+				verifiedFile = nil
+			}
+
 			s.mu.Lock()
 
 			entry.refs--
@@ -1626,12 +1635,15 @@ func (s *artifactStore) OpenVerified(tenant TenantKey, id string) (artifactMeta,
 		})
 	}
 
-	if err := s.verifyArtifactFile(fileName, meta.SHA256, meta.SizeBytes); err != nil {
+	f, err := s.openAndVerifyArtifactFile(fileName, meta.SHA256, meta.SizeBytes)
+	if err != nil {
 		release()
-		return artifactMeta{}, "", nil, err
+		return artifactMeta{}, nil, nil, err
 	}
 
-	return meta, filePath, release, nil
+	verifiedFile = f
+
+	return meta, f, release, nil
 }
 
 func (s *artifactStore) PurgeAccount(tenant TenantKey, provider Provider, account string) int {
@@ -1751,42 +1763,48 @@ func isValidArtifactID(id string) bool {
 	return true
 }
 
-func (s *artifactStore) verifyArtifactFile(fileName, expectedSHA256 string, expectedSize int64) error {
+func (s *artifactStore) openAndVerifyArtifactFile(fileName, expectedSHA256 string, expectedSize int64) (*os.File, error) {
 	f, err := s.openInRoot(fileName)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return errArtifactNotFound
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, errArtifactNotFound
 		}
 
-		return fmt.Errorf("%w: open file: %w", errArtifactIntegrity, err)
+		return nil, fmt.Errorf("%w: open file: %w", errArtifactIntegrity, err)
 	}
-	defer f.Close()
 
 	hasher := sha256.New()
 
-	n, err := io.Copy(hasher, f)
+	n, err := io.Copy(hasher, io.LimitReader(f, expectedSize+1))
 	if err != nil {
-		return fmt.Errorf("%w: read file: %w", errArtifactIntegrity, err)
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: read file: %w", errArtifactIntegrity, err)
 	}
 
 	if n != expectedSize {
-		return fmt.Errorf("%w: size mismatch", errArtifactIntegrity)
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: size mismatch", errArtifactIntegrity)
 	}
 
 	actualHex := hex.EncodeToString(hasher.Sum(nil))
 	if subtle.ConstantTimeCompare([]byte(actualHex), []byte(expectedSHA256)) != 1 {
-		return fmt.Errorf("%w: sha256 mismatch", errArtifactIntegrity)
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: sha256 mismatch", errArtifactIntegrity)
 	}
 
-	return nil
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: rewind file: %w", errArtifactIntegrity, err)
+	}
+
+	return f, nil
 }
 
-func validateDOCXZipSafety(filePath string) error {
-	zr, err := zip.OpenReader(filePath)
+func validateDOCXZipSafety(r io.ReaderAt, size int64) error {
+	zr, err := zip.NewReader(r, size)
 	if err != nil {
 		return fmt.Errorf("%w: invalid zip archive: %w", errDOCXUnsafeArchive, err)
 	}
-	defer zr.Close()
 
 	if len(zr.File) == 0 {
 		return fmt.Errorf("%w: empty zip archive", errDOCXUnsafeArchive)

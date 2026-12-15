@@ -626,7 +626,7 @@ func TestDOCXArtifacts_FullEndToEndRoundTripAndSecurity(t *testing.T) {
 	}
 
 	// Verify IMMUTABILITY of original artifact (SHA-256 and text unchanged!).
-	origMetaAfter, origPathAfter, relOrig, err := srv.artifacts.OpenVerified(aliceTenant, origArtifactID)
+	origMetaAfter, origFileAfter, relOrig, err := srv.artifacts.OpenVerified(aliceTenant, origArtifactID)
 	if err != nil {
 		t.Fatalf("OpenVerified original after track_replace: %v", err)
 	}
@@ -636,7 +636,7 @@ func TestDOCXArtifacts_FullEndToEndRoundTripAndSecurity(t *testing.T) {
 		t.Fatalf("original artifact SHA256 changed!")
 	}
 
-	origBytesAfter, _ := os.ReadFile(origPathAfter)
+	origBytesAfter, _ := io.ReadAll(io.LimitReader(origFileAfter, origMetaAfter.SizeBytes))
 
 	relOrig()
 
@@ -645,25 +645,21 @@ func TestDOCXArtifacts_FullEndToEndRoundTripAndSecurity(t *testing.T) {
 	}
 
 	// Verify derived DOCX directly with docx.AcceptChanges and docx.RejectChanges!
-	_, derivedPath, relDerived, err := srv.artifacts.OpenVerified(aliceTenant, derivedArtifactID)
+	derivedMeta, derivedFile, relDerived, err := srv.artifacts.OpenVerified(aliceTenant, derivedArtifactID)
 	if err != nil {
 		t.Fatalf("OpenVerified derived: %v", err)
 	}
 
-	verifyDir := t.TempDir()
-	acceptWork := filepath.Join(verifyDir, "accept.docx")
-	rejectWork := filepath.Join(verifyDir, "reject.docx")
-	_ = copyFilePrivate(derivedPath, acceptWork)
-	_ = copyFilePrivate(derivedPath, rejectWork)
-
-	relDerived()
-
-	accSess, err := docx.Open(acceptWork)
+	accSess, err := docx.OpenReaderAt(derivedFile, derivedMeta.SizeBytes)
 	if err != nil {
+		relDerived()
 		t.Fatalf("open acceptWork: %v", err)
 	}
 
 	if accErr := docx.AcceptChanges(accSess); accErr != nil {
+		_ = accSess.Close()
+
+		relDerived()
 		t.Fatalf("AcceptChanges: %v", accErr)
 	}
 
@@ -671,28 +667,37 @@ func TestDOCXArtifacts_FullEndToEndRoundTripAndSecurity(t *testing.T) {
 	_ = accSess.Close()
 
 	if err != nil {
+		relDerived()
 		t.Fatalf("ReadAsMarkdown accepted: %v", err)
 	}
 
 	if !strings.Contains(accMD, "Net 45 days") || !strings.Contains(accMD, "6 months of fees") {
+		relDerived()
 		t.Fatalf("accepted docx missing replacements: %q", accMD)
 	}
 
 	if strings.Contains(accMD, "Net 30 days") || strings.Contains(accMD, "12 months of fees") {
+		relDerived()
 		t.Fatalf("accepted docx still contains old text: %q", accMD)
 	}
 
-	rejSess, err := docx.Open(rejectWork)
+	rejSess, err := docx.OpenReaderAt(derivedFile, derivedMeta.SizeBytes)
 	if err != nil {
+		relDerived()
 		t.Fatalf("open rejectWork: %v", err)
 	}
 
 	if rejErr := docx.RejectChanges(rejSess); rejErr != nil {
+		_ = rejSess.Close()
+
+		relDerived()
 		t.Fatalf("RejectChanges: %v", rejErr)
 	}
 
 	rejMD, err := docx.ReadAsMarkdown(rejSess)
 	_ = rejSess.Close()
+
+	relDerived()
 
 	if err != nil {
 		t.Fatalf("ReadAsMarkdown rejected: %v", err)
@@ -1037,29 +1042,29 @@ func TestDOCXTrackReplace_SingleRunMultiMatchRevisionBoundariesAndBudget(t *test
 	// Confirm accepted output is literally "ABD".
 	adjOutID, _ := adjData["output_artifact_id"].(string)
 
-	_, adjOutPath, relAdj, err := srv.artifacts.OpenVerified(aliceTenant, adjOutID)
+	adjMeta, adjOutFile, relAdj, err := srv.artifacts.OpenVerified(aliceTenant, adjOutID)
 	if err != nil {
 		t.Fatalf("OpenVerified adjOutID: %v", err)
 	}
 
-	verifyWork := filepath.Join(t.TempDir(), "adj-accept.docx")
-	_ = copyFilePrivate(adjOutPath, verifyWork)
-
-	relAdj()
-
-	accSess, err := docx.Open(verifyWork)
+	accSess, err := docx.OpenReaderAt(adjOutFile, adjMeta.SizeBytes)
 	if err != nil {
-		t.Fatalf("docx.Open verifyWork: %v", err)
+		relAdj()
+		t.Fatalf("docx.OpenReaderAt adjOutFile: %v", err)
 	}
 
 	if accErr := docx.AcceptChanges(accSess); accErr != nil {
 		_ = accSess.Close()
+
+		relAdj()
 
 		t.Fatalf("AcceptChanges: %v", accErr)
 	}
 
 	accMD, err := docx.ReadAsMarkdown(accSess)
 	_ = accSess.Close()
+
+	relAdj()
 
 	if err != nil {
 		t.Fatalf("ReadAsMarkdown: %v", err)
@@ -1683,15 +1688,15 @@ func TestDOCXTrackReplace_MixedRunsWhitespaceBudgetAndPointerNew(t *testing.T) {
 
 	outID, _ := adjMixedData["output_artifact_id"].(string)
 
-	_, outPath, relOut, err := srv.artifacts.OpenVerified(aliceTenant, outID)
+	outMeta, outFile, relOut, err := srv.artifacts.OpenVerified(aliceTenant, outID)
 	if err != nil {
 		t.Fatalf("OpenVerified mixed output: %v", err)
 	}
 
-	outSess, err := docx.Open(outPath)
+	outSess, err := docx.OpenReaderAt(outFile, outMeta.SizeBytes)
 	if err != nil {
 		relOut()
-		t.Fatalf("docx.Open mixed output: %v", err)
+		t.Fatalf("docx.OpenReaderAt mixed output: %v", err)
 	}
 
 	rawXML, err := outSess.RawPart("word/document.xml")
@@ -1869,28 +1874,230 @@ func TestDOCXTrackReplace_MixedRunsWhitespaceBudgetAndPointerNew(t *testing.T) {
 	}
 }
 
-func copyFilePrivate(srcPath, dstPath string) error {
-	src, err := os.Open(srcPath)
+func TestArtifactStore_RelocatedDirEndToEndDOCXAndUpload(t *testing.T) {
+	t.Parallel()
+
+	contractBytes := buildTestContractDOCXBytes(t)
+
+	var (
+		mu           sync.Mutex
+		uploadedBody []byte
+	)
+
+	googleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/token":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "ya29.reloc-access-token",
+				"token_type":   "Bearer",
+				"expires_in":   3600,
+			})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/upload/drive/v3/files"):
+			mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil || !strings.HasPrefix(mediaType, "multipart/") {
+				http.Error(w, "expected multipart upload", http.StatusBadRequest)
+				return
+			}
+
+			mr := multipart.NewReader(r.Body, params["boundary"])
+
+			var (
+				meta map[string]any
+				body []byte
+			)
+
+			for {
+				part, partErr := mr.NextPart()
+				if errors.Is(partErr, io.EOF) {
+					break
+				}
+
+				if partErr != nil {
+					http.Error(w, partErr.Error(), http.StatusBadRequest)
+					return
+				}
+
+				data, _ := io.ReadAll(part)
+				if strings.HasPrefix(part.Header.Get("Content-Type"), "application/json") {
+					_ = json.Unmarshal(data, &meta)
+				} else {
+					body = data
+				}
+			}
+
+			mu.Lock()
+			uploadedBody = body
+
+			mu.Unlock()
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":          "drv-relocated-1",
+				"name":        meta["name"],
+				"mimeType":    meta["mimeType"],
+				"webViewLink": "https://drive.google.com/file/d/drv-relocated-1/view",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer googleSrv.Close()
+
+	pub, priv, _ := generateTestEdDSAKey(t, "test-k1")
+
+	tokenStore, err := NewMemoryTokenStore(nil)
 	if err != nil {
-		return fmt.Errorf("open source file: %w", err)
+		t.Fatalf("NewMemoryTokenStore: %v", err)
 	}
-	defer src.Close()
 
-	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "reloc-alice"}
+	_ = tokenStore.Put(context.Background(), StoredCredential{
+		Tenant:       tenant,
+		Provider:     ProviderGoogle,
+		Account:      "alice@example.com",
+		Scopes:       []string{"https://www.googleapis.com/auth/drive.file"},
+		RefreshToken: "alice-reloc-rt",
+	})
+
+	parentDir := t.TempDir()
+	origArtDir := filepath.Join(parentDir, "artifacts-original")
+	relocatedArtDir := filepath.Join(parentDir, "artifacts-relocated")
+
+	srv, err := NewServer(Config{
+		BaseURL:            "https://workit.automagik.si",
+		ResourceURL:        "https://workit.automagik.si",
+		UpstreamIssuer:     DefaultUpstreamIssuer,
+		GoogleClientID:     "cid",
+		GoogleClientSecret: "csec",
+		GoogleTokenURL:     googleSrv.URL + "/token",
+		GoogleAPIEndpoint:  googleSrv.URL,
+		MasterKey:          testMasterKey(t),
+		TokenStore:         tokenStore,
+		ArtifactDir:        origArtDir,
+		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+			StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+		}),
+	})
 	if err != nil {
-		return fmt.Errorf("create destination file: %w", err)
+		t.Fatalf("NewServer: %v", err)
 	}
 
-	_, copyErr := io.Copy(dst, src)
-	closeErr := dst.Close()
+	defer func() { _ = srv.Close() }()
 
-	if copyErr != nil {
-		return fmt.Errorf("copy file bytes: %w", copyErr)
+	meta, err := srv.artifacts.Put(tenant, artifactPutParams{
+		Account:  "alice@example.com",
+		Provider: ProviderGoogle,
+		SourceOp: "test_seed",
+		Filename: "contract.docx",
+		MimeType: docxMimeType,
+	}, 0, bytes.NewReader(contractBytes))
+	if err != nil {
+		t.Fatalf("artifacts.Put: %v", err)
 	}
 
-	if closeErr != nil {
-		return fmt.Errorf("close destination file: %w", closeErr)
+	// Relocate the artifact directory on disk while the store's *os.Root handle stays open.
+	if renameErr := os.Rename(origArtDir, relocatedArtDir); renameErr != nil {
+		t.Skipf("os.Rename of open artifact directory unsupported on this OS: %v", renameErr)
 	}
 
-	return nil
+	if _, statErr := os.Stat(origArtDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected original path %s to no longer exist after rename, statErr=%v", origArtDir, statErr)
+	}
+
+	// 1. OpenVerified returns the verified, rewound *os.File through the retained *os.Root.
+	gotMeta, gotFile, release, err := srv.artifacts.OpenVerified(tenant, meta.ID)
+	if err != nil {
+		t.Fatalf("OpenVerified after directory relocation: %v", err)
+	}
+
+	gotBytes, readErr := io.ReadAll(io.LimitReader(gotFile, gotMeta.SizeBytes))
+
+	release()
+
+	if readErr != nil || !bytes.Equal(gotBytes, contractBytes) {
+		t.Fatalf("OpenVerified read after relocation failed: err=%v len=%d want=%d", readErr, len(gotBytes), len(contractBytes))
+	}
+
+	tok := mintTestDirectToken(t, priv, tenant.Subject, DefaultResourceURL, scopeRead+" "+scopeWrite)
+	sess := initializeTestSession(t, srv, tok)
+
+	// 2. workit_docx_inspect succeeds via the verified *os.File handle.
+	inspectResp := callMCPTool(t, srv, tok, sess, "workit_docx_inspect", map[string]any{
+		"artifact_id": meta.ID,
+	})
+
+	inspectData, isErr, inspectText := decodeStructuredToolResult(t, inspectResp)
+	if isErr {
+		t.Fatalf("workit_docx_inspect after relocation failed: %s", inspectText)
+	}
+
+	if inspectData["valid"] != true || inspectData["paragraphs_count"] != float64(2) {
+		t.Fatalf("unexpected inspect output after relocation: %+v", inspectData)
+	}
+
+	// 3. workit_docx_track_replace succeeds end-to-end via *os.Root without host pathnames.
+	trackResp := callMCPTool(t, srv, tok, sess, "workit_docx_track_replace", map[string]any{
+		"artifact_id": meta.ID,
+		"author":      "Relocation Counsel",
+		"edits": []map[string]any{
+			{"old": "Net 30 days", "new": "Net 45 days", "expected_count": 1},
+		},
+	})
+
+	trackData, isErr, trackText := decodeStructuredToolResult(t, trackResp)
+	if isErr {
+		t.Fatalf("workit_docx_track_replace after relocation failed: %s", trackText)
+	}
+
+	derivedID, _ := trackData["output_artifact_id"].(string)
+	if derivedID == "" {
+		t.Fatalf("missing output_artifact_id after relocation: %+v", trackData)
+	}
+
+	// Read expected derived bytes via OpenVerified for upload comparison.
+	derivedMeta, derivedFile, relDerived, err := srv.artifacts.OpenVerified(tenant, derivedID)
+	if err != nil {
+		t.Fatalf("OpenVerified derived after relocation: %v", err)
+	}
+
+	derivedBytes, err := io.ReadAll(io.LimitReader(derivedFile, derivedMeta.SizeBytes))
+
+	relDerived()
+
+	if err != nil {
+		t.Fatalf("read derived bytes: %v", err)
+	}
+
+	// 4. workit_artifact_upload streams directly from the verified *os.File handle.
+	uploadResp := callMCPTool(t, srv, tok, sess, "workit_artifact_upload", map[string]any{
+		"artifact_id": derivedID,
+		"name":        "contract-relocated-redlined.docx",
+	})
+
+	uploadData, isErr, uploadText := decodeStructuredToolResult(t, uploadResp)
+	if isErr {
+		t.Fatalf("workit_artifact_upload after relocation failed: %s", uploadText)
+	}
+
+	if uploadData["file_id"] != "drv-relocated-1" {
+		t.Fatalf("unexpected upload response: %+v", uploadData)
+	}
+
+	mu.Lock()
+
+	gotUploaded := append([]byte(nil), uploadedBody...)
+
+	mu.Unlock()
+
+	if !bytes.Equal(gotUploaded, derivedBytes) {
+		t.Fatalf("uploaded bytes mismatch after relocation: got %d bytes, want %d bytes", len(gotUploaded), len(derivedBytes))
+	}
+
+	// Close cleans up all committed artifacts inside the relocated directory via *os.Root.
+	if closeErr := srv.Close(); closeErr != nil {
+		t.Fatalf("srv.Close after relocation: %v", closeErr)
+	}
+
+	assertNoLeftoverTempOrWorkEntries(t, relocatedArtDir)
 }

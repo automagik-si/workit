@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/automagik-si/workit/internal/docx"
 )
 
 func TestArtifactStore_PermissionsLifecycleAndTenantIsolation(t *testing.T) {
@@ -81,7 +83,7 @@ func TestArtifactStore_PermissionsLifecycleAndTenantIsolation(t *testing.T) {
 		t.Fatalf("size mismatch: got %d want %d", meta.SizeBytes, len(payload))
 	}
 
-	gotMeta, filePath, release, err := store.OpenVerified(tenantA, meta.ID)
+	gotMeta, gotFile, release, err := store.OpenVerified(tenantA, meta.ID)
 	if err != nil {
 		t.Fatalf("OpenVerified tenantA: %v", err)
 	}
@@ -91,7 +93,7 @@ func TestArtifactStore_PermissionsLifecycleAndTenantIsolation(t *testing.T) {
 		t.Fatalf("unexpected meta: %+v", gotMeta)
 	}
 
-	fileInfo, err := os.Stat(filePath)
+	fileInfo, err := gotFile.Stat()
 	if err != nil {
 		release()
 		t.Fatalf("stat artifact file: %v", err)
@@ -102,6 +104,17 @@ func TestArtifactStore_PermissionsLifecycleAndTenantIsolation(t *testing.T) {
 		t.Fatalf("expected artifact file mode 0600, got %04o", got)
 	}
 
+	gotBytes, err := io.ReadAll(io.LimitReader(gotFile, gotMeta.SizeBytes))
+	if err != nil {
+		release()
+		t.Fatalf("read verified artifact file: %v", err)
+	}
+
+	if !bytes.Equal(gotBytes, payload) {
+		release()
+		t.Fatalf("verified artifact bytes mismatch: got %q want %q", string(gotBytes), string(payload))
+	}
+
 	release()
 
 	// Cross-tenant access MUST fail with not found (never leaking existence).
@@ -110,6 +123,7 @@ func TestArtifactStore_PermissionsLifecycleAndTenantIsolation(t *testing.T) {
 	}
 
 	// Tampering with on-disk bytes MUST be caught by SHA-256 verification.
+	filePath := filepath.Join(store.dir, meta.ID+".bin")
 	if err := os.WriteFile(filePath, []byte("tampered bytes!!!!!!!!!!!!!"), 0o600); err != nil {
 		t.Fatalf("tamper file: %v", err)
 	}
@@ -306,10 +320,12 @@ func TestArtifactStore_BackgroundReaperAndPurgeAccount(t *testing.T) {
 	}
 
 	// Hold an open reference on meta1 while purging account to verify deferred unlink.
-	_, path1, rel1, err := store.OpenVerified(tenantA, meta1.ID)
+	_, _, rel1, err := store.OpenVerified(tenantA, meta1.ID)
 	if err != nil {
 		t.Fatalf("OpenVerified meta1: %v", err)
 	}
+
+	path1 := filepath.Join(store.dir, meta1.ID+".bin")
 
 	purged := store.PurgeAccount(tenantA, ProviderGoogle, "alice@example.com")
 	if purged != 2 {
@@ -333,10 +349,12 @@ func TestArtifactStore_BackgroundReaperAndPurgeAccount(t *testing.T) {
 	}
 
 	// Other account's artifact remains intact until TTL reaper runs.
-	_, otherPath, relOther, err := store.OpenVerified(tenantA, metaOtherAcct.ID)
+	_, _, relOther, err := store.OpenVerified(tenantA, metaOtherAcct.ID)
 	if err != nil {
 		t.Fatalf("expected other account artifact to survive purge, got %v", err)
 	}
+
+	otherPath := filepath.Join(store.dir, metaOtherAcct.ID+".bin")
 
 	relOther()
 
@@ -358,6 +376,23 @@ func TestArtifactStore_BackgroundReaperAndPurgeAccount(t *testing.T) {
 	t.Fatalf("background reaper did not remove expired artifact file %s", otherPath)
 }
 
+func validateDOCXZipSafetyFile(t *testing.T, filePath string) error {
+	t.Helper()
+
+	f, err := os.Open(filePath)
+	if err != nil {
+		t.Fatalf("open %s: %v", filePath, err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatalf("stat %s: %v", filePath, err)
+	}
+
+	return validateDOCXZipSafety(f, info.Size())
+}
+
 func TestValidateDOCXZipSafety_RejectsZipSlipBombAndEntryOverflow(t *testing.T) {
 	t.Parallel()
 
@@ -374,7 +409,7 @@ func TestValidateDOCXZipSafety_RejectsZipSlipBombAndEntryOverflow(t *testing.T) 
 		_, _ = w.Write([]byte("root:x:0:0"))
 	})
 
-	if err := validateDOCXZipSafety(slipPath); !errors.Is(err, errDOCXUnsafeArchive) {
+	if err := validateDOCXZipSafetyFile(t, slipPath); !errors.Is(err, errDOCXUnsafeArchive) {
 		t.Fatalf("expected errDOCXUnsafeArchive for zip-slip, got %v", err)
 	}
 
@@ -389,7 +424,7 @@ func TestValidateDOCXZipSafety_RejectsZipSlipBombAndEntryOverflow(t *testing.T) 
 		_, _ = w.Write([]byte("nope"))
 	})
 
-	if err := validateDOCXZipSafety(absPath); !errors.Is(err, errDOCXUnsafeArchive) {
+	if err := validateDOCXZipSafetyFile(t, absPath); !errors.Is(err, errDOCXUnsafeArchive) {
 		t.Fatalf("expected errDOCXUnsafeArchive for absolute path, got %v", err)
 	}
 
@@ -406,7 +441,7 @@ func TestValidateDOCXZipSafety_RejectsZipSlipBombAndEntryOverflow(t *testing.T) 
 		}
 	})
 
-	if err := validateDOCXZipSafety(manyPath); !errors.Is(err, errDOCXUnsafeArchive) {
+	if err := validateDOCXZipSafetyFile(t, manyPath); !errors.Is(err, errDOCXUnsafeArchive) {
 		t.Fatalf("expected errDOCXUnsafeArchive for >%d entries, got %v", maxDOCXZipEntries, err)
 	}
 
@@ -426,7 +461,7 @@ func TestValidateDOCXZipSafety_RejectsZipSlipBombAndEntryOverflow(t *testing.T) 
 		}
 	})
 
-	if err := validateDOCXZipSafety(bombPath); !errors.Is(err, errDOCXUnsafeArchive) {
+	if err := validateDOCXZipSafetyFile(t, bombPath); !errors.Is(err, errDOCXUnsafeArchive) {
 		t.Fatalf("expected errDOCXUnsafeArchive for zip bomb, got %v", err)
 	}
 
@@ -441,7 +476,7 @@ func TestValidateDOCXZipSafety_RejectsZipSlipBombAndEntryOverflow(t *testing.T) 
 		_, _ = w.Write([]byte("<w:document/>"))
 	})
 
-	if err := validateDOCXZipSafety(backslashPath); !errors.Is(err, errDOCXUnsafeArchive) {
+	if err := validateDOCXZipSafetyFile(t, backslashPath); !errors.Is(err, errDOCXUnsafeArchive) {
 		t.Fatalf("expected errDOCXUnsafeArchive for interior backslash path, got %v", err)
 	}
 }
@@ -653,10 +688,12 @@ func TestArtifactStore_StartupReclaimAndExclusiveDirectoryLock(t *testing.T) {
 	}
 
 	// Verify store1's live artifact is untouched and readable, AND hold a ref across Close().
-	_, livePath, relLive, err := store1.OpenVerified(tenantA, liveMeta.ID)
+	_, _, relLive, err := store1.OpenVerified(tenantA, liveMeta.ID)
 	if err != nil {
 		t.Fatalf("store1 OpenVerified after second store attempt: %v", err)
 	}
+
+	livePath := filepath.Join(artDir, liveMeta.ID+".bin")
 
 	if closeErr := store1.Close(); closeErr != nil {
 		relLive()
@@ -892,10 +929,12 @@ func TestArtifactStore_OwnershipAndCollisionSafetyOnStartupAndClose(t *testing.T
 
 	trackedPath := filepath.Join(cleanDir, trackedMeta.ID+".bin")
 
-	leakedWorkDir, _, _, err := storeA.createWorkDir()
+	leakedWorkDirName, _, err := storeA.createWorkDir()
 	if err != nil {
 		t.Fatalf("storeA createWorkDir: %v", err)
 	}
+
+	leakedWorkDir := filepath.Join(cleanDir, leakedWorkDirName)
 
 	if closeErr := storeA.Close(); closeErr != nil {
 		t.Fatalf("storeA Close: %v", closeErr)
@@ -1075,14 +1114,14 @@ func TestArtifactStore_ZeroByteMarkerSelfHeal(t *testing.T) {
 			t.Fatalf("withLock=%v: Put on healed store: %v", withLock, err)
 		}
 
-		gotMeta, filePath, release, err := store.OpenVerified(tenant, meta.ID)
+		gotMeta, gotFile, release, err := store.OpenVerified(tenant, meta.ID)
 		if err != nil {
 			_ = store.Close()
 
 			t.Fatalf("withLock=%v: OpenVerified on healed store: %v", withLock, err)
 		}
 
-		gotBytes, readErr := os.ReadFile(filePath)
+		gotBytes, readErr := io.ReadAll(io.LimitReader(gotFile, gotMeta.SizeBytes))
 
 		release()
 
@@ -2250,10 +2289,12 @@ func TestArtifactStore_FailedRemovalKeepsCapacityChargedUntilConfirmed(t *testin
 			t.Fatalf("Put: %v", err)
 		}
 
-		_, filePath, release, err := store.OpenVerified(tenant, meta.ID)
+		_, _, release, err := store.OpenVerified(tenant, meta.ID)
 		if err != nil {
 			t.Fatalf("OpenVerified: %v", err)
 		}
+
+		filePath := filepath.Join(dir, meta.ID+".bin")
 
 		store.PurgeAccount(tenant, ProviderGoogle, "reader@example.com")
 
@@ -2388,10 +2429,12 @@ func TestArtifactStore_HeldReaderCountsAgainstTenantQuotaAcrossPurgeAndExpiry(t 
 		t.Fatalf("Put meta1: %v", err)
 	}
 
-	_, path1, rel1, err := store.OpenVerified(tenantA, meta1.ID)
+	_, _, rel1, err := store.OpenVerified(tenantA, meta1.ID)
 	if err != nil {
 		t.Fatalf("OpenVerified meta1: %v", err)
 	}
+
+	path1 := filepath.Join(dir, meta1.ID+".bin")
 
 	if purged := store.PurgeAccount(tenantA, ProviderGoogle, "a@example.com"); purged != 1 {
 		rel1()
@@ -2438,10 +2481,12 @@ func TestArtifactStore_HeldReaderCountsAgainstTenantQuotaAcrossPurgeAndExpiry(t 
 	}
 
 	// 2. Held reader across TTL expiry stays counted against tenant count (even for a 0-byte Put) and bytes.
-	_, path2, rel2, err := store.OpenVerified(tenantA, meta2.ID)
+	_, _, rel2, err := store.OpenVerified(tenantA, meta2.ID)
 	if err != nil {
 		t.Fatalf("OpenVerified meta2: %v", err)
 	}
+
+	path2 := filepath.Join(dir, meta2.ID+".bin")
 
 	// Purge tenantB so global capacity is free, isolating tenantA quota.
 	store.PurgeAccount(tenantB, ProviderGoogle, metaB.Account)
@@ -2554,4 +2599,327 @@ func TestArtifactStore_RetainsVerifiedRootHandleLifecycle(t *testing.T) {
 	if rootAfterClose != nil {
 		t.Fatal("expected store.root == nil after Close")
 	}
+}
+
+func TestArtifactStore_MissingPayloadReturnsNotFound(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	store, err := newArtifactStore(artifactStoreConfig{
+		Dir:          dir,
+		ReapInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("newArtifactStore: %v", err)
+	}
+
+	defer func() { _ = store.Close() }()
+
+	tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "missing-payload-tenant"}
+
+	meta, err := store.Put(tenant, artifactPutParams{
+		Account:  "user@example.com",
+		Provider: ProviderGoogle,
+		Filename: "vanished.bin",
+	}, 0, strings.NewReader("payload-bytes"))
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	// Remove committed payload directly on disk before OpenVerified.
+	if err := os.Remove(filepath.Join(dir, meta.ID+".bin")); err != nil {
+		t.Fatalf("remove committed payload: %v", err)
+	}
+
+	_, _, _, openErr := store.OpenVerified(tenant, meta.ID)
+	if !errors.Is(openErr, errArtifactNotFound) {
+		t.Fatalf("expected errArtifactNotFound for missing payload, got %v", openErr)
+	}
+
+	if errors.Is(openErr, errArtifactIntegrity) {
+		t.Fatalf("expected NOT errArtifactIntegrity for missing payload, got %v", openErr)
+	}
+}
+
+type twoStageBlockingReader struct {
+	firstChunk        []byte
+	reads             int
+	secondReadEntered chan struct{}
+	unblock           chan struct{}
+}
+
+func (r *twoStageBlockingReader) Read(p []byte) (int, error) {
+	r.reads++
+	if r.reads == 1 {
+		n := copy(p, r.firstChunk)
+		return n, nil
+	}
+
+	if r.reads == 2 {
+		close(r.secondReadEntered)
+		<-r.unblock
+	}
+
+	return 0, io.EOF
+}
+
+func TestArtifactStore_CloseDuringInFlightPutCleansStagingAndFinalizes(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	store, err := newArtifactStore(artifactStoreConfig{
+		Dir:          dir,
+		ReapInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("newArtifactStore: %v", err)
+	}
+
+	tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "inflight-put-tenant"}
+	reader := &twoStageBlockingReader{
+		firstChunk:        []byte("1234"),
+		secondReadEntered: make(chan struct{}),
+		unblock:           make(chan struct{}),
+	}
+
+	putErrCh := make(chan error, 1)
+
+	go func() {
+		_, putErr := store.Put(tenant, artifactPutParams{
+			Account:  "user@example.com",
+			Provider: ProviderGoogle,
+			Filename: "inflight.bin",
+		}, 0, reader)
+		putErrCh <- putErr
+	}()
+
+	// Wait until Put has staged 4 bytes and blocked on its second Read.
+	<-reader.secondReadEntered
+
+	committed, reserved, _ := artifactStoreAccounting(store)
+	if committed != 0 || reserved != 4 {
+		close(reader.unblock)
+		_ = store.Close()
+
+		t.Fatalf("expected committed=0 reserved=4 while Put blocked, got committed=%d reserved=%d", committed, reserved)
+	}
+
+	// Close concurrently while Put is in flight.
+	if closeErr := store.Close(); closeErr != nil {
+		close(reader.unblock)
+		t.Fatalf("concurrent Close: %v", closeErr)
+	}
+
+	// Unblock reader to EOF so Put rolls back and cleans up its staging file.
+	close(reader.unblock)
+
+	putErr := <-putErrCh
+	if !errors.Is(putErr, errArtifactStoreClosed) {
+		t.Fatalf("expected errArtifactStoreClosed from in-flight Put, got %v", putErr)
+	}
+
+	// Verify 0 staging files, 0 artifact files, 0 reserved bytes, 0 pending removals.
+	assertNoLeftoverTempOrWorkEntries(t, dir)
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", dir, err)
+	}
+
+	for _, entry := range entries {
+		if isOwnedArtifactFileName(entry.Name()) {
+			t.Fatalf("unexpected committed artifact file left behind: %s", entry.Name())
+		}
+	}
+
+	committed, reserved, tenantRes := artifactStoreAccounting(store)
+	if committed != 0 || reserved != 0 || tenantRes != 0 {
+		t.Fatalf("expected clean accounting after Put rollback, got committed=%d reserved=%d tenantRes=%d", committed, reserved, tenantRes)
+	}
+
+	store.mu.Lock()
+	pendingCount := len(store.pendingRemovals)
+	activeRefs := store.activeRefs
+	store.mu.Unlock()
+
+	if pendingCount != 0 || activeRefs != 0 {
+		t.Fatalf("expected 0 pending removals and 0 activeRefs, got pending=%d activeRefs=%d", pendingCount, activeRefs)
+	}
+
+	store.rootMu.RLock()
+	rootClosed := store.root == nil
+	store.rootMu.RUnlock()
+
+	if !rootClosed {
+		t.Fatal("expected store.root == nil after in-flight Put completed cleanup")
+	}
+
+	// Verify lock was released cleanly by reopening a new store on the same explicit dir.
+	reopened, err := newArtifactStore(artifactStoreConfig{
+		Dir:          dir,
+		ReapInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("reopen explicit artifact dir after Close+Put rollback: %v", err)
+	}
+
+	if closeErr := reopened.Close(); closeErr != nil {
+		t.Fatalf("close reopened store: %v", closeErr)
+	}
+}
+
+func TestDOCXSaveInRoot_PartialSaveFailedCleanupRetainsQuotas(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0500 unlink denial test requires non-root POSIX environment")
+	}
+
+	contractBytes := buildTestContractDOCXBytes(t)
+	contractSize := int64(len(contractBytes))
+	// Add >8 KiB of deterministic incompressible data so zip.Writer flushes
+	// real partial bytes past its 4 KiB internal bufio.Writer buffer before
+	// hitting partialLimit.
+	incompressible := make([]byte, 0, 12*1024)
+
+	digest := sha256.Sum256([]byte("partial-docx-save-seed"))
+	for len(incompressible) < 12*1024 {
+		incompressible = append(incompressible, digest[:]...)
+		digest = sha256.Sum256(digest[:])
+	}
+
+	const (
+		partialLimit = 6 * 1024
+		quotaCap     = 16 * 1024
+	)
+
+	tenantA := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "partial-docx-tenant-a"}
+	tenantB := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "partial-docx-tenant-b"}
+
+	setupPartialBlockedSave := func(t *testing.T) (*artifactStore, string, string, int64) {
+		t.Helper()
+
+		dir := t.TempDir()
+
+		store, err := newArtifactStore(artifactStoreConfig{
+			Dir:              dir,
+			MaxArtifactBytes: quotaCap * 2,
+			MaxTenantBytes:   quotaCap,
+			MaxTotalBytes:    quotaCap,
+			ReapInterval:     time.Hour,
+		})
+		if err != nil {
+			t.Fatalf("newArtifactStore: %v", err)
+		}
+
+		workDirName, cleanupWorkDir, err := store.createWorkDir()
+		if err != nil {
+			_ = store.Close()
+
+			t.Fatalf("createWorkDir: %v", err)
+		}
+
+		workDirPath := filepath.Join(dir, workDirName)
+
+		t.Cleanup(func() {
+			_ = os.Chmod(workDirPath, 0o700)
+			_ = store.Close()
+		})
+
+		session, err := docx.OpenReaderAt(bytes.NewReader(contractBytes), contractSize)
+		if err != nil {
+			t.Fatalf("docx.OpenReaderAt: %v", err)
+		}
+		defer session.Close()
+
+		session.AddRawPart("word/media/blob.bin", incompressible)
+
+		res, err := store.reserveUpTo(tenantA, partialLimit)
+		if err != nil {
+			t.Fatalf("reserveUpTo: %v", err)
+		}
+
+		partialRel := filepath.Join(workDirName, "partial.docx")
+
+		written, saveErr := saveDOCXSessionInRoot(store, session, partialRel, res)
+		if !errors.Is(saveErr, docx.ErrOutputTooLarge) {
+			t.Fatalf("expected docx.ErrOutputTooLarge, got %v", saveErr)
+		}
+
+		if written <= 0 || written > partialLimit {
+			t.Fatalf("expected 0 < written <= %d, got %d", partialLimit, written)
+		}
+
+		// Block removal of partial.docx by making the work directory read-only.
+		if chmodErr := os.Chmod(workDirPath, 0o500); chmodErr != nil {
+			t.Fatalf("chmod workDir 0500: %v", chmodErr)
+		}
+
+		if rmErr := store.removeScratchFile(partialRel, res); rmErr == nil {
+			t.Fatal("expected removeScratchFile to fail on 0500 work dir")
+		}
+
+		cleanupWorkDir()
+
+		// Verify BOTH global and tenant quotas stay charged for the partial bytes.
+		committed, reserved, tenantResCount := artifactStoreAccounting(store)
+		if committed != 0 || reserved != written || tenantResCount != 1 {
+			t.Fatalf("expected committed=0 reserved=%d tenantResCount=1, got committed=%d reserved=%d tenantResCount=%d",
+				written, committed, reserved, tenantResCount)
+		}
+
+		store.mu.Lock()
+		gotTenantRes := store.tenantReserved[tenantA]
+		store.mu.Unlock()
+
+		if gotTenantRes != written {
+			t.Fatalf("tenantReserved[tenantA] = %d, want %d", gotTenantRes, written)
+		}
+
+		// Exceeding remaining capacity fails for BOTH same tenant (tenant quota) and other tenant (global quota).
+		overPayload := bytes.Repeat([]byte("x"), int(quotaCap-written)+1)
+
+		if _, putErr := store.Put(tenantA, artifactPutParams{Filename: "tenant-blocked.bin"}, 0, bytes.NewReader(overPayload)); !errors.Is(putErr, errArtifactQuotaExceeded) {
+			t.Fatalf("expected errArtifactQuotaExceeded for tenantA while partial DOCX remains on disk, got %v", putErr)
+		}
+
+		if _, putErr := store.Put(tenantB, artifactPutParams{Filename: "global-blocked.bin"}, 0, bytes.NewReader(overPayload)); !errors.Is(putErr, errArtifactStoreFull) {
+			t.Fatalf("expected errArtifactStoreFull for tenantB while partial DOCX remains on disk, got %v", putErr)
+		}
+
+		return store, dir, workDirPath, written
+	}
+
+	t.Run("quotas recover when permissions restored and drain retries", func(t *testing.T) {
+		store, dir, workDirPath, _ := setupPartialBlockedSave(t)
+
+		if chmodErr := os.Chmod(workDirPath, 0o700); chmodErr != nil {
+			t.Fatalf("restore workDir 0700: %v", chmodErr)
+		}
+
+		if drainErr := store.drainPendingRemovals(); drainErr != nil {
+			t.Fatalf("drainPendingRemovals after chmod 0700: %v", drainErr)
+		}
+
+		committed, reserved, tenantResCount := artifactStoreAccounting(store)
+		if committed != 0 || reserved != 0 || tenantResCount != 0 {
+			t.Fatalf("expected zeroed accounting after drain recovery, got committed=%d reserved=%d tenantResCount=%d",
+				committed, reserved, tenantResCount)
+		}
+
+		assertNoLeftoverTempOrWorkEntries(t, dir)
+
+		fullPayload := bytes.Repeat([]byte("y"), quotaCap)
+		if _, putErr := store.Put(tenantA, artifactPutParams{Filename: "fits-now.bin"}, 0, bytes.NewReader(fullPayload)); putErr != nil {
+			t.Fatalf("expected full-capacity Put to succeed after drain recovery, got %v", putErr)
+		}
+	})
+
+	t.Run("persistent removal failure surfaces on Close", func(t *testing.T) {
+		store, _, _, _ := setupPartialBlockedSave(t)
+
+		if closeErr := store.Close(); closeErr == nil {
+			t.Fatal("expected Close() to report persistent partial DOCX scratch removal failure")
+		}
+	})
 }

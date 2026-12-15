@@ -2,6 +2,7 @@ package docx_test
 
 import (
 	"archive/zip"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,11 +10,66 @@ import (
 	"github.com/automagik-si/workit/internal/docx"
 )
 
+func validateDOCXFile(t *testing.T, path string) (*docx.ValidateResult, error) {
+	t.Helper()
+
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("open %s: %v", path, err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+
+	res, err := docx.ValidateReaderAt(f, info.Size())
+	if err != nil {
+		return nil, fmt.Errorf("validate reader %s: %w", path, err)
+	}
+
+	return res, nil
+}
+
+func validateDiffDOCXFiles(t *testing.T, origPath, editedPath string) (*docx.ValidateResult, error) {
+	t.Helper()
+
+	origFile, err := os.Open(origPath)
+	if err != nil {
+		t.Fatalf("open %s: %v", origPath, err)
+	}
+	defer origFile.Close()
+
+	origInfo, err := origFile.Stat()
+	if err != nil {
+		t.Fatalf("stat %s: %v", origPath, err)
+	}
+
+	editedFile, err := os.Open(editedPath)
+	if err != nil {
+		t.Fatalf("open %s: %v", editedPath, err)
+	}
+	defer editedFile.Close()
+
+	editedInfo, err := editedFile.Stat()
+	if err != nil {
+		t.Fatalf("stat %s: %v", editedPath, err)
+	}
+
+	res, err := docx.ValidateDiffReaderAt(origFile, origInfo.Size(), editedFile, editedInfo.Size())
+	if err != nil {
+		return nil, fmt.Errorf("validate diff readers %s vs %s: %w", origPath, editedPath, err)
+	}
+
+	return res, nil
+}
+
 func TestValidateGoodFile(t *testing.T) {
 	tmp := filepath.Join(t.TempDir(), "good.docx")
 	buildSampleDOCX(t, tmp)
 
-	result, err := docx.Validate(tmp)
+	result, err := validateDOCXFile(t, tmp)
 	if err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
@@ -33,7 +89,7 @@ func TestValidateBadZip(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 
-	result, err := docx.Validate(tmp)
+	result, err := validateDOCXFile(t, tmp)
 	if err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
@@ -80,7 +136,7 @@ func TestValidateMissingParts(t *testing.T) {
 	zw.Close()
 	f.Close()
 
-	result, err := docx.Validate(tmp)
+	result, err := validateDOCXFile(t, tmp)
 	if err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
@@ -128,7 +184,7 @@ func TestValidateBadXML(t *testing.T) {
 	zw.Close()
 	f.Close()
 
-	result, err := docx.Validate(tmp)
+	result, err := validateDOCXFile(t, tmp)
 	if err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
@@ -160,7 +216,7 @@ func TestValidateDiff(t *testing.T) {
 	editedPath := filepath.Join(t.TempDir(), "edited.docx")
 	buildSampleDOCX(t, editedPath)
 
-	diff, err := docx.ValidateDiff(origPath, editedPath)
+	diff, err := validateDiffDOCXFiles(t, origPath, editedPath)
 	if err != nil {
 		t.Fatalf("ValidateDiff: %v", err)
 	}
@@ -185,7 +241,7 @@ func TestValidateDiffNewErrors(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 
-	diff, err := docx.ValidateDiff(origPath, editedPath)
+	diff, err := validateDiffDOCXFiles(t, origPath, editedPath)
 	if err != nil {
 		t.Fatalf("ValidateDiff: %v", err)
 	}
@@ -206,7 +262,7 @@ func TestValidateNoBody(t *testing.T) {
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
 </w:document>`)
 
-	result, err := docx.Validate(tmp)
+	result, err := validateDOCXFile(t, tmp)
 	if err != nil {
 		t.Fatalf("Validate: %v", err)
 	}

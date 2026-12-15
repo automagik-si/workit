@@ -53,6 +53,7 @@ const (
 var (
 	errMCPSecretTooLarge   = errors.New("secret file exceeds 64 KiB limit")
 	errMCPSecretNotRegular = errors.New("secret path is not a regular file")
+	errMCPSymlinkLoop      = errors.New("too many levels of symbolic links")
 )
 
 type MCPCmd struct {
@@ -177,7 +178,12 @@ func (c *MCPServeCmd) buildConfig(flags *RootFlags) (mcp.Config, string, error) 
 	}
 
 	if requireEphemeral && !dbInMemory && diskDBPath != "" {
-		if pathsOverlapForEphemeralDB(artifactDir, diskDBPath) {
+		overlap, overlapErr := pathsOverlapForEphemeralDB(artifactDir, diskDBPath)
+		if overlapErr != nil {
+			return mcp.Config{}, "", fmt.Errorf("check artifact-dir and db-path overlap: %w", overlapErr)
+		}
+
+		if overlap {
 			return mcp.Config{}, "", usagef(
 				"artifact_ephemeral_required: --db-path %q must not reside inside --artifact-dir %q when --require-ephemeral-artifacts is enabled",
 				diskDBPath,
@@ -308,29 +314,109 @@ func (c *MCPServeCmd) resolveArtifactSettings(diskDBPath string, dbInMemory bool
 	return "", artifactDirSourceTemp, maxTotalBytes, false, nil
 }
 
-func pathsOverlapForEphemeralDB(artifactDir, dbDiskPath string) bool {
-	absArt := filepath.Clean(artifactDir)
+func resolveCanonicalWithMissingTail(path string) (string, error) {
+	const maxSymlinkHops = 40
+
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve absolute path %q: %w", path, err)
+	}
+
+	cur := filepath.Clean(absPath)
+
+	var (
+		missingTail []string
+		linkHops    int
+	)
+
+	for {
+		resolved, evalErr := filepath.EvalSymlinks(cur)
+		if evalErr == nil {
+			parts := make([]string, 0, 1+len(missingTail))
+			parts = append(parts, filepath.Clean(resolved))
+
+			for i := len(missingTail) - 1; i >= 0; i-- {
+				parts = append(parts, missingTail[i])
+			}
+
+			return filepath.Clean(filepath.Join(parts...)), nil
+		}
+
+		if !errors.Is(evalErr, fs.ErrNotExist) {
+			return "", fmt.Errorf("resolve symlinks for %q: %w", cur, evalErr)
+		}
+
+		info, lstatErr := os.Lstat(cur)
+		if lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			linkHops++
+			if linkHops > maxSymlinkHops {
+				return "", fmt.Errorf("resolve symlink %q: %w", cur, errMCPSymlinkLoop)
+			}
+
+			target, readErr := os.Readlink(cur)
+			if readErr != nil {
+				return "", fmt.Errorf("read symlink %q: %w", cur, readErr)
+			}
+
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(cur), target)
+			}
+
+			cur = filepath.Clean(target)
+
+			continue
+		}
+
+		if lstatErr != nil && !errors.Is(lstatErr, fs.ErrNotExist) {
+			return "", fmt.Errorf("lstat %q: %w", cur, lstatErr)
+		}
+
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("resolve symlinks for %q: %w", cur, evalErr)
+		}
+
+		missingTail = append(missingTail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func pathsOverlapForEphemeralDB(artifactDir, dbDiskPath string) (bool, error) {
+	absArt, err := filepath.Abs(artifactDir)
+	if err != nil {
+		return false, fmt.Errorf("resolve artifact-dir %q: %w", artifactDir, err)
+	}
+
+	absArt = filepath.Clean(absArt)
 
 	absDB, err := filepath.Abs(dbDiskPath)
 	if err != nil {
-		absDB = filepath.Clean(dbDiskPath)
-	} else {
-		absDB = filepath.Clean(absDB)
+		return false, fmt.Errorf("resolve db-path %q: %w", dbDiskPath, err)
 	}
 
+	absDB = filepath.Clean(absDB)
 	absDBDir := filepath.Dir(absDB)
 
 	if isSubpathOrEqual(absArt, absDB) || isSubpathOrEqual(absArt, absDBDir) {
-		return true
+		return true, nil
 	}
 
-	evalArt, errArt := filepath.EvalSymlinks(absArt)
-	evalDBDir, errDB := filepath.EvalSymlinks(absDBDir)
-	if errArt == nil && errDB == nil && isSubpathOrEqual(filepath.Clean(evalArt), filepath.Clean(evalDBDir)) {
-		return true
+	canonArt, err := resolveCanonicalWithMissingTail(absArt)
+	if err != nil {
+		return false, err
 	}
 
-	return false
+	canonDB, err := resolveCanonicalWithMissingTail(absDB)
+	if err != nil {
+		return false, err
+	}
+
+	canonDBDir, err := resolveCanonicalWithMissingTail(absDBDir)
+	if err != nil {
+		return false, err
+	}
+
+	return isSubpathOrEqual(canonArt, canonDB) || isSubpathOrEqual(canonArt, canonDBDir), nil
 }
 
 func isSubpathOrEqual(parent, child string) bool {
