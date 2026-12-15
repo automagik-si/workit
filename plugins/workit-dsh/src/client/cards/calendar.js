@@ -1,20 +1,27 @@
 import {
   asArray,
   asObject,
+  expandWorkitToolNames,
   firstString,
   formatShortDate,
   isPlainObject,
+  normalizeToolName,
   parseToolPayload,
+  readArgField,
   truncateText,
 } from '../payload.js'
-import { validateHttpsUrl } from '../safe-url.js'
+import { firstValidHttpsUrl } from '../safe-url.js'
 import { Badge, Card, ErrorBanner, h, SafeExternalLink, styles } from '../ui.js'
 
-export const CALENDAR_TOOLS = [
+export const CALENDAR_BARE_TOOLS = [
   'calendar_list_events',
   'm365_calendar_events',
   'm365_calendar_freebusy',
 ]
+
+export const CALENDAR_TOOLS = expandWorkitToolNames(CALENDAR_BARE_TOOLS)
+
+const CALENDAR_ARG_KEYS = ['account', 'calendar_id', 'from', 'to', 'time_min', 'time_max', 'users']
 
 function extractTimeValue(val) {
   if (typeof val === 'string') {
@@ -26,39 +33,43 @@ function extractTimeValue(val) {
   return ''
 }
 
-function normalizeEvent(raw) {
+function normalizeEvent(raw, scheduleId = '') {
   if (!isPlainObject(raw)) {
     return null
   }
   const start = extractTimeValue(raw.start)
   const end = extractTimeValue(raw.end)
   const timeRange = start && end ? `${start} → ${end}` : start || end || ''
-  const title = truncateText(firstString(raw.summary, raw.subject, raw.title, '(Untitled event)'), 120)
+  const status = firstString(raw.status, raw.showAs, raw.response_status).toLowerCase()
+  const fallbackTitle = scheduleId
+    ? status
+      ? `${status.charAt(0).toUpperCase()}${status.slice(1)}`
+      : 'Busy'
+    : '(Untitled event)'
+  const title = truncateText(firstString(raw.summary, raw.subject, raw.title, fallbackTitle), 120)
   const location = truncateText(
     firstString(
       typeof raw.location === 'string' ? raw.location : '',
       isPlainObject(raw.location) ? raw.location.displayName : '',
+      scheduleId,
     ),
     96,
   )
-  const meetingUrl = validateHttpsUrl(
-    firstString(
-      raw.meet_link,
-      raw.hangout_link,
-      raw.hangoutLink,
-      raw.online_meeting_url,
-      isPlainObject(raw.onlineMeeting) ? raw.onlineMeeting.joinUrl : '',
-      raw.html_link,
-      raw.htmlLink,
-      raw.web_link,
-      raw.webLink,
-    ),
-  )
+  const meetingUrl = firstValidHttpsUrl([
+    raw.meet_link,
+    raw.hangout_link,
+    raw.hangoutLink,
+    raw.online_meeting_url,
+    isPlainObject(raw.onlineMeeting) ? raw.onlineMeeting.joinUrl : null,
+    raw.html_link,
+    raw.htmlLink,
+    raw.web_link,
+    raw.webLink,
+  ])
   const attendees = asArray(raw.attendees)
   const attendeeCount = Number.isFinite(Number(raw.attendee_count))
     ? Number(raw.attendee_count)
     : attendees.length
-  const status = firstString(raw.status, raw.showAs, raw.response_status).toLowerCase()
 
   return {
     id: firstString(raw.id, raw.event_id),
@@ -71,21 +82,53 @@ function normalizeEvent(raw) {
   }
 }
 
+function normalizeSchedules(rawSchedules) {
+  const intervals = []
+  const scheduleErrors = []
+  for (const schedule of rawSchedules) {
+    if (!isPlainObject(schedule)) {
+      continue
+    }
+    const scheduleId = firstString(schedule.schedule_id, schedule.scheduleId)
+    const schedError = firstString(schedule.error)
+    if (schedError) {
+      scheduleErrors.push({
+        scheduleId: scheduleId || 'Schedule',
+        error: truncateText(schedError, 140),
+      })
+    }
+    const items = asArray(schedule.schedule_items || schedule.scheduleItems)
+    for (const item of items) {
+      const normalized = normalizeEvent(item, scheduleId)
+      if (normalized) {
+        intervals.push(normalized)
+      }
+    }
+  }
+  return { intervals, scheduleErrors }
+}
+
 function toneForEventStatus(status) {
   if (status === 'cancelled' || status === 'declined') return 'danger'
-  if (status === 'tentative') return 'warning'
+  if (status === 'tentative' || status === 'oof' || status === 'workingelsewhere') return 'warning'
   if (status === 'confirmed' || status === 'accepted' || status === 'busy') return 'success'
   return 'neutral'
 }
 
 export function phraseCalendarTool(arg) {
   try {
-    const parsed = isPlainObject(arg) ? arg : {}
-    const cal = firstString(parsed.calendar_id)
-    return {
-      label: cal ? `Loading calendar (${truncateText(cal, 32)})` : 'Loading calendar events',
-      state: 'running',
+    const cal = firstString(readArgField(arg, 'calendar_id'))
+    if (cal) {
+      return {
+        label: `Loading calendar (${truncateText(cal, 32)})`,
+        state: 'running',
+      }
     }
+    const users = readArgField(arg, 'users')
+    if (Array.isArray(users) && users.length > 0) {
+      return { label: 'Checking calendar availability', state: 'running' }
+    }
+    return { label: 'Loading calendar events', state: 'running' }
   } catch {
     return { label: 'Loading calendar', state: 'running' }
   }
@@ -98,29 +141,78 @@ export function createCalendarCard() {
     render(props) {
       try {
         const safeProps = isPlainObject(props) ? props : {}
-        const toolName = firstString(safeProps.tool, safeProps.call && safeProps.call.name, 'calendar_list_events')
-        const { data, list, args, text, isError, errorMessage } = parseToolPayload(
-          safeProps.content,
-          safeProps.argValue || safeProps.arg,
+        const done = Boolean(safeProps.done)
+        const toolName = normalizeToolName(
+          firstString(safeProps.tool, safeProps.call && safeProps.call.name, 'calendar_list_events'),
         )
+        const { data, list, args, isError, errorMessage } = parseToolPayload(safeProps.content, safeProps.argValue, {
+          arg: safeProps.arg,
+          call: safeProps.call,
+          argKeys: CALENDAR_ARG_KEYS,
+        })
         const obj = asObject(data)
         const isM365 = toolName.startsWith('m365_')
-        const rawEvents = asArray(obj.events || obj.items || obj.value || obj.busy || list)
-        const events = rawEvents.map(normalizeEvent).filter(Boolean).slice(0, 12)
+        const isFreeBusy = toolName === 'm365_calendar_freebusy' || Array.isArray(obj.schedules)
+        const rawSchedules = asArray(obj.schedules).filter(isPlainObject)
+
+        let events = []
+        let scheduleErrors = []
+        if (rawSchedules.length > 0) {
+          const parsed = normalizeSchedules(rawSchedules)
+          events = parsed.intervals.slice(0, 12)
+          scheduleErrors = parsed.scheduleErrors
+        } else {
+          const rawEvents = asArray(obj.events || obj.items || obj.value || obj.busy || list)
+          events = rawEvents.map((ev) => normalizeEvent(ev)).filter(Boolean).slice(0, 12)
+        }
+
         const account = firstString(obj.account, args.account)
         const calendarId = firstString(obj.calendar_id, args.calendar_id)
         const subtitle = [account, calendarId && calendarId !== account ? calendarId : ''].filter(Boolean).join(' · ')
+
+        let badge = isFreeBusy
+          ? `${events.length} interval${events.length === 1 ? '' : 's'}`
+          : `${events.length} event${events.length === 1 ? '' : 's'}`
+        let badgeTone = 'info'
+        if (isError) {
+          badge = 'Failed'
+          badgeTone = 'danger'
+        } else if (scheduleErrors.length > 0 && events.length === 0) {
+          badge = 'Error'
+          badgeTone = 'danger'
+        } else if (!done && events.length === 0) {
+          badge = 'Running'
+          badgeTone = 'info'
+        }
+
+        const title = isFreeBusy
+          ? 'Microsoft 365 Availability'
+          : isM365
+            ? 'Microsoft 365 Calendar'
+            : 'Google Calendar'
 
         return h(
           Card,
           {
             testId: 'calendar',
-            title: isM365 ? 'Microsoft 365 Calendar' : 'Google Calendar',
-            badge: isError ? 'Failed' : `${events.length} event${events.length === 1 ? '' : 's'}`,
-            badgeTone: isError ? 'danger' : 'info',
+            title,
+            badge,
+            badgeTone,
             subtitle: subtitle || undefined,
           },
           isError ? h(ErrorBanner, { message: errorMessage || 'Unable to load calendar events.' }) : null,
+          scheduleErrors.length > 0
+            ? h(
+                'div',
+                { style: styles.rowList },
+                scheduleErrors.map((item, idx) =>
+                  h(ErrorBanner, {
+                    key: `sched-err-${idx}`,
+                    message: `${item.scheduleId}: ${item.error}`,
+                  }),
+                ),
+              )
+            : null,
           events.length > 0
             ? h(
                 'div',
@@ -164,8 +256,16 @@ export function createCalendarCard() {
                   ),
                 ),
               )
-            : !isError
-              ? h('div', { style: styles.muted }, text ? truncateText(text, 200) : 'No upcoming events.')
+            : !isError && scheduleErrors.length === 0
+              ? h(
+                  'div',
+                  { style: styles.muted },
+                  done
+                    ? isFreeBusy
+                      ? 'No busy intervals found.'
+                      : 'No upcoming events.'
+                    : 'Loading calendar…',
+                )
               : null,
         )
       } catch {

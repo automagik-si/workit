@@ -270,3 +270,20 @@ export function ErrorBanner({ message }) {
     message,
   )
 }
+
+export function WarningBanner({ message }) {
+  if (!message) {
+    return null
+  }
+  return h(
+    'div',
+    {
+      role: 'status',
+      style: {
+        ...styles.row,
+        ...TONE_STYLES.warning,
+      },
+    },
+    message,
+  )
+}

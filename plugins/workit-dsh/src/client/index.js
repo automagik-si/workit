@@ -7,7 +7,6 @@ import { createMailCard } from './cards/mail.js'
 import { createWriteApprovalCard } from './cards/write-approval.js'
 import { clearDocMeta } from './doc-meta-store.js'
 import { createDocumentActionsComponent } from './document-actions.js'
-import { registerWorkitStrings } from './strings.js'
 
 function registerCard(card) {
   if (!omni || !omni.toolCards || typeof omni.toolCards.register !== 'function') {
@@ -33,7 +32,6 @@ export function apply(ctx) {
 
   if (ctx && typeof ctx.effect === 'function') {
     ctx.effect(() => {
-      const disposeStrings = registerWorkitStrings(omni)
       const disposers = cards.map(registerCard)
       return () => {
         for (const dispose of disposers) {
@@ -43,14 +41,13 @@ export function apply(ctx) {
             // Best-effort cleanup on plugin unload.
           }
         }
-        disposeStrings()
         clearDocMeta()
         resetAutoOpenHistory()
       }
     }, 'workit-dsh-cards')
   }
 
-  const WorkitDocumentActions = createDocumentActionsComponent(omni)
+  const WorkitDocumentActions = createDocumentActionsComponent()
 
   if (ctx && typeof ctx.inject === 'function') {
     ctx.inject(['slots'], (scope) => {

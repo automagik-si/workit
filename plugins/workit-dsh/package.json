@@ -1,7 +1,7 @@
 {
   "name": "@automagik/workit-dsh",
   "version": "0.1.0",
-  "description": "Live Office document preview, tracked-change diffs, dry-run write approvals, and rich Gmail, Calendar, Drive, and Microsoft 365 cards for Workit MCP.",
+  "description": "Rich Gmail, Calendar, Drive, Microsoft 365, DOCX tracked-change, and dry-run preview cards plus native sidebar preview for workspace-mirrored .workit/docs/ files in Workit MCP.",
   "type": "module",
   "main": "index.js",
   "license": "Apache-2.0",
@@ -45,7 +45,7 @@
         "en": "Workit Workspace & Office"
       },
       "description": {
-        "en": "Live Office document preview, tracked-change diffs, dry-run write approvals, and rich Gmail, Calendar, Drive, and Microsoft 365 cards for Workit MCP."
+        "en": "Rich Gmail, Calendar, Drive, Microsoft 365, DOCX tracked-change, and dry-run preview cards plus native sidebar preview for workspace-mirrored .workit/docs/ files in Workit MCP."
       },
       "category": "automagik",
       "keywords": [

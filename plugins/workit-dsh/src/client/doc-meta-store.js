@@ -1,15 +1,58 @@
 import { validateGoogleDocsUrl } from './safe-url.js'
 import { normalizeWorkitRelPath } from './workspace-path.js'
 
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
 const MAX_DOC_META_ENTRIES = 128
 
 const docMetaMap = new Map()
 
+function normalizeSessionId(rawSessionId) {
+  if (typeof rawSessionId !== 'string' || CONTROL_CHAR_RE.test(rawSessionId)) {
+    return null
+  }
+  const trimmed = rawSessionId.trim()
+  return trimmed || null
+}
+
+function makeKey(sessionId, relPath) {
+  return `${JSON.stringify(sessionId)}::${relPath}`
+}
+
+function cleanField(value) {
+  if (typeof value !== 'string' || CONTROL_CHAR_RE.test(value)) {
+    return ''
+  }
+  return value.trim()
+}
+
+function isSameDocumentIdentity(existing, incoming) {
+  if (!existing) {
+    return false
+  }
+  const hasArtifactMatch = Boolean(incoming.artifactId && existing.artifactId && incoming.artifactId === existing.artifactId)
+  const hasFileMatch = Boolean(incoming.fileId && existing.fileId && incoming.fileId === existing.fileId)
+  if (!hasArtifactMatch && !hasFileMatch) {
+    return false
+  }
+  if (incoming.artifactId && existing.artifactId && incoming.artifactId !== existing.artifactId) {
+    return false
+  }
+  if (incoming.fileId && existing.fileId && incoming.fileId !== existing.fileId) {
+    return false
+  }
+  if (incoming.account && existing.account && incoming.account !== existing.account) {
+    return false
+  }
+  return true
+}
+
 /**
- * Records non-sensitive metadata for a mirrored `.workit/docs/...` file so
- * document preview header actions can offer Drive upload & Google Docs links.
+ * Records non-sensitive metadata for a workspace-mirrored `.workit/docs/...`
+ * file keyed strictly by `(sessionId, relPath)`.
+ * Replaces stale fields whenever document/artifact identity changes.
  * Strictly stored in-memory only (zero web storage) and cleared on unload.
  *
+ * @param {string} rawSessionId
  * @param {string} rawRelPath
  * @param {{
  *   artifactId?: string,
@@ -19,31 +62,38 @@ const docMetaMap = new Map()
  *   filename?: string,
  * }} info
  */
-export function recordDocMeta(rawRelPath, info) {
+export function recordDocMeta(rawSessionId, rawRelPath, info) {
+  const sessionId = normalizeSessionId(rawSessionId)
   const relPath = normalizeWorkitRelPath(rawRelPath)
-  if (!relPath || !info || typeof info !== 'object') {
+  if (!sessionId || !relPath || !info || typeof info !== 'object') {
     return
   }
-  const existing = docMetaMap.get(relPath) || {}
-  const validatedGoogleUrl = validateGoogleDocsUrl(info.googleUrl) || existing.googleUrl || null
-  const next = {
-    relPath,
-    filename: typeof info.filename === 'string' && info.filename.trim()
-      ? info.filename.trim()
-      : existing.filename || relPath.split('/').pop() || '',
-    artifactId: typeof info.artifactId === 'string' && info.artifactId.trim()
-      ? info.artifactId.trim()
-      : existing.artifactId || '',
-    fileId: typeof info.fileId === 'string' && info.fileId.trim()
-      ? info.fileId.trim()
-      : existing.fileId || '',
-    account: typeof info.account === 'string' && info.account.trim()
-      ? info.account.trim()
-      : existing.account || '',
-    googleUrl: validatedGoogleUrl,
+
+  const key = makeKey(sessionId, relPath)
+  const existing = docMetaMap.get(key) || null
+
+  const incoming = {
+    filename: cleanField(info.filename),
+    artifactId: cleanField(info.artifactId),
+    fileId: cleanField(info.fileId),
+    account: cleanField(info.account),
+    googleUrl: validateGoogleDocsUrl(info.googleUrl) || null,
   }
-  docMetaMap.delete(relPath)
-  docMetaMap.set(relPath, next)
+
+  const base = isSameDocumentIdentity(existing, incoming) ? existing : {}
+
+  const next = {
+    sessionId,
+    relPath,
+    filename: incoming.filename || base.filename || relPath.split('/').pop() || '',
+    artifactId: incoming.artifactId || base.artifactId || '',
+    fileId: incoming.fileId || base.fileId || '',
+    account: incoming.account || base.account || '',
+    googleUrl: incoming.googleUrl || base.googleUrl || null,
+  }
+
+  docMetaMap.delete(key)
+  docMetaMap.set(key, next)
 
   if (docMetaMap.size > MAX_DOC_META_ENTRIES) {
     const oldestKey = docMetaMap.keys().next().value
@@ -54,14 +104,46 @@ export function recordDocMeta(rawRelPath, info) {
 }
 
 /**
+ * Looks up metadata strictly by `(sessionId, relPath)`.
+ *
+ * @param {string} rawSessionId
  * @param {string} rawRelPath
  */
-export function getDocMeta(rawRelPath) {
+export function getDocMeta(rawSessionId, rawRelPath) {
+  const sessionId = normalizeSessionId(rawSessionId)
+  const relPath = normalizeWorkitRelPath(rawRelPath)
+  if (!sessionId || !relPath) {
+    return null
+  }
+  return docMetaMap.get(makeKey(sessionId, relPath)) || null
+}
+
+/**
+ * Resolves metadata for a `.workit/docs/...` path when only `relPath` is known
+ * (such as the DSH `sidebar.right.tab.document.actions` slot receiving only
+ * `{ absolutePath }`). Returns the record ONLY when exactly one session has
+ * recorded metadata for `relPath`; returns `null` when absent or ambiguous
+ * across multiple sessions.
+ *
+ * @param {string} rawRelPath
+ */
+export function resolveUnambiguousDocMeta(rawRelPath) {
   const relPath = normalizeWorkitRelPath(rawRelPath)
   if (!relPath) {
     return null
   }
-  return docMetaMap.get(relPath) || null
+  let match = null
+  for (const entry of docMetaMap.values()) {
+    if (entry.relPath !== relPath) {
+      continue
+    }
+    if (match !== null) {
+      // Ambiguous across multiple sessions: omit actions rather than mixing sessions.
+      return null
+    }
+    match = entry
+  }
+  return match
 }
 
 export function clearDocMeta() {

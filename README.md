@@ -72,7 +72,7 @@ Connect any MCP 2025-03-26+ client to **`https://workit.automagik.si/mcp`**. The
 ### Automagik (Built-in Connector & Visual Plugin)
 
 - **Built-in connector:** Open **Settings > Apps** in [Automagik](https://automagik.si) and enable **Workit** (`https://workit.automagik.si/mcp`, OAuth 2.1 via Automagik ID).
-- **Visual DSH 0.3 plugin (`@automagik/workit-dsh`):** Included in [`plugins/workit-dsh/`](plugins/workit-dsh/) for live `.docx`/`.xlsx`/`.pptx` sidebar document preview, tracked-change diff cards, dry-run write approvals, and rich Gmail, Calendar, Drive, and Microsoft 365 cards.
+- **Visual DSH 0.3 plugin (`@automagik/workit-dsh`):** Included in [`plugins/workit-dsh/`](plugins/workit-dsh/) for rich Gmail, Calendar, Drive, Microsoft 365, tracked-change DOCX diff, and `workit_apply` dry-run preview cards, plus native DSH sidebar preview for workspace-mirrored `.workit/docs/` files.
 
 ### Claude Code
 

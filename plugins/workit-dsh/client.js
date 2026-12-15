@@ -38,8 +38,39 @@ __export(index_exports, {
 module.exports = __toCommonJS(index_exports);
 
 // src/client/payload.js
-var SENSITIVE_KEY_RE = /(?:^|[_-])(token|access_token|refresh_token|id_token|password|passwd|authorization|auth_header|bearer|cookie|credential|credentials|private_key|api_key|apikey|client_key|master_key)(?:$|[_-])/i;
-var SENSITIVE_SUBSTR_RE = /token|password|passwd|credential|cookie|bearer|private_key|api_key/i;
+var WORKIT_MCP_PREFIX = "mcp__workit__";
+var SENSITIVE_KEY_RE = /(?:^|[_-])(token|access_token|refresh_token|id_token|secret|client_secret|password|passwd|authorization|auth_header|bearer|cookie|credential|credentials|private_key|api_key|apikey|client_key|master_key)(?:$|[_-])/i;
+var SENSITIVE_SUBSTR_RE = /token|secret|password|passwd|credential|cookie|bearer|private_key|api_key/i;
+function normalizeToolName(rawName) {
+  if (typeof rawName !== "string") {
+    return "";
+  }
+  const trimmed = rawName.trim();
+  if (trimmed.startsWith(WORKIT_MCP_PREFIX)) {
+    return trimmed.slice(WORKIT_MCP_PREFIX.length);
+  }
+  return trimmed;
+}
+function expandWorkitToolNames(bareNames) {
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const name of bareNames) {
+    if (typeof name !== "string" || !name.trim()) {
+      continue;
+    }
+    const bare = normalizeToolName(name);
+    const mounted = `${WORKIT_MCP_PREFIX}${bare}`;
+    if (!seen.has(mounted)) {
+      seen.add(mounted);
+      out.push(mounted);
+    }
+    if (!seen.has(bare)) {
+      seen.add(bare);
+      out.push(bare);
+    }
+  }
+  return out;
+}
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -51,8 +82,8 @@ function asArray(value) {
 }
 function firstString(...values) {
   for (const val of values) {
-    if (typeof val === "string" && val.trim()) {
-      return val.trim();
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.replace(/^ +| +$/g, "");
     }
   }
   return "";
@@ -106,6 +137,88 @@ function isSensitiveKey(key) {
   }
   return SENSITIVE_KEY_RE.test(key) || SENSITIVE_SUBSTR_RE.test(key);
 }
+function tryParseJsonString(raw) {
+  if (typeof raw !== "string") {
+    return { parsed: null, ok: false };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { parsed: null, ok: false };
+  }
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+    return { parsed: null, ok: false };
+  }
+  try {
+    return { parsed: JSON.parse(trimmed), ok: true };
+  } catch {
+    return { parsed: null, ok: false };
+  }
+}
+function readArgField(argSource, key) {
+  if (!argSource || typeof key !== "string" || !key) {
+    return void 0;
+  }
+  if (typeof argSource === "function") {
+    try {
+      return argSource(key);
+    } catch {
+      return void 0;
+    }
+  }
+  if (isPlainObject(argSource)) {
+    return argSource[key];
+  }
+  return void 0;
+}
+function coerceStructuredArgValue(key, rawValue) {
+  if (rawValue === void 0 || rawValue === null) {
+    return void 0;
+  }
+  if (typeof rawValue !== "string") {
+    return rawValue;
+  }
+  const trimmed = rawValue.trim();
+  if (key === "dry_run" || key === "check" || key === "readonly" || key === "export_docx") {
+    if (trimmed === "true") return true;
+    if (trimmed === "false") return false;
+  }
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    const res = tryParseJsonString(trimmed);
+    if (res.ok) {
+      return res.parsed;
+    }
+  }
+  return rawValue;
+}
+function extractToolArgs(argValue, arg = null, knownKeys = []) {
+  const out = {};
+  const seedFrom = (source) => {
+    if (isPlainObject(source)) {
+      Object.assign(out, source);
+    } else if (typeof source === "string") {
+      const res = tryParseJsonString(source);
+      if (res.ok && isPlainObject(res.parsed)) {
+        Object.assign(out, res.parsed);
+      }
+    }
+  };
+  seedFrom(arg);
+  seedFrom(argValue);
+  if (Array.isArray(knownKeys)) {
+    for (const key of knownKeys) {
+      const fromVal = readArgField(argValue, key);
+      if (fromVal !== void 0) {
+        out[key] = coerceStructuredArgValue(key, fromVal);
+        continue;
+      }
+      const fromArg = readArgField(arg, key);
+      if (fromArg !== void 0) {
+        out[key] = coerceStructuredArgValue(key, fromArg);
+      }
+    }
+  }
+  return out;
+}
 function extractSafePreviewEntries(obj, maxEntries = 8) {
   if (!isPlainObject(obj)) {
     return [];
@@ -136,41 +249,14 @@ function extractSafePreviewEntries(obj, maxEntries = 8) {
   }
   return entries;
 }
-function tryParseJsonString(raw) {
-  if (typeof raw !== "string") {
-    return { parsed: null, ok: false };
-  }
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return { parsed: null, ok: false };
-  }
-  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
-    return { parsed: null, ok: false };
-  }
-  try {
-    return { parsed: JSON.parse(trimmed), ok: true };
-  } catch {
-    return { parsed: null, ok: false };
-  }
-}
-function parseToolPayload(content, argValue = null) {
-  const args = (() => {
-    if (isPlainObject(argValue)) {
-      return argValue;
-    }
-    if (typeof argValue === "string") {
-      const res = tryParseJsonString(argValue);
-      if (res.ok && isPlainObject(res.parsed)) {
-        return res.parsed;
-      }
-    }
-    return {};
-  })();
-  let rawText = "";
+function parseToolPayload(content, argValue = null, options = {}) {
+  const safeOpts = isPlainObject(options) ? options : {};
+  const args = extractToolArgs(argValue, safeOpts.arg || null, safeOpts.argKeys || []);
+  const callObj = isPlainObject(safeOpts.call) ? safeOpts.call : null;
   let data = null;
   let list = null;
   let parseFailed = false;
-  let isError = false;
+  let isError = Boolean(callObj && (callObj.isError === true || callObj.is_error === true));
   const inspectStructured = (obj) => {
     if (!isPlainObject(obj)) {
       return;
@@ -191,16 +277,16 @@ function parseToolPayload(content, argValue = null) {
           texts.push(item);
         }
       }
-      rawText = texts.join("\n").trim();
-      if (rawText) {
-        const res = tryParseJsonString(rawText);
+      const joined = texts.join("\n").trim();
+      if (joined) {
+        const res = tryParseJsonString(joined);
         if (res.ok) {
           if (isPlainObject(res.parsed)) {
             data = res.parsed;
           } else if (Array.isArray(res.parsed)) {
             list = res.parsed;
           }
-        } else if (rawText.startsWith("{") || rawText.startsWith("[")) {
+        } else if (joined.startsWith("{") || joined.startsWith("[")) {
           parseFailed = true;
         }
       }
@@ -210,15 +296,15 @@ function parseToolPayload(content, argValue = null) {
   };
   try {
     if (typeof content === "string") {
-      rawText = content.trim();
-      const res = tryParseJsonString(rawText);
+      const trimmed = content.trim();
+      const res = tryParseJsonString(trimmed);
       if (res.ok) {
         if (isPlainObject(res.parsed)) {
           inspectStructured(res.parsed);
         } else if (Array.isArray(res.parsed)) {
           list = res.parsed;
         }
-      } else if (rawText.startsWith("{") || rawText.startsWith("[")) {
+      } else if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
         parseFailed = true;
       }
     } else if (Array.isArray(content)) {
@@ -231,15 +317,15 @@ function parseToolPayload(content, argValue = null) {
         }
       }
       if (texts.length > 0) {
-        rawText = texts.join("\n").trim();
-        const res = tryParseJsonString(rawText);
+        const joined = texts.join("\n").trim();
+        const res = tryParseJsonString(joined);
         if (res.ok) {
           if (isPlainObject(res.parsed)) {
             inspectStructured(res.parsed);
           } else if (Array.isArray(res.parsed)) {
             list = res.parsed;
           }
-        } else if (rawText.startsWith("{") || rawText.startsWith("[")) {
+        } else if (joined.startsWith("{") || joined.startsWith("[")) {
           parseFailed = true;
         }
       } else {
@@ -255,23 +341,28 @@ function parseToolPayload(content, argValue = null) {
   if (data) {
     if (typeof data.error === "string" && data.error.trim()) {
       isError = true;
-      errorMessage = data.error.trim();
+      const errStr = data.error.trim();
+      if (!errStr.startsWith("{") && !errStr.startsWith("[")) {
+        errorMessage = truncateText(errStr, 200);
+      }
     } else if (isPlainObject(data.error)) {
       isError = true;
-      errorMessage = firstString(data.error.message, data.error.code, data.error.hint);
+      const rawErrMsg = firstString(data.error.message, data.error.code, data.error.hint);
+      if (rawErrMsg && !rawErrMsg.trim().startsWith("{") && !rawErrMsg.trim().startsWith("[")) {
+        errorMessage = truncateText(rawErrMsg, 200);
+      }
     } else if (data.outcome === "rejected" || data.outcome === "failed") {
       isError = true;
-      errorMessage = firstString(data.message, data.reason);
+      const rawMsg = firstString(data.message, data.reason);
+      if (rawMsg && !rawMsg.trim().startsWith("{") && !rawMsg.trim().startsWith("[")) {
+        errorMessage = truncateText(rawMsg, 200);
+      }
     }
-  }
-  if (!errorMessage && isError && rawText) {
-    errorMessage = truncateText(rawText, 240);
   }
   return {
     data,
     list,
     args,
-    text: rawText,
     isError,
     errorMessage,
     parseFailed
@@ -280,16 +371,17 @@ function parseToolPayload(content, argValue = null) {
 
 // src/client/safe-url.js
 var CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+var EXPLICIT_HTTPS_PREFIX_RE = /^https:\/\//i;
 var GOOGLE_DOCS_ALLOWED_HOSTS = /* @__PURE__ */ new Set([
   "docs.google.com",
   "drive.google.com"
 ]);
 function validateHttpsUrl(rawUrl, allowedHosts = null) {
-  if (typeof rawUrl !== "string") {
+  if (typeof rawUrl !== "string" || CONTROL_CHAR_RE.test(rawUrl)) {
     return null;
   }
   const trimmed = rawUrl.trim();
-  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) {
+  if (!trimmed || !EXPLICIT_HTTPS_PREFIX_RE.test(trimmed)) {
     return null;
   }
   let parsed;
@@ -318,6 +410,21 @@ function validateHttpsUrl(rawUrl, allowedHosts = null) {
 function validateGoogleDocsUrl(rawUrl) {
   return validateHttpsUrl(rawUrl, GOOGLE_DOCS_ALLOWED_HOSTS);
 }
+function firstValidHttpsUrl(candidates, allowedHosts = null) {
+  if (!Array.isArray(candidates)) {
+    return null;
+  }
+  for (const candidate of candidates) {
+    const valid = validateHttpsUrl(candidate, allowedHosts);
+    if (valid) {
+      return valid;
+    }
+  }
+  return null;
+}
+function firstValidGoogleDocsUrl(candidates) {
+  return firstValidHttpsUrl(candidates, GOOGLE_DOCS_ALLOWED_HOSTS);
+}
 
 // src/client/workspace-path.js
 var CONTROL_CHAR_RE2 = /[\u0000-\u001f\u007f]/;
@@ -336,11 +443,11 @@ var PREVIEWABLE_EXTENSIONS = /* @__PURE__ */ new Set([
   ".txt"
 ]);
 function sanitizeFilename(rawName) {
-  if (typeof rawName !== "string") {
+  if (typeof rawName !== "string" || CONTROL_CHAR_RE2.test(rawName)) {
     return "";
   }
   const trimmed = rawName.trim();
-  if (!trimmed || CONTROL_CHAR_RE2.test(trimmed)) {
+  if (!trimmed) {
     return "";
   }
   const base = trimmed.replace(/\\/g, "/").split("/").pop() || "";
@@ -373,14 +480,17 @@ function validateWorkitSubsegments(tailSegments) {
   return cleaned;
 }
 function normalizeWorkitRelPath(rawPath) {
-  if (typeof rawPath !== "string") {
+  if (typeof rawPath !== "string" || CONTROL_CHAR_RE2.test(rawPath)) {
     return null;
   }
   const trimmed = rawPath.trim();
-  if (!trimmed || CONTROL_CHAR_RE2.test(trimmed)) {
+  if (!trimmed) {
     return null;
   }
   if (trimmed.startsWith("/") || trimmed.startsWith("\\")) {
+    return null;
+  }
+  if (WINDOWS_DRIVE_RE.test(trimmed)) {
     return null;
   }
   const normalized = trimmed.replace(/\\/g, "/");
@@ -411,11 +521,11 @@ function normalizeWorkitRelPath(rawPath) {
   return [".workit", "docs", ...tail].join("/");
 }
 function extractWorkitDocFromAbsolutePath(absolutePath) {
-  if (typeof absolutePath !== "string") {
+  if (typeof absolutePath !== "string" || CONTROL_CHAR_RE2.test(absolutePath)) {
     return null;
   }
   const trimmed = absolutePath.trim();
-  if (!trimmed || CONTROL_CHAR_RE2.test(trimmed)) {
+  if (!trimmed) {
     return null;
   }
   const normalized = trimmed.replace(/\\/g, "/");
@@ -425,16 +535,22 @@ function extractWorkitDocFromAbsolutePath(absolutePath) {
       return null;
     }
   }
-  let markerIndex = -1;
+  const markerIndices = [];
   for (let i = 0; i < parts.length - 1; i += 1) {
     if (parts[i] === ".workit" && parts[i + 1] === "docs") {
-      markerIndex = i;
+      markerIndices.push(i);
     }
   }
-  if (markerIndex < 0) {
+  if (markerIndices.length !== 1) {
     return null;
   }
-  const rawTail = parts.slice(markerIndex + 2).filter((s) => s !== "");
+  const markerIndex = markerIndices[0];
+  for (let i = 0; i < markerIndex; i += 1) {
+    if (parts[i] === ".meta") {
+      return null;
+    }
+  }
+  const rawTail = parts.slice(markerIndex + 2);
   const tail = validateWorkitSubsegments(rawTail);
   if (!tail) {
     return null;
@@ -492,10 +608,6 @@ function extractMirrorPathFromPayload(payload, argValue = null) {
     if (rel) {
       return rel;
     }
-    const extracted = extractWorkitDocFromAbsolutePath(candidate);
-    if (extracted) {
-      return extracted.relPath;
-    }
   }
   return null;
 }
@@ -503,7 +615,7 @@ function openWorkitPreview(omni2, sessionId, rawRelPath, options) {
   if (!omni2 || typeof omni2.openWorkspaceFile !== "function") {
     return false;
   }
-  if (typeof sessionId !== "string" || !sessionId.trim() || CONTROL_CHAR_RE2.test(sessionId)) {
+  if (typeof sessionId !== "string" || CONTROL_CHAR_RE2.test(sessionId) || !sessionId.trim()) {
     return false;
   }
   const relPath = normalizeWorkitRelPath(rawRelPath);
@@ -775,13 +887,31 @@ function ErrorBanner({ message }) {
     message
   );
 }
+function WarningBanner({ message }) {
+  if (!message) {
+    return null;
+  }
+  return h(
+    "div",
+    {
+      role: "status",
+      style: {
+        ...styles.row,
+        ...TONE_STYLES.warning
+      }
+    },
+    message
+  );
+}
 
 // src/client/cards/calendar.js
-var CALENDAR_TOOLS = [
+var CALENDAR_BARE_TOOLS = [
   "calendar_list_events",
   "m365_calendar_events",
   "m365_calendar_freebusy"
 ];
+var CALENDAR_TOOLS = expandWorkitToolNames(CALENDAR_BARE_TOOLS);
+var CALENDAR_ARG_KEYS = ["account", "calendar_id", "from", "to", "time_min", "time_max", "users"];
 function extractTimeValue(val) {
   if (typeof val === "string") {
     return formatShortDate(val);
@@ -791,37 +921,37 @@ function extractTimeValue(val) {
   }
   return "";
 }
-function normalizeEvent(raw) {
+function normalizeEvent(raw, scheduleId = "") {
   if (!isPlainObject(raw)) {
     return null;
   }
   const start = extractTimeValue(raw.start);
   const end = extractTimeValue(raw.end);
   const timeRange = start && end ? `${start} → ${end}` : start || end || "";
-  const title = truncateText(firstString(raw.summary, raw.subject, raw.title, "(Untitled event)"), 120);
+  const status = firstString(raw.status, raw.showAs, raw.response_status).toLowerCase();
+  const fallbackTitle = scheduleId ? status ? `${status.charAt(0).toUpperCase()}${status.slice(1)}` : "Busy" : "(Untitled event)";
+  const title = truncateText(firstString(raw.summary, raw.subject, raw.title, fallbackTitle), 120);
   const location = truncateText(
     firstString(
       typeof raw.location === "string" ? raw.location : "",
-      isPlainObject(raw.location) ? raw.location.displayName : ""
+      isPlainObject(raw.location) ? raw.location.displayName : "",
+      scheduleId
     ),
     96
   );
-  const meetingUrl = validateHttpsUrl(
-    firstString(
-      raw.meet_link,
-      raw.hangout_link,
-      raw.hangoutLink,
-      raw.online_meeting_url,
-      isPlainObject(raw.onlineMeeting) ? raw.onlineMeeting.joinUrl : "",
-      raw.html_link,
-      raw.htmlLink,
-      raw.web_link,
-      raw.webLink
-    )
-  );
+  const meetingUrl = firstValidHttpsUrl([
+    raw.meet_link,
+    raw.hangout_link,
+    raw.hangoutLink,
+    raw.online_meeting_url,
+    isPlainObject(raw.onlineMeeting) ? raw.onlineMeeting.joinUrl : null,
+    raw.html_link,
+    raw.htmlLink,
+    raw.web_link,
+    raw.webLink
+  ]);
   const attendees = asArray(raw.attendees);
   const attendeeCount = Number.isFinite(Number(raw.attendee_count)) ? Number(raw.attendee_count) : attendees.length;
-  const status = firstString(raw.status, raw.showAs, raw.response_status).toLowerCase();
   return {
     id: firstString(raw.id, raw.event_id),
     title,
@@ -832,20 +962,51 @@ function normalizeEvent(raw) {
     status
   };
 }
+function normalizeSchedules(rawSchedules) {
+  const intervals = [];
+  const scheduleErrors = [];
+  for (const schedule of rawSchedules) {
+    if (!isPlainObject(schedule)) {
+      continue;
+    }
+    const scheduleId = firstString(schedule.schedule_id, schedule.scheduleId);
+    const schedError = firstString(schedule.error);
+    if (schedError) {
+      scheduleErrors.push({
+        scheduleId: scheduleId || "Schedule",
+        error: truncateText(schedError, 140)
+      });
+    }
+    const items = asArray(schedule.schedule_items || schedule.scheduleItems);
+    for (const item of items) {
+      const normalized = normalizeEvent(item, scheduleId);
+      if (normalized) {
+        intervals.push(normalized);
+      }
+    }
+  }
+  return { intervals, scheduleErrors };
+}
 function toneForEventStatus(status) {
   if (status === "cancelled" || status === "declined") return "danger";
-  if (status === "tentative") return "warning";
+  if (status === "tentative" || status === "oof" || status === "workingelsewhere") return "warning";
   if (status === "confirmed" || status === "accepted" || status === "busy") return "success";
   return "neutral";
 }
 function phraseCalendarTool(arg) {
   try {
-    const parsed = isPlainObject(arg) ? arg : {};
-    const cal = firstString(parsed.calendar_id);
-    return {
-      label: cal ? `Loading calendar (${truncateText(cal, 32)})` : "Loading calendar events",
-      state: "running"
-    };
+    const cal = firstString(readArgField(arg, "calendar_id"));
+    if (cal) {
+      return {
+        label: `Loading calendar (${truncateText(cal, 32)})`,
+        state: "running"
+      };
+    }
+    const users = readArgField(arg, "users");
+    if (Array.isArray(users) && users.length > 0) {
+      return { label: "Checking calendar availability", state: "running" };
+    }
+    return { label: "Loading calendar events", state: "running" };
   } catch {
     return { label: "Loading calendar", state: "running" };
   }
@@ -857,28 +1018,65 @@ function createCalendarCard() {
     render(props) {
       try {
         const safeProps = isPlainObject(props) ? props : {};
-        const toolName = firstString(safeProps.tool, safeProps.call && safeProps.call.name, "calendar_list_events");
-        const { data, list, args, text, isError, errorMessage } = parseToolPayload(
-          safeProps.content,
-          safeProps.argValue || safeProps.arg
+        const done = Boolean(safeProps.done);
+        const toolName = normalizeToolName(
+          firstString(safeProps.tool, safeProps.call && safeProps.call.name, "calendar_list_events")
         );
+        const { data, list, args, isError, errorMessage } = parseToolPayload(safeProps.content, safeProps.argValue, {
+          arg: safeProps.arg,
+          call: safeProps.call,
+          argKeys: CALENDAR_ARG_KEYS
+        });
         const obj = asObject(data);
         const isM365 = toolName.startsWith("m365_");
-        const rawEvents = asArray(obj.events || obj.items || obj.value || obj.busy || list);
-        const events = rawEvents.map(normalizeEvent).filter(Boolean).slice(0, 12);
+        const isFreeBusy = toolName === "m365_calendar_freebusy" || Array.isArray(obj.schedules);
+        const rawSchedules = asArray(obj.schedules).filter(isPlainObject);
+        let events = [];
+        let scheduleErrors = [];
+        if (rawSchedules.length > 0) {
+          const parsed = normalizeSchedules(rawSchedules);
+          events = parsed.intervals.slice(0, 12);
+          scheduleErrors = parsed.scheduleErrors;
+        } else {
+          const rawEvents = asArray(obj.events || obj.items || obj.value || obj.busy || list);
+          events = rawEvents.map((ev) => normalizeEvent(ev)).filter(Boolean).slice(0, 12);
+        }
         const account = firstString(obj.account, args.account);
         const calendarId = firstString(obj.calendar_id, args.calendar_id);
         const subtitle = [account, calendarId && calendarId !== account ? calendarId : ""].filter(Boolean).join(" · ");
+        let badge = isFreeBusy ? `${events.length} interval${events.length === 1 ? "" : "s"}` : `${events.length} event${events.length === 1 ? "" : "s"}`;
+        let badgeTone = "info";
+        if (isError) {
+          badge = "Failed";
+          badgeTone = "danger";
+        } else if (scheduleErrors.length > 0 && events.length === 0) {
+          badge = "Error";
+          badgeTone = "danger";
+        } else if (!done && events.length === 0) {
+          badge = "Running";
+          badgeTone = "info";
+        }
+        const title = isFreeBusy ? "Microsoft 365 Availability" : isM365 ? "Microsoft 365 Calendar" : "Google Calendar";
         return h(
           Card,
           {
             testId: "calendar",
-            title: isM365 ? "Microsoft 365 Calendar" : "Google Calendar",
-            badge: isError ? "Failed" : `${events.length} event${events.length === 1 ? "" : "s"}`,
-            badgeTone: isError ? "danger" : "info",
+            title,
+            badge,
+            badgeTone,
             subtitle: subtitle || void 0
           },
           isError ? h(ErrorBanner, { message: errorMessage || "Unable to load calendar events." }) : null,
+          scheduleErrors.length > 0 ? h(
+            "div",
+            { style: styles.rowList },
+            scheduleErrors.map(
+              (item, idx) => h(ErrorBanner, {
+                key: `sched-err-${idx}`,
+                message: `${item.scheduleId}: ${item.error}`
+              })
+            )
+          ) : null,
           events.length > 0 ? h(
             "div",
             { style: styles.rowList },
@@ -912,7 +1110,11 @@ function createCalendarCard() {
                 ) : null
               )
             )
-          ) : !isError ? h("div", { style: styles.muted }, text ? truncateText(text, 200) : "No upcoming events.") : null
+          ) : !isError && scheduleErrors.length === 0 ? h(
+            "div",
+            { style: styles.muted },
+            done ? isFreeBusy ? "No busy intervals found." : "No upcoming events." : "Loading calendar…"
+          ) : null
         );
       } catch {
         return null;
@@ -922,29 +1124,132 @@ function createCalendarCard() {
 }
 
 // src/client/cards/connection.js
-var CONNECTION_TOOLS = [
+var CONNECTION_BARE_TOOLS = [
   "workit_connection_status",
-  "workit_connect_provider",
-  "workit_doctor",
-  "workit_disconnect_provider"
+  "workit_connect_provider"
 ];
-function inferReadWriteBadge(conn) {
+var CONNECTION_TOOLS = expandWorkitToolNames(CONNECTION_BARE_TOOLS);
+var CONNECTION_ARG_KEYS = ["provider", "account", "check", "readonly"];
+var GOOGLE_SCOPE_PREFIX_RE = /^https:\/\/www\.googleapis\.com\/auth\//i;
+var KNOWN_WRITE_SCOPES = /* @__PURE__ */ new Set([
+  // Google Workspace write scopes
+  "gmail.send",
+  "gmail.compose",
+  "gmail.modify",
+  "gmail.insert",
+  "gmail.labels",
+  "gmail.settings.basic",
+  "gmail.settings.sharing",
+  "mail.google.com",
+  "calendar",
+  "calendar.events",
+  "calendar.events.owned",
+  "calendar.acls",
+  "calendar.calendarlist",
+  "drive",
+  "drive.file",
+  "drive.appdata",
+  "drive.scripts",
+  "documents",
+  "spreadsheets",
+  "presentations",
+  "tasks",
+  "contacts",
+  "chat.messages",
+  "chat.messages.create",
+  "forms.body",
+  "classroom.courses",
+  // Microsoft 365 write scopes
+  "mail.send",
+  "mail.readwrite",
+  "mail.readwrite.shared",
+  "calendars.readwrite",
+  "calendars.readwrite.shared",
+  "files.readwrite",
+  "files.readwrite.all",
+  "tasks.readwrite",
+  "contacts.readwrite"
+]);
+var KNOWN_READONLY_SCOPES = /* @__PURE__ */ new Set([
+  "gmail.readonly",
+  "gmail.metadata",
+  "drive.readonly",
+  "drive.metadata",
+  "drive.metadata.readonly",
+  "calendar.readonly",
+  "calendar.events.readonly",
+  "calendar.calendarlist.readonly",
+  "documents.readonly",
+  "spreadsheets.readonly",
+  "presentations.readonly",
+  "tasks.readonly",
+  "contacts.readonly",
+  "mail.read",
+  "mail.readbasic",
+  "calendars.read",
+  "files.read",
+  "files.read.all",
+  "tasks.read",
+  "contacts.read",
+  "user.read"
+]);
+var IDENTITY_OR_SESSION_SCOPES = /* @__PURE__ */ new Set([
+  "openid",
+  "email",
+  "profile",
+  "offline_access",
+  "userinfo.email",
+  "userinfo.profile"
+]);
+function normalizeScopeName(rawScope) {
+  if (typeof rawScope !== "string") {
+    return "";
+  }
+  let normalized = rawScope.trim().toLowerCase();
+  if (!normalized) {
+    return "";
+  }
+  normalized = normalized.replace(GOOGLE_SCOPE_PREFIX_RE, "");
+  if (normalized === "https://mail.google.com/" || normalized === "https://mail.google.com") {
+    return "mail.google.com";
+  }
+  return normalized;
+}
+function isKnownReadOnlyScope(normScope) {
+  return KNOWN_READONLY_SCOPES.has(normScope) || normScope.endsWith(".readonly") || normScope.endsWith(".read") || normScope.endsWith(".read.all") || normScope.endsWith(".metadata");
+}
+function inferReadWriteBadge(conn, topLevelObj) {
   if (!isPlainObject(conn)) {
     return null;
   }
-  if (conn.readonly === true || conn.read_only === true) {
+  const serverWrites = firstString(topLevelObj && topLevelObj.writes).toLowerCase();
+  const serverReadOnly = serverWrites === "disabled_readonly" || serverWrites === "missing_scope" || topLevelObj && (topLevelObj.readonly === true || topLevelObj.read_only === true);
+  if (serverReadOnly || conn.readonly === true || conn.read_only === true) {
     return { label: "Read-Only", tone: "neutral" };
   }
   if (conn.readonly === false || conn.read_only === false) {
     return { label: "Read-Write", tone: "info" };
   }
-  const scopes = asArray(conn.scopes || conn.confirmed_scopes).filter((s) => typeof s === "string");
-  if (scopes.length > 0) {
-    const hasWrite = scopes.some((s) => {
-      const lower = s.toLowerCase();
-      return !lower.includes("readonly") && !lower.endsWith(".read") && !lower.includes("metadata");
-    });
-    return hasWrite ? { label: "Read-Write", tone: "info" } : { label: "Read-Only", tone: "neutral" };
+  const scopes = asArray(conn.confirmed_scopes || conn.scopes).filter((s) => typeof s === "string").map(normalizeScopeName).filter(Boolean);
+  if (scopes.length === 0) {
+    return null;
+  }
+  if (scopes.some((scope) => KNOWN_WRITE_SCOPES.has(scope))) {
+    return { label: "Read-Write", tone: "info" };
+  }
+  let hasKnownReadOnly = false;
+  for (const scope of scopes) {
+    if (IDENTITY_OR_SESSION_SCOPES.has(scope)) {
+      continue;
+    }
+    if (isKnownReadOnlyScope(scope)) {
+      hasKnownReadOnly = true;
+      continue;
+    }
+    return null;
+  }
+  if (hasKnownReadOnly) {
+    return { label: "Read-Only", tone: "neutral" };
   }
   return null;
 }
@@ -957,8 +1262,7 @@ function toneForHealth(status) {
 }
 function phraseConnectionTool(arg) {
   try {
-    const parsed = isPlainObject(arg) ? arg : {};
-    const provider = firstString(parsed.provider);
+    const provider = firstString(readArgField(arg, "provider"));
     if (provider) {
       return { label: `Checking ${provider} connection`, state: "running" };
     }
@@ -974,17 +1278,24 @@ function createConnectionCard() {
     render(props) {
       try {
         const safeProps = isPlainObject(props) ? props : {};
-        const toolName = firstString(safeProps.tool, safeProps.call && safeProps.call.name, "workit_connection_status");
-        const { data, args, text, isError, errorMessage } = parseToolPayload(
-          safeProps.content,
-          safeProps.argValue || safeProps.arg
+        const done = Boolean(safeProps.done);
+        const toolName = normalizeToolName(
+          firstString(safeProps.tool, safeProps.call && safeProps.call.name, "workit_connection_status")
         );
+        const { data, args, isError, errorMessage } = parseToolPayload(safeProps.content, safeProps.argValue, {
+          arg: safeProps.arg,
+          call: safeProps.call,
+          argKeys: CONNECTION_ARG_KEYS
+        });
         const obj = asObject(data);
         const connections = asArray(obj.connections).filter(isPlainObject);
-        const providers = isPlainObject(obj.providers) ? obj.providers : null;
-        const authorizeUrl = validateHttpsUrl(
-          firstString(obj.authorize_url, obj.auth_url, obj.consent_url, obj.verification_uri_complete)
-        );
+        const providers = isPlainObject(obj.providers) ? ["google", "m365"].filter((k) => k in obj.providers && (typeof obj.providers[k] === "boolean" || typeof obj.providers[k] === "string")).map((k) => [k, obj.providers[k]]) : [];
+        const authorizeUrl = firstValidHttpsUrl([
+          obj.authorize_url,
+          obj.auth_url,
+          obj.consent_url,
+          obj.verification_uri_complete
+        ]);
         const doctorChecks = [];
         for (const providerKey of ["google", "m365"]) {
           const val = obj[providerKey] || (isPlainObject(obj.checks) ? obj.checks[providerKey] : null);
@@ -998,21 +1309,16 @@ function createConnectionCard() {
         }
         const titleByTool = {
           workit_connection_status: "Workit Connections",
-          workit_connect_provider: "Connect Workspace Provider",
-          workit_doctor: "Workit Health Check",
-          workit_disconnect_provider: "Disconnect Provider"
+          workit_connect_provider: "Connect Workspace Provider"
         };
-        let badge = "Checked";
-        let badgeTone = "neutral";
+        let badge = done ? "Checked" : "Running";
+        let badgeTone = done ? "neutral" : "info";
         if (isError) {
           badge = "Error";
           badgeTone = "danger";
         } else if (authorizeUrl) {
           badge = "Action Required";
           badgeTone = "warning";
-        } else if (toolName === "workit_disconnect_provider" && safeProps.done) {
-          badge = "Disconnected";
-          badgeTone = "neutral";
         } else if (connections.length > 0) {
           badge = `${connections.length} connected`;
           badgeTone = "success";
@@ -1021,6 +1327,7 @@ function createConnectionCard() {
           badge = allOk ? "Healthy" : "Attention";
           badgeTone = allOk ? "success" : "warning";
         }
+        const hasDisplayContent = connections.length > 0 || doctorChecks.length > 0 || providers.length > 0 || Boolean(authorizeUrl);
         return h(
           Card,
           {
@@ -1037,8 +1344,8 @@ function createConnectionCard() {
             connections.map((conn, idx) => {
               const provider = firstString(conn.provider, "workspace");
               const account = firstString(conn.account, conn.email, "Connected account");
-              const modeBadge = inferReadWriteBadge(conn);
-              const scopeCount = asArray(conn.scopes || conn.confirmed_scopes).length;
+              const modeBadge = inferReadWriteBadge(conn, obj);
+              const scopeCount = asArray(conn.confirmed_scopes || conn.scopes).length;
               return h(
                 "div",
                 { key: `${provider}-${account}-${idx}`, style: styles.row },
@@ -1077,10 +1384,10 @@ function createConnectionCard() {
               )
             )
           ) : null,
-          providers && connections.length === 0 && doctorChecks.length === 0 ? h(
+          providers.length > 0 && connections.length === 0 && doctorChecks.length === 0 ? h(
             "div",
             { style: styles.muted },
-            `Available providers: ${Object.entries(providers).map(([k, v]) => `${k}: ${String(v)}`).join(", ")}`
+            `Available providers: ${providers.map(([k, v]) => `${k}: ${String(v)}`).join(", ")}`
           ) : null,
           authorizeUrl ? h(
             "div",
@@ -1092,7 +1399,7 @@ function createConnectionCard() {
               testId: "authorize-provider"
             })
           ) : null,
-          connections.length === 0 && doctorChecks.length === 0 && !authorizeUrl && !isError && text ? h("div", { style: styles.muted }, truncateText(text, 200)) : null
+          !hasDisplayContent && !isError ? h("div", { style: styles.muted }, done ? "No connected accounts returned." : "Checking connections…") : null
         );
       } catch {
         return null;
@@ -1102,25 +1409,72 @@ function createConnectionCard() {
 }
 
 // src/client/doc-meta-store.js
+var CONTROL_CHAR_RE3 = /[\u0000-\u001f\u007f]/;
 var MAX_DOC_META_ENTRIES = 128;
 var docMetaMap = /* @__PURE__ */ new Map();
-function recordDocMeta(rawRelPath, info) {
+function normalizeSessionId(rawSessionId) {
+  if (typeof rawSessionId !== "string" || CONTROL_CHAR_RE3.test(rawSessionId)) {
+    return null;
+  }
+  const trimmed = rawSessionId.trim();
+  return trimmed || null;
+}
+function makeKey(sessionId, relPath) {
+  return `${JSON.stringify(sessionId)}::${relPath}`;
+}
+function cleanField(value) {
+  if (typeof value !== "string" || CONTROL_CHAR_RE3.test(value)) {
+    return "";
+  }
+  return value.trim();
+}
+function isSameDocumentIdentity(existing, incoming) {
+  if (!existing) {
+    return false;
+  }
+  const hasArtifactMatch = Boolean(incoming.artifactId && existing.artifactId && incoming.artifactId === existing.artifactId);
+  const hasFileMatch = Boolean(incoming.fileId && existing.fileId && incoming.fileId === existing.fileId);
+  if (!hasArtifactMatch && !hasFileMatch) {
+    return false;
+  }
+  if (incoming.artifactId && existing.artifactId && incoming.artifactId !== existing.artifactId) {
+    return false;
+  }
+  if (incoming.fileId && existing.fileId && incoming.fileId !== existing.fileId) {
+    return false;
+  }
+  if (incoming.account && existing.account && incoming.account !== existing.account) {
+    return false;
+  }
+  return true;
+}
+function recordDocMeta(rawSessionId, rawRelPath, info) {
+  const sessionId = normalizeSessionId(rawSessionId);
   const relPath = normalizeWorkitRelPath(rawRelPath);
-  if (!relPath || !info || typeof info !== "object") {
+  if (!sessionId || !relPath || !info || typeof info !== "object") {
     return;
   }
-  const existing = docMetaMap.get(relPath) || {};
-  const validatedGoogleUrl = validateGoogleDocsUrl(info.googleUrl) || existing.googleUrl || null;
-  const next = {
-    relPath,
-    filename: typeof info.filename === "string" && info.filename.trim() ? info.filename.trim() : existing.filename || relPath.split("/").pop() || "",
-    artifactId: typeof info.artifactId === "string" && info.artifactId.trim() ? info.artifactId.trim() : existing.artifactId || "",
-    fileId: typeof info.fileId === "string" && info.fileId.trim() ? info.fileId.trim() : existing.fileId || "",
-    account: typeof info.account === "string" && info.account.trim() ? info.account.trim() : existing.account || "",
-    googleUrl: validatedGoogleUrl
+  const key = makeKey(sessionId, relPath);
+  const existing = docMetaMap.get(key) || null;
+  const incoming = {
+    filename: cleanField(info.filename),
+    artifactId: cleanField(info.artifactId),
+    fileId: cleanField(info.fileId),
+    account: cleanField(info.account),
+    googleUrl: validateGoogleDocsUrl(info.googleUrl) || null
   };
-  docMetaMap.delete(relPath);
-  docMetaMap.set(relPath, next);
+  const base = isSameDocumentIdentity(existing, incoming) ? existing : {};
+  const next = {
+    sessionId,
+    relPath,
+    filename: incoming.filename || base.filename || relPath.split("/").pop() || "",
+    artifactId: incoming.artifactId || base.artifactId || "",
+    fileId: incoming.fileId || base.fileId || "",
+    account: incoming.account || base.account || "",
+    googleUrl: incoming.googleUrl || base.googleUrl || null
+  };
+  docMetaMap.delete(key);
+  docMetaMap.set(key, next);
   if (docMetaMap.size > MAX_DOC_META_ENTRIES) {
     const oldestKey = docMetaMap.keys().next().value;
     if (oldestKey !== void 0) {
@@ -1128,12 +1482,30 @@ function recordDocMeta(rawRelPath, info) {
     }
   }
 }
-function getDocMeta(rawRelPath) {
+function getDocMeta(rawSessionId, rawRelPath) {
+  const sessionId = normalizeSessionId(rawSessionId);
+  const relPath = normalizeWorkitRelPath(rawRelPath);
+  if (!sessionId || !relPath) {
+    return null;
+  }
+  return docMetaMap.get(makeKey(sessionId, relPath)) || null;
+}
+function resolveUnambiguousDocMeta(rawRelPath) {
   const relPath = normalizeWorkitRelPath(rawRelPath);
   if (!relPath) {
     return null;
   }
-  return docMetaMap.get(relPath) || null;
+  let match = null;
+  for (const entry of docMetaMap.values()) {
+    if (entry.relPath !== relPath) {
+      continue;
+    }
+    if (match !== null) {
+      return null;
+    }
+    match = entry;
+  }
+  return match;
 }
 function clearDocMeta() {
   docMetaMap.clear();
@@ -1141,13 +1513,30 @@ function clearDocMeta() {
 
 // src/client/cards/docx-diff.js
 var import_react2 = __toESM(require("react"), 1);
-var DOCX_DIFF_TOOLS = [
+var DOCX_DIFF_BARE_TOOLS = [
   "workit_docx_track_replace",
   "workit_docx_inspect",
-  "workit_artifact_download",
   "workit_artifact_fetch",
-  "workit_artifact_upload",
-  "drive_download"
+  "workit_artifact_upload"
+];
+var DOCX_DIFF_TOOLS = expandWorkitToolNames(DOCX_DIFF_BARE_TOOLS);
+var DOCX_ARG_KEYS = [
+  "filename",
+  "output_filename",
+  "name",
+  "artifact_id",
+  "file_id",
+  "author",
+  "account",
+  "edits",
+  "workspace_path",
+  "mirror_path",
+  "local_path",
+  "rel_path",
+  "workit_doc_path",
+  "file_path",
+  "output_path",
+  "path"
 ];
 var MAX_AUTO_OPENED_KEYS = 256;
 var autoOpenedKeys = /* @__PURE__ */ new Set();
@@ -1221,15 +1610,32 @@ function normalizeDiffItems(data, args) {
   }
   return items.slice(0, 12);
 }
+function hasEditsArg(rawEdits) {
+  if (Array.isArray(rawEdits)) {
+    return rawEdits.length > 0;
+  }
+  if (typeof rawEdits === "string") {
+    const trimmed = rawEdits.trim();
+    return trimmed.startsWith("[") && trimmed.length > 2;
+  }
+  return false;
+}
 function phraseDocxTool(arg) {
   try {
-    const parsed = isPlainObject(arg) ? arg : {};
-    const filename = sanitizeFilename(firstString(parsed.filename, parsed.name));
+    const rawFilename = firstString(
+      readArgField(arg, "output_filename"),
+      readArgField(arg, "filename"),
+      readArgField(arg, "name")
+    );
+    const filename = sanitizeFilename(rawFilename);
     const suffix = filename ? ` (${filename})` : "";
-    if (Array.isArray(parsed.edits)) {
+    const rawEdits = readArgField(arg, "edits");
+    if (hasEditsArg(rawEdits)) {
       return { label: `Applying tracked changes${suffix}`, state: "running" };
     }
-    if (typeof parsed.artifact_id === "string" && !parsed.file_id) {
+    const artifactId = firstString(readArgField(arg, "artifact_id"));
+    const fileId = firstString(readArgField(arg, "file_id"));
+    if (artifactId && !fileId) {
       return { label: `Processing document artifact${suffix}`, state: "running" };
     }
     return { label: `Preparing Office document${suffix}`, state: "running" };
@@ -1237,168 +1643,255 @@ function phraseDocxTool(arg) {
     return { label: "Working on document", state: "running" };
   }
 }
+function DocxDiffCard({ omni: omni2, cardProps }) {
+  let state = null;
+  try {
+    const safeProps = isPlainObject(cardProps) ? cardProps : {};
+    const toolName2 = normalizeToolName(
+      firstString(safeProps.tool, safeProps.call && safeProps.call.name, "workit_docx_track_replace")
+    );
+    const { data, args: args2, isError: isError2, errorMessage: errorMessage2 } = parseToolPayload(safeProps.content, safeProps.argValue, {
+      arg: safeProps.arg,
+      call: safeProps.call,
+      argKeys: DOCX_ARG_KEYS
+    });
+    const obj2 = asObject(data);
+    const relPath2 = extractMirrorPathFromPayload(obj2, args2);
+    const filename2 = sanitizeFilename(
+      firstString(
+        obj2.filename,
+        obj2.name,
+        args2.output_filename,
+        args2.filename,
+        args2.name,
+        relPath2 ? relPath2.split("/").pop() : ""
+      )
+    );
+    const artifactId2 = firstString(
+      obj2.output_artifact_id,
+      obj2.artifact_id,
+      obj2.source_artifact_id,
+      args2.artifact_id
+    );
+    const fileId = firstString(obj2.file_id, obj2.source_id, args2.file_id);
+    const account = firstString(obj2.account, args2.account);
+    const author2 = firstString(obj2.author, args2.author);
+    const changedSpans2 = Number.isFinite(Number(obj2.changed_spans)) ? Number(obj2.changed_spans) : null;
+    const trackedSummary2 = isPlainObject(obj2.existing_tracked_changes) ? obj2.existing_tracked_changes : null;
+    const googleDocsLink2 = firstValidGoogleDocsUrl([
+      obj2.google_docs_url,
+      obj2.web_view_link,
+      obj2.webViewLink
+    ]);
+    const sizeLabel2 = formatBytes(obj2.output_size_bytes || obj2.size_bytes || obj2.size);
+    const sessionId2 = typeof safeProps.sessionId === "string" ? safeProps.sessionId : "";
+    const callId = firstString(
+      safeProps.call && safeProps.call.callId,
+      safeProps.call && safeProps.call.id
+    );
+    const autoOpenKey = sessionId2 && callId ? `${sessionId2}::${callId}` : sessionId2 && artifactId2 && relPath2 ? `${sessionId2}::${toolName2}:${artifactId2}:${relPath2}` : sessionId2 && relPath2 ? `${sessionId2}::${toolName2}:${relPath2}` : "";
+    state = {
+      done: Boolean(safeProps.done),
+      toolName: toolName2,
+      obj: obj2,
+      args: args2,
+      isError: isError2,
+      errorMessage: errorMessage2,
+      relPath: relPath2,
+      filename: filename2,
+      artifactId: artifactId2,
+      fileId,
+      account,
+      author: author2,
+      changedSpans: changedSpans2,
+      trackedSummary: trackedSummary2,
+      googleDocsLink: googleDocsLink2,
+      sizeLabel: sizeLabel2,
+      sessionId: sessionId2,
+      autoOpenKey
+    };
+  } catch {
+    state = null;
+  }
+  const effDone = Boolean(state && state.done);
+  const effError = Boolean(state && state.isError);
+  const effSessionId = state ? state.sessionId : "";
+  const effRelPath = state ? state.relPath : null;
+  const effFilename = state ? state.filename : "";
+  const effArtifactId = state ? state.artifactId : "";
+  const effFileId = state ? state.fileId : "";
+  const effGoogleUrl = state ? state.googleDocsLink : null;
+  const effAccount = state ? state.account : "";
+  const effAutoOpenKey = state ? state.autoOpenKey : "";
+  if (typeof import_react2.default.useEffect === "function") {
+    import_react2.default.useEffect(() => {
+      if (!effDone || effError || !effSessionId || !effRelPath) {
+        return;
+      }
+      recordDocMeta(effSessionId, effRelPath, {
+        filename: effFilename || effRelPath.split("/").pop(),
+        artifactId: effArtifactId,
+        fileId: effFileId,
+        googleUrl: effGoogleUrl || void 0,
+        account: effAccount
+      });
+      if (effAutoOpenKey) {
+        trackAutoOpen(omni2, effAutoOpenKey, effSessionId, effRelPath);
+      }
+    }, [
+      effDone,
+      effError,
+      effSessionId,
+      effRelPath,
+      effFilename,
+      effArtifactId,
+      effFileId,
+      effGoogleUrl,
+      effAccount,
+      effAutoOpenKey,
+      omni2
+    ]);
+  }
+  if (!state) {
+    return null;
+  }
+  const {
+    done,
+    toolName,
+    obj,
+    args,
+    isError,
+    errorMessage,
+    relPath,
+    filename,
+    artifactId,
+    author,
+    changedSpans,
+    trackedSummary,
+    googleDocsLink,
+    sizeLabel,
+    sessionId
+  } = state;
+  const diffs = normalizeDiffItems(obj, args);
+  const warnings = asArray(obj.validation_warnings || obj.warnings).filter((w) => typeof w === "string" && w.trim());
+  const titleByTool = {
+    workit_docx_track_replace: "Tracked Changes",
+    workit_docx_inspect: "DOCX Inspection",
+    workit_artifact_fetch: "Document Staged",
+    workit_artifact_upload: "Uploaded to Drive"
+  };
+  const title = filename ? `${titleByTool[toolName] || "Workit Document"}: ${filename}` : titleByTool[toolName] || "Workit Document";
+  let badge = done ? "Ready" : "Running";
+  let badgeTone = done ? "success" : "info";
+  if (isError) {
+    badge = "Failed";
+    badgeTone = "danger";
+  } else if (toolName === "workit_docx_track_replace" && changedSpans !== null) {
+    badge = `${changedSpans} change${changedSpans === 1 ? "" : "s"}`;
+    badgeTone = "info";
+  } else if (trackedSummary && Number.isFinite(Number(trackedSummary.total))) {
+    const total = Number(trackedSummary.total);
+    badge = `${total} tracked change${total === 1 ? "" : "s"}`;
+    badgeTone = total > 0 ? "info" : "neutral";
+  }
+  const metaParts = [];
+  if (author) metaParts.push(`Author: ${author}`);
+  if (artifactId) metaParts.push(`Artifact: ${truncateText(artifactId, 28)}`);
+  if (sizeLabel) metaParts.push(sizeLabel);
+  if (Number.isFinite(Number(obj.paragraphs_count))) {
+    metaParts.push(`${Number(obj.paragraphs_count)} paragraphs`);
+  }
+  if (Number.isFinite(Number(obj.tables_count))) {
+    metaParts.push(`${Number(obj.tables_count)} tables`);
+  }
+  if (Number.isFinite(Number(obj.comments_count)) && Number(obj.comments_count) > 0) {
+    metaParts.push(`${Number(obj.comments_count)} comments`);
+  }
+  const hasContent = metaParts.length > 0 || diffs.length > 0 || Boolean(relPath) || Boolean(googleDocsLink);
+  return h(
+    Card,
+    {
+      testId: "docx-diff",
+      title,
+      badge,
+      badgeTone,
+      subtitle: relPath || void 0
+    },
+    isError ? h(ErrorBanner, { message: errorMessage || "Document operation failed." }) : null,
+    metaParts.length > 0 ? h("div", { style: styles.muted }, metaParts.join(" · ")) : null,
+    diffs.length > 0 ? h(
+      "div",
+      { style: styles.rowList, "data-workit-diff-list": "true" },
+      diffs.map(
+        (item, idx) => h(
+          "div",
+          { key: `diff-${idx}`, style: styles.row },
+          item.oldText ? h("div", { style: styles.delText }, `- ${truncateText(item.oldText, 160)}`) : null,
+          item.newText ? h("div", { style: styles.insText }, `+ ${truncateText(item.newText, 160)}`) : null,
+          item.count !== null || item.author ? h(
+            "div",
+            { style: styles.muted },
+            [
+              item.count !== null ? `${item.count} match${item.count === 1 ? "" : "es"}` : "",
+              item.author ? `by ${item.author}` : ""
+            ].filter(Boolean).join(" · ")
+          ) : null
+        )
+      )
+    ) : !isError && !hasContent ? h("div", { style: styles.muted }, done ? "No document details returned." : "Working on document…") : null,
+    warnings.length > 0 ? h(
+      "div",
+      { style: styles.muted },
+      `Warnings: ${truncateText(warnings.slice(0, 2).join("; "), 180)}`
+    ) : null,
+    relPath || googleDocsLink ? h(
+      "div",
+      { style: styles.actionsRow },
+      relPath ? h(PreviewButton, {
+        omni: omni2,
+        sessionId,
+        relPath,
+        label: "Open Live Preview"
+      }) : null,
+      googleDocsLink ? h(SafeExternalLink, {
+        href: googleDocsLink,
+        allowedHosts: GOOGLE_DOCS_ALLOWED_HOSTS,
+        label: "Open in Google Docs",
+        testId: "open-drive-link"
+      }) : null
+    ) : null
+  );
+}
 function createDocxDiffCard(omni2) {
   return {
     names: DOCX_DIFF_TOOLS,
     phrase: phraseDocxTool,
     render(props) {
-      try {
-        const safeProps = isPlainObject(props) ? props : {};
-        const toolName = firstString(safeProps.tool, safeProps.call && safeProps.call.name, "workit_docx");
-        const { data, args, text, isError, errorMessage } = parseToolPayload(
-          safeProps.content,
-          safeProps.argValue || safeProps.arg
-        );
-        const obj = asObject(data);
-        const relPath = extractMirrorPathFromPayload(obj, args);
-        const filename = sanitizeFilename(
-          firstString(
-            obj.filename,
-            obj.name,
-            args.filename,
-            args.name,
-            relPath ? relPath.split("/").pop() : ""
-          )
-        );
-        const artifactId = firstString(
-          obj.output_artifact_id,
-          obj.artifact_id,
-          obj.source_artifact_id,
-          args.artifact_id
-        );
-        const author = firstString(obj.author, args.author);
-        const changedSpans = Number.isFinite(Number(obj.changed_spans)) ? Number(obj.changed_spans) : null;
-        const trackedSummary = isPlainObject(obj.existing_tracked_changes) ? obj.existing_tracked_changes : null;
-        const webViewLink = validateHttpsUrl(firstString(obj.web_view_link, obj.webViewLink, obj.google_docs_url));
-        const googleDocsLink = validateGoogleDocsUrl(firstString(obj.google_docs_url, obj.web_view_link, obj.webViewLink));
-        const sizeLabel = formatBytes(obj.output_size_bytes || obj.size_bytes || obj.size);
-        if (relPath) {
-          recordDocMeta(relPath, {
-            filename: filename || relPath.split("/").pop(),
-            artifactId,
-            fileId: firstString(obj.file_id, args.file_id),
-            googleUrl: googleDocsLink || void 0,
-            account: firstString(obj.account, args.account)
-          });
-        }
-        const callKey = firstString(
-          safeProps.call && safeProps.call.id,
-          artifactId && relPath ? `${toolName}:${artifactId}:${relPath}` : ""
-        );
-        if (typeof import_react2.default.useEffect === "function") {
-          try {
-            import_react2.default.useEffect(() => {
-              if (safeProps.done && !isError && relPath && safeProps.sessionId) {
-                trackAutoOpen(omni2, callKey || `${toolName}:${relPath}`, safeProps.sessionId, relPath);
-              }
-            }, [safeProps.done, isError, relPath, safeProps.sessionId, callKey, toolName]);
-          } catch {
-          }
-        }
-        const diffs = normalizeDiffItems(obj, args);
-        const warnings = asArray(obj.validation_warnings || obj.warnings).filter((w) => typeof w === "string" && w.trim());
-        const titleByTool = {
-          workit_docx_track_replace: "Tracked Changes",
-          workit_docx_inspect: "DOCX Inspection",
-          workit_artifact_download: "Document Mirrored",
-          workit_artifact_fetch: "Document Staged",
-          workit_artifact_upload: "Uploaded to Drive",
-          drive_download: "Drive Download"
-        };
-        const title = filename ? `${titleByTool[toolName] || "Workit Document"}: ${filename}` : titleByTool[toolName] || "Workit Document";
-        let badge = safeProps.done ? "Ready" : "Running";
-        let badgeTone = safeProps.done ? "success" : "info";
-        if (isError) {
-          badge = "Failed";
-          badgeTone = "danger";
-        } else if (toolName === "workit_docx_track_replace" && changedSpans !== null) {
-          badge = `${changedSpans} change${changedSpans === 1 ? "" : "s"}`;
-          badgeTone = "info";
-        } else if (trackedSummary && Number.isFinite(Number(trackedSummary.total))) {
-          const total = Number(trackedSummary.total);
-          badge = `${total} tracked change${total === 1 ? "" : "s"}`;
-          badgeTone = total > 0 ? "info" : "neutral";
-        }
-        const metaParts = [];
-        if (author) metaParts.push(`Author: ${author}`);
-        if (artifactId) metaParts.push(`Artifact: ${truncateText(artifactId, 28)}`);
-        if (sizeLabel) metaParts.push(sizeLabel);
-        if (Number.isFinite(Number(obj.paragraphs_count))) {
-          metaParts.push(`${Number(obj.paragraphs_count)} paragraphs`);
-        }
-        if (Number.isFinite(Number(obj.tables_count))) {
-          metaParts.push(`${Number(obj.tables_count)} tables`);
-        }
-        if (Number.isFinite(Number(obj.comments_count)) && Number(obj.comments_count) > 0) {
-          metaParts.push(`${Number(obj.comments_count)} comments`);
-        }
-        return h(
-          Card,
-          {
-            testId: "docx-diff",
-            title,
-            badge,
-            badgeTone,
-            subtitle: relPath || void 0
-          },
-          isError ? h(ErrorBanner, { message: errorMessage || "Document operation failed." }) : null,
-          metaParts.length > 0 ? h("div", { style: styles.muted }, metaParts.join(" · ")) : null,
-          diffs.length > 0 ? h(
-            "div",
-            { style: styles.rowList, "data-workit-diff-list": "true" },
-            diffs.map(
-              (item, idx) => h(
-                "div",
-                { key: `diff-${idx}`, style: styles.row },
-                item.oldText ? h("div", { style: styles.delText }, `- ${truncateText(item.oldText, 160)}`) : null,
-                item.newText ? h("div", { style: styles.insText }, `+ ${truncateText(item.newText, 160)}`) : null,
-                item.count !== null || item.author ? h(
-                  "div",
-                  { style: styles.muted },
-                  [
-                    item.count !== null ? `${item.count} match${item.count === 1 ? "" : "es"}` : "",
-                    item.author ? `by ${item.author}` : ""
-                  ].filter(Boolean).join(" · ")
-                ) : null
-              )
-            )
-          ) : !isError && !relPath && text ? h("div", { style: styles.muted }, truncateText(text, 220)) : null,
-          warnings.length > 0 ? h(
-            "div",
-            { style: styles.muted },
-            `Warnings: ${truncateText(warnings.slice(0, 2).join("; "), 180)}`
-          ) : null,
-          relPath || webViewLink ? h(
-            "div",
-            { style: styles.actionsRow },
-            relPath ? h(PreviewButton, {
-              omni: omni2,
-              sessionId: safeProps.sessionId,
-              relPath,
-              label: "Open Live Preview"
-            }) : null,
-            webViewLink ? h(SafeExternalLink, {
-              href: webViewLink,
-              label: googleDocsLink ? "Open in Google Docs" : "Open in Drive",
-              testId: "open-drive-link"
-            }) : null
-          ) : null
-        );
-      } catch {
-        return null;
-      }
+      return h(DocxDiffCard, { omni: omni2, cardProps: props });
     }
   };
 }
 
 // src/client/cards/files.js
-var FILES_AND_READ_TOOLS = [
+var FILES_AND_READ_BARE_TOOLS = [
   "drive_list",
   "drive_search",
   "drive_get",
   "drive_read",
-  "m365_files_list",
   "workit_read"
+];
+var FILES_AND_READ_TOOLS = expandWorkitToolNames(FILES_AND_READ_BARE_TOOLS);
+var FILES_ARG_KEYS = [
+  "account",
+  "query",
+  "q",
+  "file_id",
+  "mime_type",
+  "op",
+  "calls",
+  "workspace_path",
+  "mirror_path",
+  "rel_path"
 ];
 function detectFileTypeBadge(name, mimeType) {
   const mime = (mimeType || "").toLowerCase();
@@ -1433,13 +1926,14 @@ function normalizeFileItem(raw) {
   if (!isPlainObject(raw)) {
     return null;
   }
-  const name = sanitizeFilename(firstString(raw.name, raw.filename, raw.title)) || firstString(raw.name, raw.id, "Untitled");
+  const name = sanitizeFilename(firstString(raw.name, raw.filename, raw.title)) || firstString(raw.name, raw.id, raw.file_id, "Untitled");
   const mimeType = firstString(raw.mime_type, raw.mimeType, raw.folder ? "folder" : "");
   const typeBadge = detectFileTypeBadge(name, mimeType);
   const modified = formatShortDate(firstString(raw.modified_time, raw.modifiedTime, raw.lastModifiedDateTime));
-  const size = formatBytes(raw.size);
-  const url = validateHttpsUrl(firstString(raw.web_view_link, raw.webViewLink, raw.webUrl, raw.url));
+  const size = formatBytes(raw.size_bytes !== void 0 ? raw.size_bytes : raw.size);
+  const url = firstValidHttpsUrl([raw.web_view_link, raw.webViewLink, raw.webUrl, raw.url]);
   const mirrorPath = extractMirrorPathFromPayload(raw, null);
+  const truncated = raw.truncated === true;
   return {
     id: firstString(raw.id, raw.file_id),
     name: truncateText(name, 120),
@@ -1447,17 +1941,80 @@ function normalizeFileItem(raw) {
     modified,
     size,
     url,
-    mirrorPath
+    mirrorPath,
+    truncated
+  };
+}
+function summarizeReadDataCount(data) {
+  if (Array.isArray(data)) {
+    return `${data.length} item${data.length === 1 ? "" : "s"}`;
+  }
+  if (!isPlainObject(data)) {
+    return "";
+  }
+  const arrayFields = ["files", "items", "messages", "events", "values", "threads", "tasks", "lists", "sheets"];
+  for (const field of arrayFields) {
+    if (Array.isArray(data[field])) {
+      const n = data[field].length;
+      return `${n} ${field}`;
+    }
+  }
+  if (Number.isFinite(Number(data.items_count))) {
+    const n = Number(data.items_count);
+    return `${n} item${n === 1 ? "" : "s"}`;
+  }
+  const title = firstString(data.name, data.title, data.summary);
+  if (title) {
+    return truncateText(title, 80);
+  }
+  return "";
+}
+function normalizeReadCallResult(raw, idx) {
+  if (!isPlainObject(raw)) {
+    return null;
+  }
+  const id = firstString(raw.id);
+  const op = firstString(raw.op) || id || `Operation ${idx + 1}`;
+  const errObj = isPlainObject(raw.error) ? raw.error : null;
+  const errStr = typeof raw.error === "string" && raw.error.trim() ? raw.error.trim() : "";
+  const hasError = Boolean(errObj || errStr);
+  const errorCode = errObj ? firstString(errObj.code) : "";
+  const errorStatus = errObj && Number.isFinite(Number(errObj.status)) ? Number(errObj.status) : null;
+  const errorHint = errObj ? firstString(errObj.hint) : "";
+  const missingScopes = errObj ? asArray(errObj.missing_scopes).filter((s) => typeof s === "string" && s.trim()) : [];
+  const truncated = raw.truncated === true || !hasError && raw.complete === false;
+  const hasNextCursor = Boolean(firstString(raw.next_cursor));
+  const hint = firstString(raw.hint);
+  const dataSummary = !hasError ? summarizeReadDataCount(raw.data) : "";
+  return {
+    key: id || `${op}-${idx}`,
+    id,
+    op,
+    hasError,
+    errorCode,
+    errorStatus,
+    errorHint,
+    errorText: errStr ? truncateText(errStr, 120) : "",
+    missingScopes,
+    truncated,
+    hasNextCursor,
+    hint,
+    dataSummary
   };
 }
 function phraseFilesTool(arg) {
   try {
-    const parsed = isPlainObject(arg) ? arg : {};
-    const op = firstString(parsed.op);
+    const op = firstString(readArgField(arg, "op"));
     if (op) {
       return { label: `Reading ${truncateText(op, 48)}`, state: "running" };
     }
-    const q = firstString(parsed.query, parsed.q);
+    const calls = readArgField(arg, "calls");
+    if (Array.isArray(calls) && calls.length > 0 && isPlainObject(calls[0]) && typeof calls[0].op === "string") {
+      const firstOp = calls[0].op.trim();
+      const suffix = calls.length > 1 ? ` (+${calls.length - 1})` : "";
+      return { label: `Reading ${truncateText(firstOp, 40)}${suffix}`, state: "running" };
+    }
+    const q = firstString(readArgField(arg, "query"), readArgField(arg, "q"));
     if (q) {
       return { label: `Searching files for "${truncateText(q, 40)}"`, state: "running" };
     }
@@ -1473,75 +2030,90 @@ function createFilesCard(omni2) {
     render(props) {
       try {
         const safeProps = isPlainObject(props) ? props : {};
-        const toolName = firstString(safeProps.tool, safeProps.call && safeProps.call.name, "drive_list");
-        const { data, list, args, text, isError, errorMessage } = parseToolPayload(
-          safeProps.content,
-          safeProps.argValue || safeProps.arg
+        const done = Boolean(safeProps.done);
+        const toolName = normalizeToolName(
+          firstString(safeProps.tool, safeProps.call && safeProps.call.name, "drive_list")
         );
+        const { data, list, args, isError, errorMessage } = parseToolPayload(safeProps.content, safeProps.argValue, {
+          arg: safeProps.arg,
+          call: safeProps.call,
+          argKeys: FILES_ARG_KEYS
+        });
         const obj = asObject(data);
-        const op = firstString(obj.op, args.op);
         const account = firstString(obj.account, args.account);
         const topMirrorPath = extractMirrorPathFromPayload(obj, args);
-        const nestedData = isPlainObject(obj.data) ? obj.data : obj;
-        let rawFiles = asArray(nestedData.files || nestedData.value || obj.files || list);
-        if (rawFiles.length === 0 && toolName !== "workit_read" && (obj.name || obj.mime_type || obj.mimeType || obj.web_view_link)) {
-          rawFiles = [obj];
-        }
-        const isFileShape = toolName !== "workit_read" || rawFiles.some((item) => isPlainObject(item) && (item.mime_type || item.mimeType || item.web_view_link || item.webViewLink || item.folder));
-        if (isFileShape && rawFiles.length > 0) {
-          const files = rawFiles.map(normalizeFileItem).filter(Boolean).slice(0, 12);
-          const hasMore = Boolean(firstString(obj.next_page_token, obj.nextPageToken, nestedData.nextPageToken));
-          const title2 = toolName === "m365_files_list" ? "OneDrive Files" : op ? `Workit Read: ${op}` : "Google Drive";
+        if (toolName === "workit_read" || Array.isArray(obj.results)) {
+          const rawResults = asArray(obj.results).filter(isPlainObject);
+          const results = rawResults.map(normalizeReadCallResult).filter(Boolean).slice(0, 12);
+          const failedCount = results.filter((r) => r.hasError).length;
+          const truncatedCount = results.filter((r) => r.truncated).length;
+          const singleOp = firstString(
+            obj.op,
+            args.op,
+            results.length === 1 ? results[0].op : ""
+          );
+          const title = singleOp ? `Workit Read: ${singleOp}` : "Workit Catalog Read";
+          let badge2 = done ? "Complete" : "Running";
+          let badgeTone2 = done ? "success" : "info";
+          if (isError || results.length > 0 && failedCount === results.length) {
+            badge2 = "Failed";
+            badgeTone2 = "danger";
+          } else if (failedCount > 0) {
+            badge2 = `${failedCount} failed`;
+            badgeTone2 = "warning";
+          } else if (truncatedCount > 0) {
+            badge2 = "Truncated";
+            badgeTone2 = "warning";
+          } else if (done && results.length === 0) {
+            const legacySummary2 = summarizeReadDataCount(obj.data);
+            if (!legacySummary2) {
+              badge2 = "Empty";
+              badgeTone2 = "neutral";
+            }
+          }
+          const legacySummary = results.length === 0 ? summarizeReadDataCount(obj.data) : "";
           return h(
             Card,
             {
-              testId: "files",
-              title: title2,
-              badge: isError ? "Failed" : `${files.length} file${files.length === 1 ? "" : "s"}`,
-              badgeTone: isError ? "danger" : "info",
+              testId: "workit-read",
+              title,
+              badge: badge2,
+              badgeTone: badgeTone2,
               subtitle: account || void 0
             },
-            isError ? h(ErrorBanner, { message: errorMessage || "Unable to list files." }) : null,
-            h(
+            isError ? h(ErrorBanner, { message: errorMessage || "Read operation failed." }) : null,
+            results.length > 0 ? h(
               "div",
               { style: styles.rowList },
-              files.map(
-                (file, idx) => h(
+              results.map((res) => {
+                const detailParts = [];
+                if (res.hasError) {
+                  if (res.errorCode) detailParts.push(res.errorCode);
+                  if (res.errorStatus) detailParts.push(`HTTP ${res.errorStatus}`);
+                  if (res.errorHint) detailParts.push(truncateText(res.errorHint, 120));
+                  else if (res.errorText) detailParts.push(res.errorText);
+                  if (res.missingScopes.length > 0) {
+                    detailParts.push(`Missing scopes: ${truncateText(res.missingScopes.join(", "), 100)}`);
+                  }
+                } else {
+                  if (res.dataSummary) detailParts.push(res.dataSummary);
+                  if (res.hasNextCursor) detailParts.push("More pages available");
+                  if (res.hint) detailParts.push(truncateText(res.hint, 120));
+                }
+                const opBadge = res.hasError ? { label: "Failed", tone: "danger" } : res.truncated ? { label: "Truncated", tone: "warning" } : { label: "OK", tone: "success" };
+                return h(
                   "div",
-                  { key: file.id || `file-${idx}`, style: styles.row },
+                  { key: res.key, style: styles.row },
                   h(
                     "div",
                     { style: styles.rowTop },
-                    h(
-                      "div",
-                      { style: styles.titleGroup },
-                      h(Badge, { label: file.typeBadge.label, tone: file.typeBadge.tone }),
-                      h("span", { style: styles.title }, file.name)
-                    ),
-                    h(
-                      "div",
-                      { style: styles.actionsRow },
-                      file.mirrorPath ? h(PreviewButton, {
-                        omni: omni2,
-                        sessionId: safeProps.sessionId,
-                        relPath: file.mirrorPath,
-                        label: "Preview"
-                      }) : null,
-                      file.url ? h(SafeExternalLink, {
-                        href: file.url,
-                        label: "Open",
-                        testId: "file-open-link"
-                      }) : null
-                    )
+                    h("code", { style: styles.code }, res.op),
+                    h(Badge, { label: opBadge.label, tone: opBadge.tone })
                   ),
-                  file.modified || file.size ? h(
-                    "div",
-                    { style: styles.muted },
-                    [file.modified ? `Modified ${file.modified}` : "", file.size].filter(Boolean).join(" · ")
-                  ) : null
-                )
-              )
-            ),
+                  detailParts.length > 0 ? h("div", { style: styles.muted }, detailParts.join(" · ")) : null
+                );
+              })
+            ) : legacySummary ? h("div", { style: styles.muted }, legacySummary) : !isError ? h("div", { style: styles.muted }, done ? "No items returned." : "Reading workspace data…") : null,
             topMirrorPath ? h(
               "div",
               { style: styles.actionsRow },
@@ -1551,34 +2123,80 @@ function createFilesCard(omni2) {
                 relPath: topMirrorPath,
                 label: "Open Live Preview"
               })
-            ) : null,
-            hasMore ? h("div", { style: styles.muted }, "More files available (paginated)") : null
+            ) : null
           );
         }
-        const summaryEntries = extractSafePreviewEntries(nestedData, 8);
-        const title = toolName === "workit_read" ? op ? `Workit Read: ${op}` : "Workit Catalog Read" : toolName === "m365_files_list" ? "OneDrive Files" : "Google Drive";
+        const nestedData = isPlainObject(obj.data) ? obj.data : obj;
+        let rawFiles = asArray(nestedData.files || nestedData.value || obj.files || list);
+        if (rawFiles.length === 0 && (obj.name || obj.mime_type || obj.mimeType || obj.web_view_link || obj.file_id)) {
+          rawFiles = [obj];
+        }
+        const files = rawFiles.map(normalizeFileItem).filter(Boolean).slice(0, 12);
+        const hasMore = Boolean(firstString(obj.next_page_token, obj.nextPageToken, nestedData.nextPageToken));
+        const hasTruncatedFile = files.some((f) => f.truncated);
+        let badge = `${files.length} file${files.length === 1 ? "" : "s"}`;
+        let badgeTone = "info";
+        if (isError) {
+          badge = "Failed";
+          badgeTone = "danger";
+        } else if (hasTruncatedFile) {
+          badge = "Truncated";
+          badgeTone = "warning";
+        } else if (!done && files.length === 0) {
+          badge = "Running";
+          badgeTone = "info";
+        }
         return h(
           Card,
           {
-            testId: toolName === "workit_read" ? "workit-read" : "files",
-            title,
-            badge: isError ? "Failed" : safeProps.done ? "Complete" : "Running",
-            badgeTone: isError ? "danger" : safeProps.done ? "success" : "info",
+            testId: "files",
+            title: "Google Drive",
+            badge,
+            badgeTone,
             subtitle: account || void 0
           },
-          isError ? h(ErrorBanner, { message: errorMessage || "Read operation failed." }) : null,
-          summaryEntries.length > 0 ? h(
+          isError ? h(ErrorBanner, { message: errorMessage || "Unable to load files." }) : null,
+          files.length > 0 ? h(
             "div",
             { style: styles.rowList },
-            summaryEntries.map(
-              (entry) => h(
+            files.map(
+              (file, idx) => h(
                 "div",
-                { key: entry.key, style: styles.rowTop },
-                h("code", { style: styles.code }, entry.key),
-                h("span", { style: styles.muted }, entry.value)
+                { key: file.id || `file-${idx}`, style: styles.row },
+                h(
+                  "div",
+                  { style: styles.rowTop },
+                  h(
+                    "div",
+                    { style: styles.titleGroup },
+                    h(Badge, { label: file.typeBadge.label, tone: file.typeBadge.tone }),
+                    h("span", { style: styles.title }, file.name),
+                    file.truncated ? h(Badge, { label: "Truncated", tone: "warning" }) : null
+                  ),
+                  h(
+                    "div",
+                    { style: styles.actionsRow },
+                    file.mirrorPath ? h(PreviewButton, {
+                      omni: omni2,
+                      sessionId: safeProps.sessionId,
+                      relPath: file.mirrorPath,
+                      label: "Preview"
+                    }) : null,
+                    file.url ? h(SafeExternalLink, {
+                      href: file.url,
+                      label: "Open",
+                      testId: "file-open-link"
+                    }) : null
+                  )
+                ),
+                file.modified || file.size ? h(
+                  "div",
+                  { style: styles.muted },
+                  [file.modified ? `Modified ${file.modified}` : "", file.size].filter(Boolean).join(" · ")
+                ) : null
               )
             )
-          ) : !isError ? h("div", { style: styles.muted }, text ? truncateText(text, 220) : "No items returned.") : null,
+          ) : !isError ? h("div", { style: styles.muted }, done ? "No files found." : "Loading files…") : null,
           topMirrorPath ? h(
             "div",
             { style: styles.actionsRow },
@@ -1588,7 +2206,8 @@ function createFilesCard(omni2) {
               relPath: topMirrorPath,
               label: "Open Live Preview"
             })
-          ) : null
+          ) : null,
+          hasMore ? h("div", { style: styles.muted }, "More files available (paginated)") : null
         );
       } catch {
         return null;
@@ -1598,39 +2217,60 @@ function createFilesCard(omni2) {
 }
 
 // src/client/cards/mail.js
-var MAIL_TOOLS = [
+var MAIL_BARE_TOOLS = [
   "gmail_search",
-  "gmail_read",
   "gmail_get",
-  "m365_mail_search",
-  "m365_mail_read",
   "m365_outlook_search",
   "m365_outlook_get"
 ];
+var MAIL_TOOLS = expandWorkitToolNames(MAIL_BARE_TOOLS);
+var MAIL_ARG_KEYS = ["account", "query", "q", "message_id", "format"];
+function formatEmailAddress(rawFrom) {
+  if (typeof rawFrom === "string") {
+    return rawFrom.trim();
+  }
+  if (!isPlainObject(rawFrom)) {
+    return "";
+  }
+  const addrObj = isPlainObject(rawFrom.emailAddress) ? rawFrom.emailAddress : rawFrom;
+  const name = firstString(addrObj.name);
+  const address = firstString(addrObj.address, addrObj.email);
+  if (name && address && name.toLowerCase() !== address.toLowerCase()) {
+    return `${name} <${address}>`;
+  }
+  return name || address;
+}
 function normalizeMessage(raw) {
   if (!isPlainObject(raw)) {
     return null;
   }
   const headers = isPlainObject(raw.headers) ? raw.headers : {};
-  const fromObj = isPlainObject(raw.from) && isPlainObject(raw.from.emailAddress) ? raw.from.emailAddress : null;
   const sender = firstString(
-    typeof raw.from === "string" ? raw.from : "",
-    fromObj && (fromObj.name || fromObj.address),
+    formatEmailAddress(raw.from),
     headers.from,
     headers.From,
     raw.sender
   );
   const subject = firstString(raw.subject, headers.subject, headers.Subject, "(No subject)");
   const date = formatShortDate(
-    firstString(raw.date, headers.date, headers.Date, raw.receivedDateTime, raw.received_at)
+    firstString(
+      raw.date,
+      headers.date,
+      headers.Date,
+      raw.received_date_time,
+      raw.receivedDateTime,
+      raw.received_at
+    )
   );
   const snippet = truncateText(
-    firstString(raw.snippet, raw.bodyPreview, raw.body_preview, raw.body_text, raw.body),
+    firstString(raw.snippet, raw.body_preview, raw.bodyPreview, raw.body_text, raw.body),
     160
   );
   const labels = asArray(raw.label_ids || raw.labelIds);
-  const unread = raw.unread === true || raw.is_unread === true || raw.isRead === false || labels.includes("UNREAD");
+  const unread = raw.unread === true || raw.is_unread === true || raw.is_read === false || raw.isRead === false || labels.includes("UNREAD");
   const messageCount = Number.isFinite(Number(raw.message_count)) ? Number(raw.message_count) : Array.isArray(raw.messages) ? raw.messages.length : null;
+  const metadataError = firstString(raw.metadata_error);
+  const truncated = raw.truncated === true || raw.complete === false;
   return {
     id: firstString(raw.id, raw.message_id, raw.thread_id),
     subject: truncateText(subject, 120),
@@ -1638,13 +2278,14 @@ function normalizeMessage(raw) {
     date,
     snippet,
     unread,
-    messageCount
+    messageCount,
+    metadataError,
+    truncated
   };
 }
 function phraseMailTool(arg) {
   try {
-    const parsed = isPlainObject(arg) ? arg : {};
-    const query = firstString(parsed.query, parsed.q);
+    const query = firstString(readArgField(arg, "query"), readArgField(arg, "q"));
     if (query) {
       return { label: `Searching mail for "${truncateText(query, 48)}"`, state: "running" };
     }
@@ -1660,16 +2301,22 @@ function createMailCard() {
     render(props) {
       try {
         const safeProps = isPlainObject(props) ? props : {};
-        const toolName = firstString(safeProps.tool, safeProps.call && safeProps.call.name, "gmail_search");
-        const { data, list, args, text, isError, errorMessage } = parseToolPayload(
-          safeProps.content,
-          safeProps.argValue || safeProps.arg
+        const done = Boolean(safeProps.done);
+        const toolName = normalizeToolName(
+          firstString(safeProps.tool, safeProps.call && safeProps.call.name, "gmail_search")
         );
+        const { data, list, args, isError, errorMessage } = parseToolPayload(safeProps.content, safeProps.argValue, {
+          arg: safeProps.arg,
+          call: safeProps.call,
+          argKeys: MAIL_ARG_KEYS
+        });
         const obj = asObject(data);
         const isM365 = toolName.startsWith("m365_");
         const providerLabel = isM365 ? "Outlook Mail" : "Gmail";
         let rawItems = asArray(obj.messages || obj.threads || obj.value || obj.items || list);
-        if (rawItems.length === 0 && (obj.subject || obj.from || obj.snippet || obj.body || obj.body_text || obj.id)) {
+        if (rawItems.length === 0 && isPlainObject(obj.message)) {
+          rawItems = [obj.message];
+        } else if (rawItems.length === 0 && (obj.subject || obj.from || obj.snippet || obj.body || obj.body_text || obj.body_preview || isPlainObject(obj.headers) || obj.id)) {
           rawItems = [obj];
         }
         const items = rawItems.map(normalizeMessage).filter(Boolean).slice(0, 10);
@@ -1677,12 +2324,14 @@ function createMailCard() {
           firstString(obj.next_page_token, obj.nextPageToken, obj.next_link, obj["@odata.nextLink"]) || obj.has_more === true
         );
         const account = firstString(obj.account, args.account);
+        const truncated = obj.truncated === true || obj.complete === false;
+        const hint = firstString(obj.hint);
         return h(
           Card,
           {
             testId: "mail",
             title: providerLabel,
-            badge: isError ? "Failed" : `${items.length} message${items.length === 1 ? "" : "s"}`,
+            badge: isError ? "Failed" : !done && items.length === 0 ? "Running" : `${items.length} message${items.length === 1 ? "" : "s"}`,
             badgeTone: isError ? "danger" : "info",
             subtitle: account || void 0
           },
@@ -1702,15 +2351,18 @@ function createMailCard() {
                     { style: styles.titleGroup },
                     h("span", { style: styles.title }, item.subject),
                     item.unread ? h(Badge, { label: "Unread", tone: "info" }) : null,
+                    item.truncated ? h(Badge, { label: "Truncated", tone: "warning" }) : null,
                     item.messageCount && item.messageCount > 1 ? h(Badge, { label: `${item.messageCount}`, tone: "neutral" }) : null
                   ),
                   item.date ? h("span", { style: styles.muted }, item.date) : null
                 ),
                 item.sender ? h("div", { style: styles.muted }, item.sender) : null,
-                item.snippet ? h("div", { style: styles.muted }, item.snippet) : null
+                item.snippet ? h("div", { style: styles.muted }, item.snippet) : null,
+                item.metadataError ? h("div", { style: styles.muted }, `Metadata: ${truncateText(item.metadataError, 60)}`) : null
               )
             )
-          ) : !isError ? h("div", { style: styles.muted }, text ? truncateText(text, 200) : "No messages found.") : null,
+          ) : !isError ? h("div", { style: styles.muted }, done ? "No messages found." : "Loading messages…") : null,
+          truncated && hint ? h("div", { style: styles.muted }, truncateText(hint, 180)) : null,
           hasMore ? h("div", { style: styles.muted }, "More results available (paginated)") : null
         );
       } catch {
@@ -1721,30 +2373,93 @@ function createMailCard() {
 }
 
 // src/client/cards/write-approval.js
-var WRITE_APPROVAL_TOOLS = [
+var WRITE_APPROVAL_BARE_TOOLS = [
   "workit_apply",
   "gmail_send",
-  "gmail_draft_create",
-  "calendar_create_event",
-  "calendar_update_event",
-  "calendar_delete_event"
+  "calendar_create_event"
 ];
-function resolveWriteOutcome(data, args, done, isError) {
+var WRITE_APPROVAL_TOOLS = expandWorkitToolNames(WRITE_APPROVAL_BARE_TOOLS);
+var WRITE_ARG_KEYS = [
+  "op",
+  "dry_run",
+  "params",
+  "body",
+  "account",
+  "to",
+  "cc",
+  "subject",
+  "calendar_id",
+  "summary",
+  "description",
+  "location",
+  "start",
+  "end",
+  "attendees"
+];
+function resolveWriteOutcome(toolName, data, args, done, isError) {
   const outcome = firstString(data.outcome).toLowerCase();
-  const isDryRun = data.dry_run === true || args.dry_run === true && !outcome && !done;
+  const hasStructuredError = Boolean(data.error);
+  if (outcome === "applied") {
+    if (isError || hasStructuredError) {
+      return {
+        key: "applied_verify",
+        label: "Applied (Verify)",
+        tone: "warning",
+        isDryRun: false,
+        needsReconcile: true
+      };
+    }
+    return {
+      key: "executed",
+      label: "Executed",
+      tone: "success",
+      isDryRun: false,
+      needsReconcile: false
+    };
+  }
   if (outcome === "unknown" || outcome === "uncertain") {
-    return { key: "uncertain", label: "Uncertain", tone: "warning", isDryRun: false };
+    return {
+      key: "uncertain",
+      label: "Uncertain",
+      tone: "warning",
+      isDryRun: false,
+      needsReconcile: true
+    };
   }
-  if (isError || outcome === "rejected" || outcome === "failed" || outcome === "not_sent" && data.error) {
-    return { key: "failed", label: "Failed", tone: "danger", isDryRun: false };
+  if (isError || hasStructuredError || outcome === "rejected" || outcome === "failed" || outcome === "error" || outcome === "not_sent" && hasStructuredError) {
+    return {
+      key: "failed",
+      label: "Failed",
+      tone: "danger",
+      isDryRun: false,
+      needsReconcile: false
+    };
   }
-  if (isDryRun || data.dry_run === true) {
-    return { key: "dry_run", label: "Dry Run", tone: "warning", isDryRun: true };
+  if (toolName === "workit_apply" && (data.dry_run === true || !done && args.dry_run === true)) {
+    return {
+      key: "dry_run",
+      label: "Dry Run",
+      tone: "warning",
+      isDryRun: true,
+      needsReconcile: false
+    };
   }
-  if (outcome === "applied" || outcome === "executed" || done) {
-    return { key: "executed", label: "Executed", tone: "success", isDryRun: false };
+  if (done && !isError && outcome !== "failed" && outcome !== "error" && outcome !== "rejected" && outcome !== "not_sent" && outcome !== "unknown" && outcome !== "uncertain") {
+    return {
+      key: "executed",
+      label: "Executed",
+      tone: "success",
+      isDryRun: false,
+      needsReconcile: false
+    };
   }
-  return { key: "dry_run", label: "Preview", tone: "info", isDryRun: true };
+  return {
+    key: "running",
+    label: "Running",
+    tone: "info",
+    isDryRun: false,
+    needsReconcile: false
+  };
 }
 function buildTargetSummary(toolName, data, args) {
   const targetParts = [];
@@ -1760,9 +2475,8 @@ function buildTargetSummary(toolName, data, args) {
     params.tasklist,
     params.fileId,
     params.eventId,
-    args.event_id,
-    args.draft_id,
-    data.message_id
+    data.message_id,
+    data.event && data.event.id
   );
   if (to) targetParts.push(`To: ${truncateText(to, 80)}`);
   if (subject) targetParts.push(`Subject: ${truncateText(subject, 80)}`);
@@ -1777,48 +2491,38 @@ function buildTargetSummary(toolName, data, args) {
   }
   return targetParts;
 }
-function invokeActionCallback(actions, names, payload) {
-  if (!isPlainObject(actions)) {
-    return false;
-  }
-  for (const name of names) {
-    if (typeof actions[name] === "function") {
-      try {
-        actions[name](payload);
-        return true;
-      } catch {
-        return false;
-      }
-    }
-  }
-  return false;
+function buildConfirmExecuteMessage(opId, targets) {
+  const targetText = targets.length > 0 ? ` (${targets.join(", ")})` : "";
+  return `Confirm executing workit_apply for ${opId}${targetText} with dry_run: false.`;
 }
-function hasActionCallback(actions, names) {
-  if (!isPlainObject(actions)) {
-    return false;
-  }
-  return names.some((name) => typeof actions[name] === "function");
+function resolvePendingApprovalId(safeProps) {
+  return firstString(
+    safeProps.approvalId,
+    isPlainObject(safeProps.approval) ? safeProps.approval.id : "",
+    isPlainObject(safeProps.call) ? safeProps.call.approvalId : "",
+    isPlainObject(safeProps.call) && isPlainObject(safeProps.call.approval) ? safeProps.call.approval.id : ""
+  );
 }
 function phraseWriteTool(arg) {
   try {
-    const parsed = isPlainObject(arg) ? arg : {};
-    const op = firstString(parsed.op);
-    const dryRun = parsed.dry_run === true;
+    const op = firstString(readArgField(arg, "op"));
+    const rawDryRun = readArgField(arg, "dry_run");
+    const dryRun = rawDryRun === true || rawDryRun === "true";
     if (op) {
       return {
         label: dryRun ? `Previewing ${op} (dry run)` : `Executing ${op}`,
         state: "running"
       };
     }
-    if (parsed.to) {
+    if (firstString(readArgField(arg, "to"))) {
       return {
-        label: dryRun ? "Previewing email send" : "Sending email",
+        label: "Sending email",
         state: "running"
       };
     }
-    if (parsed.summary) {
+    if (firstString(readArgField(arg, "summary"))) {
       return {
-        label: dryRun ? "Previewing calendar update" : "Updating calendar",
+        label: "Creating calendar event",
         state: "running"
       };
     }
@@ -1833,35 +2537,70 @@ function phraseWriteTool(arg) {
 function createWriteApprovalCard() {
   return {
     names: WRITE_APPROVAL_TOOLS,
-    asks: true,
     phrase: phraseWriteTool,
     render(props) {
       try {
         const safeProps = isPlainObject(props) ? props : {};
-        const toolName = firstString(safeProps.tool, safeProps.call && safeProps.call.name, "workit_apply");
-        const { data, args, text, isError, errorMessage } = parseToolPayload(
-          safeProps.content,
-          safeProps.argValue || safeProps.arg
+        const done = Boolean(safeProps.done);
+        const toolName = normalizeToolName(
+          firstString(safeProps.tool, safeProps.call && safeProps.call.name, "workit_apply")
         );
+        const { data, args, isError, errorMessage } = parseToolPayload(safeProps.content, safeProps.argValue, {
+          arg: safeProps.arg,
+          call: safeProps.call,
+          argKeys: WRITE_ARG_KEYS
+        });
         const obj = asObject(data);
-        const outcome = resolveWriteOutcome(obj, args, Boolean(safeProps.done), isError);
+        const outcome = resolveWriteOutcome(toolName, obj, args, done, isError);
         const opId = firstString(obj.op, args.op, toolName);
         const targets = buildTargetSummary(toolName, obj, args);
-        const payloadSource = isPlainObject(obj.body) ? obj.body : isPlainObject(args.body) ? args.body : isPlainObject(obj.params) ? obj.params : args;
+        let payloadSource = null;
+        if (isPlainObject(obj.body)) {
+          payloadSource = obj.body;
+        } else if (isPlainObject(args.body)) {
+          payloadSource = args.body;
+        } else if (isPlainObject(obj.params)) {
+          payloadSource = obj.params;
+        } else if (isPlainObject(args.params)) {
+          payloadSource = args.params;
+        } else if (toolName === "gmail_send") {
+          payloadSource = {
+            to: args.to,
+            cc: args.cc,
+            subject: args.subject
+          };
+        } else if (toolName === "calendar_create_event") {
+          payloadSource = {
+            calendar_id: args.calendar_id,
+            summary: args.summary,
+            start: args.start,
+            end: args.end,
+            location: args.location,
+            attendees: args.attendees
+          };
+        }
         const previewEntries = extractSafePreviewEntries(payloadSource, 6);
         const scopes = asArray(obj.required_scopes).filter((s) => typeof s === "string" && s.trim());
-        const guidance = firstString(obj.guidance, obj.hint, obj.error && obj.error.hint);
+        const guidance = firstString(
+          obj.guidance,
+          obj.hint,
+          isPlainObject(obj.error) ? obj.error.message : "",
+          isPlainObject(obj.error) ? obj.error.hint : ""
+        );
         const actions = isPlainObject(safeProps.actions) ? safeProps.actions : null;
-        const canApprove = outcome.isDryRun && hasActionCallback(actions, ["approve", "confirm", "allow", "respond"]);
-        const canCancel = outcome.isDryRun && hasActionCallback(actions, ["cancel", "reject", "deny", "respond"]);
+        const pendingApprovalId = !done ? resolvePendingApprovalId(safeProps) : "";
+        const canAnswerApproval = Boolean(
+          pendingApprovalId && actions && typeof actions.answerApproval === "function"
+        );
+        const canConfirmDryRun = Boolean(
+          toolName === "workit_apply" && done && outcome.key === "dry_run" && !isError && actions && typeof actions.send === "function"
+        );
         const titleByTool = {
           workit_apply: `Write Operation: ${opId}`,
           gmail_send: "Send Email",
-          gmail_draft_create: "Create Email Draft",
-          calendar_create_event: "Create Calendar Event",
-          calendar_update_event: "Update Calendar Event",
-          calendar_delete_event: "Delete Calendar Event"
+          calendar_create_event: "Create Calendar Event"
         };
+        const reconcileMessage = outcome.key === "applied_verify" ? guidance || "Mutation succeeded upstream, but the response could not be read safely. Reconcile via workit_read before considering another write; do not blindly retry." : outcome.key === "uncertain" ? guidance || "Outcome is uncertain. Reconcile state via workit_read before considering another write; do not blindly retry." : "";
         return h(
           Card,
           {
@@ -1871,12 +2610,7 @@ function createWriteApprovalCard() {
             badgeTone: outcome.tone,
             subtitle: opId !== toolName ? toolName : void 0
           },
-          isError ? h(ErrorBanner, { message: errorMessage || "Write operation failed." }) : null,
-          outcome.key === "uncertain" ? h(
-            "div",
-            { style: styles.muted },
-            guidance || "Outcome is uncertain; verify state with a read tool before retrying."
-          ) : null,
+          outcome.needsReconcile ? h(WarningBanner, { message: reconcileMessage }) : outcome.key === "failed" ? h(ErrorBanner, { message: errorMessage || "Write operation failed." }) : null,
           targets.length > 0 ? h("div", { style: styles.muted }, targets.join(" · ")) : null,
           previewEntries.length > 0 ? h(
             "div",
@@ -1889,33 +2623,47 @@ function createWriteApprovalCard() {
                 h("span", { style: styles.muted }, entry.value)
               )
             )
-          ) : !isError && text ? h("div", { style: styles.muted }, truncateText(text, 200)) : null,
+          ) : null,
           scopes.length > 0 ? h("div", { style: styles.muted }, `Scopes: ${truncateText(scopes.join(", "), 160)}`) : null,
-          canApprove || canCancel ? h(
+          canAnswerApproval ? h(
             "div",
             { style: styles.actionsRow },
-            canApprove ? h(ActionButton, {
-              label: "Approve & Execute",
+            h(ActionButton, {
+              label: "Approve",
               primary: true,
               testId: "approve-write",
-              onClick: () => invokeActionCallback(actions, ["approve", "confirm", "allow", "respond"], {
-                approved: true,
-                decision: "approve",
-                op: opId,
-                tool: toolName
-              })
-            }) : null,
-            canCancel ? h(ActionButton, {
-              label: "Cancel",
+              onClick: () => {
+                try {
+                  actions.answerApproval(pendingApprovalId, "allow");
+                } catch {
+                }
+              }
+            }),
+            h(ActionButton, {
+              label: "Deny",
               danger: true,
-              testId: "cancel-write",
-              onClick: () => invokeActionCallback(actions, ["cancel", "reject", "deny", "respond"], {
-                approved: false,
-                decision: "cancel",
-                op: opId,
-                tool: toolName
-              })
-            }) : null
+              testId: "deny-write",
+              onClick: () => {
+                try {
+                  actions.answerApproval(pendingApprovalId, "deny");
+                } catch {
+                }
+              }
+            })
+          ) : canConfirmDryRun ? h(
+            "div",
+            { style: styles.actionsRow },
+            h(ActionButton, {
+              label: "Confirm & Execute",
+              primary: true,
+              testId: "confirm-execute-write",
+              onClick: () => {
+                try {
+                  actions.send(buildConfirmExecuteMessage(opId, targets));
+                } catch {
+                }
+              }
+            })
           ) : null
         );
       } catch {
@@ -1926,54 +2674,7 @@ function createWriteApprovalCard() {
 }
 
 // src/client/document-actions.js
-var GOOGLE_DOCS_HOSTS = /* @__PURE__ */ new Set(["docs.google.com", "drive.google.com"]);
-function buildUploadPrompt(doc, meta) {
-  if (meta && meta.artifactId) {
-    return `Upload mirrored document "${doc.relPath}" (artifact_id: ${meta.artifactId}) back to Google Drive using workit_artifact_upload.`;
-  }
-  return `Upload mirrored document "${doc.relPath}" back to Google Drive using workit_artifact_upload.`;
-}
-function triggerDriveUpload(omni2, doc, meta, props) {
-  const toolArgs = {
-    name: doc.filename,
-    ...meta && meta.artifactId ? { artifact_id: meta.artifactId } : {},
-    ...meta && meta.account ? { account: meta.account } : {},
-    workspace_path: doc.relPath
-  };
-  const prompt = buildUploadPrompt(doc, meta);
-  try {
-    if (props && isPlainObject(props.actions)) {
-      if (typeof props.actions.runTool === "function") {
-        props.actions.runTool("workit_artifact_upload", toolArgs);
-        return true;
-      }
-      if (typeof props.actions.invokeTool === "function") {
-        props.actions.invokeTool("workit_artifact_upload", toolArgs);
-        return true;
-      }
-      if (typeof props.actions.sendMessage === "function") {
-        props.actions.sendMessage(prompt);
-        return true;
-      }
-    }
-    if (props && typeof props.onUpload === "function") {
-      props.onUpload(toolArgs);
-      return true;
-    }
-    if (props && typeof props.onAction === "function") {
-      props.onAction({ type: "workit_artifact_upload", ...toolArgs, prompt });
-      return true;
-    }
-    if (omni2 && typeof omni2.sendPrompt === "function") {
-      omni2.sendPrompt(prompt, props && props.sessionId ? { sessionId: props.sessionId } : void 0);
-      return true;
-    }
-  } catch {
-    return false;
-  }
-  return false;
-}
-function createDocumentActionsComponent(omni2) {
+function createDocumentActionsComponent() {
   return function WorkitDocumentActions(props) {
     try {
       const safeProps = isPlainObject(props) ? props : {};
@@ -1981,110 +2682,35 @@ function createDocumentActionsComponent(omni2) {
       if (!doc) {
         return null;
       }
-      const storedMeta = getDocMeta(doc.relPath);
       const explicitMeta = isPlainObject(safeProps.metadata) ? safeProps.metadata : isPlainObject(safeProps.docMeta) ? safeProps.docMeta : null;
-      const mergedMeta = {
-        ...storedMeta || {},
-        ...explicitMeta || {}
-      };
-      const rawGoogleUrl = firstString(
+      const hasSessionId = typeof safeProps.sessionId === "string" && safeProps.sessionId.trim().length > 0;
+      const storedMeta = hasSessionId ? getDocMeta(safeProps.sessionId, doc.relPath) : resolveUnambiguousDocMeta(doc.relPath);
+      const googleUrl = firstValidGoogleDocsUrl([
         explicitMeta && explicitMeta.googleUrl,
         explicitMeta && explicitMeta.google_docs_url,
         explicitMeta && explicitMeta.web_view_link,
         explicitMeta && explicitMeta.webViewLink,
         explicitMeta && explicitMeta.url,
         storedMeta && storedMeta.googleUrl
-      );
-      const googleUrl = validateGoogleDocsUrl(rawGoogleUrl);
+      ]);
+      if (!googleUrl) {
+        return null;
+      }
       return h(
         "div",
         {
           style: styles.actionsRow,
           "data-workit-doc-actions": doc.relPath
         },
-        h(ActionButton, {
-          label: "Upload back to Drive",
-          primary: true,
-          testId: "upload-back-to-drive",
-          onClick: () => triggerDriveUpload(omni2, doc, mergedMeta, safeProps)
-        }),
-        googleUrl ? h(SafeExternalLink, {
+        h(SafeExternalLink, {
           href: googleUrl,
-          allowedHosts: GOOGLE_DOCS_HOSTS,
+          allowedHosts: GOOGLE_DOCS_ALLOWED_HOSTS,
           label: "Open in Google Docs",
           testId: "open-in-google-docs"
-        }) : null
+        })
       );
     } catch {
       return null;
-    }
-  };
-}
-
-// src/client/strings.js
-var WORKIT_STRINGS = {
-  en: {
-    "workit.plugin.title": "Workit Workspace & Office",
-    "workit.action.openPreview": "Open Live Preview",
-    "workit.action.uploadToDrive": "Upload back to Drive",
-    "workit.action.uploadingToDrive": "Upload requested",
-    "workit.action.openInGoogleDocs": "Open in Google Docs",
-    "workit.action.approve": "Approve & Execute",
-    "workit.action.cancel": "Cancel",
-    "workit.action.authorize": "Authorize Connection",
-    "workit.action.openExternal": "Open",
-    "workit.badge.dryRun": "Dry Run",
-    "workit.badge.executed": "Executed",
-    "workit.badge.uncertain": "Uncertain",
-    "workit.badge.failed": "Failed",
-    "workit.badge.readOnly": "Read-Only",
-    "workit.badge.readWrite": "Read-Write",
-    "workit.badge.unread": "Unread",
-    "workit.empty.noItems": "No items returned.",
-    "workit.empty.parseFallback": "Raw tool output"
-  },
-  "pt-BR": {
-    "workit.plugin.title": "Workit Workspace & Office",
-    "workit.action.openPreview": "Abrir Prévia ao Vivo",
-    "workit.action.uploadToDrive": "Enviar de volta ao Drive",
-    "workit.action.uploadingToDrive": "Envio solicitado",
-    "workit.action.openInGoogleDocs": "Abrir no Google Docs",
-    "workit.action.approve": "Aprovar e Executar",
-    "workit.action.cancel": "Cancelar",
-    "workit.action.authorize": "Autorizar Conexão",
-    "workit.action.openExternal": "Abrir",
-    "workit.badge.dryRun": "Simulação",
-    "workit.badge.executed": "Executado",
-    "workit.badge.uncertain": "Incerto",
-    "workit.badge.failed": "Falhou",
-    "workit.badge.readOnly": "Somente leitura",
-    "workit.badge.readWrite": "Leitura e escrita",
-    "workit.badge.unread": "Não lida",
-    "workit.empty.noItems": "Nenhum item retornado.",
-    "workit.empty.parseFallback": "Saída bruta da ferramenta"
-  }
-};
-function registerWorkitStrings(omni2) {
-  if (!omni2 || typeof omni2.addStrings !== "function") {
-    return () => {
-    };
-  }
-  const disposers = [];
-  for (const [locale, table] of Object.entries(WORKIT_STRINGS)) {
-    try {
-      const maybeDisposer = omni2.addStrings(locale, table);
-      if (typeof maybeDisposer === "function") {
-        disposers.push(maybeDisposer);
-      }
-    } catch {
-    }
-  }
-  return () => {
-    for (const dispose of disposers) {
-      try {
-        dispose();
-      } catch {
-      }
     }
   };
 }
@@ -2115,7 +2741,6 @@ function apply(ctx) {
   ];
   if (ctx && typeof ctx.effect === "function") {
     ctx.effect(() => {
-      const disposeStrings = registerWorkitStrings(import_client.omni);
       const disposers = cards.map(registerCard);
       return () => {
         for (const dispose of disposers) {
@@ -2124,13 +2749,12 @@ function apply(ctx) {
           } catch {
           }
         }
-        disposeStrings();
         clearDocMeta();
         resetAutoOpenHistory();
       };
     }, "workit-dsh-cards");
   }
-  const WorkitDocumentActions = createDocumentActionsComponent(import_client.omni);
+  const WorkitDocumentActions = createDocumentActionsComponent();
   if (ctx && typeof ctx.inject === "function") {
     ctx.inject(["slots"], (scope) => {
       if (!scope || typeof scope.effect !== "function" || !scope.slots || typeof scope.slots.register !== "function") {

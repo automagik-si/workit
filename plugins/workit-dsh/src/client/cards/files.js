@@ -1,25 +1,41 @@
 import {
   asArray,
   asObject,
-  extractSafePreviewEntries,
+  expandWorkitToolNames,
   firstString,
   formatBytes,
   formatShortDate,
   isPlainObject,
+  normalizeToolName,
   parseToolPayload,
+  readArgField,
   truncateText,
 } from '../payload.js'
-import { validateHttpsUrl } from '../safe-url.js'
+import { firstValidHttpsUrl } from '../safe-url.js'
 import { Badge, Card, ErrorBanner, h, PreviewButton, SafeExternalLink, styles } from '../ui.js'
 import { extractMirrorPathFromPayload, sanitizeFilename } from '../workspace-path.js'
 
-export const FILES_AND_READ_TOOLS = [
+export const FILES_AND_READ_BARE_TOOLS = [
   'drive_list',
   'drive_search',
   'drive_get',
   'drive_read',
-  'm365_files_list',
   'workit_read',
+]
+
+export const FILES_AND_READ_TOOLS = expandWorkitToolNames(FILES_AND_READ_BARE_TOOLS)
+
+const FILES_ARG_KEYS = [
+  'account',
+  'query',
+  'q',
+  'file_id',
+  'mime_type',
+  'op',
+  'calls',
+  'workspace_path',
+  'mirror_path',
+  'rel_path',
 ]
 
 function detectFileTypeBadge(name, mimeType) {
@@ -57,13 +73,14 @@ function normalizeFileItem(raw) {
   if (!isPlainObject(raw)) {
     return null
   }
-  const name = sanitizeFilename(firstString(raw.name, raw.filename, raw.title)) || firstString(raw.name, raw.id, 'Untitled')
+  const name = sanitizeFilename(firstString(raw.name, raw.filename, raw.title)) || firstString(raw.name, raw.id, raw.file_id, 'Untitled')
   const mimeType = firstString(raw.mime_type, raw.mimeType, raw.folder ? 'folder' : '')
   const typeBadge = detectFileTypeBadge(name, mimeType)
   const modified = formatShortDate(firstString(raw.modified_time, raw.modifiedTime, raw.lastModifiedDateTime))
-  const size = formatBytes(raw.size)
-  const url = validateHttpsUrl(firstString(raw.web_view_link, raw.webViewLink, raw.webUrl, raw.url))
+  const size = formatBytes(raw.size_bytes !== undefined ? raw.size_bytes : raw.size)
+  const url = firstValidHttpsUrl([raw.web_view_link, raw.webViewLink, raw.webUrl, raw.url])
   const mirrorPath = extractMirrorPathFromPayload(raw, null)
+  const truncated = raw.truncated === true
 
   return {
     id: firstString(raw.id, raw.file_id),
@@ -73,17 +90,85 @@ function normalizeFileItem(raw) {
     size,
     url,
     mirrorPath,
+    truncated,
+  }
+}
+
+function summarizeReadDataCount(data) {
+  if (Array.isArray(data)) {
+    return `${data.length} item${data.length === 1 ? '' : 's'}`
+  }
+  if (!isPlainObject(data)) {
+    return ''
+  }
+  const arrayFields = ['files', 'items', 'messages', 'events', 'values', 'threads', 'tasks', 'lists', 'sheets']
+  for (const field of arrayFields) {
+    if (Array.isArray(data[field])) {
+      const n = data[field].length
+      return `${n} ${field}`
+    }
+  }
+  if (Number.isFinite(Number(data.items_count))) {
+    const n = Number(data.items_count)
+    return `${n} item${n === 1 ? '' : 's'}`
+  }
+  const title = firstString(data.name, data.title, data.summary)
+  if (title) {
+    return truncateText(title, 80)
+  }
+  return ''
+}
+
+function normalizeReadCallResult(raw, idx) {
+  if (!isPlainObject(raw)) {
+    return null
+  }
+  const id = firstString(raw.id)
+  const op = firstString(raw.op) || id || `Operation ${idx + 1}`
+  const errObj = isPlainObject(raw.error) ? raw.error : null
+  const errStr = typeof raw.error === 'string' && raw.error.trim() ? raw.error.trim() : ''
+  const hasError = Boolean(errObj || errStr)
+  const errorCode = errObj ? firstString(errObj.code) : ''
+  const errorStatus = errObj && Number.isFinite(Number(errObj.status)) ? Number(errObj.status) : null
+  const errorHint = errObj ? firstString(errObj.hint) : ''
+  const missingScopes = errObj
+    ? asArray(errObj.missing_scopes).filter((s) => typeof s === 'string' && s.trim())
+    : []
+  const truncated = raw.truncated === true || (!hasError && raw.complete === false)
+  const hasNextCursor = Boolean(firstString(raw.next_cursor))
+  const hint = firstString(raw.hint)
+  const dataSummary = !hasError ? summarizeReadDataCount(raw.data) : ''
+
+  return {
+    key: id || `${op}-${idx}`,
+    id,
+    op,
+    hasError,
+    errorCode,
+    errorStatus,
+    errorHint,
+    errorText: errStr ? truncateText(errStr, 120) : '',
+    missingScopes,
+    truncated,
+    hasNextCursor,
+    hint,
+    dataSummary,
   }
 }
 
 export function phraseFilesTool(arg) {
   try {
-    const parsed = isPlainObject(arg) ? arg : {}
-    const op = firstString(parsed.op)
+    const op = firstString(readArgField(arg, 'op'))
     if (op) {
       return { label: `Reading ${truncateText(op, 48)}`, state: 'running' }
     }
-    const q = firstString(parsed.query, parsed.q)
+    const calls = readArgField(arg, 'calls')
+    if (Array.isArray(calls) && calls.length > 0 && isPlainObject(calls[0]) && typeof calls[0].op === 'string') {
+      const firstOp = calls[0].op.trim()
+      const suffix = calls.length > 1 ? ` (+${calls.length - 1})` : ''
+      return { label: `Reading ${truncateText(firstOp, 40)}${suffix}`, state: 'running' }
+    }
+    const q = firstString(readArgField(arg, 'query'), readArgField(arg, 'q'))
     if (q) {
       return { label: `Searching files for "${truncateText(q, 40)}"`, state: 'running' }
     }
@@ -100,95 +185,107 @@ export function createFilesCard(omni) {
     render(props) {
       try {
         const safeProps = isPlainObject(props) ? props : {}
-        const toolName = firstString(safeProps.tool, safeProps.call && safeProps.call.name, 'drive_list')
-        const { data, list, args, text, isError, errorMessage } = parseToolPayload(
-          safeProps.content,
-          safeProps.argValue || safeProps.arg,
+        const done = Boolean(safeProps.done)
+        const toolName = normalizeToolName(
+          firstString(safeProps.tool, safeProps.call && safeProps.call.name, 'drive_list'),
         )
+        const { data, list, args, isError, errorMessage } = parseToolPayload(safeProps.content, safeProps.argValue, {
+          arg: safeProps.arg,
+          call: safeProps.call,
+          argKeys: FILES_ARG_KEYS,
+        })
         const obj = asObject(data)
-        const op = firstString(obj.op, args.op)
         const account = firstString(obj.account, args.account)
         const topMirrorPath = extractMirrorPathFromPayload(obj, args)
 
-        const nestedData = isPlainObject(obj.data) ? obj.data : obj
-        let rawFiles = asArray(nestedData.files || nestedData.value || obj.files || list)
-        if (
-          rawFiles.length === 0 &&
-          toolName !== 'workit_read' &&
-          (obj.name || obj.mime_type || obj.mimeType || obj.web_view_link)
-        ) {
-          rawFiles = [obj]
-        }
+        // Workit catalog read (`workit_read`) with real `results[]` envelope.
+        if (toolName === 'workit_read' || Array.isArray(obj.results)) {
+          const rawResults = asArray(obj.results).filter(isPlainObject)
+          const results = rawResults.map(normalizeReadCallResult).filter(Boolean).slice(0, 12)
+          const failedCount = results.filter((r) => r.hasError).length
+          const truncatedCount = results.filter((r) => r.truncated).length
+          const singleOp = firstString(
+            obj.op,
+            args.op,
+            results.length === 1 ? results[0].op : '',
+          )
+          const title = singleOp ? `Workit Read: ${singleOp}` : 'Workit Catalog Read'
 
-        const isFileShape =
-          toolName !== 'workit_read' ||
-          rawFiles.some((item) => isPlainObject(item) && (item.mime_type || item.mimeType || item.web_view_link || item.webViewLink || item.folder))
+          let badge = done ? 'Complete' : 'Running'
+          let badgeTone = done ? 'success' : 'info'
+          if (isError || (results.length > 0 && failedCount === results.length)) {
+            badge = 'Failed'
+            badgeTone = 'danger'
+          } else if (failedCount > 0) {
+            badge = `${failedCount} failed`
+            badgeTone = 'warning'
+          } else if (truncatedCount > 0) {
+            badge = 'Truncated'
+            badgeTone = 'warning'
+          } else if (done && results.length === 0) {
+            const legacySummary = summarizeReadDataCount(obj.data)
+            if (!legacySummary) {
+              badge = 'Empty'
+              badgeTone = 'neutral'
+            }
+          }
 
-        if (isFileShape && rawFiles.length > 0) {
-          const files = rawFiles.map(normalizeFileItem).filter(Boolean).slice(0, 12)
-          const hasMore = Boolean(firstString(obj.next_page_token, obj.nextPageToken, nestedData.nextPageToken))
-          const title = toolName === 'm365_files_list'
-            ? 'OneDrive Files'
-            : op
-              ? `Workit Read: ${op}`
-              : 'Google Drive'
+          const legacySummary = results.length === 0 ? summarizeReadDataCount(obj.data) : ''
 
           return h(
             Card,
             {
-              testId: 'files',
+              testId: 'workit-read',
               title,
-              badge: isError ? 'Failed' : `${files.length} file${files.length === 1 ? '' : 's'}`,
-              badgeTone: isError ? 'danger' : 'info',
+              badge,
+              badgeTone,
               subtitle: account || undefined,
             },
-            isError ? h(ErrorBanner, { message: errorMessage || 'Unable to list files.' }) : null,
-            h(
-              'div',
-              { style: styles.rowList },
-              files.map((file, idx) =>
-                h(
+            isError ? h(ErrorBanner, { message: errorMessage || 'Read operation failed.' }) : null,
+            results.length > 0
+              ? h(
                   'div',
-                  { key: file.id || `file-${idx}`, style: styles.row },
-                  h(
-                    'div',
-                    { style: styles.rowTop },
-                    h(
+                  { style: styles.rowList },
+                  results.map((res) => {
+                    const detailParts = []
+                    if (res.hasError) {
+                      if (res.errorCode) detailParts.push(res.errorCode)
+                      if (res.errorStatus) detailParts.push(`HTTP ${res.errorStatus}`)
+                      if (res.errorHint) detailParts.push(truncateText(res.errorHint, 120))
+                      else if (res.errorText) detailParts.push(res.errorText)
+                      if (res.missingScopes.length > 0) {
+                        detailParts.push(`Missing scopes: ${truncateText(res.missingScopes.join(', '), 100)}`)
+                      }
+                    } else {
+                      if (res.dataSummary) detailParts.push(res.dataSummary)
+                      if (res.hasNextCursor) detailParts.push('More pages available')
+                      if (res.hint) detailParts.push(truncateText(res.hint, 120))
+                    }
+                    const opBadge = res.hasError
+                      ? { label: 'Failed', tone: 'danger' }
+                      : res.truncated
+                        ? { label: 'Truncated', tone: 'warning' }
+                        : { label: 'OK', tone: 'success' }
+                    return h(
                       'div',
-                      { style: styles.titleGroup },
-                      h(Badge, { label: file.typeBadge.label, tone: file.typeBadge.tone }),
-                      h('span', { style: styles.title }, file.name),
-                    ),
-                    h(
-                      'div',
-                      { style: styles.actionsRow },
-                      file.mirrorPath
-                        ? h(PreviewButton, {
-                            omni,
-                            sessionId: safeProps.sessionId,
-                            relPath: file.mirrorPath,
-                            label: 'Preview',
-                          })
-                        : null,
-                      file.url
-                        ? h(SafeExternalLink, {
-                            href: file.url,
-                            label: 'Open',
-                            testId: 'file-open-link',
-                          })
-                        : null,
-                    ),
-                  ),
-                  file.modified || file.size
-                    ? h(
+                      { key: res.key, style: styles.row },
+                      h(
                         'div',
-                        { style: styles.muted },
-                        [file.modified ? `Modified ${file.modified}` : '', file.size].filter(Boolean).join(' · '),
-                      )
-                    : null,
-                ),
-              ),
-            ),
+                        { style: styles.rowTop },
+                        h('code', { style: styles.code }, res.op),
+                        h(Badge, { label: opBadge.label, tone: opBadge.tone }),
+                      ),
+                      detailParts.length > 0
+                        ? h('div', { style: styles.muted }, detailParts.join(' · '))
+                        : null,
+                    )
+                  }),
+                )
+              : legacySummary
+                ? h('div', { style: styles.muted }, legacySummary)
+                : !isError
+                  ? h('div', { style: styles.muted }, done ? 'No items returned.' : 'Reading workspace data…')
+                  : null,
             topMirrorPath
               ? h(
                   'div',
@@ -201,45 +298,96 @@ export function createFilesCard(omni) {
                   }),
                 )
               : null,
-            hasMore ? h('div', { style: styles.muted }, 'More files available (paginated)') : null,
           )
         }
 
-        // Generic clean summary for workit_read catalog reads or empty Drive lists
-        const summaryEntries = extractSafePreviewEntries(nestedData, 8)
-        const title = toolName === 'workit_read'
-          ? op
-            ? `Workit Read: ${op}`
-            : 'Workit Catalog Read'
-          : toolName === 'm365_files_list'
-            ? 'OneDrive Files'
-            : 'Google Drive'
+        // Google Drive tools (`drive_list`, `drive_search`, `drive_get`, `drive_read`).
+        const nestedData = isPlainObject(obj.data) ? obj.data : obj
+        let rawFiles = asArray(nestedData.files || nestedData.value || obj.files || list)
+        if (
+          rawFiles.length === 0 &&
+          (obj.name || obj.mime_type || obj.mimeType || obj.web_view_link || obj.file_id)
+        ) {
+          rawFiles = [obj]
+        }
+
+        const files = rawFiles.map(normalizeFileItem).filter(Boolean).slice(0, 12)
+        const hasMore = Boolean(firstString(obj.next_page_token, obj.nextPageToken, nestedData.nextPageToken))
+        const hasTruncatedFile = files.some((f) => f.truncated)
+
+        let badge = `${files.length} file${files.length === 1 ? '' : 's'}`
+        let badgeTone = 'info'
+        if (isError) {
+          badge = 'Failed'
+          badgeTone = 'danger'
+        } else if (hasTruncatedFile) {
+          badge = 'Truncated'
+          badgeTone = 'warning'
+        } else if (!done && files.length === 0) {
+          badge = 'Running'
+          badgeTone = 'info'
+        }
 
         return h(
           Card,
           {
-            testId: toolName === 'workit_read' ? 'workit-read' : 'files',
-            title,
-            badge: isError ? 'Failed' : safeProps.done ? 'Complete' : 'Running',
-            badgeTone: isError ? 'danger' : safeProps.done ? 'success' : 'info',
+            testId: 'files',
+            title: 'Google Drive',
+            badge,
+            badgeTone,
             subtitle: account || undefined,
           },
-          isError ? h(ErrorBanner, { message: errorMessage || 'Read operation failed.' }) : null,
-          summaryEntries.length > 0
+          isError ? h(ErrorBanner, { message: errorMessage || 'Unable to load files.' }) : null,
+          files.length > 0
             ? h(
                 'div',
                 { style: styles.rowList },
-                summaryEntries.map((entry) =>
+                files.map((file, idx) =>
                   h(
                     'div',
-                    { key: entry.key, style: styles.rowTop },
-                    h('code', { style: styles.code }, entry.key),
-                    h('span', { style: styles.muted }, entry.value),
+                    { key: file.id || `file-${idx}`, style: styles.row },
+                    h(
+                      'div',
+                      { style: styles.rowTop },
+                      h(
+                        'div',
+                        { style: styles.titleGroup },
+                        h(Badge, { label: file.typeBadge.label, tone: file.typeBadge.tone }),
+                        h('span', { style: styles.title }, file.name),
+                        file.truncated ? h(Badge, { label: 'Truncated', tone: 'warning' }) : null,
+                      ),
+                      h(
+                        'div',
+                        { style: styles.actionsRow },
+                        file.mirrorPath
+                          ? h(PreviewButton, {
+                              omni,
+                              sessionId: safeProps.sessionId,
+                              relPath: file.mirrorPath,
+                              label: 'Preview',
+                            })
+                          : null,
+                        file.url
+                          ? h(SafeExternalLink, {
+                              href: file.url,
+                              label: 'Open',
+                              testId: 'file-open-link',
+                            })
+                          : null,
+                      ),
+                    ),
+                    file.modified || file.size
+                      ? h(
+                          'div',
+                          { style: styles.muted },
+                          [file.modified ? `Modified ${file.modified}` : '', file.size].filter(Boolean).join(' · '),
+                        )
+                      : null,
                   ),
                 ),
               )
             : !isError
-              ? h('div', { style: styles.muted }, text ? truncateText(text, 220) : 'No items returned.')
+              ? h('div', { style: styles.muted }, done ? 'No files found.' : 'Loading files…')
               : null,
           topMirrorPath
             ? h(
@@ -253,6 +401,7 @@ export function createFilesCard(omni) {
                 }),
               )
             : null,
+          hasMore ? h('div', { style: styles.muted }, 'More files available (paginated)') : null,
         )
       } catch {
         return null

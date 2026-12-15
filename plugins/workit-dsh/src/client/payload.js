@@ -1,7 +1,41 @@
-const SENSITIVE_KEY_RE =
-  /(?:^|[_-])(token|access_token|refresh_token|id_token|password|passwd|authorization|auth_header|bearer|cookie|credential|credentials|private_key|api_key|apikey|client_key|master_key)(?:$|[_-])/i
+export const WORKIT_MCP_PREFIX = 'mcp__workit__'
 
-const SENSITIVE_SUBSTR_RE = /token|password|passwd|credential|cookie|bearer|private_key|api_key/i
+const SENSITIVE_KEY_RE =
+  /(?:^|[_-])(token|access_token|refresh_token|id_token|secret|client_secret|password|passwd|authorization|auth_header|bearer|cookie|credential|credentials|private_key|api_key|apikey|client_key|master_key)(?:$|[_-])/i
+
+const SENSITIVE_SUBSTR_RE = /token|secret|password|passwd|credential|cookie|bearer|private_key|api_key/i
+
+export function normalizeToolName(rawName) {
+  if (typeof rawName !== 'string') {
+    return ''
+  }
+  const trimmed = rawName.trim()
+  if (trimmed.startsWith(WORKIT_MCP_PREFIX)) {
+    return trimmed.slice(WORKIT_MCP_PREFIX.length)
+  }
+  return trimmed
+}
+
+export function expandWorkitToolNames(bareNames) {
+  const out = []
+  const seen = new Set()
+  for (const name of bareNames) {
+    if (typeof name !== 'string' || !name.trim()) {
+      continue
+    }
+    const bare = normalizeToolName(name)
+    const mounted = `${WORKIT_MCP_PREFIX}${bare}`
+    if (!seen.has(mounted)) {
+      seen.add(mounted)
+      out.push(mounted)
+    }
+    if (!seen.has(bare)) {
+      seen.add(bare)
+      out.push(bare)
+    }
+  }
+  return out
+}
 
 export function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
@@ -15,10 +49,14 @@ export function asArray(value) {
   return Array.isArray(value) ? value : []
 }
 
+/**
+ * Returns the first non-empty string, trimming only outer ASCII spaces while
+ * leaving control characters intact so downstream URL/path validators reject them.
+ */
 export function firstString(...values) {
   for (const val of values) {
-    if (typeof val === 'string' && val.trim()) {
-      return val.trim()
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val.replace(/^ +| +$/g, '')
     }
   }
   return ''
@@ -77,6 +115,113 @@ export function isSensitiveKey(key) {
   return SENSITIVE_KEY_RE.test(key) || SENSITIVE_SUBSTR_RE.test(key)
 }
 
+function tryParseJsonString(raw) {
+  if (typeof raw !== 'string') {
+    return { parsed: null, ok: false }
+  }
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return { parsed: null, ok: false }
+  }
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+    return { parsed: null, ok: false }
+  }
+  try {
+    return { parsed: JSON.parse(trimmed), ok: true }
+  } catch {
+    return { parsed: null, ok: false }
+  }
+}
+
+/**
+ * Reads a single argument field from either a DSH getter function (`arg(key)` /
+ * `argValue(key)`) or a plain object fallback. Never throws.
+ *
+ * @param {unknown} argSource
+ * @param {string} key
+ * @returns {unknown}
+ */
+export function readArgField(argSource, key) {
+  if (!argSource || typeof key !== 'string' || !key) {
+    return undefined
+  }
+  if (typeof argSource === 'function') {
+    try {
+      return argSource(key)
+    } catch {
+      return undefined
+    }
+  }
+  if (isPlainObject(argSource)) {
+    return argSource[key]
+  }
+  return undefined
+}
+
+function coerceStructuredArgValue(key, rawValue) {
+  if (rawValue === undefined || rawValue === null) {
+    return undefined
+  }
+  if (typeof rawValue !== 'string') {
+    return rawValue
+  }
+  const trimmed = rawValue.trim()
+  if (key === 'dry_run' || key === 'check' || key === 'readonly' || key === 'export_docx') {
+    if (trimmed === 'true') return true
+    if (trimmed === 'false') return false
+  }
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    const res = tryParseJsonString(trimmed)
+    if (res.ok) {
+      return res.parsed
+    }
+  }
+  return rawValue
+}
+
+/**
+ * Extracts known argument keys from DSH `argValue` / `arg` getter functions
+ * (or plain objects / JSON strings). Never throws.
+ *
+ * @param {unknown} argValue
+ * @param {unknown} arg
+ * @param {string[]} [knownKeys]
+ * @returns {Record<string, unknown>}
+ */
+export function extractToolArgs(argValue, arg = null, knownKeys = []) {
+  const out = {}
+
+  const seedFrom = (source) => {
+    if (isPlainObject(source)) {
+      Object.assign(out, source)
+    } else if (typeof source === 'string') {
+      const res = tryParseJsonString(source)
+      if (res.ok && isPlainObject(res.parsed)) {
+        Object.assign(out, res.parsed)
+      }
+    }
+  }
+
+  seedFrom(arg)
+  seedFrom(argValue)
+
+  if (Array.isArray(knownKeys)) {
+    for (const key of knownKeys) {
+      const fromVal = readArgField(argValue, key)
+      if (fromVal !== undefined) {
+        out[key] = coerceStructuredArgValue(key, fromVal)
+        continue
+      }
+      const fromArg = readArgField(arg, key)
+      if (fromArg !== undefined) {
+        out[key] = coerceStructuredArgValue(key, fromArg)
+      }
+    }
+  }
+
+  return out
+}
+
 /**
  * Returns a shallow sanitized copy of an object with sensitive fields omitted
  * and values converted to safe short strings for display.
@@ -122,59 +267,32 @@ export function extractSafePreviewEntries(obj, maxEntries = 8) {
   return entries
 }
 
-function tryParseJsonString(raw) {
-  if (typeof raw !== 'string') {
-    return { parsed: null, ok: false }
-  }
-  const trimmed = raw.trim()
-  if (!trimmed) {
-    return { parsed: null, ok: false }
-  }
-  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
-    return { parsed: null, ok: false }
-  }
-  try {
-    return { parsed: JSON.parse(trimmed), ok: true }
-  } catch {
-    return { parsed: null, ok: false }
-  }
-}
-
 /**
- * Safely parses tool output content and argValue into a normalized object.
+ * Safely parses tool output content, DSH `argValue`/`arg` getters, and `call.isError`.
+ * Never exposes raw text fallback for display or unfiltered error text on JSON payloads.
  * Never throws regardless of malformed JSON, null, partial strings, or error shapes.
  *
  * @param {unknown} content
  * @param {unknown} [argValue]
+ * @param {{ arg?: unknown, call?: unknown, argKeys?: string[] }} [options]
  * @returns {{
  *   data: Record<string, unknown> | null,
  *   list: unknown[] | null,
  *   args: Record<string, unknown>,
- *   text: string,
  *   isError: boolean,
  *   errorMessage: string,
  *   parseFailed: boolean,
  * }}
  */
-export function parseToolPayload(content, argValue = null) {
-  const args = (() => {
-    if (isPlainObject(argValue)) {
-      return argValue
-    }
-    if (typeof argValue === 'string') {
-      const res = tryParseJsonString(argValue)
-      if (res.ok && isPlainObject(res.parsed)) {
-        return res.parsed
-      }
-    }
-    return {}
-  })()
+export function parseToolPayload(content, argValue = null, options = {}) {
+  const safeOpts = isPlainObject(options) ? options : {}
+  const args = extractToolArgs(argValue, safeOpts.arg || null, safeOpts.argKeys || [])
+  const callObj = isPlainObject(safeOpts.call) ? safeOpts.call : null
 
-  let rawText = ''
   let data = null
   let list = null
   let parseFailed = false
-  let isError = false
+  let isError = Boolean(callObj && (callObj.isError === true || callObj.is_error === true))
 
   const inspectStructured = (obj) => {
     if (!isPlainObject(obj)) {
@@ -196,16 +314,16 @@ export function parseToolPayload(content, argValue = null) {
           texts.push(item)
         }
       }
-      rawText = texts.join('\n').trim()
-      if (rawText) {
-        const res = tryParseJsonString(rawText)
+      const joined = texts.join('\n').trim()
+      if (joined) {
+        const res = tryParseJsonString(joined)
         if (res.ok) {
           if (isPlainObject(res.parsed)) {
             data = res.parsed
           } else if (Array.isArray(res.parsed)) {
             list = res.parsed
           }
-        } else if (rawText.startsWith('{') || rawText.startsWith('[')) {
+        } else if (joined.startsWith('{') || joined.startsWith('[')) {
           parseFailed = true
         }
       }
@@ -216,15 +334,15 @@ export function parseToolPayload(content, argValue = null) {
 
   try {
     if (typeof content === 'string') {
-      rawText = content.trim()
-      const res = tryParseJsonString(rawText)
+      const trimmed = content.trim()
+      const res = tryParseJsonString(trimmed)
       if (res.ok) {
         if (isPlainObject(res.parsed)) {
           inspectStructured(res.parsed)
         } else if (Array.isArray(res.parsed)) {
           list = res.parsed
         }
-      } else if (rawText.startsWith('{') || rawText.startsWith('[')) {
+      } else if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
         parseFailed = true
       }
     } else if (Array.isArray(content)) {
@@ -237,15 +355,15 @@ export function parseToolPayload(content, argValue = null) {
         }
       }
       if (texts.length > 0) {
-        rawText = texts.join('\n').trim()
-        const res = tryParseJsonString(rawText)
+        const joined = texts.join('\n').trim()
+        const res = tryParseJsonString(joined)
         if (res.ok) {
           if (isPlainObject(res.parsed)) {
             inspectStructured(res.parsed)
           } else if (Array.isArray(res.parsed)) {
             list = res.parsed
           }
-        } else if (rawText.startsWith('{') || rawText.startsWith('[')) {
+        } else if (joined.startsWith('{') || joined.startsWith('[')) {
           parseFailed = true
         }
       } else {
@@ -262,24 +380,29 @@ export function parseToolPayload(content, argValue = null) {
   if (data) {
     if (typeof data.error === 'string' && data.error.trim()) {
       isError = true
-      errorMessage = data.error.trim()
+      const errStr = data.error.trim()
+      if (!errStr.startsWith('{') && !errStr.startsWith('[')) {
+        errorMessage = truncateText(errStr, 200)
+      }
     } else if (isPlainObject(data.error)) {
       isError = true
-      errorMessage = firstString(data.error.message, data.error.code, data.error.hint)
+      const rawErrMsg = firstString(data.error.message, data.error.code, data.error.hint)
+      if (rawErrMsg && !rawErrMsg.trim().startsWith('{') && !rawErrMsg.trim().startsWith('[')) {
+        errorMessage = truncateText(rawErrMsg, 200)
+      }
     } else if (data.outcome === 'rejected' || data.outcome === 'failed') {
       isError = true
-      errorMessage = firstString(data.message, data.reason)
+      const rawMsg = firstString(data.message, data.reason)
+      if (rawMsg && !rawMsg.trim().startsWith('{') && !rawMsg.trim().startsWith('[')) {
+        errorMessage = truncateText(rawMsg, 200)
+      }
     }
-  }
-  if (!errorMessage && isError && rawText) {
-    errorMessage = truncateText(rawText, 240)
   }
 
   return {
     data,
     list,
     args,
-    text: rawText,
     isError,
     errorMessage,
     parseFailed,

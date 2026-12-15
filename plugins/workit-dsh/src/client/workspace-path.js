@@ -17,16 +17,17 @@ const PREVIEWABLE_EXTENSIONS = new Set([
 
 /**
  * Sanitizes a display filename while keeping its extension readable.
+ * Rejects control characters before trimming.
  *
  * @param {unknown} rawName
  * @returns {string}
  */
 export function sanitizeFilename(rawName) {
-  if (typeof rawName !== 'string') {
+  if (typeof rawName !== 'string' || CONTROL_CHAR_RE.test(rawName)) {
     return ''
   }
   const trimmed = rawName.trim()
-  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) {
+  if (!trimmed) {
     return ''
   }
   const base = trimmed.replace(/\\/g, '/').split('/').pop() || ''
@@ -64,21 +65,25 @@ function validateWorkitSubsegments(tailSegments) {
 /**
  * Validates and normalizes a workspace-relative `.workit/docs/...` path for
  * `omni.openWorkspaceFile(sessionId, relPath)`.
- * Rejects control chars, leading `/`, Windows drive prefixes, `..` traversal,
- * hidden/meta segments inside `.workit/docs/`, and non-`.workit/docs/` paths.
+ * Strictly rejects control chars (before trimming), leading `/`, Windows drive
+ * prefixes, `..` traversal, hidden/meta segments inside `.workit/docs/`, and
+ * non-`.workit/docs/` or absolute paths.
  *
  * @param {unknown} rawPath
  * @returns {string | null}
  */
 export function normalizeWorkitRelPath(rawPath) {
-  if (typeof rawPath !== 'string') {
+  if (typeof rawPath !== 'string' || CONTROL_CHAR_RE.test(rawPath)) {
     return null
   }
   const trimmed = rawPath.trim()
-  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) {
+  if (!trimmed) {
     return null
   }
   if (trimmed.startsWith('/') || trimmed.startsWith('\\')) {
+    return null
+  }
+  if (WINDOWS_DRIVE_RE.test(trimmed)) {
     return null
   }
   const normalized = trimmed.replace(/\\/g, '/')
@@ -110,19 +115,21 @@ export function normalizeWorkitRelPath(rawPath) {
 }
 
 /**
- * Inspects an absolute or workspace path (from DSH document preview actions slot)
- * and extracts normalized `.workit/docs/...` metadata ONLY if the path contains
- * a valid `/.workit/docs/<file>` segment without traversal or `.meta/` files.
+ * Reserved strictly for the `sidebar.right.tab.document.actions` slot.
+ * Inspects an absolute document path and extracts normalized `.workit/docs/...`
+ * metadata ONLY if the path contains a single unambiguous `/.workit/docs/<file>`
+ * marker, with no control characters (checked before trimming), no traversal,
+ * no `.meta` ancestor or child segments, and no duplicate markers.
  *
  * @param {unknown} absolutePath
  * @returns {{ relPath: string, filename: string, extension: string } | null}
  */
 export function extractWorkitDocFromAbsolutePath(absolutePath) {
-  if (typeof absolutePath !== 'string') {
+  if (typeof absolutePath !== 'string' || CONTROL_CHAR_RE.test(absolutePath)) {
     return null
   }
   const trimmed = absolutePath.trim()
-  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) {
+  if (!trimmed) {
     return null
   }
   const normalized = trimmed.replace(/\\/g, '/')
@@ -133,16 +140,24 @@ export function extractWorkitDocFromAbsolutePath(absolutePath) {
       return null
     }
   }
-  let markerIndex = -1
+  const markerIndices = []
   for (let i = 0; i < parts.length - 1; i += 1) {
     if (parts[i] === '.workit' && parts[i + 1] === 'docs') {
-      markerIndex = i
+      markerIndices.push(i)
     }
   }
-  if (markerIndex < 0) {
+  // Require a single unambiguous `.workit/docs` marker.
+  if (markerIndices.length !== 1) {
     return null
   }
-  const rawTail = parts.slice(markerIndex + 2).filter((s) => s !== '')
+  const markerIndex = markerIndices[0]
+  // Reject paths nested below any `.meta` directory.
+  for (let i = 0; i < markerIndex; i += 1) {
+    if (parts[i] === '.meta') {
+      return null
+    }
+  }
+  const rawTail = parts.slice(markerIndex + 2)
   const tail = validateWorkitSubsegments(rawTail)
   if (!tail) {
     return null
@@ -172,7 +187,9 @@ export function isPreviewableDocPath(relPath) {
 }
 
 /**
- * Extracts a validated `.workit/docs/...` relative path from tool payload or args.
+ * Extracts a strictly validated workspace-relative `.workit/docs/...` path from
+ * tool payload or args. Uses ONLY `normalizeWorkitRelPath` and never falls back
+ * to absolute-path extraction.
  *
  * @param {Record<string, unknown> | null} payload
  * @param {Record<string, unknown> | null} [argValue]
@@ -217,11 +234,6 @@ export function extractMirrorPathFromPayload(payload, argValue = null) {
     if (rel) {
       return rel
     }
-    // Also allow extracting `.workit/docs/...` from an absolute workspace mirror path.
-    const extracted = extractWorkitDocFromAbsolutePath(candidate)
-    if (extracted) {
-      return extracted.relPath
-    }
   }
   return null
 }
@@ -241,7 +253,7 @@ export function openWorkitPreview(omni, sessionId, rawRelPath, options) {
   if (!omni || typeof omni.openWorkspaceFile !== 'function') {
     return false
   }
-  if (typeof sessionId !== 'string' || !sessionId.trim() || CONTROL_CHAR_RE.test(sessionId)) {
+  if (typeof sessionId !== 'string' || CONTROL_CHAR_RE.test(sessionId) || !sessionId.trim()) {
     return false
   }
   const relPath = normalizeWorkitRelPath(rawRelPath)
