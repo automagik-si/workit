@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/mail"
 	"strings"
 	"sync"
@@ -31,8 +32,8 @@ const (
 	gmailSearchMetadataWorkers = 4
 	defaultGoogleExportDoc     = "text/plain"
 	defaultGoogleExportCSV     = "text/csv"
-	descGoogleAccount          = "Optional connected Google account email (for example \"alice@example.com\"). Required only when more than one Google account is connected; defaults to the sole connected Google account."
-	descM365Account            = "Optional connected Microsoft 365 account email (for example \"alice@contoso.com\"). Required only when more than one Microsoft 365 account is connected; defaults to the sole connected Microsoft 365 account."
+	descGoogleAccount          = "Optional connected Google account email (for example \"user@example.com\"). Required only when more than one Google account is connected; defaults to the sole connected Google account."
+	descM365Account            = "Optional connected Microsoft 365 account email (for example \"user@contoso.com\"). Required only when more than one Microsoft 365 account is connected; defaults to the sole connected Microsoft 365 account."
 )
 
 var (
@@ -160,11 +161,11 @@ func newToolRegistry(
 				"services": map[string]any{
 					"type":        "array",
 					"items":       map[string]any{"type": paramTypeString},
-					"description": "Optional list of service names to authorize (for example [\"gmail\", \"drive\", \"calendar\"] or [\"drive_file\"]). Defaults to [\"drive_file\"] for Google; ignored for read-only Microsoft 365.",
+					"description": "Optional list of Google service names to authorize (for example [\"gmail\", \"drive\", \"calendar\"] or [\"drive_file\"]). Defaults to [\"drive_file\"] (write-capable drive.file scope) for Google when omitted, which conflicts with explicit readonly=true; for read-only Google access pass read-only services such as {\"provider\":\"google\",\"services\":[\"drive\"],\"readonly\":true}. Ignored for read-only Microsoft 365.",
 				},
 				"readonly": map[string]any{
 					"type":        paramTypeBoolean,
-					"description": "Whether to request read-only OAuth scopes. Defaults to true when omitted; set false for Google read-write scopes (cannot be false for m365 or true with \"drive_file\").",
+					"description": "Controls Google OAuth scope mode. When omitted, standard Google services (such as \"drive\", \"gmail\", \"calendar\") use read-only scopes, while omitted services or \"drive_file\" request the write-capable drive.file scope. When explicitly true, enforces strictly read-only scopes and rejects \"drive_file\" (including omitted services); for example {\"provider\":\"google\",\"services\":[\"drive\"],\"readonly\":true}. Set false for Google read-write scopes (rejected for m365).",
 				},
 			}, "provider"),
 			Annotations: toolAnnotations(false, false, false, true),
@@ -232,7 +233,7 @@ func newToolRegistry(
 						},
 						"fields": map[string]any{
 							"type":        paramTypeString,
-							"description": "Optional Google API partial-response field selector (for example \"messages(id,threadId)\"). Pagination cursors are injected and returned automatically in next_cursor without requesting nextPageToken.",
+							"description": "Google API partial-response field selector (for example \"messages(id,threadId)\"). Optional for most ops, but required for some ops (check workit_describe.requires_fields). Pagination cursors are injected and returned automatically in next_cursor without requesting nextPageToken; follow-up calls using cursor must reuse the same args and fields projection.",
 						},
 						"cursor": map[string]any{
 							"type":        paramTypeString,
@@ -336,7 +337,7 @@ func newToolRegistry(
 		},
 		{
 			Name:        "gmail_search",
-			Description: "Search Gmail messages in the caller's connected Google account, returning message IDs enriched with From, Subject, Date, and snippet metadata by default.",
+			Description: "Search Gmail messages in the caller's connected Google account, returning message IDs enriched with From, Subject, Date, and snippet (when returned by Gmail) metadata by default.",
 			InputSchema: objectSchema(map[string]any{
 				"account": map[string]any{
 					"type":        paramTypeString,
@@ -344,17 +345,17 @@ func newToolRegistry(
 				},
 				"query": map[string]any{
 					"type":        paramTypeString,
-					"description": "Optional Gmail search query using standard Gmail operators (for example \"from:alice@example.com is:unread newer_than:7d\"). Lists recent messages when omitted.",
+					"description": "Optional Gmail search query using standard Gmail operators (for example \"from:billing@example.com is:unread newer_than:7d\"). Lists recent messages when omitted.",
 				},
 				"max_results": map[string]any{
 					"type":        paramTypeInteger,
 					"minimum":     1,
-					"maximum":     maxGmailSearchResults,
-					"description": "Optional maximum number of messages to return (1 to 25; defaults to 10).",
+					"maximum":     maxToolListLimit,
+					"description": "Optional maximum number of messages to return (defaults to 10). Capped at 25 when include_metadata is true and 100 when include_metadata is false; use workit_read for larger paginated searches.",
 				},
 				"include_metadata": map[string]any{
 					"type":        paramTypeBoolean,
-					"description": "When true (default), fetches From, Subject, Date, and snippet metadata for each matched message. Set false to return only id and thread_id.",
+					"description": "When true (default), fetches From, Subject, and Date headers (plus snippet when returned by Gmail) for each matched message and caps max_results at 25. Set false to return only id and thread_id with max_results up to 100.",
 				},
 			}),
 			Annotations: toolAnnotations(true, false, true, true),
@@ -397,7 +398,7 @@ func newToolRegistry(
 				},
 				"time_min": map[string]any{
 					"type":        paramTypeString,
-					"description": "Optional inclusive lower bound for event end time in RFC 3339 format with timezone offset (for example \"2026-12-09T00:00:00Z\").",
+					"description": "Optional exclusive lower bound for event end time in RFC 3339 format with timezone offset (for example \"2026-12-09T00:00:00Z\"); events ending at or before time_min are excluded.",
 				},
 				"time_max": map[string]any{
 					"type":        paramTypeString,
@@ -422,7 +423,7 @@ func newToolRegistry(
 				},
 				"query": map[string]any{
 					"type":        paramTypeString,
-					"description": "Optional Outlook search string (for example \"quarterly report\" or \"from:alice@contoso.com\"). Returns recent messages when omitted.",
+					"description": "Optional Outlook search string (for example \"quarterly report\" or \"from:finance@contoso.com\"). Returns recent messages when omitted.",
 				},
 				"top": map[string]any{
 					"type":        paramTypeInteger,
@@ -486,7 +487,7 @@ func newToolRegistry(
 				"users": map[string]any{
 					"type":        "array",
 					"items":       map[string]any{"type": paramTypeString},
-					"description": "Non-empty list of Microsoft 365 user email addresses or UPNs to check (for example [\"alice@contoso.com\", \"bob@contoso.com\"]).",
+					"description": "Non-empty list of Microsoft 365 user email addresses or UPNs to check (for example [\"ops@contoso.com\", \"team@contoso.com\"]).",
 				},
 				"from": map[string]any{
 					"type":        paramTypeString,
@@ -511,11 +512,11 @@ func newToolRegistry(
 				},
 				"to": map[string]any{
 					"type":        paramTypeString,
-					"description": "Recipient email address or RFC 5322 comma-separated list (for example \"bob@example.com\" or \"Bob <bob@example.com>\").",
+					"description": "Recipient email address or RFC 5322 comma-separated list (for example \"team@example.com\" or \"Operations Team <ops@example.com>\").",
 				},
 				"cc": map[string]any{
 					"type":        paramTypeString,
-					"description": "Optional CC recipient email address or RFC 5322 comma-separated list (for example \"carol@example.com\").",
+					"description": "Optional CC recipient email address or RFC 5322 comma-separated list (for example \"finance@example.com\").",
 				},
 				"subject": map[string]any{
 					"type":        paramTypeString,
@@ -578,7 +579,7 @@ func newToolRegistry(
 				"attendees": map[string]any{
 					"type":        "array",
 					"items":       map[string]any{"type": paramTypeString},
-					"description": "Optional list of attendee email addresses to invite (for example [\"bob@example.com\"]).",
+					"description": "Optional list of attendee email addresses to invite (for example [\"team@example.com\"]).",
 				},
 			}, "summary", "start", "end"),
 			Annotations: toolAnnotations(false, true, false, true),
@@ -1045,7 +1046,11 @@ type gmailSearchMessage struct {
 	MetadataError string `json:"metadata_error,omitempty"`
 }
 
-func clampGmailSearchLimit(val int64) int64 {
+func clampGmailSearchLimit(val int64, includeMetadata bool) int64 {
+	if !includeMetadata {
+		return clampLimit(val)
+	}
+
 	if val <= 0 {
 		return defaultToolListLimit
 	}
@@ -1073,7 +1078,9 @@ func (r *toolRegistry) toolGmailSearch(ctx context.Context, claims TokenClaims, 
 		return nil, err
 	}
 
-	call := svc.Users.Messages.List("me").MaxResults(clampGmailSearchLimit(args.MaxResults)).Context(ctx)
+	includeMetadata := args.IncludeMetadata == nil || *args.IncludeMetadata
+
+	call := svc.Users.Messages.List("me").MaxResults(clampGmailSearchLimit(args.MaxResults, includeMetadata)).Context(ctx)
 	if q := strings.TrimSpace(args.Query); q != "" {
 		call = call.Q(q)
 	}
@@ -1095,7 +1102,6 @@ func (r *toolRegistry) toolGmailSearch(ctx context.Context, claims TokenClaims, 
 		})
 	}
 
-	includeMetadata := args.IncludeMetadata == nil || *args.IncludeMetadata
 	if includeMetadata && len(messages) > 0 {
 		if metaErr := fetchGmailSearchMetadata(ctx, svc, messages); metaErr != nil {
 			return nil, metaErr
@@ -1164,7 +1170,7 @@ func fetchGmailSearchMetadata(ctx context.Context, svc *gmail.Service, messages 
 						return
 					}
 
-					messages[idx].MetadataError = metaErr.Error()
+					messages[idx].MetadataError = classifyGmailMetadataError(metaErr)
 
 					continue
 				}
@@ -1181,6 +1187,22 @@ func fetchGmailSearchMetadata(ctx context.Context, svc *gmail.Service, messages 
 	}
 
 	return nil
+}
+
+func classifyGmailMetadataError(err error) string {
+	var apiErr *gapi.Error
+	if errors.As(err, &apiErr) {
+		switch apiErr.Code {
+		case http.StatusNotFound:
+			return "not_found"
+		case http.StatusForbidden:
+			return "permission_denied"
+		case http.StatusTooManyRequests:
+			return "rate_limited"
+		}
+	}
+
+	return "metadata_unavailable"
 }
 
 func applyGmailSearchMetadata(dst *gmailSearchMessage, meta *gmail.Message) {

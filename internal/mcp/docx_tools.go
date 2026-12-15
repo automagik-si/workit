@@ -146,7 +146,7 @@ func (r *toolRegistry) registerArtifactTools(artifacts *artifactStore) {
 				},
 				"author": map[string]any{
 					"type":        paramTypeString,
-					"description": "Optional OOXML tracked-change author name (for example \"Alice Smith\"). Defaults to the source artifact's connected account email or \"Workit\".",
+					"description": "Optional OOXML tracked-change author name (for example \"Legal Reviewer\"). Defaults to the source artifact's connected account email or \"Workit\".",
 				},
 				"filename": map[string]any{
 					"type":        paramTypeString,
@@ -183,7 +183,7 @@ func (r *toolRegistry) registerArtifactTools(artifacts *artifactStore) {
 			InputSchema: objectSchema(map[string]any{
 				"account": map[string]any{
 					"type":        paramTypeString,
-					"description": "Optional connected Google account email (for example \"alice@example.com\"). Defaults to the artifact's source Google account or the sole connected Google account.",
+					"description": "Optional connected Google account email (for example \"user@example.com\"). Defaults to the artifact's source Google account or the sole connected Google account.",
 				},
 				"artifact_id": map[string]any{
 					"type":        paramTypeString,

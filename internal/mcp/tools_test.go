@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/mail"
@@ -13,9 +14,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	gapi "google.golang.org/api/googleapi"
 )
 
 func callMCPTool(
@@ -1047,9 +1051,38 @@ func TestTools_AllParametersDescribedAndAnnotated(t *testing.T) {
 	tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
 	sess := initializeTestSession(t, srv, tok)
 
-	defs := listMCPTools(t, srv, tok, sess)
-	if len(defs) != 21 {
-		t.Fatalf("expected 21 registered tools with Google + M365 enabled, got %d", len(defs))
+	listReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`))
+	listReq.Header.Set("Authorization", "Bearer "+tok)
+	listReq.Header.Set(headerMCPSessionID, sess)
+
+	listRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(listRec, listReq)
+
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("tools/list HTTP %d: %s", listRec.Code, listRec.Body.String())
+	}
+
+	var rawListResp struct {
+		Result struct {
+			Tools []map[string]any `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &rawListResp); err != nil {
+		t.Fatalf("decode raw tools/list: %v", err)
+	}
+
+	var typedListResp struct {
+		Result struct {
+			Tools []mcpToolDefinition `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &typedListResp); err != nil {
+		t.Fatalf("decode typed tools/list: %v", err)
+	}
+
+	defs := typedListResp.Result.Tools
+	if len(defs) != 21 || len(rawListResp.Result.Tools) != 21 {
+		t.Fatalf("expected 21 registered tools with Google + M365 enabled, got typed=%d raw=%d", len(defs), len(rawListResp.Result.Tools))
 	}
 
 	type wantHint struct {
@@ -1119,6 +1152,18 @@ func TestTools_AllParametersDescribedAndAnnotated(t *testing.T) {
 				checkSchemaProps(toolName, path+"[]", itemSchema)
 			}
 		}
+
+		if rawAddl, ok := schema["additionalProperties"]; ok {
+			if addlSchema, ok := rawAddl.(map[string]any); ok {
+				checkSchemaProps(toolName, path+".*", addlSchema)
+			}
+		}
+	}
+
+	rawToolsByName := make(map[string]map[string]any, len(rawListResp.Result.Tools))
+	for _, rawTool := range rawListResp.Result.Tools {
+		name, _ := rawTool["name"].(string)
+		rawToolsByName[name] = rawTool
 	}
 
 	seen := make(map[string]bool, len(defs))
@@ -1137,19 +1182,50 @@ func TestTools_AllParametersDescribedAndAnnotated(t *testing.T) {
 				t.Errorf("%s: annotations must explicitly set all four boolean hints, got %+v", def.Name, def.Annotations)
 			} else if want, ok := expectedAnnotations[def.Name]; !ok {
 				t.Errorf("%s: unexpected tool not listed in expectedAnnotations", def.Name)
-			} else if *def.Annotations.ReadOnlyHint != want.readOnly ||
-				*def.Annotations.DestructiveHint != want.destructive ||
-				*def.Annotations.IdempotentHint != want.idempotent ||
-				*def.Annotations.OpenWorldHint != want.openWorld {
-				t.Errorf(
-					"%s: annotations = {readOnly:%v destructive:%v idempotent:%v openWorld:%v}, want %+v",
-					def.Name,
-					*def.Annotations.ReadOnlyHint,
-					*def.Annotations.DestructiveHint,
-					*def.Annotations.IdempotentHint,
-					*def.Annotations.OpenWorldHint,
-					want,
-				)
+			} else {
+				if *def.Annotations.ReadOnlyHint != want.readOnly ||
+					*def.Annotations.DestructiveHint != want.destructive ||
+					*def.Annotations.IdempotentHint != want.idempotent ||
+					*def.Annotations.OpenWorldHint != want.openWorld {
+					t.Errorf(
+						"%s: annotations = {readOnly:%v destructive:%v idempotent:%v openWorld:%v}, want %+v",
+						def.Name,
+						*def.Annotations.ReadOnlyHint,
+						*def.Annotations.DestructiveHint,
+						*def.Annotations.IdempotentHint,
+						*def.Annotations.OpenWorldHint,
+						want,
+					)
+				}
+
+				// Verify the exact MCP 2025-03-26 camelCase keys on the raw JSON wire payload.
+				rawAnn, ok := rawToolsByName[def.Name]["annotations"].(map[string]any)
+				if !ok {
+					t.Errorf("%s: raw wire annotations is %T, want JSON object", def.Name, rawToolsByName[def.Name]["annotations"])
+				} else {
+					wantWire := map[string]bool{
+						"readOnlyHint":    want.readOnly,
+						"destructiveHint": want.destructive,
+						"idempotentHint":  want.idempotent,
+						"openWorldHint":   want.openWorld,
+					}
+					if len(rawAnn) != len(wantWire) {
+						t.Errorf("%s: raw wire annotations has %d keys (%v), want exactly %d", def.Name, len(rawAnn), rawAnn, len(wantWire))
+					}
+
+					for wireKey, wantVal := range wantWire {
+						gotRaw, exists := rawAnn[wireKey]
+						if !exists {
+							t.Errorf("%s: raw wire annotations missing JSON key %q", def.Name, wireKey)
+							continue
+						}
+
+						gotBool, isBool := gotRaw.(bool)
+						if !isBool || gotBool != wantVal {
+							t.Errorf("%s: raw wire annotations[%q] = %#v, want %v", def.Name, wireKey, gotRaw, wantVal)
+						}
+					}
+				}
 			}
 		}
 
@@ -1164,12 +1240,65 @@ func TestTools_AllParametersDescribedAndAnnotated(t *testing.T) {
 				t.Errorf("workit_read description should document automatic next_cursor pagination: %s", def.Description)
 			}
 		}
+
+		if def.Name == "gmail_search" {
+			props, _ := def.InputSchema["properties"].(map[string]any)
+
+			maxProp, _ := props["max_results"].(map[string]any)
+			if gotMax, _ := maxProp["maximum"].(float64); gotMax != maxToolListLimit {
+				t.Errorf("gmail_search.max_results schema maximum = %v, want %d", maxProp["maximum"], maxToolListLimit)
+			}
+		}
 	}
 
 	for wantName := range expectedAnnotations {
 		if !seen[wantName] {
 			t.Errorf("expected tool %q missing from tools/list", wantName)
 		}
+	}
+}
+
+func TestClassifyGmailMetadataError(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "404 not found",
+			err:  &gapi.Error{Code: http.StatusNotFound, Message: "sensitive 404 body", Body: "sensitive 404 body"},
+			want: "not_found",
+		},
+		{
+			name: "403 permission denied wrapped",
+			err:  fmt.Errorf("wrapped: %w", &gapi.Error{Code: http.StatusForbidden, Body: "sensitive 403 body"}),
+			want: "permission_denied",
+		},
+		{
+			name: "429 rate limited",
+			err:  &gapi.Error{Code: http.StatusTooManyRequests, Body: "sensitive 429 body"},
+			want: "rate_limited",
+		},
+		{
+			name: "502 bad gateway fallback",
+			err:  &gapi.Error{Code: http.StatusBadGateway, Body: "raw html or plaintext body"},
+			want: "metadata_unavailable",
+		},
+		{
+			name: "non-googleapi error fallback",
+			err:  fmt.Errorf("raw transport secret details: %w", errInvalidToolArgs),
+			want: "metadata_unavailable",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := classifyGmailMetadataError(tc.err); got != tc.want {
+				t.Fatalf("classifyGmailMetadataError(%v) = %q, want %q", tc.err, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -1244,12 +1373,25 @@ func TestToolGmailSearch_MetadataEnrichmentConcurrencyAndGracefulDegradation(t *
 
 			time.Sleep(25 * time.Millisecond)
 
+			const (
+				rawJSON404Body      = "SENSITIVE_UPSTREAM_404_JSON_DETAIL"
+				rawPlainText502Body = "SENSITIVE_UPSTREAM_502_PLAINTEXT_BODY"
+			)
+
 			id := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 			if id == "m-04" {
 				w.WriteHeader(http.StatusNotFound)
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"error": map[string]any{"code": 404, "message": "Requested entity was not found."},
+					"error": map[string]any{"code": 404, "message": "Requested entity was not found: " + rawJSON404Body},
 				})
+
+				return
+			}
+
+			if id == "m-06" {
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte(rawPlainText502Body))
 
 				return
 			}
@@ -1311,19 +1453,62 @@ func TestToolGmailSearch_MetadataEnrichmentConcurrencyAndGracefulDegradation(t *
 	sess := initializeTestSession(t, srv, tok)
 
 	// 1. Default include_metadata=true: enriches all messages concurrently, preserves order,
-	//    reuses 1 OAuth token exchange, clamps max_results to 25, and degrades gracefully on 404.
+	//    reuses 1 OAuth token exchange, clamps max_results to 25, and degrades gracefully on
+	//    JSON 404 and plain-text 502 failures without leaking upstream response bodies.
 	resp := callMCPTool(t, srv, tok, sess, "gmail_search", map[string]any{
 		"query":       "is:unread",
 		"max_results": 50,
 	})
 
+	rawResultBytes, err := json.Marshal(resp.Result)
+	if err != nil {
+		t.Fatalf("marshal gmail_search result: %v", err)
+	}
+
+	var toolRes mcpToolResult
+	if unmarshalErr := json.Unmarshal(rawResultBytes, &toolRes); unmarshalErr != nil {
+		t.Fatalf("unmarshal gmail_search mcpToolResult: %v", unmarshalErr)
+	}
+
+	if toolRes.IsError || len(toolRes.Content) == 0 {
+		t.Fatalf("expected non-error gmail_search result with text content, got %+v", toolRes)
+	}
+
+	textContent := toolRes.Content[0].Text
 	sc := decodeStructuredResult(t, resp)
+
+	structuredJSON, err := json.Marshal(sc)
+	if err != nil {
+		t.Fatalf("marshal structuredContent: %v", err)
+	}
+
+	for _, leaked := range []string{
+		"SENSITIVE_UPSTREAM_404_JSON_DETAIL",
+		"Requested entity was not found",
+		"SENSITIVE_UPSTREAM_502_PLAINTEXT_BODY",
+		"googleapi:",
+	} {
+		if strings.Contains(textContent, leaked) {
+			t.Fatalf("MCP text content leaked upstream error text %q: %s", leaked, textContent)
+		}
+
+		if strings.Contains(string(structuredJSON), leaked) {
+			t.Fatalf("structuredContent leaked upstream error text %q: %s", leaked, string(structuredJSON))
+		}
+	}
+
+	for _, wantCodeJSON := range []string{`"metadata_error":"not_found"`, `"metadata_error":"metadata_unavailable"`} {
+		if !strings.Contains(textContent, wantCodeJSON) {
+			t.Fatalf("MCP text content missing expected sanitized code %s: %s", wantCodeJSON, textContent)
+		}
+	}
+
 	if sc["account"] != "alice@example.com" || sc["next_page_token"] != "npt-search-2" || sc["result_size_estimate"] != float64(42) {
 		t.Fatalf("unexpected gmail_search envelope: %+v", sc)
 	}
 
 	if gotMax, _ := lastMaxRes.Load().(string); gotMax != "25" {
-		t.Fatalf("expected max_results=50 clamped to 25, got %q", gotMax)
+		t.Fatalf("expected max_results=50 clamped to 25 when include_metadata=true, got %q", gotMax)
 	}
 
 	if gotTok := tokenRequests.Load(); gotTok != 1 {
@@ -1339,6 +1524,11 @@ func TestToolGmailSearch_MetadataEnrichmentConcurrencyAndGracefulDegradation(t *
 		t.Fatalf("expected %d messages, got %+v", len(msgOrder), sc["messages"])
 	}
 
+	wantFailedCodes := map[string]string{
+		"m-04": "not_found",
+		"m-06": "metadata_unavailable",
+	}
+
 	for i, wantID := range msgOrder {
 		msg, ok := rawMsgs[i].(map[string]any)
 		if !ok {
@@ -1349,15 +1539,15 @@ func TestToolGmailSearch_MetadataEnrichmentConcurrencyAndGracefulDegradation(t *
 			t.Fatalf("messages[%d] order/id mismatch: got %+v, want id=%s", i, msg, wantID)
 		}
 
-		if wantID == "m-04" {
+		if wantCode, failed := wantFailedCodes[wantID]; failed {
 			errMsg, _ := msg["metadata_error"].(string)
-			if strings.TrimSpace(errMsg) == "" {
-				t.Fatalf("expected m-04 to report metadata_error on 404, got %+v", msg)
+			if errMsg != wantCode {
+				t.Fatalf("expected %s metadata_error=%q, got %q (%+v)", wantID, wantCode, errMsg, msg)
 			}
 
 			for _, omitted := range []string{"from", "subject", "date", "snippet"} {
 				if _, exists := msg[omitted]; exists {
-					t.Fatalf("expected failed m-04 to omit %q, got %+v", omitted, msg)
+					t.Fatalf("expected failed %s to omit %q, got %+v", wantID, omitted, msg)
 				}
 			}
 
@@ -1376,16 +1566,35 @@ func TestToolGmailSearch_MetadataEnrichmentConcurrencyAndGracefulDegradation(t *
 		}
 	}
 
-	// 2. include_metadata=false skips all per-message metadata GETs.
+	// 2. include_metadata=false skips all per-message metadata GETs and preserves max_results up to 100.
 	beforeMeta := metaRequests.Load()
 	noMetaResp := callMCPTool(t, srv, tok, sess, "gmail_search", map[string]any{
 		"query":            "is:unread",
+		"max_results":      50,
 		"include_metadata": false,
 	})
 	noMetaSC := decodeStructuredResult(t, noMetaResp)
 
+	if gotMax, _ := lastMaxRes.Load().(string); gotMax != "50" {
+		t.Fatalf("expected max_results=50 preserved when include_metadata=false, got %q", gotMax)
+	}
+
 	if metaRequests.Load() != beforeMeta {
 		t.Fatalf("expected zero metadata GETs with include_metadata=false, got %d new calls", metaRequests.Load()-beforeMeta)
+	}
+
+	_ = callMCPTool(t, srv, tok, sess, "gmail_search", map[string]any{
+		"query":            "is:unread",
+		"max_results":      150,
+		"include_metadata": false,
+	})
+
+	if gotMax, _ := lastMaxRes.Load().(string); gotMax != "100" {
+		t.Fatalf("expected max_results=150 clamped to 100 when include_metadata=false, got %q", gotMax)
+	}
+
+	if metaRequests.Load() != beforeMeta {
+		t.Fatalf("expected zero metadata GETs on second include_metadata=false call, got %d new calls", metaRequests.Load()-beforeMeta)
 	}
 
 	noMetaMsgs := noMetaSC["messages"].([]any)
@@ -1404,7 +1613,26 @@ func TestToolGmailSearch_MetadataEnrichmentConcurrencyAndGracefulDegradation(t *
 		}
 	}
 
-	// 3. Context cancellation aborts metadata fetch and surfaces an error instead of partial cancelled results.
+	// 3. Context cancellation synchronizes on active concurrent workers with queued work,
+	//    aborts promptly with clean worker exit, and surfaces a context cancellation error.
+	slowMsgs := []map[string]any{
+		{"id": "slow-1", "threadId": "thr-1"},
+		{"id": "slow-2", "threadId": "thr-2"},
+		{"id": "slow-3", "threadId": "thr-3"},
+		{"id": "slow-4", "threadId": "thr-4"},
+		{"id": "slow-5", "threadId": "thr-5"},
+		{"id": "slow-6", "threadId": "thr-6"},
+		{"id": "slow-7", "threadId": "thr-7"},
+		{"id": "slow-8", "threadId": "thr-8"},
+	}
+
+	var (
+		cancelMetaStarted atomic.Int32
+		cancelHandlersWG  sync.WaitGroup
+	)
+
+	reqStartedCh := make(chan struct{}, len(slowMsgs))
+
 	cancelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 
@@ -1413,9 +1641,16 @@ func TestToolGmailSearch_MetadataEnrichmentConcurrencyAndGracefulDegradation(t *
 			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "g-at", "token_type": "Bearer", "expires_in": 3600})
 		case "/users/me/messages", "/gmail/v1/users/me/messages":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"messages": []map[string]any{{"id": "slow-1", "threadId": "thr-1"}},
+				"messages": slowMsgs,
 			})
 		default:
+			cancelHandlersWG.Add(1)
+			defer cancelHandlersWG.Done()
+
+			cancelMetaStarted.Add(1)
+
+			reqStartedCh <- struct{}{}
+
 			<-r.Context().Done()
 		}
 	}))
@@ -1441,7 +1676,7 @@ func TestToolGmailSearch_MetadataEnrichmentConcurrencyAndGracefulDegradation(t *
 
 	t.Cleanup(func() { _ = cancelServer.Close() })
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	claims := TokenClaims{
@@ -1450,8 +1685,60 @@ func TestToolGmailSearch_MetadataEnrichmentConcurrencyAndGracefulDegradation(t *
 		Scopes:  []string{scopeRead},
 	}
 
-	toolRes, rpcCode, callErr := cancelServer.tools.call(ctx, claims, mcpProfileFull, "gmail_search", json.RawMessage(`{"query":"slow"}`))
-	if callErr != nil || rpcCode != 0 || !toolRes.IsError {
-		t.Fatalf("expected cancelled gmail_search to return MCP tool error, got res=%+v rpcCode=%d err=%v", toolRes, rpcCode, callErr)
+	type cancelCallOutcome struct {
+		res     mcpToolResult
+		rpcCode int
+		err     error
+	}
+
+	doneCh := make(chan cancelCallOutcome, 1)
+
+	go func() {
+		res, rpcCode, callErr := cancelServer.tools.call(ctx, claims, mcpProfileFull, "gmail_search", json.RawMessage(`{"query":"slow"}`))
+		doneCh <- cancelCallOutcome{res: res, rpcCode: rpcCode, err: callErr}
+	}()
+
+	// Wait until all worker slots are actively in-flight while the remaining messages sit queued.
+	for i := range gmailSearchMetadataWorkers {
+		select {
+		case <-reqStartedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for concurrent metadata request %d/%d to start", i+1, gmailSearchMetadataWorkers)
+		}
+	}
+
+	cancel()
+
+	var outcome cancelCallOutcome
+
+	select {
+	case outcome = <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cancelled gmail_search workers to exit")
+	}
+
+	if outcome.err != nil || outcome.rpcCode != 0 || !outcome.res.IsError {
+		t.Fatalf("expected cancelled gmail_search to return MCP tool error, got res=%+v rpcCode=%d err=%v", outcome.res, outcome.rpcCode, outcome.err)
+	}
+
+	if len(outcome.res.Content) == 0 || !strings.Contains(outcome.res.Content[0].Text, context.Canceled.Error()) {
+		t.Fatalf("expected context cancellation error text, got %+v", outcome.res.Content)
+	}
+
+	handlersDone := make(chan struct{})
+
+	go func() {
+		cancelHandlersWG.Wait()
+		close(handlersDone)
+	}()
+
+	select {
+	case <-handlersDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cancelled upstream metadata handlers to finish")
+	}
+
+	if started := cancelMetaStarted.Load(); started != gmailSearchMetadataWorkers {
+		t.Fatalf("expected queued metadata jobs to be skipped after cancel (started=%d, want %d of %d)", started, gmailSearchMetadataWorkers, len(slowMsgs))
 	}
 }
