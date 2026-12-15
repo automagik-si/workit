@@ -38,8 +38,10 @@ const (
 )
 
 var (
-	errMissingTokenStore = errors.New("mcp: token store is required")
-	errInvalidJSONRPC    = errors.New("mcp: invalid json-rpc request")
+	errMissingTokenStore            = errors.New("mcp: token store is required")
+	errPersistentTokenStoreRequired = errors.New("mcp: hosted server requires persistent sqlite token store")
+	errCustomValidatorDisallowed    = errors.New("mcp: custom bearer validator is not allowed in hosted oauth mode")
+	errInvalidJSONRPC               = errors.New("mcp: invalid json-rpc request")
 )
 
 // Config configures the Streamable HTTP MCP server and OAuth 2.1 AS/broker.
@@ -134,6 +136,29 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, errMissingTokenStore
 	}
 
+	if cfg.BaseURL == cfg.UpstreamIssuer {
+		return nil, errEqualTokenIssuers
+	}
+
+	oauthState, ok := cfg.TokenStore.(oauthStateStore)
+	if !ok {
+		return nil, errMissingOAuthStateStore
+	}
+
+	if cfg.RequireEphemeralArtifacts {
+		if _, persistent := cfg.TokenStore.(*SQLiteTokenStore); !persistent {
+			return nil, errPersistentTokenStoreRequired
+		}
+
+		if cfg.BearerValidator != nil {
+			return nil, errCustomValidatorDisallowed
+		}
+	}
+
+	if strings.TrimSpace(cfg.UpstreamClientID) != "" && cfg.BearerValidator != nil {
+		return nil, errCustomValidatorDisallowed
+	}
+
 	upstreamJWKS := cfg.UpstreamJWKS
 	if upstreamJWKS == nil {
 		upstreamJWKS = NewEdDSAJWKSValidator(EdDSAJWKSConfig{
@@ -141,11 +166,6 @@ func NewServer(cfg Config) (*Server, error) {
 			HTTPClient: cfg.HTTPClient,
 			Now:        cfg.Now,
 		})
-	}
-
-	var oauthState oauthStateStore
-	if persistent, ok := cfg.TokenStore.(oauthStateStore); ok {
-		oauthState = persistent
 	}
 
 	as, err := newOAuthAS(oauthASConfig{
@@ -168,14 +188,24 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, err
 	}
 
-	validator := cfg.BearerValidator
-	if validator == nil {
-		validator = &DualBearerValidator{
-			BrokerIssuer:    cfg.BaseURL,
-			UpstreamIssuer:  cfg.UpstreamIssuer,
-			ResourceURL:     cfg.ResourceURL,
-			BrokerValidator: as.brokerValidator(),
-			UpstreamJWKS:    upstreamJWKS,
+	brokerDual, err := NewDualBearerValidator(DualBearerValidator{
+		BrokerIssuer:        cfg.BaseURL,
+		UpstreamIssuer:      cfg.UpstreamIssuer,
+		ResourceURL:         cfg.ResourceURL,
+		BrokerValidator:     as.brokerValidator(),
+		UpstreamJWKS:        upstreamJWKS,
+		brokerFamilyChecker: as.checkBrokerFamily,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var validator BearerValidator = brokerDual
+	if cfg.BearerValidator != nil {
+		validator = &brokerEnforcingValidator{
+			brokerIssuer: cfg.BaseURL,
+			broker:       brokerDual,
+			custom:       cfg.BearerValidator,
 		}
 	}
 
@@ -651,10 +681,10 @@ func (s *Server) handleConnectionsSubpath(w http.ResponseWriter, r *http.Request
 
 // handleOAuthSessions implements DELETE /oauth/sessions for direct Automagik ID
 // callers. It atomically revokes all persisted MCP OAuth refresh sessions for
-// the authenticated tenant immediately while leaving provider connections,
-// upstream identity, and other tenants untouched. Existing short-lived 300s
-// broker access tokens expire within <= 330s (300s TTL + 30s clock skew) until
-// follow-up live-family sid enforcement rolls out after the 330s drain window.
+// the authenticated tenant while leaving provider connections, upstream
+// identity, and other tenants untouched. Once revocation commits, Workit
+// rejects new requests using those broker sessions (including still-unexpired
+// 300s + 30s skew broker access JWTs); work already accepted may finish.
 func (s *Server) handleOAuthSessions(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodDelete {
 		w.Header().Set("Allow", http.MethodDelete)
@@ -778,7 +808,19 @@ func (s *Server) authenticateBearerWithScope(
 
 	claims, err := s.validator.ValidateBearer(r.Context(), rawToken)
 	if err != nil {
+		if errors.Is(err, errBrokerSessionUnavailable) {
+			writeOAuthError(
+				w,
+				http.StatusServiceUnavailable,
+				"temporarily_unavailable",
+				"session verification temporarily unavailable",
+			)
+
+			return TokenClaims{}, false
+		}
+
 		s.writeUnauthorizedWithScope(w, requiredScope)
+
 		return TokenClaims{}, false
 	}
 
@@ -788,6 +830,40 @@ func (s *Server) authenticateBearerWithScope(
 	}
 
 	return claims, true
+}
+
+// brokerEnforcingValidator wraps an embedder-supplied custom BearerValidator so
+// broker-issued tokens or asserted delegation (UpstreamIssuer != "") always
+// satisfy the server's broker verification profile and live-family check, while
+// direct privileges require a verified non-broker issuer.
+type brokerEnforcingValidator struct {
+	brokerIssuer string
+	broker       *DualBearerValidator
+	custom       BearerValidator
+}
+
+func (v *brokerEnforcingValidator) ValidateBearer(ctx context.Context, token string) (TokenClaims, error) {
+	if iss, err := unverifiedIssuer(token); err == nil && iss == v.brokerIssuer {
+		return v.broker.ValidateBearer(ctx, token)
+	}
+
+	claims, err := v.custom.ValidateBearer(ctx, token)
+	if err != nil {
+		return TokenClaims{}, fmt.Errorf("validate custom bearer: %w", err)
+	}
+
+	normIss := strings.TrimRight(strings.TrimSpace(claims.Issuer), "/")
+	if normIss == "" {
+		return TokenClaims{}, ErrInvalidIssuer
+	}
+
+	if normIss == v.brokerIssuer || claims.IsBrokerIssued() {
+		return v.broker.ValidateBearer(ctx, token)
+	}
+
+	claims.UpstreamIssuer = ""
+
+	return claims, nil
 }
 
 func (s *Server) writeUnauthorizedWithScope(w http.ResponseWriter, requiredScope string) {

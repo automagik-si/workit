@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -928,5 +929,322 @@ func TestSQLiteTokenStore_LegacyUpgradeNoConfirmedScopesBackfill(t *testing.T) {
 	listedAfter, err := store.List(ctx, tenant)
 	if err != nil || len(listedAfter) != 1 || !slices.Equal(listedAfter[0].ConfirmedScopes, wantConfirmed) {
 		t.Fatalf("List after reopen = %+v (err=%v), want ConfirmedScopes=%v", listedAfter, err, wantConfirmed)
+	}
+}
+
+func TestSQLiteTokenStore_OneCurrentIndexMigrationPlanAndContention(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	key := make([]byte, masterKeyLen)
+	for i := range key {
+		key[i] = byte(i + 11)
+	}
+
+	// 1. Fresh DB migration & idempotent reopen + EXPLAIN QUERY PLAN verification.
+	dbPath := filepath.Join(t.TempDir(), "one_current_plan.db")
+
+	store, err := NewSQLiteTokenStore(ctx, dbPath, key)
+	if err != nil {
+		t.Fatalf("NewSQLiteTokenStore: %v", err)
+	}
+
+	// Verify idempotent reopen.
+	if closeErr := store.Close(); closeErr != nil {
+		t.Fatalf("Close first open: %v", closeErr)
+	}
+
+	store, err = NewSQLiteTokenStore(ctx, dbPath, key)
+	if err != nil {
+		t.Fatalf("NewSQLiteTokenStore reopen: %v", err)
+	}
+
+	defer func() { _ = store.Close() }()
+
+	// Seed multiple families and perform 100 rotations in the target family.
+	tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "plan-user"}
+	targetFam := mustCanonicalTestFamilyID(t, 700)
+	now := time.Now().UTC()
+	curRT := "rt-plan-000"
+
+	if cErr := store.createOAuthRefreshToken(ctx, targetFam, curRT, refreshTokenRecord{
+		ClientID:       "plan-client",
+		Subject:        tenant.Subject,
+		UpstreamIssuer: tenant.Issuer,
+		Scopes:         []string{scopeRead, scopeWrite},
+		ExpiresAt:      now.Add(24 * time.Hour),
+	}, now); cErr != nil {
+		t.Fatalf("create target family: %v", cErr)
+	}
+
+	for i := range 20 {
+		otherFam := mustCanonicalTestFamilyID(t, 701+i)
+		if cErr := store.createOAuthRefreshToken(ctx, otherFam, fmt.Sprintf("rt-other-%03d", i), refreshTokenRecord{
+			ClientID:       "plan-client",
+			Subject:        fmt.Sprintf("other-user-%d", i),
+			UpstreamIssuer: tenant.Issuer,
+			Scopes:         []string{scopeRead},
+			ExpiresAt:      now.Add(24 * time.Hour),
+		}, now); cErr != nil {
+			t.Fatalf("create bystander family %d: %v", i, cErr)
+		}
+	}
+
+	for step := range 100 {
+		nextRT := fmt.Sprintf("rt-plan-%03d", step+1)
+		stepTime := now.Add(time.Duration(step+1) * time.Millisecond)
+
+		_, status, rotErr := store.rotateOAuthRefreshToken(
+			ctx, curRT, "plan-client", nextRT, stepTime.Add(24*time.Hour), stepTime,
+		)
+		if rotErr != nil || status != refreshRotateOK {
+			t.Fatalf("rotation %d failed: status=%v err=%v", step, status, rotErr)
+		}
+
+		curRT = nextRT
+	}
+
+	// Measure liveOAuthFamily lookup after 100 rotations (must stay fast and exact).
+	ownerDigest, err := oauthOwnerDigest(store.oauthOwnerIndexKey, tenant)
+	if err != nil {
+		t.Fatalf("oauthOwnerDigest: %v", err)
+	}
+
+	start := time.Now()
+	live, err := store.liveOAuthFamily(ctx, tenant, targetFam, "plan-client", []string{scopeWrite, scopeRead}, now.Add(200*time.Millisecond))
+	elapsed := time.Since(start)
+
+	if err != nil || !live {
+		t.Fatalf("liveOAuthFamily after 100 rotations = (%t, %v), want (true, nil)", live, err)
+	}
+
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("liveOAuthFamily after 100 rotations took %v, want < 500ms", elapsed)
+	}
+
+	// Verify EXPLAIN QUERY PLAN with the actual modernc.org/sqlite driver and populated rows.
+	const explainSQL = `
+	EXPLAIN QUERY PLAN
+	SELECT t.token_hash, t.ciphertext, t.expires_at
+	FROM mcp_oauth_refresh_families AS f
+	JOIN mcp_oauth_refresh_tokens AS t ON t.family_id = f.family_id
+	WHERE f.family_id = ? AND f.revoked = 0 AND f.owner_digest = ?
+		AND t.used = 0 AND t.expires_at >= ?;`
+
+	rows, err := store.DB().QueryContext(ctx, explainSQL, targetFam, ownerDigest, now.UnixNano())
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	var planLines []string
+
+	for rows.Next() {
+		var (
+			id     int
+			parent int
+			notuse int
+			detail string
+		)
+		if scanErr := rows.Scan(&id, &parent, &notuse, &detail); scanErr != nil {
+			t.Fatalf("scan EXPLAIN QUERY PLAN: %v", scanErr)
+		}
+
+		planLines = append(planLines, detail)
+	}
+
+	if iterErr := rows.Err(); iterErr != nil {
+		t.Fatalf("iterate EXPLAIN QUERY PLAN: %v", iterErr)
+	}
+
+	fullPlan := strings.Join(planLines, "\n")
+	if strings.Contains(fullPlan, "SCAN ") {
+		t.Fatalf("EXPLAIN QUERY PLAN performed a table scan:\n%s", fullPlan)
+	}
+
+	if !strings.Contains(fullPlan, "sqlite_autoindex_mcp_oauth_refresh_families_1") ||
+		!strings.Contains(fullPlan, "idx_mcp_oauth_one_current") {
+		t.Fatalf("EXPLAIN QUERY PLAN did not use expected indexes:\n%s", fullPlan)
+	}
+
+	// Verify existing full family index and owner_digest index are preserved.
+	for _, wantIdx := range []string{
+		"idx_mcp_oauth_refresh_tokens_family",
+		"idx_mcp_oauth_refresh_families_owner",
+		"idx_mcp_oauth_one_current",
+	} {
+		var gotName string
+		if scanErr := store.DB().QueryRowContext(
+			ctx,
+			`SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?`,
+			wantIdx,
+		).Scan(&gotName); scanErr != nil {
+			t.Fatalf("expected index %s to exist: %v", wantIdx, scanErr)
+		}
+	}
+}
+
+func TestSQLiteTokenStore_MigrationRefusesDuplicateCurrentAndInvalidIndex(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	key := make([]byte, masterKeyLen)
+	for i := range key {
+		key[i] = byte(i + 23)
+	}
+
+	refreshKey, err := deriveSubkey(key, "workit-mcp:oauth-refresh-tokens")
+	if err != nil {
+		t.Fatalf("deriveSubkey: %v", err)
+	}
+
+	// 1. Legacy DB containing two used=0 rows for the same family_id MUST fail startup explicitly!
+	dupPath := filepath.Join(t.TempDir(), "dup_current.db")
+	legacyDB := seedLegacySQLiteDBWithoutOwnerDigest(t, dupPath)
+	now := time.Now().UTC()
+	dupFam := mustCanonicalTestFamilyID(t, 801)
+
+	if _, execErr := legacyDB.ExecContext(
+		ctx,
+		`INSERT INTO mcp_oauth_refresh_families (family_id, revoked, updated_at) VALUES (?, 0, ?)`,
+		dupFam, now.UnixNano(),
+	); execErr != nil {
+		t.Fatalf("insert dup family: %v", execErr)
+	}
+
+	for _, tok := range []string{"rt-dup-1", "rt-dup-2"} {
+		insertLegacyRefreshRow(t, legacyDB, refreshKey, dupFam, tok, refreshTokenRecord{
+			ClientID:       "c1",
+			Subject:        "alice",
+			UpstreamIssuer: DefaultUpstreamIssuer,
+			Scopes:         []string{scopeRead},
+			ExpiresAt:      now.Add(24 * time.Hour),
+		}, 0)
+	}
+
+	if closeErr := legacyDB.Close(); closeErr != nil {
+		t.Fatalf("close legacyDB: %v", closeErr)
+	}
+
+	if s, openErr := NewSQLiteTokenStore(ctx, dupPath, key); !errors.Is(openErr, errDuplicateCurrentRefreshToken) {
+		if s != nil {
+			_ = s.Close()
+		}
+
+		t.Fatalf("NewSQLiteTokenStore with duplicate used=0 = %v, want errDuplicateCurrentRefreshToken", openErr)
+	}
+
+	// Verify rollback left BOTH duplicate rows untouched (never picked an arbitrary winner) and no partial index created.
+	checkDB, err := sql.Open("sqlite", dupPath)
+	if err != nil {
+		t.Fatalf("reopen checkDB: %v", err)
+	}
+
+	defer func() { _ = checkDB.Close() }()
+
+	var activeCount int
+	if err := checkDB.QueryRowContext(
+		ctx, `SELECT COUNT(*) FROM mcp_oauth_refresh_tokens WHERE family_id = ? AND used = 0`, dupFam,
+	).Scan(&activeCount); err != nil {
+		t.Fatalf("count active rows: %v", err)
+	}
+
+	if activeCount != 2 {
+		t.Fatalf("expected 2 untouched active rows after failed migration, got %d", activeCount)
+	}
+
+	var idxCount int
+	if err := checkDB.QueryRowContext(
+		ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_mcp_oauth_one_current'`,
+	).Scan(&idxCount); err != nil {
+		t.Fatalf("count index: %v", err)
+	}
+
+	if idxCount != 0 {
+		t.Fatalf("expected idx_mcp_oauth_one_current not to exist after rollback, got %d", idxCount)
+	}
+
+	// 2. Pre-existing non-unique / non-partial index with the same name MUST fail verification!
+	badIdxPath := filepath.Join(t.TempDir(), "bad_idx.db")
+	badDB := seedLegacySQLiteDBWithoutOwnerDigest(t, badIdxPath)
+
+	if _, execErr := badDB.ExecContext(
+		ctx,
+		`CREATE INDEX idx_mcp_oauth_one_current ON mcp_oauth_refresh_tokens(family_id)`,
+	); execErr != nil {
+		t.Fatalf("create bogus index: %v", execErr)
+	}
+
+	if closeErr := badDB.Close(); closeErr != nil {
+		t.Fatalf("close badDB: %v", closeErr)
+	}
+
+	if s, openErr := NewSQLiteTokenStore(ctx, badIdxPath, key); !errors.Is(openErr, errInvalidCurrentRefreshIndex) {
+		if s != nil {
+			_ = s.Close()
+		}
+
+		t.Fatalf("NewSQLiteTokenStore with bogus index = %v, want errInvalidCurrentRefreshIndex", openErr)
+	}
+}
+
+func TestMemoryOAuthStateStore_LiveFamilyParity(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	mem := newMemoryOAuthStateStore()
+	tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "mem-user"}
+	famID := mustCanonicalTestFamilyID(t, 901)
+	t0 := time.Now().UTC().Truncate(time.Second)
+	exp := t0.Add(time.Hour)
+
+	if err := mem.createOAuthRefreshToken(ctx, famID, "rt-mem-1", refreshTokenRecord{
+		ClientID:       "mem-client",
+		Subject:        tenant.Subject,
+		UpstreamIssuer: tenant.Issuer,
+		Scopes:         []string{scopeRead, scopeWrite},
+		ExpiresAt:      exp,
+	}, t0); err != nil {
+		t.Fatalf("createOAuthRefreshToken: %v", err)
+	}
+
+	// Duplicate family creation MUST fail.
+	if err := mem.createOAuthRefreshToken(ctx, famID, "rt-mem-dup", refreshTokenRecord{
+		ClientID:       "mem-client",
+		Subject:        tenant.Subject,
+		UpstreamIssuer: tenant.Issuer,
+		Scopes:         []string{scopeRead},
+		ExpiresAt:      exp,
+	}, t0); !errors.Is(err, errDuplicateRefreshFamily) {
+		t.Fatalf("duplicate family create = %v, want errDuplicateRefreshFamily", err)
+	}
+
+	// Exact expiry equality allowed; 1ns past expiry denied.
+	if live, err := mem.liveOAuthFamily(ctx, tenant, famID, "mem-client", []string{scopeWrite, scopeRead}, exp); err != nil || !live {
+		t.Fatalf("exact expiry boundary = (%t, %v), want (true, nil)", live, err)
+	}
+
+	if live, err := mem.liveOAuthFamily(ctx, tenant, famID, "mem-client", []string{scopeRead, scopeWrite}, exp.Add(time.Nanosecond)); err != nil || live {
+		t.Fatalf("past expiry = (%t, %v), want (false, nil)", live, err)
+	}
+
+	// Rotate updates currentTokenHash cleanly; reuse revokes family and clears currentTokenHash.
+	if _, st, err := mem.rotateOAuthRefreshToken(ctx, "rt-mem-1", "mem-client", "rt-mem-2", exp.Add(time.Hour), t0.Add(time.Minute)); err != nil || st != refreshRotateOK {
+		t.Fatalf("rotate = (%v, %v), want ok", st, err)
+	}
+
+	if live, err := mem.liveOAuthFamily(ctx, tenant, famID, "mem-client", []string{scopeRead, scopeWrite}, t0.Add(2*time.Minute)); err != nil || !live {
+		t.Fatalf("live after rotate = (%t, %v), want (true, nil)", live, err)
+	}
+
+	if _, st, err := mem.rotateOAuthRefreshToken(ctx, "rt-mem-1", "mem-client", "rt-mem-3", exp.Add(2*time.Hour), t0.Add(3*time.Minute)); err != nil || st != refreshRotateReusedOrRevoked {
+		t.Fatalf("reuse rotate = (%v, %v), want reused", st, err)
+	}
+
+	if live, err := mem.liveOAuthFamily(ctx, tenant, famID, "mem-client", []string{scopeRead, scopeWrite}, t0.Add(3*time.Minute)); err != nil || live {
+		t.Fatalf("live after reuse = (%t, %v), want (false, nil)", live, err)
 	}
 }

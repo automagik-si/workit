@@ -40,11 +40,12 @@ const (
 )
 
 var (
-	errInvalidRedirectURI  = errors.New("mcp: invalid redirect_uri")
-	errCIMDFetchBlocked    = errors.New("mcp: cimd url blocked by ssrf policy")
-	errCIMDInvalidDocument = errors.New("mcp: invalid client id metadata document")
-	errReplayState         = errors.New("mcp: oauth state already used or expired")
-	errUpstreamExchange    = errors.New("mcp: upstream oauth token exchange failed")
+	errInvalidRedirectURI     = errors.New("mcp: invalid redirect_uri")
+	errCIMDFetchBlocked       = errors.New("mcp: cimd url blocked by ssrf policy")
+	errCIMDInvalidDocument    = errors.New("mcp: invalid client id metadata document")
+	errReplayState            = errors.New("mcp: oauth state already used or expired")
+	errUpstreamExchange       = errors.New("mcp: upstream oauth token exchange failed")
+	errMissingOAuthStateStore = errors.New("mcp: authoritative oauth state store is required")
 )
 
 type oauthASConfig struct {
@@ -179,7 +180,7 @@ func newOAuthAS(cfg oauthASConfig) (*oauthAS, error) {
 
 	stateStore := cfg.StateStore
 	if stateStore == nil {
-		stateStore = newMemoryOAuthStateStore()
+		return nil, errMissingOAuthStateStore
 	}
 
 	return &oauthAS{
@@ -950,6 +951,59 @@ func (a *oauthAS) issueNewBrokerTokenPair(
 	writeBrokerTokenResponse(w, accessToken, newRefresh, scopes)
 }
 
+func (a *oauthAS) checkBrokerFamily(ctx context.Context, claims TokenClaims) (bool, error) {
+	if a == nil || a.stateStore == nil {
+		return false, fmt.Errorf("%w: oauth state store unavailable", errBrokerSessionUnavailable)
+	}
+
+	if !isCanonicalBrokerSessionID(claims.SessionID) {
+		return false, nil
+	}
+
+	if claims.ClientID == "" || strings.TrimSpace(claims.ClientID) != claims.ClientID {
+		return false, nil
+	}
+
+	tenant := claims.TenantKey().normalized()
+	if tenant.Validate() != nil {
+		return false, nil //nolint:nilerr // Invalid tenant claims deny access (401) rather than 503.
+	}
+
+	var (
+		live bool
+		err  error
+	)
+
+	if clocked, ok := a.stateStore.(clockedOAuthStateStore); ok {
+		live, err = clocked.liveOAuthFamilyNow(ctx, tenant, claims.SessionID, claims.ClientID, claims.Scopes, a.nowFn)
+	} else {
+		live, err = a.stateStore.liveOAuthFamily(ctx, tenant, claims.SessionID, claims.ClientID, claims.Scopes, a.nowFn().UTC())
+	}
+
+	if err != nil {
+		if errors.Is(err, errBrokerSessionUnavailable) {
+			return false, err
+		}
+
+		return false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, err)
+	}
+
+	if !live {
+		return false, nil
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, ctxErr)
+	}
+
+	postNow := a.nowFn().UTC()
+	if !claims.ExpiresAt.IsZero() && postNow.After(claims.ExpiresAt.Add(defaultClockSkew)) {
+		return false, nil
+	}
+
+	return true, nil
+}
+
 func (a *oauthAS) revokeTenantSessions(ctx context.Context, tenant TenantKey) error {
 	if a == nil || a.stateStore == nil {
 		return errNilDatabase
@@ -981,6 +1035,18 @@ func (a *oauthAS) signAccessToken(
 	familyID string,
 	scopes []string,
 ) (string, error) {
+	if !isCanonicalBrokerSessionID(familyID) {
+		return "", errInvalidBrokerSessionID
+	}
+
+	if clientID == "" || strings.TrimSpace(clientID) != clientID {
+		return "", errMissingBrokerClientID
+	}
+
+	if strings.TrimSpace(subject) == "" || strings.TrimSpace(upstreamIssuer) == "" {
+		return "", ErrInvalidTenantKey
+	}
+
 	now := a.nowFn().UTC()
 
 	jti, err := randomURLToken(16)
@@ -996,18 +1062,15 @@ func (a *oauthAS) signAccessToken(
 
 	claims := map[string]any{
 		"iss":          a.baseURL,
-		"upstream_iss": upstreamIssuer,
-		"sub":          subject,
+		"upstream_iss": strings.TrimSpace(upstreamIssuer),
+		"sub":          strings.TrimSpace(subject),
 		"aud":          a.resourceURL,
 		"scope":        strings.Join(scopes, " "),
 		"client_id":    clientID,
+		"sid":          familyID,
 		"iat":          now.Unix(),
 		"exp":          now.Add(defaultBrokerTokenTTL).Unix(),
 		"jti":          jti,
-	}
-
-	if sid := strings.TrimSpace(familyID); sid != "" {
-		claims["sid"] = sid
 	}
 
 	return signEdDSAJWT(a.signingKey, header, claims)

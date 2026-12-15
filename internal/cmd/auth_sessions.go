@@ -7,10 +7,10 @@ import (
 	"github.com/automagik-si/workit/internal/ui"
 )
 
-const revokedSessionsNote = "All MCP refresh sessions were revoked; any active short-lived 5-minute access tokens expire within ~5 minutes."
+const revokedSessionsNote = "Once revocation commits, Workit rejects new requests using those broker sessions. Work already accepted may finish. Older servers may allow existing broker access tokens for up to 330 seconds."
 
 type AuthSessionsCmd struct {
-	Revoke AuthSessionsRevokeCmd `cmd:"" name:"revoke" help:"Revoke all active MCP OAuth refresh sessions (existing 5-minute access tokens expire within ~5 minutes)"`
+	Revoke AuthSessionsRevokeCmd `cmd:"" name:"revoke" help:"Revoke all active MCP OAuth sessions (Workit rejects new requests once revocation commits; work already accepted may finish; older servers may allow up to 330s)"`
 }
 
 type AuthSessionsRevokeCmd struct {

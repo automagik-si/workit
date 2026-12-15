@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -733,6 +734,7 @@ func TestOAuthAS_ExchangeUpstreamCodePublicClientAccurateContentLength(t *testin
 		UpstreamTokenURL: upstreamSrv.URL + "/oauth2/token",
 		UpstreamClientID: "workit-public",
 		MasterKey:        testMasterKey(t),
+		StateStore:       newMemoryOAuthStateStore(),
 		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
 			StaticKeys: map[string]ed25519.PublicKey{"up-pub-k1": upstreamPub},
 		}),
@@ -787,7 +789,20 @@ func TestOAuthAS_DeterministicSubkeysRestartContinuity(t *testing.T) {
 		t.Fatalf("expected deterministic JWKS across restarts: %s != %s", jwks1.Body.String(), jwks2.Body.String())
 	}
 
-	tok, err := srv1.oauthAS.signAccessToken("mcp-c1", "alice", DefaultUpstreamIssuer, "fam-test-1", []string{scopeRead})
+	famID := mustCanonicalTestFamilyID(t, 1)
+
+	now := time.Now().UTC()
+	if createErr := store.createOAuthRefreshToken(context.Background(), famID, "rt-restart-1", refreshTokenRecord{
+		ClientID:       "mcp-c1",
+		Subject:        "alice",
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		Scopes:         []string{scopeRead},
+		ExpiresAt:      now.Add(time.Hour),
+	}, now); createErr != nil {
+		t.Fatalf("createOAuthRefreshToken: %v", createErr)
+	}
+
+	tok, err := srv1.oauthAS.signAccessToken("mcp-c1", "alice", DefaultUpstreamIssuer, famID, []string{scopeRead})
 	if err != nil {
 		t.Fatalf("signAccessToken: %v", err)
 	}
@@ -2034,5 +2049,105 @@ func TestSQLiteOAuthStateStore_EncryptionAADEvictionPruningAndConcurrency(t *tes
 
 	if famRevoked != 1 {
 		t.Fatalf("expected fam-a to be revoked after concurrent refresh token replay, got %d", famRevoked)
+	}
+}
+
+func TestOAuthAS_SignAccessTokenAndServerWiringGuards(t *testing.T) {
+	t.Parallel()
+
+	masterKey := testMasterKey(t)
+
+	// 1. newOAuthAS rejects nil StateStore (no silent memory fallback).
+	if _, err := newOAuthAS(oauthASConfig{
+		BaseURL:        DefaultResourceURL,
+		ResourceURL:    DefaultResourceURL,
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		MasterKey:      masterKey,
+	}); !errors.Is(err, errMissingOAuthStateStore) {
+		t.Fatalf("newOAuthAS without StateStore = %v, want errMissingOAuthStateStore", err)
+	}
+
+	as, err := newOAuthAS(oauthASConfig{
+		BaseURL:        DefaultResourceURL,
+		ResourceURL:    DefaultResourceURL,
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		MasterKey:      masterKey,
+		StateStore:     newMemoryOAuthStateStore(),
+	})
+	if err != nil {
+		t.Fatalf("newOAuthAS: %v", err)
+	}
+
+	validSID := mustCanonicalTestFamilyID(t, 55)
+
+	// 2. signAccessToken rejects missing/non-canonical familyID and empty/padded clientID.
+	for _, tc := range []struct {
+		name     string
+		clientID string
+		famID    string
+		wantErr  error
+	}{
+		{name: "empty_family", clientID: "c1", famID: "", wantErr: errInvalidBrokerSessionID},
+		{name: "short_family", clientID: "c1", famID: "fam-short", wantErr: errInvalidBrokerSessionID},
+		{name: "padded_family", clientID: "c1", famID: " " + validSID, wantErr: errInvalidBrokerSessionID},
+		{name: "empty_client", clientID: "", famID: validSID, wantErr: errMissingBrokerClientID},
+		{name: "whitespace_client", clientID: " c1 ", famID: validSID, wantErr: errMissingBrokerClientID},
+	} {
+		if _, signErr := as.signAccessToken(tc.clientID, "alice", DefaultUpstreamIssuer, tc.famID, []string{scopeRead}); !errors.Is(signErr, tc.wantErr) {
+			t.Fatalf("%s: signAccessToken = %v, want %v", tc.name, signErr, tc.wantErr)
+		}
+	}
+
+	// 3. NewServer rejects equal BaseURL and UpstreamIssuer.
+	memStore, err := NewMemoryTokenStore(masterKey)
+	if err != nil {
+		t.Fatalf("NewMemoryTokenStore: %v", err)
+	}
+
+	if _, err := NewServer(Config{
+		BaseURL:        DefaultResourceURL,
+		UpstreamIssuer: DefaultResourceURL,
+		MasterKey:      masterKey,
+		TokenStore:     memStore,
+	}); !errors.Is(err, errEqualTokenIssuers) {
+		t.Fatalf("NewServer equal issuers = %v, want errEqualTokenIssuers", err)
+	}
+
+	// 4. NewServer rejects TokenStore without oauthStateStore.
+	type bareTokenStore struct{ ProviderTokenStore }
+
+	if _, err := NewServer(Config{
+		BaseURL:        DefaultResourceURL,
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		MasterKey:      masterKey,
+		TokenStore:     bareTokenStore{ProviderTokenStore: memStore},
+	}); !errors.Is(err, errMissingOAuthStateStore) {
+		t.Fatalf("NewServer bare TokenStore = %v, want errMissingOAuthStateStore", err)
+	}
+
+	// 5. NewServer rejects non-SQLite TokenStore in hosted RequireEphemeralArtifacts profile.
+	if _, err := NewServer(Config{
+		BaseURL:                   DefaultResourceURL,
+		UpstreamIssuer:            DefaultUpstreamIssuer,
+		MasterKey:                 masterKey,
+		TokenStore:                memStore,
+		RequireEphemeralArtifacts: true,
+	}); !errors.Is(err, errPersistentTokenStoreRequired) {
+		t.Fatalf("NewServer hosted MemoryTokenStore = %v, want errPersistentTokenStoreRequired", err)
+	}
+
+	// 6. NewServer rejects custom BearerValidator in hosted OAuth AS mode.
+	dummyValidator := bearerValidatorFunc(func(_ context.Context, _ string) (TokenClaims, error) {
+		return TokenClaims{}, ErrInvalidToken
+	})
+	if _, err := NewServer(Config{
+		BaseURL:          DefaultResourceURL,
+		UpstreamIssuer:   DefaultUpstreamIssuer,
+		UpstreamClientID: "workit-mcp",
+		MasterKey:        masterKey,
+		TokenStore:       memStore,
+		BearerValidator:  dummyValidator,
+	}); !errors.Is(err, errCustomValidatorDisallowed) {
+		t.Fatalf("NewServer hosted custom validator = %v, want errCustomValidatorDisallowed", err)
 	}
 }

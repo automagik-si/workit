@@ -1345,6 +1345,7 @@ func TestDOCXInspect_BoundsAuthorsAndMetadata(t *testing.T) {
 
 type hookableTokenStore struct {
 	ProviderTokenStore
+	oauthStateStore
 	onList func()
 }
 
@@ -1525,6 +1526,7 @@ func TestDOCXArtifacts_FetchRaceDeleteAndReconnectCalendarOnlyRejected(t *testin
 
 	hookStore := &hookableTokenStore{
 		ProviderTokenStore: memStore2,
+		oauthStateStore:    memStore2,
 		onList: func() {
 			listOnce.Do(func() {
 				close(listEntered)

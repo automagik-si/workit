@@ -206,13 +206,72 @@ func TestEdDSAJWKSValidator_ScalarAndArrayAudienceAndValidation(t *testing.T) {
 	}
 }
 
+func mustCanonicalTestFamilyID(t *testing.T, id int) string {
+	t.Helper()
+
+	var raw [brokerSessionIDBytes]byte
+	raw[0] = 'f'
+	raw[1] = 'a'
+	raw[2] = 'm'
+	raw[14] = byte(id >> 8)
+	raw[15] = byte(id)
+
+	sid := base64.RawURLEncoding.EncodeToString(raw[:])
+	if !isCanonicalBrokerSessionID(sid) {
+		t.Fatalf("generated test sid %q is not canonical", sid)
+	}
+
+	return sid
+}
+
+func issueTestLiveBrokerToken(
+	t *testing.T,
+	srv *Server,
+	clientID string,
+	tenant TenantKey,
+	scopes []string,
+) string {
+	t.Helper()
+
+	famID, err := randomURLToken(brokerSessionIDBytes)
+	if err != nil {
+		t.Fatalf("randomURLToken family: %v", err)
+	}
+
+	rawRT, err := randomURLToken(24)
+	if err != nil {
+		t.Fatalf("randomURLToken refresh: %v", err)
+	}
+
+	now := srv.nowFn().UTC()
+	if createErr := srv.oauthAS.stateStore.createOAuthRefreshToken(context.Background(), famID, rawRT, refreshTokenRecord{
+		ClientID:       clientID,
+		Subject:        tenant.Subject,
+		UpstreamIssuer: tenant.Issuer,
+		Scopes:         append([]string(nil), scopes...),
+		ExpiresAt:      now.Add(time.Hour),
+	}, now); createErr != nil {
+		t.Fatalf("createOAuthRefreshToken: %v", createErr)
+	}
+
+	tok, err := srv.oauthAS.signAccessToken(clientID, tenant.Subject, tenant.Issuer, famID, scopes)
+	if err != nil {
+		t.Fatalf("signAccessToken: %v", err)
+	}
+
+	return tok
+}
+
 func TestDualBearerValidator_BrokerAndDirectShareTenantKey(t *testing.T) {
 	t.Parallel()
 
 	brokerPub, brokerPriv, _ := generateTestEdDSAKey(t, "broker-k1")
 	upstreamPub, upstreamPriv, _ := generateTestEdDSAKey(t, "upstream-k1")
+	validSID := mustCanonicalTestFamilyID(t, 42)
 
-	dual := &DualBearerValidator{
+	var checkerCalls atomic.Int32
+
+	dual, err := NewDualBearerValidator(DualBearerValidator{
 		BrokerIssuer:   DefaultResourceURL,
 		UpstreamIssuer: DefaultUpstreamIssuer,
 		ResourceURL:    DefaultResourceURL,
@@ -222,6 +281,13 @@ func TestDualBearerValidator_BrokerAndDirectShareTenantKey(t *testing.T) {
 		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
 			StaticKeys: map[string]ed25519.PublicKey{"upstream-k1": upstreamPub},
 		}),
+		brokerFamilyChecker: func(_ context.Context, claims TokenClaims) (bool, error) {
+			checkerCalls.Add(1)
+			return claims.SessionID == validSID && claims.ClientID == "mcp-client-1", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDualBearerValidator: %v", err)
 	}
 
 	now := time.Now().UTC()
@@ -232,6 +298,9 @@ func TestDualBearerValidator_BrokerAndDirectShareTenantKey(t *testing.T) {
 		"sub":          "user-42",
 		"aud":          DefaultResourceURL,
 		"scope":        "workit:read",
+		"client_id":    "mcp-client-1",
+		"sid":          validSID,
+		"iat":          now.Unix(),
 		"exp":          now.Add(5 * time.Minute).Unix(),
 	})
 
@@ -240,6 +309,8 @@ func TestDualBearerValidator_BrokerAndDirectShareTenantKey(t *testing.T) {
 		"sub":   "user-42",
 		"aud":   []string{DefaultResourceURL, DefaultUpstreamIssuer + "/oauth2/userinfo"},
 		"scope": "workit:read",
+		"sid":   "direct-idp-opaque-sid",
+		"iat":   now.Unix(),
 		"exp":   now.Add(5 * time.Minute).Unix(),
 	})
 
@@ -305,4 +376,246 @@ func TestDualBearerValidator_BrokerAndDirectShareTenantKey(t *testing.T) {
 	if _, err := dual.ValidateBearer(context.Background(), missingAudTok); !errors.Is(err, ErrInvalidAudience) {
 		t.Fatalf("expected ErrInvalidAudience for scoped token missing aud, got %v", err)
 	}
+
+	if checkerCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 brokerFamilyChecker call (for the 1 valid broker token), got %d", checkerCalls.Load())
+	}
+}
+
+func signRawJWT(t *testing.T, priv ed25519.PrivateKey, rawHeader, rawPayload string) string {
+	t.Helper()
+
+	signingInput := base64.RawURLEncoding.EncodeToString([]byte(rawHeader)) + "." +
+		base64.RawURLEncoding.EncodeToString([]byte(rawPayload))
+	sig := ed25519.Sign(priv, []byte(signingInput))
+
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func TestIsCanonicalBrokerSessionID(t *testing.T) {
+	t.Parallel()
+
+	valid := mustCanonicalTestFamilyID(t, 7)
+	if !isCanonicalBrokerSessionID(valid) {
+		t.Fatalf("expected %q to be canonical", valid)
+	}
+
+	// Mutate the last character to set non-zero unused trailing bits while preserving length=22.
+	nonCanonicalBits := valid[:21] + "B"
+	if nonCanonicalBits == valid {
+		nonCanonicalBits = valid[:21] + "C"
+	}
+
+	for _, tc := range []struct {
+		name string
+		sid  string
+	}{
+		{name: "empty", sid: ""},
+		{name: "too_short", sid: valid[:21]},
+		{name: "too_long", sid: valid + "A"},
+		{name: "leading_space", sid: " " + valid},
+		{name: "trailing_space", sid: valid + " "},
+		{name: "padded_base64", sid: valid + "=="},
+		{name: "non_canonical_trailing_bits", sid: nonCanonicalBits},
+		{name: "std_base64_plus", sid: "++++++++++++++++++++++"},
+		{name: "std_base64_slash", sid: "//////////////////////"},
+		{name: "human_slug", sid: "fam-legacy-session-001"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if isCanonicalBrokerSessionID(tc.sid) {
+				t.Fatalf("expected sid %q to be rejected as non-canonical", tc.sid)
+			}
+		})
+	}
+}
+
+func TestDualBearerValidator_StrictBrokerClaimsIssuersAndFailClosed(t *testing.T) {
+	t.Parallel()
+
+	brokerPub, brokerPriv, _ := generateTestEdDSAKey(t, "broker-k1")
+	upstreamPub, upstreamPriv, _ := generateTestEdDSAKey(t, "upstream-k1")
+	validSID := mustCanonicalTestFamilyID(t, 99)
+
+	// 1. Equal configured issuers rejected at construction AND runtime.
+	if _, err := NewDualBearerValidator(DualBearerValidator{
+		BrokerIssuer:   DefaultResourceURL,
+		UpstreamIssuer: DefaultResourceURL + "/",
+		ResourceURL:    DefaultResourceURL,
+	}); !errors.Is(err, errEqualTokenIssuers) {
+		t.Fatalf("NewDualBearerValidator equal issuers = %v, want errEqualTokenIssuers", err)
+	}
+
+	equalDual := &DualBearerValidator{
+		BrokerIssuer:   DefaultResourceURL,
+		UpstreamIssuer: DefaultResourceURL,
+		ResourceURL:    DefaultResourceURL,
+	}
+	if _, err := equalDual.ValidateBearer(context.Background(), "a.b.c"); !errors.Is(err, errEqualTokenIssuers) {
+		t.Fatalf("ValidateBearer equal issuers = %v, want errEqualTokenIssuers", err)
+	}
+
+	// 2. Nil checker fails closed with errBrokerSessionUnavailable.
+	nilCheckerDual, err := NewDualBearerValidator(DualBearerValidator{
+		BrokerIssuer:   DefaultResourceURL,
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		ResourceURL:    DefaultResourceURL,
+		BrokerValidator: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+			StaticKeys: map[string]ed25519.PublicKey{"broker-k1": brokerPub},
+		}),
+		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+			StaticKeys: map[string]ed25519.PublicKey{"upstream-k1": upstreamPub},
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewDualBearerValidator: %v", err)
+	}
+
+	now := time.Now().UTC()
+	validBrokerTok, _ := signEdDSAJWT(brokerPriv, map[string]string{"alg": "EdDSA", "typ": "at+jwt", "kid": "broker-k1"}, map[string]any{
+		"iss":          DefaultResourceURL,
+		"upstream_iss": DefaultUpstreamIssuer,
+		"sub":          "user-1",
+		"aud":          DefaultResourceURL,
+		"scope":        scopeRead,
+		"client_id":    "mcp-c1",
+		"sid":          validSID,
+		"iat":          now.Unix(),
+		"exp":          now.Add(5 * time.Minute).Unix(),
+	})
+
+	if _, nilErr := nilCheckerDual.ValidateBearer(context.Background(), validBrokerTok); !errors.Is(nilErr, errBrokerSessionUnavailable) {
+		t.Fatalf("nil checker error = %v, want errBrokerSessionUnavailable", nilErr)
+	}
+
+	// 3. Invalid broker claims, duplicate JSON keys, ambiguous scp, or invalid signature
+	// MUST be rejected BEFORE calling brokerFamilyChecker and NEVER retry direct.
+	var checkerCalls, directCalls atomic.Int32
+	var denyBroker atomic.Bool
+
+	dual, err := NewDualBearerValidator(DualBearerValidator{
+		BrokerIssuer:   DefaultResourceURL,
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		ResourceURL:    DefaultResourceURL,
+		BrokerValidator: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+			StaticKeys: map[string]ed25519.PublicKey{"broker-k1": brokerPub},
+		}),
+		DirectValidator: bearerValidatorFunc(func(ctx context.Context, tok string) (TokenClaims, error) {
+			directCalls.Add(1)
+
+			return NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+				StaticKeys: map[string]ed25519.PublicKey{"upstream-k1": upstreamPub},
+			}).Verify(ctx, tok, VerifyOptions{
+				ExpectedIssuer:   DefaultUpstreamIssuer,
+				ExpectedAudience: DefaultResourceURL,
+				AllowedTypes:     []string{"at+jwt", "application/at+jwt"},
+			})
+		}),
+		brokerFamilyChecker: func(_ context.Context, _ TokenClaims) (bool, error) {
+			checkerCalls.Add(1)
+			return !denyBroker.Load(), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDualBearerValidator: %v", err)
+	}
+
+	// Duplicate JSON key in payload ("sid" repeated)
+	dupSIDPayload := `{"iss":"` + DefaultResourceURL + `","upstream_iss":"` + DefaultUpstreamIssuer +
+		`","sub":"user-1","aud":"` + DefaultResourceURL + `","scope":"workit:read","client_id":"mcp-c1",` +
+		`"sid":"` + validSID + `","sid":"` + mustCanonicalTestFamilyID(t, 100) + `","exp":` +
+		jsonNumber(now.Add(5*time.Minute).Unix()) + `}`
+	dupSIDTok := signRawJWT(t, brokerPriv, `{"alg":"EdDSA","typ":"at+jwt","kid":"broker-k1"}`, dupSIDPayload)
+
+	// Duplicate JSON key in header ("kid" repeated)
+	dupHdrPayload := `{"iss":"` + DefaultResourceURL + `","upstream_iss":"` + DefaultUpstreamIssuer +
+		`","sub":"user-1","aud":"` + DefaultResourceURL + `","scope":"workit:read","client_id":"mcp-c1",` +
+		`"sid":"` + validSID + `","exp":` + jsonNumber(now.Add(5*time.Minute).Unix()) + `}`
+	dupHdrTok := signRawJWT(t, brokerPriv, `{"alg":"EdDSA","typ":"at+jwt","kid":"broker-k1","kid":"broker-k1"}`, dupHdrPayload)
+
+	// Whitespace-padded sid (stringClaim would have trimmed!)
+	paddedSIDTok, _ := signEdDSAJWT(brokerPriv, map[string]string{"alg": "EdDSA", "typ": "at+jwt", "kid": "broker-k1"}, map[string]any{
+		"iss": DefaultResourceURL, "upstream_iss": DefaultUpstreamIssuer, "sub": "user-1",
+		"aud": DefaultResourceURL, "scope": scopeRead, "client_id": "mcp-c1",
+		"sid": " " + validSID + " ", "exp": now.Add(5 * time.Minute).Unix(),
+	})
+
+	// Missing client_id
+	missingClientTok, _ := signEdDSAJWT(brokerPriv, map[string]string{"alg": "EdDSA", "typ": "at+jwt", "kid": "broker-k1"}, map[string]any{
+		"iss": DefaultResourceURL, "upstream_iss": DefaultUpstreamIssuer, "sub": "user-1",
+		"aud": DefaultResourceURL, "scope": scopeRead, "sid": validSID, "exp": now.Add(5 * time.Minute).Unix(),
+	})
+
+	// Ambiguous scp claim alongside scope
+	ambiguousSCPTok, _ := signEdDSAJWT(brokerPriv, map[string]string{"alg": "EdDSA", "typ": "at+jwt", "kid": "broker-k1"}, map[string]any{
+		"iss": DefaultResourceURL, "upstream_iss": DefaultUpstreamIssuer, "sub": "user-1",
+		"aud": DefaultResourceURL, "scope": scopeRead, "scp": []string{scopeWrite},
+		"client_id": "mcp-c1", "sid": validSID, "exp": now.Add(5 * time.Minute).Unix(),
+	})
+
+	// Bad signature (signed by upstream key with broker issuer)
+	badSigTok, _ := signEdDSAJWT(upstreamPriv, map[string]string{"alg": "EdDSA", "typ": "at+jwt", "kid": "broker-k1"}, map[string]any{
+		"iss": DefaultResourceURL, "upstream_iss": DefaultUpstreamIssuer, "sub": "user-1",
+		"aud": DefaultResourceURL, "scope": scopeRead, "client_id": "mcp-c1",
+		"sid": validSID, "exp": now.Add(5 * time.Minute).Unix(),
+	})
+
+	for name, badTok := range map[string]string{
+		"dup_sid":        dupSIDTok,
+		"dup_hdr":        dupHdrTok,
+		"padded_sid":     paddedSIDTok,
+		"missing_client": missingClientTok,
+		"ambiguous_scp":  ambiguousSCPTok,
+		"bad_sig":        badSigTok,
+	} {
+		if _, valErr := dual.ValidateBearer(context.Background(), badTok); valErr == nil {
+			t.Fatalf("%s: expected rejection, got nil", name)
+		}
+	}
+
+	if checkerCalls.Load() != 0 || directCalls.Load() != 0 {
+		t.Fatalf("invalid broker tokens triggered checker=%d direct=%d, want 0/0", checkerCalls.Load(), directCalls.Load())
+	}
+
+	// 4. Broker denial returns ErrInvalidToken and NEVER retries direct.
+	denyBroker.Store(true)
+
+	if _, denyErr := dual.ValidateBearer(context.Background(), validBrokerTok); !errors.Is(denyErr, ErrInvalidToken) {
+		t.Fatalf("denied broker token = %v, want ErrInvalidToken", denyErr)
+	}
+
+	if checkerCalls.Load() != 1 || directCalls.Load() != 0 {
+		t.Fatalf("denied broker token calls checker=%d direct=%d, want 1/0", checkerCalls.Load(), directCalls.Load())
+	}
+
+	// 5. Direct token carrying its own non-canonical sid succeeds with ZERO broker checker calls.
+	directWithSID, _ := signEdDSAJWT(upstreamPriv, map[string]string{"alg": "EdDSA", "typ": "at+jwt", "kid": "upstream-k1"}, map[string]any{
+		"iss": DefaultUpstreamIssuer, "sub": "user-1", "aud": DefaultResourceURL,
+		"scope": scopeRead, "sid": "direct-session-id-arbitrary", "exp": now.Add(5 * time.Minute).Unix(),
+	})
+
+	claims, err := dual.ValidateBearer(context.Background(), directWithSID)
+	if err != nil {
+		t.Fatalf("direct token with own sid failed: %v", err)
+	}
+
+	if claims.SessionID != "direct-session-id-arbitrary" || claims.IsBrokerIssued() {
+		t.Fatalf("unexpected direct claims: %+v", claims)
+	}
+
+	if checkerCalls.Load() != 1 || directCalls.Load() != 1 {
+		t.Fatalf("after direct token: checker=%d direct=%d, want 1/1", checkerCalls.Load(), directCalls.Load())
+	}
+}
+
+type bearerValidatorFunc func(ctx context.Context, token string) (TokenClaims, error)
+
+func (f bearerValidatorFunc) ValidateBearer(ctx context.Context, token string) (TokenClaims, error) {
+	return f(ctx, token)
+}
+
+func jsonNumber(n int64) string {
+	b, _ := json.Marshal(n)
+	return string(b)
 }

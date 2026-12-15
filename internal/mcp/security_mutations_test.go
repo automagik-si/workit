@@ -27,10 +27,26 @@ var errSimulatedSQLiteIO = errors.New("simulated sqlite disk I/O error")
 type failingRevokeOAuthStateStore struct {
 	oauthStateStore
 	revokeErr error
+	liveErr   error
 }
 
 func (f *failingRevokeOAuthStateStore) RevokeTenantSessions(context.Context, TenantKey) error {
 	return f.revokeErr
+}
+
+func (f *failingRevokeOAuthStateStore) liveOAuthFamily(
+	ctx context.Context,
+	tenant TenantKey,
+	familyID string,
+	clientID string,
+	scopes []string,
+	now time.Time,
+) (bool, error) {
+	if f.liveErr != nil {
+		return false, f.liveErr
+	}
+
+	return f.oauthStateStore.liveOAuthFamily(ctx, tenant, familyID, clientID, scopes, now)
 }
 
 type multiIssuerDirectValidator struct {
@@ -355,6 +371,27 @@ func TestSecurityMutation02_CrossRowAndCrossFamilyRefreshTokenAADTransplantation
 	}
 
 	// (a) Cross-row transplant within the SAME family (different token_hash).
+	// First verify idx_mcp_oauth_one_current blocks inserting a second active (used=0) row for the same family.
+	if _, dupErr := store.DB().ExecContext(
+		ctx,
+		`INSERT INTO mcp_oauth_refresh_tokens (token_hash, family_id, ciphertext, expires_at, used) VALUES (?, ?, ?, ?, 0)`,
+		sha256Hex("rt-same-family-graft"),
+		"fam-alpha",
+		alphaCT,
+		t0.Add(time.Hour).UnixNano(),
+	); dupErr == nil {
+		t.Fatalf("expected idx_mcp_oauth_one_current to reject second used=0 row in fam-alpha")
+	}
+
+	// Mark original row spent, then graft alphaCT onto a different token_hash within the same family.
+	if _, execErr := store.DB().ExecContext(
+		ctx,
+		`UPDATE mcp_oauth_refresh_tokens SET used = 1 WHERE token_hash = ?`,
+		sha256Hex("rt-alpha"),
+	); execErr != nil {
+		t.Fatalf("mark original alpha row spent: %v", execErr)
+	}
+
 	if _, execErr := store.DB().ExecContext(
 		ctx,
 		`INSERT INTO mcp_oauth_refresh_tokens (token_hash, family_id, ciphertext, expires_at, used) VALUES (?, ?, ?, ?, 0)`,
@@ -470,6 +507,10 @@ func TestSecurityMutation03_CrossTenantDeleteOAuthSessionsIsolation(t *testing.T
 		t.Fatalf("Put provider cred: %v", putErr)
 	}
 
+	famASame := mustCanonicalTestFamilyID(t, 301)
+	famBSame := mustCanonicalTestFamilyID(t, 302)
+	famAOther := mustCanonicalTestFamilyID(t, 303)
+
 	// Create 3 refresh families:
 	// 1. (issuerA, sameSub) -> MUST be revoked (including a spent token + active rotated token)
 	// 2. (issuerB, sameSub) -> SAME sub under DIFFERENT issuer -> MUST survive!
@@ -477,9 +518,9 @@ func TestSecurityMutation03_CrossTenantDeleteOAuthSessionsIsolation(t *testing.T
 	for _, seed := range []struct {
 		fam, tok, iss, sub string
 	}{
-		{"fam-a-same", "rt-a-same-1", issuerA, sameSub},
-		{"fam-b-same", "rt-b-same-1", issuerB, sameSub},
-		{"fam-a-other", "rt-a-other-1", issuerA, "other-subject-99"},
+		{famASame, "rt-a-same-1", issuerA, sameSub},
+		{famBSame, "rt-b-same-1", issuerB, sameSub},
+		{famAOther, "rt-a-other-1", issuerA, "other-subject-99"},
 	} {
 		if cErr := store.createOAuthRefreshToken(ctx, seed.fam, seed.tok, refreshTokenRecord{
 			ClientID:       clientID,
@@ -499,10 +540,21 @@ func TestSecurityMutation03_CrossTenantDeleteOAuthSessionsIsolation(t *testing.T
 	}
 
 	var rotBody struct {
+		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
 	}
 	if err := json.Unmarshal(rotRec.Body.Bytes(), &rotBody); err != nil {
 		t.Fatalf("decode pre-revoke rotate: %v", err)
+	}
+
+	otherBrokerTok, err := srv.oauthAS.signAccessToken(clientID, "other-subject-99", issuerA, famAOther, []string{scopeRead, scopeWrite})
+	if err != nil {
+		t.Fatalf("sign other broker token: %v", err)
+	}
+
+	// Before revocation, rotated broker access JWT for (issuerA, sameSub) is accepted.
+	if preRec := tokenBrokerRequest(srv, http.MethodGet, "/connections", rotBody.AccessToken); preRec.Code != http.StatusOK {
+		t.Fatalf("pre-revoke GET /connections with broker token = %d (%s), want 200", preRec.Code, preRec.Body.String())
 	}
 
 	// Revoke ONLY (issuerA, sameSub).
@@ -520,12 +572,22 @@ func TestSecurityMutation03_CrossTenantDeleteOAuthSessionsIsolation(t *testing.T
 		t.Fatalf("DELETE /oauth/sessions status = %d (%s), want 204", delRec.Code, delRec.Body.String())
 	}
 
+	// Immediately after revoke, rotated broker access JWT for (issuerA, sameSub) MUST be 401.
+	if postRec := tokenBrokerRequest(srv, http.MethodGet, "/connections", rotBody.AccessToken); postRec.Code != http.StatusUnauthorized {
+		t.Fatalf("post-revoke GET /connections with broker token = %d (%s), want 401", postRec.Code, postRec.Body.String())
+	}
+
+	// Unrelated tenant (issuerA, otherSub) broker access JWT MUST still succeed!
+	if otherRec := tokenBrokerRequest(srv, http.MethodGet, "/connections", otherBrokerTok); otherRec.Code != http.StatusOK {
+		t.Fatalf("unrelated tenant broker token affected by revoke: %d (%s)", otherRec.Code, otherRec.Body.String())
+	}
+
 	// Verify BOTH spent rt-a-same-1 and active rotated token were wiped from SQLite.
 	var remainingForFamA int
 	if scanErr := store.DB().QueryRowContext(
 		ctx,
 		`SELECT COUNT(*) FROM mcp_oauth_refresh_tokens WHERE family_id = ?`,
-		"fam-a-same",
+		famASame,
 	).Scan(&remainingForFamA); scanErr != nil {
 		t.Fatalf("count fam-a-same tokens: %v", scanErr)
 	}
@@ -631,8 +693,8 @@ func TestSecurityMutation04_BrokerTokenRejectedOnConnectionsTokenAndDeleteSessio
 		t.Fatalf("scan family_id: %v", scanErr)
 	}
 
-	if initialClaims.SessionID == "" || initialClaims.SessionID != storedFamilyID {
-		t.Fatalf("initial broker JWT sid = %q, want family_id %q", initialClaims.SessionID, storedFamilyID)
+	if !isCanonicalBrokerSessionID(initialClaims.SessionID) || initialClaims.SessionID != storedFamilyID {
+		t.Fatalf("initial broker JWT sid = %q, want canonical family_id %q", initialClaims.SessionID, storedFamilyID)
 	}
 
 	// Verify rotated broker access JWT also carries the exact same sid == family_id.
@@ -735,7 +797,8 @@ func TestSecurityMutation05_ReadOnlyDirectTokenRejectedOnDeleteSessions(t *testi
 	clientID, _ := registerTestDCRClient(t, srv, []string{"https://client.example/cb"}, authMethodNone)
 	now := time.Now().UTC()
 
-	if err := store.createOAuthRefreshToken(ctx, "fam-ro", "rt-ro-1", refreshTokenRecord{
+	famRO := mustCanonicalTestFamilyID(t, 501)
+	if err := store.createOAuthRefreshToken(ctx, famRO, "rt-ro-1", refreshTokenRecord{
 		ClientID:       clientID,
 		Subject:        "alice",
 		UpstreamIssuer: DefaultUpstreamIssuer,
@@ -1133,7 +1196,10 @@ func TestSecurityMutation10_RotatedRefreshTokenReuseAcrossRestartRevokesFamily(t
 	clientID, _ := registerTestDCRClient(t, srv1, []string{"https://client.example/cb"}, authMethodNone)
 	now := time.Now().UTC()
 
-	if err := store1.createOAuthRefreshToken(ctx, "fam-target", "rt-1", refreshTokenRecord{
+	famTarget := mustCanonicalTestFamilyID(t, 1001)
+	famBystander := mustCanonicalTestFamilyID(t, 1002)
+
+	if err := store1.createOAuthRefreshToken(ctx, famTarget, "rt-1", refreshTokenRecord{
 		ClientID:       clientID,
 		Subject:        "victim",
 		UpstreamIssuer: DefaultUpstreamIssuer,
@@ -1143,7 +1209,7 @@ func TestSecurityMutation10_RotatedRefreshTokenReuseAcrossRestartRevokesFamily(t
 		t.Fatalf("create fam-target: %v", err)
 	}
 
-	if err := store1.createOAuthRefreshToken(ctx, "fam-bystander", "rt-bystander", refreshTokenRecord{
+	if err := store1.createOAuthRefreshToken(ctx, famBystander, "rt-bystander", refreshTokenRecord{
 		ClientID:       clientID,
 		Subject:        "bystander",
 		UpstreamIssuer: DefaultUpstreamIssuer,
@@ -1160,22 +1226,38 @@ func TestSecurityMutation10_RotatedRefreshTokenReuseAcrossRestartRevokesFamily(t
 	}
 
 	var rotBody struct {
+		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
 	}
 	if err := json.Unmarshal(rotRec.Body.Bytes(), &rotBody); err != nil {
 		t.Fatalf("decode rotate: %v", err)
 	}
 
+	bystanderAccess, err := srv1.oauthAS.signAccessToken(clientID, "bystander", DefaultUpstreamIssuer, famBystander, []string{scopeRead})
+	if err != nil {
+		t.Fatalf("sign bystander access: %v", err)
+	}
+
 	_ = store1.Close()
 
-	// Restart onto Server 2 and replay spent rt-1 -> MUST revoke entire family!
+	// Restart onto Server 2. Before reuse, rotated access token is valid across restart.
 	srv2, store2 := boot()
 
 	defer func() { _ = store2.Close() }()
 
+	if preRec := tokenBrokerRequest(srv2, http.MethodGet, "/connections", rotBody.AccessToken); preRec.Code != http.StatusOK {
+		t.Fatalf("pre-reuse rotated access token across restart = %d (%s), want 200", preRec.Code, preRec.Body.String())
+	}
+
+	// Replay spent rt-1 -> MUST revoke entire family!
 	if reuseRec := postRefreshGrant(srv2, clientID, "", "rt-1"); reuseRec.Code != http.StatusBadRequest ||
 		!strings.Contains(reuseRec.Body.String(), errCodeInvalidGrant) {
 		t.Fatalf("spent rt-1 replay = %d (%s), want 400 invalid_grant", reuseRec.Code, reuseRec.Body.String())
+	}
+
+	// Rotated broker access JWT MUST be rejected immediately with 401 after reuse revocation.
+	if postRec := tokenBrokerRequest(srv2, http.MethodGet, "/connections", rotBody.AccessToken); postRec.Code != http.StatusUnauthorized {
+		t.Fatalf("post-reuse rotated access token = %d (%s), want 401", postRec.Code, postRec.Body.String())
 	}
 
 	// Successor rt-2 MUST also be rejected now that family is revoked.
@@ -1184,7 +1266,11 @@ func TestSecurityMutation10_RotatedRefreshTokenReuseAcrossRestartRevokesFamily(t
 		t.Fatalf("successor rt-2 after family revocation = %d (%s), want 400 invalid_grant", succRec.Code, succRec.Body.String())
 	}
 
-	// Unrelated bystander family MUST remain unaffected.
+	// Unrelated bystander access JWT & family MUST remain unaffected.
+	if bystanderRec := tokenBrokerRequest(srv2, http.MethodGet, "/connections", bystanderAccess); bystanderRec.Code != http.StatusOK {
+		t.Fatalf("bystander access JWT affected by victim reuse: %d (%s)", bystanderRec.Code, bystanderRec.Body.String())
+	}
+
 	if okRec := postRefreshGrant(srv2, clientID, "", "rt-bystander"); okRec.Code != http.StatusOK {
 		t.Fatalf("bystander family affected by victim reuse: %d (%s)", okRec.Code, okRec.Body.String())
 	}
@@ -1249,7 +1335,7 @@ func TestSecurityMutation11_DeleteOAuthSessionsConcurrencyAgainstRotateRefreshTo
 
 			for i := range iterations {
 				now := time.Now().UTC()
-				famID, _ := randomURLToken(12)
+				famID, _ := randomURLToken(brokerSessionIDBytes)
 				rt1, _ := randomURLToken(24)
 
 				if cErr := srv.oauthAS.stateStore.createOAuthRefreshToken(ctx, famID, rt1, refreshTokenRecord{
@@ -1295,8 +1381,9 @@ func TestSecurityMutation11_DeleteOAuthSessionsConcurrencyAgainstRotateRefreshTo
 
 				switch rotateRec.Code {
 				case http.StatusOK:
-					// Rotation committed BEFORE delete: successor rt2 MUST already be wiped!
+					// Rotation committed BEFORE delete: successor rt2 and its broker access JWT MUST already be wiped!
 					var rotBody struct {
+						AccessToken  string `json:"access_token"`
 						RefreshToken string `json:"refresh_token"`
 					}
 					if err := json.Unmarshal(rotateRec.Body.Bytes(), &rotBody); err != nil {
@@ -1306,6 +1393,10 @@ func TestSecurityMutation11_DeleteOAuthSessionsConcurrencyAgainstRotateRefreshTo
 					afterRec := postRefreshGrant(srv, clientID, "", rotBody.RefreshToken)
 					if afterRec.Code != http.StatusBadRequest || !strings.Contains(afterRec.Body.String(), errCodeInvalidGrant) {
 						t.Fatalf("iter %d escaped successor token! status = %d (%s)", i, afterRec.Code, afterRec.Body.String())
+					}
+
+					if accRec := tokenBrokerRequest(srv, http.MethodGet, "/connections", rotBody.AccessToken); accRec.Code != http.StatusUnauthorized {
+						t.Fatalf("iter %d escaped rotated broker access JWT! status = %d (%s)", i, accRec.Code, accRec.Body.String())
 					}
 				case http.StatusBadRequest:
 					// Delete committed BEFORE rotation: rotation MUST fail invalid_grant, and rt1 stays dead.
@@ -1353,9 +1444,18 @@ func TestSecurityMutation12_DeleteOAuthSessionsFailsClosed503OnStorageError(t *t
 		t.Fatalf("NewServer: %v", err)
 	}
 
+	brokerTok := issueTestLiveBrokerToken(
+		t,
+		srv,
+		"mcp-fail-client",
+		TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"},
+		[]string{scopeRead, scopeWrite},
+	)
+
 	srv.oauthAS.stateStore = &failingRevokeOAuthStateStore{
 		oauthStateStore: srv.oauthAS.stateStore,
 		revokeErr:       errSimulatedSQLiteIO,
+		liveErr:         errSimulatedSQLiteIO,
 	}
 
 	writeToken := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
@@ -1374,6 +1474,23 @@ func TestSecurityMutation12_DeleteOAuthSessionsFailsClosed503OnStorageError(t *t
 
 	if errBody.Error != "temporarily_unavailable" {
 		t.Fatalf("error = %q, want temporarily_unavailable", errBody.Error)
+	}
+
+	// Broker bearer admission MUST also fail closed with 503 temporarily_unavailable on storage error.
+	connRec := tokenBrokerRequest(srv, http.MethodGet, "/connections", brokerTok)
+	if connRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /connections with broker token on store failure = %d (%s), want 503", connRec.Code, connRec.Body.String())
+	}
+
+	var connErrBody struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(connRec.Body.Bytes(), &connErrBody); err != nil {
+		t.Fatalf("decode broker 503 error: %v", err)
+	}
+
+	if connErrBody.Error != "temporarily_unavailable" {
+		t.Fatalf("broker store error = %q, want temporarily_unavailable", connErrBody.Error)
 	}
 }
 
@@ -1515,11 +1632,15 @@ func TestSecurityMutation13_LegacySQLiteSchemaMigratesBackfillsAndRevokesFamilie
 		t.Fatalf("insert legacy client: %v", execErr)
 	}
 
+	famLegacyAlice := mustCanonicalTestFamilyID(t, 1301)
+	famLegacyBob := mustCanonicalTestFamilyID(t, 1302)
+	famLegacyOrphan := mustCanonicalTestFamilyID(t, 1303)
+
 	// Seed 3 legacy families:
-	// 1. fam-legacy-alice (1 spent token + 1 active token)
-	// 2. fam-legacy-bob (1 active token)
-	// 3. fam-legacy-orphan (0 token rows — MUST NOT crash startup)
-	for _, famID := range []string{"fam-legacy-alice", "fam-legacy-bob", "fam-legacy-orphan"} {
+	// 1. famLegacyAlice (1 spent token + 1 active token)
+	// 2. famLegacyBob (1 active token)
+	// 3. famLegacyOrphan (0 token rows — MUST NOT crash startup)
+	for _, famID := range []string{famLegacyAlice, famLegacyBob, famLegacyOrphan} {
 		if _, execErr := legacyDB.ExecContext(
 			ctx,
 			`INSERT INTO mcp_oauth_refresh_families (family_id, revoked, updated_at) VALUES (?, 0, ?)`,
@@ -1529,7 +1650,7 @@ func TestSecurityMutation13_LegacySQLiteSchemaMigratesBackfillsAndRevokesFamilie
 		}
 	}
 
-	insertLegacyRefreshRow(t, legacyDB, refreshKey, "fam-legacy-alice", "rt-legacy-alice-spent", refreshTokenRecord{
+	insertLegacyRefreshRow(t, legacyDB, refreshKey, famLegacyAlice, "rt-legacy-alice-spent", refreshTokenRecord{
 		ClientID:       legacyClient.ClientID,
 		Subject:        "alice",
 		UpstreamIssuer: DefaultUpstreamIssuer,
@@ -1537,14 +1658,14 @@ func TestSecurityMutation13_LegacySQLiteSchemaMigratesBackfillsAndRevokesFamilie
 		ExpiresAt:      now.Add(24 * time.Hour),
 		Used:           true,
 	}, 1)
-	insertLegacyRefreshRow(t, legacyDB, refreshKey, "fam-legacy-alice", "rt-legacy-alice-active", refreshTokenRecord{
+	insertLegacyRefreshRow(t, legacyDB, refreshKey, famLegacyAlice, "rt-legacy-alice-active", refreshTokenRecord{
 		ClientID:       legacyClient.ClientID,
 		Subject:        "alice",
 		UpstreamIssuer: DefaultUpstreamIssuer,
 		Scopes:         []string{scopeRead},
 		ExpiresAt:      now.Add(24 * time.Hour),
 	}, 0)
-	insertLegacyRefreshRow(t, legacyDB, refreshKey, "fam-legacy-bob", "rt-legacy-bob-active", refreshTokenRecord{
+	insertLegacyRefreshRow(t, legacyDB, refreshKey, famLegacyBob, "rt-legacy-bob-active", refreshTokenRecord{
 		ClientID:       legacyClient.ClientID,
 		Subject:        "bob",
 		UpstreamIssuer: DefaultUpstreamIssuer,
@@ -1576,19 +1697,19 @@ func TestSecurityMutation13_LegacySQLiteSchemaMigratesBackfillsAndRevokesFamilie
 
 	var aliceDigest, bobDigest, orphanDigest string
 	if scanErr := store.DB().QueryRowContext(
-		ctx, `SELECT owner_digest FROM mcp_oauth_refresh_families WHERE family_id = ?`, "fam-legacy-alice",
+		ctx, `SELECT owner_digest FROM mcp_oauth_refresh_families WHERE family_id = ?`, famLegacyAlice,
 	).Scan(&aliceDigest); scanErr != nil {
 		t.Fatalf("scan alice owner_digest: %v", scanErr)
 	}
 
 	if scanErr := store.DB().QueryRowContext(
-		ctx, `SELECT owner_digest FROM mcp_oauth_refresh_families WHERE family_id = ?`, "fam-legacy-bob",
+		ctx, `SELECT owner_digest FROM mcp_oauth_refresh_families WHERE family_id = ?`, famLegacyBob,
 	).Scan(&bobDigest); scanErr != nil {
 		t.Fatalf("scan bob owner_digest: %v", scanErr)
 	}
 
 	if scanErr := store.DB().QueryRowContext(
-		ctx, `SELECT owner_digest FROM mcp_oauth_refresh_families WHERE family_id = ?`, "fam-legacy-orphan",
+		ctx, `SELECT owner_digest FROM mcp_oauth_refresh_families WHERE family_id = ?`, famLegacyOrphan,
 	).Scan(&orphanDigest); scanErr != nil {
 		t.Fatalf("scan orphan owner_digest: %v", scanErr)
 	}
@@ -1620,10 +1741,29 @@ func TestSecurityMutation13_LegacySQLiteSchemaMigratesBackfillsAndRevokesFamilie
 		t.Fatalf("NewServer: %v", err)
 	}
 
+	// Migrated legacy Alice broker JWT works before revocation and fails immediately after.
+	aliceBrokerTok, err := srv.oauthAS.signAccessToken(legacyClient.ClientID, "alice", DefaultUpstreamIssuer, famLegacyAlice, []string{scopeRead})
+	if err != nil {
+		t.Fatalf("sign legacy alice broker token: %v", err)
+	}
+
+	bobBrokerTok, err := srv.oauthAS.signAccessToken(legacyClient.ClientID, "bob", DefaultUpstreamIssuer, famLegacyBob, []string{scopeRead})
+	if err != nil {
+		t.Fatalf("sign legacy bob broker token: %v", err)
+	}
+
+	if preRec := tokenBrokerRequest(srv, http.MethodGet, "/connections", aliceBrokerTok); preRec.Code != http.StatusOK {
+		t.Fatalf("pre-revoke migrated alice broker token = %d (%s), want 200", preRec.Code, preRec.Body.String())
+	}
+
 	// Revoke Alice's sessions via DELETE /oauth/sessions -> legacy family MUST be deleted!
 	aliceWriteToken := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
 	if delRec := deleteOAuthSessionsReq(srv, aliceWriteToken); delRec.Code != http.StatusNoContent {
 		t.Fatalf("DELETE /oauth/sessions for migrated alice = %d (%s), want 204", delRec.Code, delRec.Body.String())
+	}
+
+	if postRec := tokenBrokerRequest(srv, http.MethodGet, "/connections", aliceBrokerTok); postRec.Code != http.StatusUnauthorized {
+		t.Fatalf("post-revoke migrated alice broker token = %d (%s), want 401", postRec.Code, postRec.Body.String())
 	}
 
 	if aliceRot := postRefreshGrant(srv, legacyClient.ClientID, "", "rt-legacy-alice-active"); aliceRot.Code != http.StatusBadRequest ||
@@ -1633,16 +1773,20 @@ func TestSecurityMutation13_LegacySQLiteSchemaMigratesBackfillsAndRevokesFamilie
 
 	var remainingAliceRows int
 	if err := store.DB().QueryRowContext(
-		ctx, `SELECT COUNT(*) FROM mcp_oauth_refresh_tokens WHERE family_id = ?`, "fam-legacy-alice",
+		ctx, `SELECT COUNT(*) FROM mcp_oauth_refresh_tokens WHERE family_id = ?`, famLegacyAlice,
 	).Scan(&remainingAliceRows); err != nil {
 		t.Fatalf("count alice legacy rows: %v", err)
 	}
 
 	if remainingAliceRows != 0 {
-		t.Fatalf("expected 0 remaining rows for fam-legacy-alice (including spent), got %d", remainingAliceRows)
+		t.Fatalf("expected 0 remaining rows for famLegacyAlice (including spent), got %d", remainingAliceRows)
 	}
 
-	// Bob's legacy family MUST still rotate cleanly!
+	// Bob's legacy broker JWT and family MUST still work cleanly!
+	if bobAcc := tokenBrokerRequest(srv, http.MethodGet, "/connections", bobBrokerTok); bobAcc.Code != http.StatusOK {
+		t.Fatalf("migrated legacy bob broker token broken: %d (%s)", bobAcc.Code, bobAcc.Body.String())
+	}
+
 	if bobRot := postRefreshGrant(srv, legacyClient.ClientID, "", "rt-legacy-bob-active"); bobRot.Code != http.StatusOK {
 		t.Fatalf("migrated legacy bob token broken: %d (%s)", bobRot.Code, bobRot.Body.String())
 	}
@@ -1905,7 +2049,22 @@ func TestSecurityMutation16_DeleteOAuthSessionsHTTPContract(t *testing.T) {
 			unauthRec.Code, unauthRec.Header().Get("WWW-Authenticate"))
 	}
 
-	// (e) Idempotent 204 No Content with empty body & no-store headers even with 0 active sessions and on repeat calls
+	// (e) Valid broker token gets 403 direct_token_required on DELETE /oauth/sessions,
+	// and once direct DELETE commits, the revoked broker token gets 401.
+	brokerTok := issueTestLiveBrokerToken(
+		t,
+		srv,
+		"contract-client",
+		TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "contract-user"},
+		[]string{scopeRead, scopeWrite},
+	)
+	if brokerDelRec := deleteOAuthSessionsReq(srv, brokerTok); brokerDelRec.Code != http.StatusForbidden ||
+		!strings.Contains(brokerDelRec.Body.String(), "direct_token_required") {
+		t.Fatalf("live broker DELETE /oauth/sessions = %d (%s), want 403 direct_token_required",
+			brokerDelRec.Code, brokerDelRec.Body.String())
+	}
+
+	// (f) Idempotent 204 No Content with empty body & no-store headers even with 0 active sessions and on repeat calls
 	for i := range 2 {
 		rec := deleteOAuthSessionsReq(srv, writeToken)
 		if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
@@ -1915,5 +2074,964 @@ func TestSecurityMutation16_DeleteOAuthSessionsHTTPContract(t *testing.T) {
 		if rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("Pragma") != "no-cache" {
 			t.Fatalf("call %d: missing no-store headers: %v", i+1, rec.Header())
 		}
+	}
+
+	if revokedBrokerRec := deleteOAuthSessionsReq(srv, brokerTok); revokedBrokerRec.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked broker DELETE /oauth/sessions = %d (%s), want 401",
+			revokedBrokerRec.Code, revokedBrokerRec.Body.String())
+	}
+}
+
+type countingOAuthStateStore struct {
+	oauthStateStore
+	liveCalls atomic.Int32
+}
+
+func (c *countingOAuthStateStore) liveOAuthFamily(
+	ctx context.Context,
+	tenant TenantKey,
+	familyID string,
+	clientID string,
+	scopes []string,
+	now time.Time,
+) (bool, error) {
+	c.liveCalls.Add(1)
+	return c.oauthStateStore.liveOAuthFamily(ctx, tenant, familyID, clientID, scopes, now)
+}
+
+func assertNoSIDLeak(t *testing.T, rec *httptest.ResponseRecorder, sid string) {
+	t.Helper()
+
+	if sid == "" {
+		return
+	}
+
+	if strings.Contains(rec.Body.String(), sid) {
+		t.Fatalf("response body leaked raw sid %q: %s", sid, rec.Body.String())
+	}
+
+	for hdrName, vals := range rec.Header() {
+		for _, v := range vals {
+			if strings.Contains(v, sid) {
+				t.Fatalf("response header %s leaked raw sid %q: %q", hdrName, sid, v)
+			}
+		}
+	}
+}
+
+// Invariant 17: Canonical sid shape (22-char strict raw base64url, no whitespace/padding/non-canonical bits,
+// no duplicate keys), owner/client_id/scope-set binding, and direct JWT carrying its own sid remains independent.
+func TestSecurityMutation17_CanonicalSIDShapeBindingAndDirectIndependence(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	masterKey := testMasterKey(t)
+
+	store, err := NewSQLiteTokenStore(ctx, filepath.Join(t.TempDir(), "inv17.db"), masterKey)
+	if err != nil {
+		t.Fatalf("NewSQLiteTokenStore: %v", err)
+	}
+
+	defer func() { _ = store.Close() }()
+
+	upPub, upPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+
+	srv, err := NewServer(Config{
+		BaseURL:        DefaultResourceURL,
+		ResourceURL:    DefaultResourceURL,
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		MasterKey:      masterKey,
+		TokenStore:     store,
+		UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+			StaticKeys: map[string]ed25519.PublicKey{"up-k1": upPub},
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	now := time.Now().UTC()
+	validSID := mustCanonicalTestFamilyID(t, 1701)
+
+	if cErr := store.createOAuthRefreshToken(ctx, validSID, "rt-inv17-1", refreshTokenRecord{
+		ClientID:       "mcp-client-17",
+		Subject:        "alice",
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		Scopes:         []string{scopeRead, scopeWrite},
+		ExpiresAt:      now.Add(24 * time.Hour),
+	}, now); cErr != nil {
+		t.Fatalf("createOAuthRefreshToken: %v", cErr)
+	}
+
+	signBrokerRaw := func(claims map[string]any) string {
+		return signCustomEdDSAToken(t, srv.oauthAS.signingKey, srv.oauthAS.keyID, "at+jwt", claims)
+	}
+
+	// Valid canonical sid with identical scope set in reversed order MUST succeed.
+	reorderedScopeTok := signBrokerRaw(map[string]any{
+		"iss": DefaultResourceURL, "upstream_iss": DefaultUpstreamIssuer, "sub": "alice",
+		"aud": DefaultResourceURL, "scope": scopeWrite + " " + scopeRead,
+		"client_id": "mcp-client-17", "sid": validSID,
+		"iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
+	})
+	if rec := tokenBrokerRequest(srv, http.MethodGet, "/connections", reorderedScopeTok); rec.Code != http.StatusOK {
+		t.Fatalf("valid canonical broker token (reordered scopes) = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+
+	nonCanonicalBits := validSID[:21] + "B"
+	if nonCanonicalBits == validSID {
+		nonCanonicalBits = validSID[:21] + "C"
+	}
+
+	// Malformed sid / missing client_id / ambiguous scp / owner, client, scope mismatches MUST ALL be 401.
+	badTokens := map[string]string{
+		"missing_sid": signBrokerRaw(map[string]any{
+			"iss": DefaultResourceURL, "upstream_iss": DefaultUpstreamIssuer, "sub": "alice",
+			"aud": DefaultResourceURL, "scope": scopeRead + " " + scopeWrite, "client_id": "mcp-client-17",
+			"iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
+		}),
+		"leading_space_sid": signBrokerRaw(map[string]any{
+			"iss": DefaultResourceURL, "upstream_iss": DefaultUpstreamIssuer, "sub": "alice",
+			"aud": DefaultResourceURL, "scope": scopeRead + " " + scopeWrite, "client_id": "mcp-client-17",
+			"sid": " " + validSID, "iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
+		}),
+		"trailing_space_sid": signBrokerRaw(map[string]any{
+			"iss": DefaultResourceURL, "upstream_iss": DefaultUpstreamIssuer, "sub": "alice",
+			"aud": DefaultResourceURL, "scope": scopeRead + " " + scopeWrite, "client_id": "mcp-client-17",
+			"sid": validSID + " ", "iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
+		}),
+		"wrong_len_sid": signBrokerRaw(map[string]any{
+			"iss": DefaultResourceURL, "upstream_iss": DefaultUpstreamIssuer, "sub": "alice",
+			"aud": DefaultResourceURL, "scope": scopeRead + " " + scopeWrite, "client_id": "mcp-client-17",
+			"sid": validSID[:21], "iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
+		}),
+		"non_canonical_bits_sid": signBrokerRaw(map[string]any{
+			"iss": DefaultResourceURL, "upstream_iss": DefaultUpstreamIssuer, "sub": "alice",
+			"aud": DefaultResourceURL, "scope": scopeRead + " " + scopeWrite, "client_id": "mcp-client-17",
+			"sid": nonCanonicalBits, "iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
+		}),
+		"missing_client_id": signBrokerRaw(map[string]any{
+			"iss": DefaultResourceURL, "upstream_iss": DefaultUpstreamIssuer, "sub": "alice",
+			"aud": DefaultResourceURL, "scope": scopeRead + " " + scopeWrite, "sid": validSID,
+			"iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
+		}),
+		"ambiguous_scp": signBrokerRaw(map[string]any{
+			"iss": DefaultResourceURL, "upstream_iss": DefaultUpstreamIssuer, "sub": "alice",
+			"aud": DefaultResourceURL, "scope": scopeRead + " " + scopeWrite, "scp": []string{scopeRead},
+			"client_id": "mcp-client-17", "sid": validSID,
+			"iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
+		}),
+		"owner_mismatch": signBrokerRaw(map[string]any{
+			"iss": DefaultResourceURL, "upstream_iss": DefaultUpstreamIssuer, "sub": "mallory",
+			"aud": DefaultResourceURL, "scope": scopeRead + " " + scopeWrite, "client_id": "mcp-client-17",
+			"sid": validSID, "iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
+		}),
+		"client_id_mismatch": signBrokerRaw(map[string]any{
+			"iss": DefaultResourceURL, "upstream_iss": DefaultUpstreamIssuer, "sub": "alice",
+			"aud": DefaultResourceURL, "scope": scopeRead + " " + scopeWrite, "client_id": "other-client",
+			"sid": validSID, "iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
+		}),
+		"scope_subset_mismatch": signBrokerRaw(map[string]any{
+			"iss": DefaultResourceURL, "upstream_iss": DefaultUpstreamIssuer, "sub": "alice",
+			"aud": DefaultResourceURL, "scope": scopeRead, "client_id": "mcp-client-17",
+			"sid": validSID, "iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
+		}),
+		"scope_superset_mismatch": signBrokerRaw(map[string]any{
+			"iss": DefaultResourceURL, "upstream_iss": DefaultUpstreamIssuer, "sub": "alice",
+			"aud": DefaultResourceURL, "scope": scopeRead + " " + scopeWrite + " workit:extra",
+			"client_id": "mcp-client-17", "sid": validSID,
+			"iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
+		}),
+		"duplicate_sid_json": signRawJWT(
+			t,
+			srv.oauthAS.signingKey,
+			`{"alg":"EdDSA","typ":"at+jwt","kid":"`+srv.oauthAS.keyID+`"}`,
+			`{"iss":"`+DefaultResourceURL+`","upstream_iss":"`+DefaultUpstreamIssuer+`","sub":"alice",`+
+				`"aud":"`+DefaultResourceURL+`","scope":"workit:read workit:write","client_id":"mcp-client-17",`+
+				`"sid":"`+validSID+`","sid":"`+validSID+`","exp":`+jsonNumber(now.Add(5*time.Minute).Unix())+`}`,
+		),
+	}
+
+	for name, tok := range badTokens {
+		rec := tokenBrokerRequest(srv, http.MethodGet, "/connections", tok)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s: GET /connections = %d (%s), want 401", name, rec.Code, rec.Body.String())
+		}
+
+		assertNoSIDLeak(t, rec, validSID)
+	}
+
+	// Direct JWT carrying its own non-canonical sid MUST remain independent before & after DELETE /oauth/sessions.
+	directWithSID := signCustomEdDSAToken(t, upPriv, "up-k1", "at+jwt", map[string]any{
+		"iss": DefaultUpstreamIssuer, "sub": "alice", "aud": DefaultResourceURL,
+		"scope": scopeRead + " " + scopeWrite, "sid": "direct-idp-session-not-canonical",
+		"iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
+	})
+
+	if rec := tokenBrokerRequest(srv, http.MethodGet, "/connections", directWithSID); rec.Code != http.StatusOK {
+		t.Fatalf("direct token with own sid before revoke = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+
+	if delRec := deleteOAuthSessionsReq(srv, directWithSID); delRec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE /oauth/sessions with direct token carrying own sid = %d (%s), want 204", delRec.Code, delRec.Body.String())
+	}
+
+	if rec := tokenBrokerRequest(srv, http.MethodGet, "/connections", directWithSID); rec.Code != http.StatusOK {
+		t.Fatalf("direct token with own sid after revoke = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+}
+
+// Invariant 18: Initial and rotated broker access JWTs work before DELETE /oauth/sessions and before
+// refresh-token reuse, and are IMMEDIATELY rejected (401) across ALL MCP GET/POST/DELETE and
+// authenticated connection routes after revocation, with ZERO provider API calls and unrelated
+// tenants unaffected, on BOTH Memory and SQLite stores.
+func TestSecurityMutation18_ImmediateBrokerRevocationAcrossRoutesAndBackends(t *testing.T) {
+	t.Parallel()
+
+	for _, backend := range []string{"sqlite", "memory"} {
+		for _, mode := range []string{"delete_sessions", "refresh_reuse"} {
+			t.Run(backend+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+
+				ctx := context.Background()
+				masterKey := testMasterKey(t)
+
+				var store ProviderTokenStore
+
+				if backend == "sqlite" {
+					st, err := NewSQLiteTokenStore(ctx, filepath.Join(t.TempDir(), "inv18.db"), masterKey)
+					if err != nil {
+						t.Fatalf("NewSQLiteTokenStore: %v", err)
+					}
+
+					defer func() { _ = st.Close() }()
+
+					store = st
+				} else {
+					st, err := NewMemoryTokenStore(masterKey)
+					if err != nil {
+						t.Fatalf("NewMemoryTokenStore: %v", err)
+					}
+
+					store = st
+				}
+
+				upPub, upPriv, err := ed25519.GenerateKey(rand.Reader)
+				if err != nil {
+					t.Fatalf("GenerateKey: %v", err)
+				}
+
+				var providerCalls atomic.Int32
+
+				googleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					providerCalls.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+
+					if strings.HasSuffix(r.URL.Path, "/token") {
+						_, _ = w.Write([]byte(`{"access_token":"fixture-goog-at","token_type":"Bearer","expires_in":3600}`))
+						return
+					}
+
+					_, _ = w.Write([]byte(`{"messages":[]}`))
+				}))
+				defer googleSrv.Close()
+
+				srv, err := NewServer(Config{
+					BaseURL:            DefaultResourceURL,
+					ResourceURL:        DefaultResourceURL,
+					UpstreamIssuer:     DefaultUpstreamIssuer,
+					GoogleClientID:     "g-cid",
+					GoogleClientSecret: "g-csec",
+					GoogleTokenURL:     googleSrv.URL + "/token",
+					GoogleAPIEndpoint:  googleSrv.URL,
+					MasterKey:          masterKey,
+					TokenStore:         store,
+					UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+						StaticKeys: map[string]ed25519.PublicKey{"test-k1": upPub},
+					}),
+				})
+				if err != nil {
+					t.Fatalf("NewServer: %v", err)
+				}
+
+				defer func() { _ = srv.Close() }()
+
+				aliceTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}
+				bobTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "bob"}
+
+				for _, cred := range []struct {
+					tenant  TenantKey
+					account string
+				}{
+					{aliceTenant, "alice@example.test"},
+					{bobTenant, "bob@example.test"},
+				} {
+					if putErr := store.Put(ctx, StoredCredential{
+						Tenant:       cred.tenant,
+						Provider:     ProviderGoogle,
+						Account:      cred.account,
+						Scopes:       []string{"https://www.googleapis.com/auth/gmail.readonly"},
+						RefreshToken: "goog-rt-fixture",
+					}); putErr != nil {
+						t.Fatalf("Put %s: %v", cred.account, putErr)
+					}
+				}
+
+				clientID, _ := registerTestDCRClient(t, srv, []string{"https://client.example/cb"}, authMethodNone)
+				now := time.Now().UTC()
+
+				aliceFam := mustCanonicalTestFamilyID(t, 1801)
+				bobFam := mustCanonicalTestFamilyID(t, 1802)
+
+				if cErr := srv.oauthAS.stateStore.createOAuthRefreshToken(ctx, aliceFam, "rt-alice-1", refreshTokenRecord{
+					ClientID:       clientID,
+					Subject:        aliceTenant.Subject,
+					UpstreamIssuer: aliceTenant.Issuer,
+					Scopes:         []string{scopeRead, scopeWrite},
+					ExpiresAt:      now.Add(24 * time.Hour),
+				}, now); cErr != nil {
+					t.Fatalf("create alice family: %v", cErr)
+				}
+
+				if cErr := srv.oauthAS.stateStore.createOAuthRefreshToken(ctx, bobFam, "rt-bob-1", refreshTokenRecord{
+					ClientID:       clientID,
+					Subject:        bobTenant.Subject,
+					UpstreamIssuer: bobTenant.Issuer,
+					Scopes:         []string{scopeRead, scopeWrite},
+					ExpiresAt:      now.Add(24 * time.Hour),
+				}, now); cErr != nil {
+					t.Fatalf("create bob family: %v", cErr)
+				}
+
+				access1, err := srv.oauthAS.signAccessToken(clientID, aliceTenant.Subject, aliceTenant.Issuer, aliceFam, []string{scopeRead, scopeWrite})
+				if err != nil {
+					t.Fatalf("sign access1: %v", err)
+				}
+
+				bobAccess, err := srv.oauthAS.signAccessToken(clientID, bobTenant.Subject, bobTenant.Issuer, bobFam, []string{scopeRead, scopeWrite})
+				if err != nil {
+					t.Fatalf("sign bobAccess: %v", err)
+				}
+
+				// Rotate rt-alice-1 -> rt-alice-2 to obtain rotated broker access JWT access2.
+				rotRec := postRefreshGrant(srv, clientID, "", "rt-alice-1")
+				if rotRec.Code != http.StatusOK {
+					t.Fatalf("rotate alice = %d (%s)", rotRec.Code, rotRec.Body.String())
+				}
+
+				var rotResp struct {
+					AccessToken  string `json:"access_token"`
+					RefreshToken string `json:"refresh_token"`
+				}
+				if err := json.Unmarshal(rotRec.Body.Bytes(), &rotResp); err != nil {
+					t.Fatalf("decode rotate: %v", err)
+				}
+
+				access2 := rotResp.AccessToken
+
+				// Before revocation: BOTH initial access1 and rotated access2 MUST work!
+				mcpSessionID := initializeTestSession(t, srv, access1)
+				if rec := tokenBrokerRequest(srv, http.MethodGet, "/connections", access2); rec.Code != http.StatusOK {
+					t.Fatalf("pre-revoke GET /connections with access2 = %d (%s), want 200", rec.Code, rec.Body.String())
+				}
+
+				// Trigger revocation via DELETE /oauth/sessions or refresh-token reuse.
+				if mode == "delete_sessions" {
+					directWrite := mintTestDirectToken(t, upPriv, aliceTenant.Subject, DefaultResourceURL, "workit:read workit:write")
+					if delRec := deleteOAuthSessionsReq(srv, directWrite); delRec.Code != http.StatusNoContent {
+						t.Fatalf("DELETE /oauth/sessions = %d (%s), want 204", delRec.Code, delRec.Body.String())
+					}
+				} else {
+					if reuseRec := postRefreshGrant(srv, clientID, "", "rt-alice-1"); reuseRec.Code != http.StatusBadRequest ||
+						!strings.Contains(reuseRec.Body.String(), errCodeInvalidGrant) {
+						t.Fatalf("refresh reuse = %d (%s), want 400 invalid_grant", reuseRec.Code, reuseRec.Body.String())
+					}
+				}
+
+				callsBefore := providerCalls.Load()
+
+				// Immediately after revocation: BOTH access1 and access2 MUST be rejected (401) across ALL routes!
+				for tokName, tok := range map[string]string{"initial": access1, "rotated": access2} {
+					// 1. POST /mcp (tools/call invoking Google provider)
+					postReq := httptest.NewRequest(
+						http.MethodPost,
+						"/mcp",
+						strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"workit_gmail_search","arguments":{"query":"in:inbox"}}}`),
+					)
+					postReq.Header.Set("Authorization", "Bearer "+tok)
+					postReq.Header.Set("Content-Type", "application/json")
+					postReq.Header.Set(headerMCPSessionID, mcpSessionID)
+					postRec := httptest.NewRecorder()
+					srv.Handler().ServeHTTP(postRec, postReq)
+
+					if postRec.Code != http.StatusUnauthorized {
+						t.Fatalf("%s POST /mcp after revoke = %d (%s), want 401", tokName, postRec.Code, postRec.Body.String())
+					}
+
+					assertNoSIDLeak(t, postRec, aliceFam)
+
+					// 2. GET /mcp (SSE admission)
+					getReq := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+					getReq.Header.Set("Authorization", "Bearer "+tok)
+					getReq.Header.Set(headerMCPSessionID, mcpSessionID)
+					getRec := httptest.NewRecorder()
+					srv.Handler().ServeHTTP(getRec, getReq)
+
+					if getRec.Code != http.StatusUnauthorized {
+						t.Fatalf("%s GET /mcp after revoke = %d (%s), want 401", tokName, getRec.Code, getRec.Body.String())
+					}
+
+					// 3. DELETE /mcp
+					delMCPReq := httptest.NewRequest(http.MethodDelete, "/mcp", nil)
+					delMCPReq.Header.Set("Authorization", "Bearer "+tok)
+					delMCPReq.Header.Set(headerMCPSessionID, mcpSessionID)
+					delMCPRec := httptest.NewRecorder()
+					srv.Handler().ServeHTTP(delMCPRec, delMCPReq)
+
+					if delMCPRec.Code != http.StatusUnauthorized {
+						t.Fatalf("%s DELETE /mcp after revoke = %d (%s), want 401", tokName, delMCPRec.Code, delMCPRec.Body.String())
+					}
+
+					// 4. GET /connections
+					if rec := tokenBrokerRequest(srv, http.MethodGet, "/connections", tok); rec.Code != http.StatusUnauthorized {
+						t.Fatalf("%s GET /connections after revoke = %d (%s), want 401", tokName, rec.Code, rec.Body.String())
+					}
+
+					// 5. POST /connections/google/start
+					if rec := tokenBrokerRequest(srv, http.MethodPost, "/connections/google/start", tok); rec.Code != http.StatusUnauthorized {
+						t.Fatalf("%s POST /connections/google/start after revoke = %d (%s), want 401", tokName, rec.Code, rec.Body.String())
+					}
+
+					// 6. DELETE /connections/google/alice@example.test
+					if rec := tokenBrokerRequest(srv, http.MethodDelete, "/connections/google/alice@example.test", tok); rec.Code != http.StatusUnauthorized {
+						t.Fatalf("%s DELETE /connections/google/alice after revoke = %d (%s), want 401", tokName, rec.Code, rec.Body.String())
+					}
+				}
+
+				if delta := providerCalls.Load() - callsBefore; delta != 0 {
+					t.Fatalf("revoked broker tokens triggered %d provider API calls, want 0", delta)
+				}
+
+				// Alice's stored Google connection MUST remain intact (revoked token could not delete it).
+				if _, getErr := store.Get(ctx, aliceTenant, ProviderGoogle, "alice@example.test"); getErr != nil {
+					t.Fatalf("alice Google credential unexpectedly missing: %v", getErr)
+				}
+
+				// Unrelated tenant Bob MUST remain unaffected!
+				if bobConn := tokenBrokerRequest(srv, http.MethodGet, "/connections", bobAccess); bobConn.Code != http.StatusOK {
+					t.Fatalf("unrelated tenant bob GET /connections = %d (%s), want 200", bobConn.Code, bobConn.Body.String())
+				}
+
+				_ = initializeTestSession(t, srv, bobAccess)
+			})
+		}
+	}
+}
+
+// Invariant 19: Restart persistence (SQLite close/reopen), absent current member (spent/pruned),
+// exact expiry boundary (expires_at == now allowed, expires_at < now denied), queued read clock
+// recheck, corrupt ciphertext / inconsistent fields / closed DB / canceled ctx / nil checker -> 503.
+func TestSecurityMutation19_BrokerLiveFamilyRestartExpiryBoundariesAndFailClosed503(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	masterKey := testMasterKey(t)
+
+	// 1. Restart persistence, absent current member, exact expiry boundary, and queued read on SQLite.
+	dbPath := filepath.Join(t.TempDir(), "inv19_restart.db")
+	var clockMu sync.Mutex
+	curNow := time.Now().UTC().Truncate(time.Second)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+
+		return curNow
+	}
+	setNow := func(next time.Time) {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+
+		curNow = next
+	}
+
+	openSrv := func() (*Server, *SQLiteTokenStore) {
+		st, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
+		if err != nil {
+			t.Fatalf("NewSQLiteTokenStore: %v", err)
+		}
+
+		s, err := NewServer(Config{
+			BaseURL:        DefaultResourceURL,
+			ResourceURL:    DefaultResourceURL,
+			UpstreamIssuer: DefaultUpstreamIssuer,
+			MasterKey:      masterKey,
+			TokenStore:     st,
+			Now:            nowFn,
+		})
+		if err != nil {
+			_ = st.Close()
+
+			t.Fatalf("NewServer: %v", err)
+		}
+
+		return s, st
+	}
+
+	srv1, store1 := openSrv()
+	famLive := mustCanonicalTestFamilyID(t, 1901)
+	famSpent := mustCanonicalTestFamilyID(t, 1902)
+	famBoundary := mustCanonicalTestFamilyID(t, 1903)
+	famQueued := mustCanonicalTestFamilyID(t, 1904)
+	expBoundary := curNow.Add(2 * time.Minute)
+
+	for _, seed := range []struct {
+		fam, rt string
+		exp     time.Time
+	}{
+		{famLive, "rt-19-live", curNow.Add(time.Hour)},
+		{famSpent, "rt-19-spent", curNow.Add(time.Hour)},
+		{famBoundary, "rt-19-boundary", expBoundary},
+		{famQueued, "rt-19-queued", expBoundary},
+	} {
+		if err := store1.createOAuthRefreshToken(ctx, seed.fam, seed.rt, refreshTokenRecord{
+			ClientID:       "c-19",
+			Subject:        "alice",
+			UpstreamIssuer: DefaultUpstreamIssuer,
+			Scopes:         []string{scopeRead},
+			ExpiresAt:      seed.exp,
+		}, curNow); err != nil {
+			t.Fatalf("create %s: %v", seed.fam, err)
+		}
+	}
+
+	// Mark famSpent's only row used=1 (absent current member while family row still exists).
+	if _, err := store1.DB().ExecContext(
+		ctx, `UPDATE mcp_oauth_refresh_tokens SET used = 1 WHERE family_id = ?`, famSpent,
+	); err != nil {
+		t.Fatalf("mark famSpent used=1: %v", err)
+	}
+
+	tokLive, _ := srv1.oauthAS.signAccessToken("c-19", "alice", DefaultUpstreamIssuer, famLive, []string{scopeRead})
+	tokSpent, _ := srv1.oauthAS.signAccessToken("c-19", "alice", DefaultUpstreamIssuer, famSpent, []string{scopeRead})
+	tokBoundary, _ := srv1.oauthAS.signAccessToken("c-19", "alice", DefaultUpstreamIssuer, famBoundary, []string{scopeRead})
+	tokQueued, _ := srv1.oauthAS.signAccessToken("c-19", "alice", DefaultUpstreamIssuer, famQueued, []string{scopeRead})
+
+	// Close & reopen SQLite -> restart persistence!
+	_ = srv1.Close()
+	_ = store1.Close()
+
+	srv2, store2 := openSrv()
+
+	if rec := tokenBrokerRequest(srv2, http.MethodGet, "/connections", tokLive); rec.Code != http.StatusOK {
+		t.Fatalf("live family after SQLite reopen = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+
+	if rec := tokenBrokerRequest(srv2, http.MethodGet, "/connections", tokSpent); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("absent current member (spent) = %d (%s), want 401", rec.Code, rec.Body.String())
+	}
+
+	// Exact expiry boundary: expires_at == now MUST be allowed, expires_at < now MUST be denied.
+	setNow(expBoundary)
+
+	if rec := tokenBrokerRequest(srv2, http.MethodGet, "/connections", tokBoundary); rec.Code != http.StatusOK {
+		t.Fatalf("exact expiry equality (expires_at == now) = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+
+	setNow(expBoundary.Add(time.Nanosecond))
+
+	if rec := tokenBrokerRequest(srv2, http.MethodGet, "/connections", tokBoundary); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("1ns past expiry (expires_at < now) = %d (%s), want 401", rec.Code, rec.Body.String())
+	}
+
+	// Queued read test: hold SQLite single connection via BEGIN IMMEDIATE while reader queues,
+	// advance clock past expiry while queued, release writer -> reader rechecks time and denies 401!
+	setNow(expBoundary.Add(-time.Second))
+
+	conn, err := store2.DB().Conn(ctx)
+	if err != nil {
+		t.Fatalf("acquire writer conn: %v", err)
+	}
+
+	if _, beginErr := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); beginErr != nil {
+		_ = conn.Close()
+
+		t.Fatalf("BEGIN IMMEDIATE: %v", beginErr)
+	}
+
+	queuedDone := make(chan *httptest.ResponseRecorder, 1)
+
+	go func() {
+		queuedDone <- tokenBrokerRequest(srv2, http.MethodGet, "/connections", tokQueued)
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+	setNow(expBoundary.Add(time.Second))
+
+	if _, commitErr := conn.ExecContext(ctx, `COMMIT`); commitErr != nil {
+		_ = conn.Close()
+
+		t.Fatalf("COMMIT: %v", commitErr)
+	}
+
+	_ = conn.Close()
+
+	if qRec := <-queuedDone; qRec.Code != http.StatusUnauthorized {
+		t.Fatalf("queued read after clock crossed expiry = %d (%s), want 401", qRec.Code, qRec.Body.String())
+	}
+
+	setNow(curNow.Add(-2 * time.Minute)) // Reset clock back to valid window for remaining checks.
+	setNow(expBoundary.Add(-time.Minute))
+
+	// 2. Corrupt ciphertext -> HTTP 503 temporarily_unavailable (NOT 401!) and no sid leak.
+	if _, corruptErr := store2.DB().ExecContext(
+		ctx, `UPDATE mcp_oauth_refresh_tokens SET ciphertext = ? WHERE family_id = ?`, []byte("corrupt-aead-bytes"), famLive,
+	); corruptErr != nil {
+		t.Fatalf("corrupt ciphertext: %v", corruptErr)
+	}
+
+	corruptRec := tokenBrokerRequest(srv2, http.MethodGet, "/connections", tokLive)
+	if corruptRec.Code != http.StatusServiceUnavailable || !strings.Contains(corruptRec.Body.String(), "temporarily_unavailable") {
+		t.Fatalf("corrupt ciphertext = %d (%s), want 503 temporarily_unavailable", corruptRec.Code, corruptRec.Body.String())
+	}
+
+	assertNoSIDLeak(t, corruptRec, famLive)
+
+	// 3. Inconsistent stored fields (outer expires_at != inner expires_at) -> HTTP 503 temporarily_unavailable!
+	famInconsistent := mustCanonicalTestFamilyID(t, 1905)
+	if createErr := store2.createOAuthRefreshToken(ctx, famInconsistent, "rt-19-inconsistent", refreshTokenRecord{
+		ClientID:       "c-19",
+		Subject:        "alice",
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		Scopes:         []string{scopeRead},
+		ExpiresAt:      expBoundary.Add(time.Hour),
+	}, expBoundary.Add(-time.Minute)); createErr != nil {
+		t.Fatalf("create famInconsistent: %v", createErr)
+	}
+
+	tokInconsistent, _ := srv2.oauthAS.signAccessToken("c-19", "alice", DefaultUpstreamIssuer, famInconsistent, []string{scopeRead})
+
+	if _, skewErr := store2.DB().ExecContext(
+		ctx,
+		`UPDATE mcp_oauth_refresh_tokens SET expires_at = ? WHERE family_id = ?`,
+		expBoundary.Add(2*time.Hour).UnixNano(),
+		famInconsistent,
+	); skewErr != nil {
+		t.Fatalf("skew outer expires_at: %v", skewErr)
+	}
+
+	inconsistentRec := tokenBrokerRequest(srv2, http.MethodGet, "/connections", tokInconsistent)
+	if inconsistentRec.Code != http.StatusServiceUnavailable || !strings.Contains(inconsistentRec.Body.String(), "temporarily_unavailable") {
+		t.Fatalf("inconsistent outer/inner expires_at = %d (%s), want 503 temporarily_unavailable", inconsistentRec.Code, inconsistentRec.Body.String())
+	}
+
+	assertNoSIDLeak(t, inconsistentRec, famInconsistent)
+
+	// 4. Canceled caller context -> 503 temporarily_unavailable without dispatch.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	cancelReq := httptest.NewRequest(http.MethodGet, "/connections", nil).WithContext(cancelCtx)
+	cancelReq.Header.Set("Authorization", "Bearer "+tokInconsistent)
+	cancelRec := httptest.NewRecorder()
+	srv2.Handler().ServeHTTP(cancelRec, cancelReq)
+
+	if cancelRec.Code != http.StatusServiceUnavailable || !strings.Contains(cancelRec.Body.String(), "temporarily_unavailable") {
+		t.Fatalf("canceled caller context = %d (%s), want 503 temporarily_unavailable", cancelRec.Code, cancelRec.Body.String())
+	}
+
+	// 5. Closed SQLite DB -> HTTP 503 temporarily_unavailable!
+	_ = store2.Close()
+
+	closedRec := tokenBrokerRequest(srv2, http.MethodGet, "/connections", tokInconsistent)
+	if closedRec.Code != http.StatusServiceUnavailable || !strings.Contains(closedRec.Body.String(), "temporarily_unavailable") {
+		t.Fatalf("closed DB = %d (%s), want 503 temporarily_unavailable", closedRec.Code, closedRec.Body.String())
+	}
+
+	_ = srv2.Close()
+
+	// 6. Nil checker on DualBearerValidator wired into server -> fail-closed 503!
+	memStore, err := NewMemoryTokenStore(masterKey)
+	if err != nil {
+		t.Fatalf("NewMemoryTokenStore: %v", err)
+	}
+
+	srvNilChecker, err := NewServer(Config{
+		BaseURL:        DefaultResourceURL,
+		ResourceURL:    DefaultResourceURL,
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		MasterKey:      masterKey,
+		TokenStore:     memStore,
+	})
+	if err != nil {
+		t.Fatalf("NewServer nil checker test: %v", err)
+	}
+
+	defer func() { _ = srvNilChecker.Close() }()
+
+	tokNil := issueTestLiveBrokerToken(t, srvNilChecker, "c-nil", TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}, []string{scopeRead})
+	srvNilChecker.validator = &DualBearerValidator{
+		BrokerIssuer:    DefaultResourceURL,
+		UpstreamIssuer:  DefaultUpstreamIssuer,
+		ResourceURL:     DefaultResourceURL,
+		BrokerValidator: srvNilChecker.oauthAS.brokerValidator(),
+	}
+
+	nilRec := tokenBrokerRequest(srvNilChecker, http.MethodGet, "/connections", tokNil)
+	if nilRec.Code != http.StatusServiceUnavailable || !strings.Contains(nilRec.Body.String(), "temporarily_unavailable") {
+		t.Fatalf("nil checker = %d (%s), want 503 temporarily_unavailable", nilRec.Code, nilRec.Body.String())
+	}
+}
+
+// Invariant 20: Validator wiring (equal issuers rejected, custom embedder validator cannot bypass
+// broker live-family checks, zero state reads for invalid signatures/direct tokens, broker denial
+// never retries direct), SSE GET admission denied after revoke, and concurrent rotation + DELETE
+// with synchronization barriers under -race.
+func TestSecurityMutation20_ValidatorWiringSSEAndConcurrentRotateDeleteBarriers(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	masterKey := testMasterKey(t)
+
+	// (a) Custom embedder validator cannot spoof broker/delegated tokens without a live signed family.
+	upPub, upPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+
+	memStore, err := NewMemoryTokenStore(masterKey)
+	if err != nil {
+		t.Fatalf("NewMemoryTokenStore: %v", err)
+	}
+
+	spoofingCustomValidator := bearerValidatorFunc(func(_ context.Context, tok string) (TokenClaims, error) {
+		if tok == "spoof-delegated" {
+			return TokenClaims{
+				Issuer:         "https://custom-idp.example",
+				UpstreamIssuer: DefaultUpstreamIssuer,
+				Subject:        "victim",
+				Scopes:         []string{scopeRead, scopeWrite},
+			}, nil
+		}
+
+		return NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+			StaticKeys: map[string]ed25519.PublicKey{"test-k1": upPub},
+		}).Verify(ctx, tok, VerifyOptions{
+			ExpectedIssuer:   DefaultUpstreamIssuer,
+			ExpectedAudience: DefaultResourceURL,
+			AllowedTypes:     []string{"at+jwt", "application/at+jwt"},
+		})
+	})
+
+	wrappedSrv, err := NewServer(Config{
+		BaseURL:         DefaultResourceURL,
+		ResourceURL:     DefaultResourceURL,
+		UpstreamIssuer:  DefaultUpstreamIssuer,
+		MasterKey:       masterKey,
+		TokenStore:      memStore,
+		BearerValidator: spoofingCustomValidator,
+	})
+	if err != nil {
+		t.Fatalf("NewServer wrapped custom validator: %v", err)
+	}
+
+	t.Cleanup(func() { _ = wrappedSrv.Close() })
+
+	if rec := tokenBrokerRequest(wrappedSrv, http.MethodGet, "/connections", "spoof-delegated"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("custom validator asserting delegation without broker token = %d (%s), want 401", rec.Code, rec.Body.String())
+	}
+
+	// (b) Zero state-store reads for invalid signatures and direct tokens; SSE admission denied after revoke.
+	countingStore := &countingOAuthStateStore{oauthStateStore: memStore}
+	wrappedSrv.oauthAS.stateStore = countingStore
+
+	directTok := mintTestDirectToken(t, upPriv, "alice", DefaultResourceURL, "workit:read workit:write")
+	if rec := tokenBrokerRequest(wrappedSrv, http.MethodGet, "/connections", directTok); rec.Code != http.StatusOK {
+		t.Fatalf("direct token on wrapped server = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+
+	badSigBrokerTok := signCustomEdDSAToken(t, upPriv, wrappedSrv.oauthAS.keyID, "at+jwt", map[string]any{
+		"iss": DefaultResourceURL, "upstream_iss": DefaultUpstreamIssuer, "sub": "alice",
+		"aud": DefaultResourceURL, "scope": scopeRead, "client_id": "c-20",
+		"sid": mustCanonicalTestFamilyID(t, 2001), "exp": time.Now().Add(5 * time.Minute).Unix(),
+	})
+	if rec := tokenBrokerRequest(wrappedSrv, http.MethodGet, "/connections", badSigBrokerTok); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bad signature broker token = %d, want 401", rec.Code)
+	}
+
+	if gotReads := countingStore.liveCalls.Load(); gotReads != 0 {
+		t.Fatalf("expected 0 liveOAuthFamily reads for direct token and invalid signature, got %d", gotReads)
+	}
+
+	// Live broker token -> SSE GET admission succeeds, then DELETE /oauth/sessions immediately blocks new SSE GET.
+	sseBrokerTok := issueTestLiveBrokerToken(t, wrappedSrv, "c-sse", TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}, []string{scopeRead, scopeWrite})
+	sseSessionID := initializeTestSession(t, wrappedSrv, sseBrokerTok)
+
+	sseCtx, sseCancel := context.WithCancel(ctx)
+	sseReq := httptest.NewRequest(http.MethodGet, "/mcp", nil).WithContext(sseCtx)
+	sseReq.Header.Set("Authorization", "Bearer "+sseBrokerTok)
+	sseReq.Header.Set(headerMCPSessionID, sseSessionID)
+	sseRec := httptest.NewRecorder()
+	sseDone := make(chan struct{})
+
+	go func() {
+		wrappedSrv.Handler().ServeHTTP(sseRec, sseReq)
+		close(sseDone)
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	sseCancel()
+	<-sseDone
+
+	if sseRec.Code != http.StatusOK || !strings.Contains(sseRec.Body.String(), ": connected") {
+		t.Fatalf("live SSE GET admission = %d (%q), want 200 : connected", sseRec.Code, sseRec.Body.String())
+	}
+
+	if delRec := deleteOAuthSessionsReq(wrappedSrv, directTok); delRec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE /oauth/sessions before SSE check = %d (%s), want 204", delRec.Code, delRec.Body.String())
+	}
+
+	deniedSSEReq := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	deniedSSEReq.Header.Set("Authorization", "Bearer "+sseBrokerTok)
+	deniedSSEReq.Header.Set(headerMCPSessionID, sseSessionID)
+	deniedSSERec := httptest.NewRecorder()
+	wrappedSrv.Handler().ServeHTTP(deniedSSERec, deniedSSEReq)
+
+	if deniedSSERec.Code != http.StatusUnauthorized {
+		t.Fatalf("SSE GET admission after revoke = %d (%s), want 401", deniedSSERec.Code, deniedSSERec.Body.String())
+	}
+
+	// (c) Concurrent rotation + DELETE /oauth/sessions + broker bearer checks with barriers under -race.
+	for _, backend := range []string{"sqlite", "memory"} {
+		t.Run("concurrent_barriers/"+backend, func(t *testing.T) {
+			t.Parallel()
+
+			var st ProviderTokenStore
+
+			if backend == "sqlite" {
+				sqlSt, sErr := NewSQLiteTokenStore(ctx, filepath.Join(t.TempDir(), "inv20_race.db"), masterKey)
+				if sErr != nil {
+					t.Fatalf("NewSQLiteTokenStore: %v", sErr)
+				}
+
+				defer func() { _ = sqlSt.Close() }()
+
+				st = sqlSt
+			} else {
+				mSt, mErr := NewMemoryTokenStore(masterKey)
+				if mErr != nil {
+					t.Fatalf("NewMemoryTokenStore: %v", mErr)
+				}
+
+				st = mSt
+			}
+
+			rPub, rPriv, kErr := ed25519.GenerateKey(rand.Reader)
+			if kErr != nil {
+				t.Fatalf("GenerateKey: %v", kErr)
+			}
+
+			srv, sErr := NewServer(Config{
+				BaseURL:        DefaultResourceURL,
+				ResourceURL:    DefaultResourceURL,
+				UpstreamIssuer: DefaultUpstreamIssuer,
+				MasterKey:      masterKey,
+				TokenStore:     st,
+				UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+					StaticKeys: map[string]ed25519.PublicKey{"test-k1": rPub},
+				}),
+			})
+			if sErr != nil {
+				t.Fatalf("NewServer: %v", sErr)
+			}
+
+			defer func() { _ = srv.Close() }()
+
+			clientID, _ := registerTestDCRClient(t, srv, []string{"https://client.example/cb"}, authMethodNone)
+			directWrite := mintTestDirectToken(t, rPriv, "barrier-user", DefaultResourceURL, "workit:read workit:write")
+
+			for i := range 15 {
+				now := time.Now().UTC()
+				famID, _ := randomURLToken(brokerSessionIDBytes)
+				rt1, _ := randomURLToken(24)
+
+				if cErr := srv.oauthAS.stateStore.createOAuthRefreshToken(ctx, famID, rt1, refreshTokenRecord{
+					ClientID:       clientID,
+					Subject:        "barrier-user",
+					UpstreamIssuer: DefaultUpstreamIssuer,
+					Scopes:         []string{scopeRead, scopeWrite},
+					ExpiresAt:      now.Add(time.Hour),
+				}, now); cErr != nil {
+					t.Fatalf("iter %d create: %v", i, cErr)
+				}
+
+				initAccess, signErr := srv.oauthAS.signAccessToken(clientID, "barrier-user", DefaultUpstreamIssuer, famID, []string{scopeRead, scopeWrite})
+				if signErr != nil {
+					t.Fatalf("iter %d sign: %v", i, signErr)
+				}
+
+				start := make(chan struct{})
+
+				var (
+					wg      sync.WaitGroup
+					delRec  *httptest.ResponseRecorder
+					rotRec  *httptest.ResponseRecorder
+					readRec *httptest.ResponseRecorder
+				)
+
+				wg.Add(3)
+
+				go func() {
+					defer wg.Done()
+
+					<-start
+					delRec = deleteOAuthSessionsReq(srv, directWrite)
+				}()
+
+				go func() {
+					defer wg.Done()
+
+					<-start
+					rotRec = postRefreshGrant(srv, clientID, "", rt1)
+				}()
+
+				go func() {
+					defer wg.Done()
+
+					<-start
+					readRec = tokenBrokerRequest(srv, http.MethodGet, "/connections", initAccess)
+				}()
+
+				close(start)
+				wg.Wait()
+
+				if delRec.Code != http.StatusNoContent {
+					t.Fatalf("iter %d DELETE /oauth/sessions = %d, want 204", i, delRec.Code)
+				}
+
+				if readRec.Code != http.StatusOK && readRec.Code != http.StatusUnauthorized {
+					t.Fatalf("iter %d concurrent broker read = %d (%s), want 200 or 401", i, readRec.Code, readRec.Body.String())
+				}
+
+				// Post-DELETE barrier: BOTH initial access JWT and any rotated access JWT MUST be rejected 401!
+				if postInit := tokenBrokerRequest(srv, http.MethodGet, "/connections", initAccess); postInit.Code != http.StatusUnauthorized {
+					t.Fatalf("iter %d initial access survived DELETE: %d (%s)", i, postInit.Code, postInit.Body.String())
+				}
+
+				if rotRec.Code == http.StatusOK {
+					var rotBody struct {
+						AccessToken string `json:"access_token"`
+					}
+					if decErr := json.Unmarshal(rotRec.Body.Bytes(), &rotBody); decErr != nil {
+						t.Fatalf("iter %d decode rotate: %v", i, decErr)
+					}
+
+					if postRot := tokenBrokerRequest(srv, http.MethodGet, "/connections", rotBody.AccessToken); postRot.Code != http.StatusUnauthorized {
+						t.Fatalf("iter %d rotated access survived DELETE: %d (%s)", i, postRot.Code, postRot.Body.String())
+					}
+				}
+			}
+		})
 	}
 }

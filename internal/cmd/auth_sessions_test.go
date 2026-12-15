@@ -47,7 +47,10 @@ func TestAuthSessionsRevokeSuccessJSONAndHuman(t *testing.T) {
 	if err := json.Unmarshal([]byte(jsonOut), &payload); err != nil {
 		t.Fatalf("decode json output %q: %v", jsonOut, err)
 	}
-	if !payload.Revoked || payload.Server != srv.URL || !strings.Contains(payload.Note, "5 minutes") {
+	if !payload.Revoked || payload.Server != srv.URL ||
+		!strings.Contains(payload.Note, "Once revocation commits, Workit rejects new requests using those broker sessions.") ||
+		!strings.Contains(payload.Note, "Work already accepted may finish.") ||
+		!strings.Contains(payload.Note, "330 seconds") {
 		t.Fatalf("unexpected json payload: %+v", payload)
 	}
 
@@ -56,7 +59,9 @@ func TestAuthSessionsRevokeSuccessJSONAndHuman(t *testing.T) {
 			t.Fatalf("sessions revoke human: %v", err)
 		}
 	})
-	if !strings.Contains(humanOut, "revoked\ttrue") || !strings.Contains(humanOut, "5 minutes") {
+	if !strings.Contains(humanOut, "revoked\ttrue") ||
+		!strings.Contains(humanOut, "Once revocation commits, Workit rejects new requests using those broker sessions.") ||
+		!strings.Contains(humanOut, "330 seconds") {
 		t.Fatalf("unexpected human output: %q", humanOut)
 	}
 
@@ -213,5 +218,25 @@ func TestAuthSessionsRevokeDryRunAndRefresh(t *testing.T) {
 	wantBearer := "Bearer " + refreshedJWT.Load().(string)
 	if got, _ := seenBearer.Load().(string); got != wantBearer {
 		t.Fatalf("expected refreshed bearer token %q, got %q", wantBearer, got)
+	}
+}
+
+func TestAuthSessionsHelpText(t *testing.T) {
+	helpOut := captureStdout(t, func() {
+		if err := Execute([]string{"auth", "sessions", "--help"}); err != nil {
+			t.Fatalf("auth sessions --help: %v", err)
+		}
+	})
+
+	normalized := strings.Join(strings.Fields(helpOut), " ")
+	for _, want := range []string{
+		"revoke",
+		"Workit rejects new requests once revocation commits",
+		"work already accepted may finish",
+		"older servers may allow up to 330s",
+	} {
+		if !strings.Contains(normalized, want) {
+			t.Fatalf("auth sessions --help missing %q in:\n%s", want, helpOut)
+		}
 	}
 }
