@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/mail"
@@ -1093,7 +1094,7 @@ func TestTools_AllParametersDescribedAndAnnotated(t *testing.T) {
 	}
 
 	expectedAnnotations := map[string]wantHint{
-		"workit_connection_status":  {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"workit_connection_status":  {readOnly: true, destructive: false, idempotent: true, openWorld: true},
 		"workit_connect_provider":   {readOnly: false, destructive: false, idempotent: false, openWorld: true},
 		"workit_describe":           {readOnly: true, destructive: false, idempotent: true, openWorld: false},
 		"workit_read":               {readOnly: true, destructive: false, idempotent: true, openWorld: true},
@@ -1741,4 +1742,1897 @@ func TestToolGmailSearch_MetadataEnrichmentConcurrencyAndGracefulDegradation(t *
 	if started := cancelMetaStarted.Load(); started != gmailSearchMetadataWorkers {
 		t.Fatalf("expected queued metadata jobs to be skipped after cancel (started=%d, want %d of %d)", started, gmailSearchMetadataWorkers, len(slowMsgs))
 	}
+}
+
+func TestWorkitConnectionStatus_DoctorMode(t *testing.T) {
+	pub, priv, _ := generateTestEdDSAKey(t, "test-k1")
+
+	const (
+		probeEmailMarker  = "aaa-mail@aaa.test"
+		probeFileMarker   = "mm-file-999"
+		probeCalMarker    = "mm-cal-888"
+		probeSubjMarker   = "mm-subj-777"
+		upstream401Marker = "err-401-marker"
+		upstream403Marker = "err-403-marker"
+		upstream429Marker = "err-429-marker"
+		upstream500Marker = "err-500-marker"
+	)
+
+	t.Run("default_false_and_healthy_google_with_unconfigured_m365", func(t *testing.T) {
+		var (
+			tokenCalls atomic.Int32
+			gmailCalls atomic.Int32
+			driveCalls atomic.Int32
+			calCalls   atomic.Int32
+		)
+
+		googleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+
+			switch r.URL.Path {
+			case "/token":
+				tokenCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token": "acc-1",
+					"token_type":   "Bearer",
+					"expires_in":   3600,
+				})
+			case "/gmail/v1/users/me/profile", "/users/me/profile":
+				gmailCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"emailAddress":  probeEmailMarker,
+					"messagesTotal": 42,
+				})
+			case "/drive/v3/files", "/files":
+				driveCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"files": []map[string]any{{"id": probeFileMarker, "name": probeSubjMarker}},
+				})
+			case "/calendar/v3/users/me/calendarList", "/users/me/calendarList":
+				calCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []map[string]any{{"id": probeCalMarker, "summary": probeSubjMarker}},
+				})
+			default:
+				t.Errorf("unexpected google probe path: %s %s?%s", r.Method, r.URL.Path, r.URL.RawQuery)
+				http.NotFound(w, r)
+			}
+		}))
+		defer googleSrv.Close()
+
+		store, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatalf("NewMemoryTokenStore: %v", err)
+		}
+
+		aliceTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:   aliceTenant,
+			Provider: ProviderGoogle,
+			Account:  "alice@example.com",
+			Scopes: []string{
+				"https://www.googleapis.com/auth/gmail.readonly",
+				"https://www.googleapis.com/auth/drive.readonly",
+				"https://www.googleapis.com/auth/calendar.readonly",
+			},
+			RefreshToken: "tok-1",
+		})
+
+		srv, err := NewServer(Config{
+			BaseURL:            DefaultResourceURL,
+			ResourceURL:        DefaultResourceURL,
+			UpstreamIssuer:     DefaultUpstreamIssuer,
+			GoogleClientID:     "mcp-google-cid",
+			GoogleClientSecret: "mcp-google-csec",
+			GoogleTokenURL:     googleSrv.URL + "/token",
+			GoogleAPIEndpoint:  googleSrv.URL,
+			MasterKey:          testMasterKey(t),
+			TokenStore:         store,
+			UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+				StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+
+		t.Cleanup(func() { _ = srv.Close() })
+
+		tokWrite := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+		sessWrite := initializeTestSession(t, srv, tokWrite)
+
+		// 1. Default check=false makes zero upstream calls and preserves legacy shape.
+		defaultResp := callMCPTool(t, srv, tokWrite, sessWrite, "workit_connection_status", map[string]any{})
+		defaultSC := decodeStructuredResult(t, defaultResp)
+
+		if tokenCalls.Load() != 0 || gmailCalls.Load() != 0 || driveCalls.Load() != 0 || calCalls.Load() != 0 {
+			t.Fatalf("expected 0 upstream calls when check omitted, got token=%d gmail=%d drive=%d cal=%d",
+				tokenCalls.Load(), gmailCalls.Load(), driveCalls.Load(), calCalls.Load())
+		}
+
+		for _, absent := range []string{"google", "m365", "writes", "next"} {
+			if _, ok := defaultSC[absent]; ok {
+				t.Fatalf("expected %q omitted when check is false, got %+v", absent, defaultSC)
+			}
+		}
+
+		// 2. check=true probes all 3 granted Google services with 1 shared OAuth token exchange and zero content leakage.
+		checkResp := callMCPTool(t, srv, tokWrite, sessWrite, "workit_connection_status", map[string]any{"check": true})
+		checkRaw, _ := json.Marshal(checkResp.Result)
+
+		var toolRes mcpToolResult
+		if unmarshalErr := json.Unmarshal(checkRaw, &toolRes); unmarshalErr != nil {
+			t.Fatalf("unmarshal check toolRes: %v", unmarshalErr)
+		}
+
+		if toolRes.IsError || len(toolRes.Content) == 0 {
+			t.Fatalf("expected non-error doctor result, got %+v", toolRes)
+		}
+
+		sc := decodeStructuredResult(t, checkResp)
+		scJSON, _ := json.Marshal(sc)
+
+		for _, leaked := range []string{probeEmailMarker, probeFileMarker, probeCalMarker, probeSubjMarker} {
+			if strings.Contains(toolRes.Content[0].Text, leaked) || strings.Contains(string(scJSON), leaked) {
+				t.Fatalf("doctor output leaked user content %q: %s", leaked, toolRes.Content[0].Text)
+			}
+		}
+
+		if tokenCalls.Load() != 1 {
+			t.Fatalf("expected 1 shared Google /token exchange across 3 parallel probes, got %d", tokenCalls.Load())
+		}
+
+		if gmailCalls.Load() != 1 || driveCalls.Load() != 1 || calCalls.Load() != 1 {
+			t.Fatalf("expected 1 probe per service, got gmail=%d drive=%d cal=%d", gmailCalls.Load(), driveCalls.Load(), calCalls.Load())
+		}
+
+		gMap, ok := sc["google"].(map[string]any)
+		if !ok || gMap["gmail"] != "ok" || gMap["drive"] != "ok" || gMap["calendar"] != "ok" {
+			t.Fatalf("unexpected google doctor map: %+v", sc["google"])
+		}
+
+		if sc["m365"] != providerStatusUnavailable {
+			t.Fatalf("m365 = %v, want %q", sc["m365"], providerStatusUnavailable)
+		}
+
+		if sc["writes"] != doctorWritesAllowedUntested {
+			t.Fatalf("writes = %v, want %q", sc["writes"], doctorWritesAllowedUntested)
+		}
+
+		if nextStr, _ := sc["next"].(string); !strings.Contains(nextStr, "calendar") {
+			t.Fatalf("expected calendar suggestion in next, got %q", nextStr)
+		}
+
+		// 3. Missing workit:write scope reports writes=missing_write_scope.
+		tokRead := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read")
+		sessRead := initializeTestSession(t, srv, tokRead)
+		readResp := callMCPTool(t, srv, tokRead, sessRead, "workit_connection_status", map[string]any{"check": true})
+		readSC := decodeStructuredResult(t, readResp)
+
+		if readSC["writes"] != doctorWritesMissingScope {
+			t.Fatalf("writes with workit:read only = %v, want %q", readSC["writes"], doctorWritesMissingScope)
+		}
+	})
+
+	t.Run("partial_scopes_skip_ungranted_services", func(t *testing.T) {
+		var (
+			gmailCalls atomic.Int32
+			driveCalls atomic.Int32
+			calCalls   atomic.Int32
+		)
+
+		googleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+
+			switch r.URL.Path {
+			case "/token":
+				_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "acc-1", "token_type": "Bearer", "expires_in": 3600})
+			case "/drive/v3/files", "/files":
+				driveCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"files": []map[string]any{}})
+			case "/gmail/v1/users/me/profile", "/users/me/profile":
+				gmailCalls.Add(1)
+				http.Error(w, "should not be called", http.StatusForbidden)
+			case "/calendar/v3/users/me/calendarList", "/users/me/calendarList":
+				calCalls.Add(1)
+				http.Error(w, "should not be called", http.StatusForbidden)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer googleSrv.Close()
+
+		store, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatalf("NewMemoryTokenStore: %v", err)
+		}
+
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:       TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"},
+			Provider:     ProviderGoogle,
+			Account:      "alice@example.com",
+			Scopes:       []string{googleDriveFileScope},
+			RefreshToken: "tok-1",
+		})
+
+		srv, err := NewServer(Config{
+			BaseURL:            DefaultResourceURL,
+			ResourceURL:        DefaultResourceURL,
+			UpstreamIssuer:     DefaultUpstreamIssuer,
+			GoogleClientID:     "mcp-google-cid",
+			GoogleClientSecret: "mcp-google-csec",
+			GoogleTokenURL:     googleSrv.URL + "/token",
+			GoogleAPIEndpoint:  googleSrv.URL,
+			ReadOnly:           true,
+			MasterKey:          testMasterKey(t),
+			TokenStore:         store,
+			UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+				StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+
+		t.Cleanup(func() { _ = srv.Close() })
+
+		tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+		sess := initializeTestSession(t, srv, tok)
+
+		resp := callMCPTool(t, srv, tok, sess, "workit_connection_status", map[string]any{"check": true})
+		sc := decodeStructuredResult(t, resp)
+
+		if gmailCalls.Load() != 0 || calCalls.Load() != 0 || driveCalls.Load() != 1 {
+			t.Fatalf("expected only drive probe to execute, got gmail=%d drive=%d cal=%d",
+				gmailCalls.Load(), driveCalls.Load(), calCalls.Load())
+		}
+
+		gMap := sc["google"].(map[string]any)
+		if gMap["drive"] != "ok" || gMap["gmail"] != "missing_scope" || gMap["calendar"] != "missing_scope" {
+			t.Fatalf("unexpected partial-scope google map: %+v", gMap)
+		}
+
+		if sc["writes"] != doctorWritesDisabledReadOnly {
+			t.Fatalf("writes on read-only server = %v, want %q", sc["writes"], doctorWritesDisabledReadOnly)
+		}
+
+		if nextStr, _ := sc["next"].(string); !strings.Contains(nextStr, "Drive") {
+			t.Fatalf("expected Drive suggestion in next, got %q", nextStr)
+		}
+	})
+
+	t.Run("sanitizes_upstream_401_403_429_500_plaintext_errors", func(t *testing.T) {
+		var mode atomic.Int32 // 0 = 401/403/429, 1 = 500
+
+		googleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/token":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "acc-1", "token_type": "Bearer", "expires_in": 3600})
+			case "/gmail/v1/users/me/profile", "/users/me/profile":
+				if mode.Load() == 0 {
+					w.Header().Set("Content-Type", "text/plain")
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = w.Write([]byte(upstream401Marker))
+
+					return
+				}
+
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(upstream500Marker))
+			case "/drive/v3/files", "/files":
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(upstream403Marker))
+			case "/calendar/v3/users/me/calendarList", "/users/me/calendarList":
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(upstream429Marker))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer googleSrv.Close()
+
+		store, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatalf("NewMemoryTokenStore: %v", err)
+		}
+
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:   TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"},
+			Provider: ProviderGoogle,
+			Account:  "alice@example.com",
+			Scopes: []string{
+				"https://www.googleapis.com/auth/gmail.readonly",
+				"https://www.googleapis.com/auth/drive.readonly",
+				"https://www.googleapis.com/auth/calendar.readonly",
+			},
+			RefreshToken: "tok-1",
+		})
+
+		srv, err := NewServer(Config{
+			BaseURL:            DefaultResourceURL,
+			ResourceURL:        DefaultResourceURL,
+			UpstreamIssuer:     DefaultUpstreamIssuer,
+			GoogleClientID:     "mcp-google-cid",
+			GoogleClientSecret: "mcp-google-csec",
+			GoogleTokenURL:     googleSrv.URL + "/token",
+			GoogleAPIEndpoint:  googleSrv.URL,
+			MasterKey:          testMasterKey(t),
+			TokenStore:         store,
+			UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+				StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+
+		t.Cleanup(func() { _ = srv.Close() })
+
+		tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+		sess := initializeTestSession(t, srv, tok)
+
+		resp1 := callMCPTool(t, srv, tok, sess, "workit_connection_status", map[string]any{"check": true})
+		raw1, _ := json.Marshal(resp1.Result)
+		sc1 := decodeStructuredResult(t, resp1)
+
+		for _, leaked := range []string{upstream401Marker, upstream403Marker, upstream429Marker, upstream500Marker, "googleapi:"} {
+			if strings.Contains(string(raw1), leaked) {
+				t.Fatalf("doctor output leaked raw upstream error %q: %s", leaked, raw1)
+			}
+		}
+
+		gMap1 := sc1["google"].(map[string]any)
+		if gMap1["gmail"] != "auth_error" || gMap1["drive"] != "missing_scope" || gMap1["calendar"] != "rate_limited" {
+			t.Fatalf("unexpected sanitized error map (pass 1): %+v", gMap1)
+		}
+
+		mode.Store(1)
+
+		resp2 := callMCPTool(t, srv, tok, sess, "workit_connection_status", map[string]any{"check": true})
+		raw2, _ := json.Marshal(resp2.Result)
+		sc2 := decodeStructuredResult(t, resp2)
+
+		if strings.Contains(string(raw2), upstream500Marker) {
+			t.Fatalf("doctor output leaked 500 body: %s", raw2)
+		}
+
+		gMap2 := sc2["google"].(map[string]any)
+		if gMap2["gmail"] != "unavailable" {
+			t.Fatalf("expected gmail=unavailable on 500, got %+v", gMap2)
+		}
+	})
+
+	t.Run("unlinked_ambiguous_multi_account_and_m365", func(t *testing.T) {
+		var m365TokenCalls atomic.Int32
+
+		googleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+
+			switch r.URL.Path {
+			case "/token":
+				_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "acc-1", "token_type": "Bearer", "expires_in": 3600})
+			case "/drive/v3/files", "/files":
+				_ = json.NewEncoder(w).Encode(map[string]any{"files": []map[string]any{}})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer googleSrv.Close()
+
+		m365Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+
+			switch r.URL.Path {
+			case "/organizations/oauth2/v2.0/token":
+				m365TokenCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "acc-2",
+					"refresh_token": "tok-7",
+					"token_type":    "Bearer",
+					"expires_in":    3600,
+				})
+			case "/v1.0/me/messages":
+				_ = json.NewEncoder(w).Encode(map[string]any{"value": []map[string]any{{"id": probeFileMarker}}})
+			case "/v1.0/me/events":
+				_ = json.NewEncoder(w).Encode(map[string]any{"value": []map[string]any{{"id": probeCalMarker}}})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer m365Srv.Close()
+
+		store, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatalf("NewMemoryTokenStore: %v", err)
+		}
+
+		srv, err := NewServer(Config{
+			BaseURL:            DefaultResourceURL,
+			ResourceURL:        DefaultResourceURL,
+			UpstreamIssuer:     DefaultUpstreamIssuer,
+			GoogleClientID:     "mcp-google-cid",
+			GoogleClientSecret: "mcp-google-csec",
+			GoogleTokenURL:     googleSrv.URL + "/token",
+			GoogleAPIEndpoint:  googleSrv.URL,
+			M365ClientID:       "mcp-m365-cid",
+			M365TenantID:       "organizations",
+			M365AuthBaseURL:    m365Srv.URL,
+			M365GraphBaseURL:   m365Srv.URL + "/v1.0",
+			MasterKey:          testMasterKey(t),
+			TokenStore:         store,
+			UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+				StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+
+		t.Cleanup(func() { _ = srv.Close() })
+
+		// Bob has no linked accounts.
+		tokBob := mintTestDirectToken(t, priv, "bob", DefaultResourceURL, "workit:read workit:write")
+		sessBob := initializeTestSession(t, srv, tokBob)
+
+		bobResp := callMCPTool(t, srv, tokBob, sessBob, "workit_connection_status", map[string]any{"check": true})
+		bobSC := decodeStructuredResult(t, bobResp)
+
+		if bobSC["google"] != doctorStatusNotConnected || bobSC["m365"] != doctorStatusNotConnected {
+			t.Fatalf("expected both providers not_connected for bob, got google=%v m365=%v", bobSC["google"], bobSC["m365"])
+		}
+
+		if nextStr, _ := bobSC["next"].(string); !strings.Contains(nextStr, "workit_connect_provider") {
+			t.Fatalf("expected workit_connect_provider hint for unlinked bob, got %q", nextStr)
+		}
+
+		// Carol has 2 Google accounts and 1 M365 account.
+		carolTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "carol"}
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:       carolTenant,
+			Provider:     ProviderGoogle,
+			Account:      "carol-1@example.com",
+			Scopes:       []string{googleDriveFileScope},
+			RefreshToken: "tok-3",
+		})
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:       carolTenant,
+			Provider:     ProviderGoogle,
+			Account:      "carol-2@example.com",
+			Scopes:       []string{googleDriveFileScope},
+			RefreshToken: "tok-4",
+		})
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:       carolTenant,
+			Provider:     ProviderM365,
+			Account:      "carol@contoso.com",
+			Scopes:       []string{"offline_access", "User.Read", "Mail.Read", "Calendars.Read"},
+			RefreshToken: "tok-5",
+		})
+
+		tokCarol := mintTestDirectToken(t, priv, "carol", DefaultResourceURL, "workit:read workit:write")
+		sessCarol := initializeTestSession(t, srv, tokCarol)
+
+		// Without account: google is ambiguous_account, m365 probes cleanly with 1 token exchange.
+		ambigResp := callMCPTool(t, srv, tokCarol, sessCarol, "workit_connection_status", map[string]any{"check": true})
+		ambigRaw, _ := json.Marshal(ambigResp.Result)
+		ambigSC := decodeStructuredResult(t, ambigResp)
+
+		if strings.Contains(string(ambigRaw), probeFileMarker) || strings.Contains(string(ambigRaw), probeCalMarker) {
+			t.Fatalf("m365 doctor output leaked IDs: %s", ambigRaw)
+		}
+
+		if ambigSC["google"] != doctorStatusAmbiguousAccount {
+			t.Fatalf("expected google=ambiguous_account, got %v", ambigSC["google"])
+		}
+
+		m365Map, ok := ambigSC["m365"].(map[string]any)
+		if !ok || m365Map["outlook"] != "ok" || m365Map["calendar"] != "ok" {
+			t.Fatalf("expected m365 ok map, got %+v", ambigSC["m365"])
+		}
+
+		if m365TokenCalls.Load() != 1 {
+			t.Fatalf("expected 1 M365 token refresh across 2 probes, got %d", m365TokenCalls.Load())
+		}
+
+		if nextStr, _ := ambigSC["next"].(string); !strings.Contains(nextStr, "account") {
+			t.Fatalf("expected account hint for ambiguous google account, got %q", nextStr)
+		}
+
+		// With explicit Google account: resolves Google cleanly and still probes sole M365 account.
+		targetedResp := callMCPTool(t, srv, tokCarol, sessCarol, "workit_connection_status", map[string]any{
+			"check":   true,
+			"account": "carol-2@example.com",
+		})
+		targetedSC := decodeStructuredResult(t, targetedResp)
+
+		gMap, ok := targetedSC["google"].(map[string]any)
+		if !ok || gMap["drive"] != "ok" || gMap["gmail"] != "missing_scope" || gMap["calendar"] != "missing_scope" {
+			t.Fatalf("expected targeted google probe result, got %+v", targetedSC["google"])
+		}
+	})
+
+	t.Run("respects_context_cancellation", func(t *testing.T) {
+		probeStarted := make(chan struct{}, 3)
+
+		slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "acc-1", "token_type": "Bearer", "expires_in": 3600})
+
+				return
+			}
+
+			probeStarted <- struct{}{}
+
+			<-r.Context().Done()
+		}))
+		defer slowSrv.Close()
+
+		store, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatalf("NewMemoryTokenStore: %v", err)
+		}
+
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:   TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"},
+			Provider: ProviderGoogle,
+			Account:  "alice@example.com",
+			Scopes: []string{
+				"https://www.googleapis.com/auth/gmail.readonly",
+				"https://www.googleapis.com/auth/drive.readonly",
+				"https://www.googleapis.com/auth/calendar.readonly",
+			},
+			RefreshToken: "tok-1",
+		})
+
+		srv, err := NewServer(Config{
+			BaseURL:            DefaultResourceURL,
+			ResourceURL:        DefaultResourceURL,
+			UpstreamIssuer:     DefaultUpstreamIssuer,
+			GoogleClientID:     "mcp-google-cid",
+			GoogleClientSecret: "mcp-google-csec",
+			GoogleTokenURL:     slowSrv.URL + "/token",
+			GoogleAPIEndpoint:  slowSrv.URL,
+			MasterKey:          testMasterKey(t),
+			TokenStore:         store,
+			UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+				StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+
+		t.Cleanup(func() { _ = srv.Close() })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		claims := TokenClaims{
+			Issuer:  DefaultUpstreamIssuer,
+			Subject: "alice",
+			Scopes:  []string{scopeRead},
+		}
+
+		doneCh := make(chan mcpToolResult, 1)
+
+		go func() {
+			res, _, _ := srv.tools.call(ctx, claims, mcpProfileFull, "workit_connection_status", json.RawMessage(`{"check":true}`))
+			doneCh <- res
+		}()
+
+		select {
+		case <-probeStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for doctor probe to start")
+		}
+
+		cancel()
+
+		select {
+		case res := <-doneCh:
+			if !res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, context.Canceled.Error()) {
+				t.Fatalf("expected context cancellation error result, got %+v", res)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for cancelled doctor check to return")
+		}
+	})
+
+	t.Run("failed_token_exchange_runs_once_per_provider_with_zero_api_calls", func(t *testing.T) {
+		var (
+			googleTokenCalls atomic.Int32
+			googleAPICalls   atomic.Int32
+			m365TokenCalls   atomic.Int32
+			m365APICalls     atomic.Int32
+		)
+
+		const upstreamGrantMarker = "err-grant-marker"
+
+		googleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+
+			if r.URL.Path == "/token" {
+				googleTokenCalls.Add(1)
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error":             "invalid_grant",
+					"error_description": upstreamGrantMarker,
+				})
+
+				return
+			}
+
+			googleAPICalls.Add(1)
+			http.Error(w, "upstream api should not be called", http.StatusInternalServerError)
+		}))
+		defer googleSrv.Close()
+
+		m365Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+
+			if r.URL.Path == "/organizations/oauth2/v2.0/token" {
+				m365TokenCalls.Add(1)
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error":             "invalid_grant",
+					"error_description": upstreamGrantMarker,
+				})
+
+				return
+			}
+
+			m365APICalls.Add(1)
+			http.Error(w, "upstream api should not be called", http.StatusInternalServerError)
+		}))
+		defer m365Srv.Close()
+
+		store, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatalf("NewMemoryTokenStore: %v", err)
+		}
+
+		aliceTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:   aliceTenant,
+			Provider: ProviderGoogle,
+			Account:  "alice@example.com",
+			Scopes: []string{
+				"https://www.googleapis.com/auth/gmail.readonly",
+				"https://www.googleapis.com/auth/drive.readonly",
+				"https://www.googleapis.com/auth/calendar.readonly",
+			},
+			RefreshToken: "tok-1",
+		})
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:       aliceTenant,
+			Provider:     ProviderM365,
+			Account:      "alice@contoso.com",
+			Scopes:       []string{"offline_access", "User.Read", "Mail.Read", "Calendars.Read"},
+			RefreshToken: "tok-2",
+		})
+
+		srv, err := NewServer(Config{
+			BaseURL:            DefaultResourceURL,
+			ResourceURL:        DefaultResourceURL,
+			UpstreamIssuer:     DefaultUpstreamIssuer,
+			GoogleClientID:     "mcp-google-cid",
+			GoogleClientSecret: "mcp-google-csec",
+			GoogleTokenURL:     googleSrv.URL + "/token",
+			GoogleAPIEndpoint:  googleSrv.URL,
+			M365ClientID:       "mcp-m365-cid",
+			M365TenantID:       "organizations",
+			M365AuthBaseURL:    m365Srv.URL,
+			M365GraphBaseURL:   m365Srv.URL + "/v1.0",
+			MasterKey:          testMasterKey(t),
+			TokenStore:         store,
+			UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+				StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+
+		t.Cleanup(func() { _ = srv.Close() })
+
+		tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+		sess := initializeTestSession(t, srv, tok)
+
+		resp := callMCPTool(t, srv, tok, sess, "workit_connection_status", map[string]any{"check": true})
+		raw, _ := json.Marshal(resp.Result)
+		sc := decodeStructuredResult(t, resp)
+
+		if strings.Contains(string(raw), upstreamGrantMarker) {
+			t.Fatalf("doctor output leaked raw token error: %s", raw)
+		}
+
+		if googleTokenCalls.Load() != 1 {
+			t.Fatalf("expected exactly 1 Google token POST on invalid_grant, got %d", googleTokenCalls.Load())
+		}
+
+		if m365TokenCalls.Load() != 1 {
+			t.Fatalf("expected exactly 1 M365 token POST on invalid_grant, got %d", m365TokenCalls.Load())
+		}
+
+		if googleAPICalls.Load() != 0 || m365APICalls.Load() != 0 {
+			t.Fatalf("expected 0 upstream API calls on token failure, got google=%d m365=%d",
+				googleAPICalls.Load(), m365APICalls.Load())
+		}
+
+		gMap := sc["google"].(map[string]any)
+		if gMap["gmail"] != doctorStatusAuthError || gMap["drive"] != doctorStatusAuthError || gMap["calendar"] != doctorStatusAuthError {
+			t.Fatalf("expected all Google services auth_error, got %+v", gMap)
+		}
+
+		mMap := sc["m365"].(map[string]any)
+		if mMap["outlook"] != doctorStatusAuthError || mMap["calendar"] != doctorStatusAuthError {
+			t.Fatalf("expected all M365 services auth_error, got %+v", mMap)
+		}
+	})
+
+	t.Run("zero_granted_services_make_zero_token_requests", func(t *testing.T) {
+		var (
+			googleTokenCalls atomic.Int32
+			m365TokenCalls   atomic.Int32
+		)
+
+		googleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			googleTokenCalls.Add(1)
+			http.Error(w, "should not be called", http.StatusInternalServerError)
+		}))
+		defer googleSrv.Close()
+
+		m365Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			m365TokenCalls.Add(1)
+			http.Error(w, "should not be called", http.StatusInternalServerError)
+		}))
+		defer m365Srv.Close()
+
+		store, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatalf("NewMemoryTokenStore: %v", err)
+		}
+
+		aliceTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:       aliceTenant,
+			Provider:     ProviderGoogle,
+			Account:      "alice@example.com",
+			Scopes:       []string{"openid", "email"},
+			RefreshToken: "tok-1",
+		})
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:       aliceTenant,
+			Provider:     ProviderM365,
+			Account:      "alice@contoso.com",
+			Scopes:       []string{"offline_access", "User.Read"},
+			RefreshToken: "tok-2",
+		})
+
+		srv, err := NewServer(Config{
+			BaseURL:            DefaultResourceURL,
+			ResourceURL:        DefaultResourceURL,
+			UpstreamIssuer:     DefaultUpstreamIssuer,
+			GoogleClientID:     "mcp-google-cid",
+			GoogleClientSecret: "mcp-google-csec",
+			GoogleTokenURL:     googleSrv.URL + "/token",
+			GoogleAPIEndpoint:  googleSrv.URL,
+			M365ClientID:       "mcp-m365-cid",
+			M365TenantID:       "organizations",
+			M365AuthBaseURL:    m365Srv.URL,
+			M365GraphBaseURL:   m365Srv.URL + "/v1.0",
+			MasterKey:          testMasterKey(t),
+			TokenStore:         store,
+			UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+				StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+
+		t.Cleanup(func() { _ = srv.Close() })
+
+		tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+		sess := initializeTestSession(t, srv, tok)
+
+		resp := callMCPTool(t, srv, tok, sess, "workit_connection_status", map[string]any{"check": true})
+		sc := decodeStructuredResult(t, resp)
+
+		if googleTokenCalls.Load() != 0 || m365TokenCalls.Load() != 0 {
+			t.Fatalf("expected 0 token POSTs when no supported services are granted, got google=%d m365=%d",
+				googleTokenCalls.Load(), m365TokenCalls.Load())
+		}
+
+		gMap := sc["google"].(map[string]any)
+		if gMap["gmail"] != doctorStatusMissingScope || gMap["drive"] != doctorStatusMissingScope || gMap["calendar"] != doctorStatusMissingScope {
+			t.Fatalf("expected all Google services missing_scope, got %+v", gMap)
+		}
+
+		mMap := sc["m365"].(map[string]any)
+		if mMap["outlook"] != doctorStatusMissingScope || mMap["calendar"] != doctorStatusMissingScope {
+			t.Fatalf("expected all M365 services missing_scope, got %+v", mMap)
+		}
+	})
+
+	t.Run("slow_token_exchange_bounded_by_probe_deadline", func(t *testing.T) {
+		var (
+			googleTokenCalls atomic.Int32
+			m365TokenCalls   atomic.Int32
+		)
+
+		releaseGoogle := make(chan struct{})
+		releaseM365 := make(chan struct{})
+
+		googleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+
+			googleTokenCalls.Add(1)
+
+			select {
+			case <-releaseGoogle:
+			case <-r.Context().Done():
+			}
+		}))
+		defer googleSrv.Close()
+		defer close(releaseGoogle)
+
+		m365Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+
+			m365TokenCalls.Add(1)
+
+			select {
+			case <-releaseM365:
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "acc-3",
+					"refresh_token": "tok-8",
+					"token_type":    "Bearer",
+					"expires_in":    3600,
+				})
+			case <-r.Context().Done():
+			}
+		}))
+		defer m365Srv.Close()
+		defer close(releaseM365)
+
+		store, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatalf("NewMemoryTokenStore: %v", err)
+		}
+
+		srv, err := NewServer(Config{
+			BaseURL:            DefaultResourceURL,
+			ResourceURL:        DefaultResourceURL,
+			UpstreamIssuer:     DefaultUpstreamIssuer,
+			GoogleClientID:     "mcp-google-cid",
+			GoogleClientSecret: "mcp-google-csec",
+			GoogleTokenURL:     googleSrv.URL + "/token",
+			GoogleAPIEndpoint:  googleSrv.URL,
+			M365ClientID:       "mcp-m365-cid",
+			M365TenantID:       "organizations",
+			M365AuthBaseURL:    m365Srv.URL,
+			M365GraphBaseURL:   m365Srv.URL + "/v1.0",
+			MasterKey:          testMasterKey(t),
+			TokenStore:         store,
+			UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+				StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+
+		t.Cleanup(func() { _ = srv.Close() })
+
+		aliceTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}
+		m365Lock := srv.tools.providers.credentialLock(aliceTenant, ProviderM365, "alice@contoso.com")
+		googleAccount := "alice@example.com"
+
+		for i := 0; srv.tools.providers.credentialLock(aliceTenant, ProviderGoogle, googleAccount) == m365Lock; i++ {
+			googleAccount = fmt.Sprintf("alice-%d@example.com", i)
+		}
+
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:   aliceTenant,
+			Provider: ProviderGoogle,
+			Account:  googleAccount,
+			Scopes: []string{
+				"https://www.googleapis.com/auth/gmail.readonly",
+				"https://www.googleapis.com/auth/drive.readonly",
+			},
+			RefreshToken: "tok-1",
+		})
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:       aliceTenant,
+			Provider:     ProviderM365,
+			Account:      "alice@contoso.com",
+			Scopes:       []string{"offline_access", "User.Read", "Mail.Read"},
+			RefreshToken: "tok-2",
+		})
+
+		srv.tools.doctorTimeout = 120 * time.Millisecond
+
+		tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+		sess := initializeTestSession(t, srv, tok)
+
+		start := time.Now()
+		resp := callMCPTool(t, srv, tok, sess, "workit_connection_status", map[string]any{"check": true})
+		elapsed := time.Since(start)
+
+		if elapsed > 1*time.Second {
+			t.Fatalf("slow token exchange exceeded bounded doctor deadline: took %v", elapsed)
+		}
+
+		sc := decodeStructuredResult(t, resp)
+
+		if googleTokenCalls.Load() != 1 || m365TokenCalls.Load() != 1 {
+			t.Fatalf("expected 1 token POST per provider, got google=%d m365=%d",
+				googleTokenCalls.Load(), m365TokenCalls.Load())
+		}
+
+		gMap := sc["google"].(map[string]any)
+		if gMap["gmail"] != doctorStatusUnavailable || gMap["drive"] != doctorStatusUnavailable || gMap["calendar"] != doctorStatusMissingScope {
+			t.Fatalf("unexpected google timeout map: %+v", gMap)
+		}
+
+		mMap := sc["m365"].(map[string]any)
+		if mMap["outlook"] != doctorStatusUnavailable || mMap["calendar"] != doctorStatusMissingScope {
+			t.Fatalf("unexpected m365 timeout map: %+v", mMap)
+		}
+	})
+
+	t.Run("canceled_context_during_slow_token_exchange_returns_promptly", func(t *testing.T) {
+		googleStarted := make(chan struct{}, 1)
+		m365Started := make(chan struct{}, 1)
+		releaseGoogle := make(chan struct{})
+		releaseM365 := make(chan struct{})
+
+		googleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+
+			select {
+			case googleStarted <- struct{}{}:
+			default:
+			}
+
+			select {
+			case <-releaseGoogle:
+			case <-r.Context().Done():
+			}
+		}))
+		defer googleSrv.Close()
+		defer close(releaseGoogle)
+
+		m365Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+
+			select {
+			case m365Started <- struct{}{}:
+			default:
+			}
+
+			select {
+			case <-releaseM365:
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "acc-3",
+					"refresh_token": "tok-9",
+					"token_type":    "Bearer",
+					"expires_in":    3600,
+				})
+			case <-r.Context().Done():
+			}
+		}))
+		defer m365Srv.Close()
+		defer close(releaseM365)
+
+		store, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatalf("NewMemoryTokenStore: %v", err)
+		}
+
+		srv, err := NewServer(Config{
+			BaseURL:            DefaultResourceURL,
+			ResourceURL:        DefaultResourceURL,
+			UpstreamIssuer:     DefaultUpstreamIssuer,
+			GoogleClientID:     "mcp-google-cid",
+			GoogleClientSecret: "mcp-google-csec",
+			GoogleTokenURL:     googleSrv.URL + "/token",
+			GoogleAPIEndpoint:  googleSrv.URL,
+			M365ClientID:       "mcp-m365-cid",
+			M365TenantID:       "organizations",
+			M365AuthBaseURL:    m365Srv.URL,
+			M365GraphBaseURL:   m365Srv.URL + "/v1.0",
+			MasterKey:          testMasterKey(t),
+			TokenStore:         store,
+			UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+				StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+
+		t.Cleanup(func() { _ = srv.Close() })
+
+		aliceTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}
+		m365Lock := srv.tools.providers.credentialLock(aliceTenant, ProviderM365, "alice@contoso.com")
+		googleAccount := "alice@example.com"
+
+		for i := 0; srv.tools.providers.credentialLock(aliceTenant, ProviderGoogle, googleAccount) == m365Lock; i++ {
+			googleAccount = fmt.Sprintf("alice-%d@example.com", i)
+		}
+
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:       aliceTenant,
+			Provider:     ProviderGoogle,
+			Account:      googleAccount,
+			Scopes:       []string{"https://www.googleapis.com/auth/gmail.readonly"},
+			RefreshToken: "tok-1",
+		})
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:       aliceTenant,
+			Provider:     ProviderM365,
+			Account:      "alice@contoso.com",
+			Scopes:       []string{"offline_access", "User.Read", "Mail.Read"},
+			RefreshToken: "tok-2",
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		claims := TokenClaims{
+			Issuer:  DefaultUpstreamIssuer,
+			Subject: "alice",
+			Scopes:  []string{scopeRead},
+		}
+
+		doneCh := make(chan mcpToolResult, 1)
+
+		go func() {
+			res, _, _ := srv.tools.call(ctx, claims, mcpProfileFull, "workit_connection_status", json.RawMessage(`{"check":true}`))
+			doneCh <- res
+		}()
+
+		for _, ch := range []chan struct{}{googleStarted, m365Started} {
+			select {
+			case <-ch:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for token exchanges to start")
+			}
+		}
+
+		cancelStart := time.Now()
+
+		cancel()
+
+		select {
+		case res := <-doneCh:
+			if elapsed := time.Since(cancelStart); elapsed > 500*time.Millisecond {
+				t.Fatalf("canceled doctor token exchange took too long to return: %v", elapsed)
+			}
+
+			if !res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, context.Canceled.Error()) {
+				t.Fatalf("expected context cancellation error result, got %+v", res)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for canceled doctor token exchange to return")
+		}
+	})
+
+	t.Run("google_403_classifies_disabled_api_missing_scope_and_rate_limit_without_leaking_text", func(t *testing.T) {
+		const (
+			upstreamDisabledMarker = "err-off-marker"
+			upstreamScopeMarker    = "err-scp-marker"
+			upstreamQuotaMarker    = "err-qta-marker"
+		)
+
+		googleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+
+			switch r.URL.Path {
+			case "/token":
+				_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "acc-1", "token_type": "Bearer", "expires_in": 3600})
+			case "/gmail/v1/users/me/profile", "/users/me/profile":
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{
+						"code":    403,
+						"message": upstreamDisabledMarker,
+						"errors": []map[string]any{
+							{"domain": "usageLimits", "reason": "accessNotConfigured", "message": upstreamDisabledMarker},
+						},
+					},
+				})
+			case "/drive/v3/files", "/files":
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{
+						"code":    403,
+						"message": upstreamScopeMarker,
+						"errors": []map[string]any{
+							{"domain": "global", "reason": "insufficientPermissions", "message": upstreamScopeMarker},
+						},
+					},
+				})
+			case "/calendar/v3/users/me/calendarList", "/users/me/calendarList":
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{
+						"code":    403,
+						"message": upstreamQuotaMarker,
+						"errors": []map[string]any{
+							{"domain": "usageLimits", "reason": "userRateLimitExceeded", "message": upstreamQuotaMarker},
+						},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer googleSrv.Close()
+
+		store, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatalf("NewMemoryTokenStore: %v", err)
+		}
+
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:   TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"},
+			Provider: ProviderGoogle,
+			Account:  "alice@example.com",
+			Scopes: []string{
+				"https://www.googleapis.com/auth/gmail.readonly",
+				"https://www.googleapis.com/auth/drive.readonly",
+				"https://www.googleapis.com/auth/calendar.readonly",
+			},
+			RefreshToken: "tok-1",
+		})
+
+		srv, err := NewServer(Config{
+			BaseURL:            DefaultResourceURL,
+			ResourceURL:        DefaultResourceURL,
+			UpstreamIssuer:     DefaultUpstreamIssuer,
+			GoogleClientID:     "mcp-google-cid",
+			GoogleClientSecret: "mcp-google-csec",
+			GoogleTokenURL:     googleSrv.URL + "/token",
+			GoogleAPIEndpoint:  googleSrv.URL,
+			MasterKey:          testMasterKey(t),
+			TokenStore:         store,
+			UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+				StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+
+		t.Cleanup(func() { _ = srv.Close() })
+
+		tok := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+		sess := initializeTestSession(t, srv, tok)
+
+		resp := callMCPTool(t, srv, tok, sess, "workit_connection_status", map[string]any{"check": true})
+		raw, _ := json.Marshal(resp.Result)
+		sc := decodeStructuredResult(t, resp)
+		scJSON, _ := json.Marshal(sc)
+
+		for _, leaked := range []string{upstreamDisabledMarker, upstreamScopeMarker, upstreamQuotaMarker, "accessNotConfigured", "insufficientPermissions"} {
+			if strings.Contains(string(raw), leaked) || strings.Contains(string(scJSON), leaked) {
+				t.Fatalf("doctor 403 output leaked raw error detail %q: %s", leaked, raw)
+			}
+		}
+
+		gMap := sc["google"].(map[string]any)
+		if gMap["gmail"] != doctorStatusUnavailable {
+			t.Fatalf("expected gmail=unavailable for accessNotConfigured, got %+v", gMap)
+		}
+
+		if gMap["drive"] != doctorStatusMissingScope {
+			t.Fatalf("expected drive=missing_scope for insufficientPermissions, got %+v", gMap)
+		}
+
+		if gMap["calendar"] != doctorStatusRateLimited {
+			t.Fatalf("expected calendar=rate_limited for userRateLimitExceeded, got %+v", gMap)
+		}
+
+		// Also verify SERVICE_DISABLED in google.rpc.ErrorInfo details maps to unavailable
+		// even if Errors[].Reason is "forbidden".
+		disabledWithDetails := &gapi.Error{
+			Code: http.StatusForbidden,
+			Errors: []gapi.ErrorItem{
+				{Reason: "forbidden", Message: upstreamDisabledMarker},
+			},
+			Details: []any{
+				map[string]any{
+					"@type":  "type.googleapis.com/google.rpc.ErrorInfo",
+					"reason": "SERVICE_DISABLED",
+				},
+			},
+		}
+		if got := classifyDoctorError(disabledWithDetails); got != doctorStatusUnavailable {
+			t.Fatalf("classifyDoctorError(SERVICE_DISABLED detail) = %q, want %q", got, doctorStatusUnavailable)
+		}
+	})
+
+	t.Run("next_guidance_gates_by_caller_scope_and_session_profile", func(t *testing.T) {
+		m365Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+
+			switch r.URL.Path {
+			case "/organizations/oauth2/v2.0/token":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token": "acc-2",
+					"token_type":   "Bearer",
+					"expires_in":   3600,
+				})
+			case "/v1.0/me/messages":
+				_ = json.NewEncoder(w).Encode(map[string]any{"value": []map[string]any{}})
+			case "/v1.0/me/events":
+				_ = json.NewEncoder(w).Encode(map[string]any{"value": []map[string]any{}})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer m365Srv.Close()
+
+		googleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+
+			switch r.URL.Path {
+			case "/token":
+				_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "acc-1", "token_type": "Bearer", "expires_in": 3600})
+			case "/calendar/v3/users/me/calendarList", "/users/me/calendarList":
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": []map[string]any{}})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer googleSrv.Close()
+
+		// 1. workit:read-only unlinked caller must NOT be told to call workit_connect_provider.
+		storeUnlinked, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatalf("NewMemoryTokenStore: %v", err)
+		}
+
+		srvBoth, err := NewServer(Config{
+			BaseURL:            DefaultResourceURL,
+			ResourceURL:        DefaultResourceURL,
+			UpstreamIssuer:     DefaultUpstreamIssuer,
+			GoogleClientID:     "mcp-google-cid",
+			GoogleClientSecret: "mcp-google-csec",
+			GoogleTokenURL:     googleSrv.URL + "/token",
+			GoogleAPIEndpoint:  googleSrv.URL,
+			M365ClientID:       "mcp-m365-cid",
+			M365TenantID:       "organizations",
+			M365AuthBaseURL:    m365Srv.URL,
+			M365GraphBaseURL:   m365Srv.URL + "/v1.0",
+			MasterKey:          testMasterKey(t),
+			TokenStore:         storeUnlinked,
+			UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+				StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewServer (both): %v", err)
+		}
+
+		t.Cleanup(func() { _ = srvBoth.Close() })
+
+		readOnlyClaims := TokenClaims{
+			Issuer:  DefaultUpstreamIssuer,
+			Subject: "bob",
+			Scopes:  []string{scopeRead},
+		}
+
+		unlinkedRes, rpcCode, callErr := srvBoth.tools.call(
+			context.Background(),
+			readOnlyClaims,
+			mcpProfileFull,
+			"workit_connection_status",
+			json.RawMessage(`{"check":true}`),
+		)
+		if callErr != nil || rpcCode != 0 || unlinkedRes.IsError {
+			t.Fatalf("unlinked read-only check failed: code=%d err=%v res=%+v", rpcCode, callErr, unlinkedRes)
+		}
+
+		unlinkedSC := unlinkedRes.StructuredContent.(map[string]any)
+		unlinkedNext, _ := unlinkedSC["next"].(string)
+
+		if strings.Contains(unlinkedNext, "workit_connect_provider") {
+			t.Fatalf("read-only unlinked caller must not be told to call workit_connect_provider, got %q", unlinkedNext)
+		}
+
+		if !strings.Contains(unlinkedNext, scopeWrite) {
+			t.Fatalf("expected workit:write guidance for read-only unlinked caller, got %q", unlinkedNext)
+		}
+
+		// 2. M365-only healthy account in ?profile=core must NOT suggest unavailable M365 tools.
+		storeM365Only, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatalf("NewMemoryTokenStore: %v", err)
+		}
+
+		_ = storeM365Only.Put(context.Background(), StoredCredential{
+			Tenant:       TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "carol"},
+			Provider:     ProviderM365,
+			Account:      "carol@contoso.com",
+			Scopes:       []string{"offline_access", "User.Read", "Mail.Read", "Calendars.Read"},
+			RefreshToken: "tok-5",
+		})
+
+		srvM365Only, err := NewServer(Config{
+			BaseURL:          DefaultResourceURL,
+			ResourceURL:      DefaultResourceURL,
+			UpstreamIssuer:   DefaultUpstreamIssuer,
+			M365ClientID:     "mcp-m365-cid",
+			M365TenantID:     "organizations",
+			M365AuthBaseURL:  m365Srv.URL,
+			M365GraphBaseURL: m365Srv.URL + "/v1.0",
+			MasterKey:        testMasterKey(t),
+			TokenStore:       storeM365Only,
+			UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+				StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewServer (m365 only): %v", err)
+		}
+
+		t.Cleanup(func() { _ = srvM365Only.Close() })
+
+		carolClaims := TokenClaims{
+			Issuer:  DefaultUpstreamIssuer,
+			Subject: "carol",
+			Scopes:  []string{scopeRead, scopeWrite},
+		}
+
+		coreM365Res, rpcCode, callErr := srvM365Only.tools.call(
+			context.Background(),
+			carolClaims,
+			mcpProfileCore,
+			"workit_connection_status",
+			json.RawMessage(`{"check":true}`),
+		)
+		if callErr != nil || rpcCode != 0 || coreM365Res.IsError {
+			t.Fatalf("m365 core check failed: code=%d err=%v res=%+v", rpcCode, callErr, coreM365Res)
+		}
+
+		coreM365SC := coreM365Res.StructuredContent.(map[string]any)
+		coreM365Next, _ := coreM365SC["next"].(string)
+
+		if !strings.Contains(coreM365Next, "?profile=core") || strings.Contains(coreM365Next, "Try:") {
+			t.Fatalf("expected full-profile guidance without M365 Try prompt in core profile, got %q", coreM365Next)
+		}
+
+		// Same M365-only account in full profile still suggests reading Microsoft 365 calendar.
+		fullM365Res, rpcCode, callErr := srvM365Only.tools.call(
+			context.Background(),
+			carolClaims,
+			mcpProfileFull,
+			"workit_connection_status",
+			json.RawMessage(`{"check":true}`),
+		)
+		if callErr != nil || rpcCode != 0 || fullM365Res.IsError {
+			t.Fatalf("m365 full check failed: code=%d err=%v res=%+v", rpcCode, callErr, fullM365Res)
+		}
+
+		fullM365SC := fullM365Res.StructuredContent.(map[string]any)
+		if fullNext, _ := fullM365SC["next"].(string); !strings.Contains(fullNext, "Microsoft 365 calendar") {
+			t.Fatalf("expected Microsoft 365 calendar prompt in full profile, got %q", fullNext)
+		}
+
+		// 3. Healthy Google account in ?profile=core still suggests Google calendar (workit_read is core).
+		_ = storeUnlinked.Put(context.Background(), StoredCredential{
+			Tenant:       TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "dave"},
+			Provider:     ProviderGoogle,
+			Account:      "dave@example.com",
+			Scopes:       []string{"https://www.googleapis.com/auth/calendar.readonly"},
+			RefreshToken: "tok-6",
+		})
+
+		daveClaims := TokenClaims{
+			Issuer:  DefaultUpstreamIssuer,
+			Subject: "dave",
+			Scopes:  []string{scopeRead},
+		}
+
+		coreGoogleRes, rpcCode, callErr := srvBoth.tools.call(
+			context.Background(),
+			daveClaims,
+			mcpProfileCore,
+			"workit_connection_status",
+			json.RawMessage(`{"check":true}`),
+		)
+		if callErr != nil || rpcCode != 0 || coreGoogleRes.IsError {
+			t.Fatalf("google core check failed: code=%d err=%v res=%+v", rpcCode, callErr, coreGoogleRes)
+		}
+
+		coreGoogleSC := coreGoogleRes.StructuredContent.(map[string]any)
+		if gNext, _ := coreGoogleSC["next"].(string); !strings.Contains(gNext, "calendar tomorrow") {
+			t.Fatalf("expected Google calendar prompt in core profile, got %q", gNext)
+		}
+	})
+
+	t.Run("shared_mutex_m365_rotation_does_not_block_google_doctor", func(t *testing.T) {
+		var (
+			googleTokenCalls atomic.Int32
+			m365TokenCalls   atomic.Int32
+			releaseOnce      sync.Once
+		)
+
+		m365Started := make(chan struct{}, 1)
+		releaseM365 := make(chan struct{})
+		releaseGate := func() {
+			releaseOnce.Do(func() {
+				close(releaseM365)
+			})
+		}
+
+		googleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+
+			switch r.URL.Path {
+			case "/token":
+				googleTokenCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token": "acc-10",
+					"token_type":   "Bearer",
+					"expires_in":   3600,
+				})
+			case "/gmail/v1/users/me/profile", "/users/me/profile":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"emailAddress":  probeEmailMarker,
+					"messagesTotal": 1,
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer googleSrv.Close()
+
+		m365Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+
+			if r.URL.Path != "/organizations/oauth2/v2.0/token" {
+				http.NotFound(w, r)
+				return
+			}
+
+			m365TokenCalls.Add(1)
+
+			select {
+			case m365Started <- struct{}{}:
+			default:
+			}
+
+			select {
+			case <-releaseM365:
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "acc-11",
+					"refresh_token": "tok-11",
+					"token_type":    "Bearer",
+					"expires_in":    3600,
+				})
+			case <-r.Context().Done():
+			}
+		}))
+		defer m365Srv.Close()
+		defer releaseGate()
+
+		store, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatalf("NewMemoryTokenStore: %v", err)
+		}
+
+		srv, err := NewServer(Config{
+			BaseURL:            DefaultResourceURL,
+			ResourceURL:        DefaultResourceURL,
+			UpstreamIssuer:     DefaultUpstreamIssuer,
+			GoogleClientID:     "mcp-google-cid",
+			GoogleClientSecret: "mcp-google-csec",
+			GoogleTokenURL:     googleSrv.URL + "/token",
+			GoogleAPIEndpoint:  googleSrv.URL,
+			M365ClientID:       "mcp-m365-cid",
+			M365TenantID:       "organizations",
+			M365AuthBaseURL:    m365Srv.URL,
+			M365GraphBaseURL:   m365Srv.URL + "/v1.0",
+			MasterKey:          testMasterKey(t),
+			TokenStore:         store,
+			UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+				StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+
+		t.Cleanup(func() { _ = srv.Close() })
+
+		m365Tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}
+		googleTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "bob"}
+		m365Account := "alice@contoso.com"
+		targetLock := srv.tools.providers.credentialLock(m365Tenant, ProviderM365, m365Account)
+
+		var googleAccount string
+
+		for i := 0; i < 4096; i++ {
+			candidate := fmt.Sprintf("bob-%d@example.com", i)
+			if srv.tools.providers.credentialLock(googleTenant, ProviderGoogle, candidate) == targetLock {
+				googleAccount = candidate
+				break
+			}
+		}
+
+		if googleAccount == "" {
+			t.Fatal("failed to find colliding Google account on shared credentialLock stripe")
+		}
+
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:       m365Tenant,
+			Provider:     ProviderM365,
+			Account:      m365Account,
+			Scopes:       []string{"offline_access", "User.Read", "Mail.Read"},
+			RefreshToken: "tok-10",
+		})
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:       googleTenant,
+			Provider:     ProviderGoogle,
+			Account:      googleAccount,
+			Scopes:       []string{"https://www.googleapis.com/auth/gmail.readonly"},
+			RefreshToken: "tok-12",
+		})
+
+		m365Claims := TokenClaims{
+			Issuer:  DefaultUpstreamIssuer,
+			Subject: "alice",
+			Scopes:  []string{scopeRead},
+		}
+		googleClaims := TokenClaims{
+			Issuer:  DefaultUpstreamIssuer,
+			Subject: "bob",
+			Scopes:  []string{scopeRead},
+		}
+
+		// 1. Start M365 doctor refresh holding the shared mutex, then cancel caller so detached refresh stays blocked.
+		m365Ctx, cancelM365 := context.WithCancel(context.Background())
+		m365Done := make(chan mcpToolResult, 1)
+
+		go func() {
+			res, _, _ := srv.tools.call(m365Ctx, m365Claims, mcpProfileFull, "workit_connection_status", json.RawMessage(`{"check":true}`))
+			m365Done <- res
+		}()
+
+		select {
+		case <-m365Started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for M365 token refresh to start")
+		}
+
+		cancelM365()
+
+		select {
+		case res := <-m365Done:
+			if !res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, context.Canceled.Error()) {
+				t.Fatalf("expected canceled M365 doctor call, got %+v", res)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for canceled M365 doctor call to return")
+		}
+
+		// 2. Case A: Google doctor on the colliding mutex MUST honor short doctorTimeout BEFORE releaseM365 opens.
+		srv.tools.doctorTimeout = 120 * time.Millisecond
+
+		type callOutcome struct {
+			res     mcpToolResult
+			rpcCode int
+			err     error
+		}
+
+		caseADone := make(chan callOutcome, 1)
+		caseAStart := time.Now()
+
+		go func() {
+			res, code, callErr := srv.tools.call(
+				context.Background(),
+				googleClaims,
+				mcpProfileFull,
+				"workit_connection_status",
+				json.RawMessage(`{"check":true}`),
+			)
+			caseADone <- callOutcome{res: res, rpcCode: code, err: callErr}
+		}()
+
+		select {
+		case out := <-caseADone:
+			if elapsed := time.Since(caseAStart); elapsed > 1*time.Second {
+				t.Fatalf("Google doctor deadline case exceeded budget: took %v", elapsed)
+			}
+
+			if out.err != nil || out.rpcCode != 0 || out.res.IsError {
+				t.Fatalf("Google doctor deadline case returned unexpected error: code=%d err=%v res=%+v", out.rpcCode, out.err, out.res)
+			}
+
+			sc := out.res.StructuredContent.(map[string]any)
+			gMap, ok := sc["google"].(map[string]string)
+
+			if !ok || gMap["gmail"] != doctorStatusUnavailable || gMap["drive"] != doctorStatusUnavailable || gMap["calendar"] != doctorStatusUnavailable {
+				t.Fatalf("expected unavailable google map on lock deadline, got %+v", sc["google"])
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Google doctor blocked on shared M365 mutex past deadline")
+		}
+
+		// 3. Case B: Google doctor on the colliding mutex MUST honor caller cancellation after 30ms BEFORE releaseM365 opens.
+		srv.tools.doctorTimeout = 5 * time.Second
+
+		cancelCtx, cancelGoogle := context.WithCancel(context.Background())
+		defer cancelGoogle()
+
+		caseBDone := make(chan callOutcome, 1)
+
+		go func() {
+			res, code, callErr := srv.tools.call(
+				cancelCtx,
+				googleClaims,
+				mcpProfileFull,
+				"workit_connection_status",
+				json.RawMessage(`{"check":true}`),
+			)
+			caseBDone <- callOutcome{res: res, rpcCode: code, err: callErr}
+		}()
+
+		time.Sleep(30 * time.Millisecond)
+
+		cancelStart := time.Now()
+
+		cancelGoogle()
+
+		select {
+		case out := <-caseBDone:
+			if elapsed := time.Since(cancelStart); elapsed > 500*time.Millisecond {
+				t.Fatalf("Google doctor cancel case took too long: %v", elapsed)
+			}
+
+			if !out.res.IsError || len(out.res.Content) == 0 || !strings.Contains(out.res.Content[0].Text, context.Canceled.Error()) {
+				t.Fatalf("expected canceled Google doctor result, got %+v", out.res)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Google doctor blocked on shared M365 mutex after caller cancellation")
+		}
+
+		if googleTokenCalls.Load() != 0 {
+			t.Fatalf("expected 0 Google token POSTs while mutex held, got %d", googleTokenCalls.Load())
+		}
+
+		// 4. Release the M365 gate and verify rotated token persistence, clean lock release, and zero stale Google calls.
+		releaseGate()
+
+		deadline := time.Now().Add(2 * time.Second)
+
+		for {
+			stored, getErr := store.Get(context.Background(), m365Tenant, ProviderM365, m365Account)
+			if getErr == nil && stored.RefreshToken == "tok-11" {
+				break
+			}
+
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for rotated M365 refresh token persistence (err=%v token=%q)", getErr, stored.RefreshToken)
+			}
+
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		if m365TokenCalls.Load() != 1 {
+			t.Fatalf("expected exactly 1 M365 token POST, got %d", m365TokenCalls.Load())
+		}
+
+		if googleTokenCalls.Load() != 0 {
+			t.Fatalf("expired Google doctor waiters must not exchange tokens after lock release, got %d", googleTokenCalls.Load())
+		}
+
+		// Follow-up healthy Google doctor check proves the shared mutex was released cleanly.
+		srv.tools.doctorTimeout = 2 * time.Second
+
+		healthyRes, rpcCode, callErr := srv.tools.call(
+			context.Background(),
+			googleClaims,
+			mcpProfileFull,
+			"workit_connection_status",
+			json.RawMessage(`{"check":true}`),
+		)
+		if callErr != nil || rpcCode != 0 || healthyRes.IsError {
+			t.Fatalf("post-rotation Google doctor check failed: code=%d err=%v res=%+v", rpcCode, callErr, healthyRes)
+		}
+
+		healthySC := healthyRes.StructuredContent.(map[string]any)
+		gMap, ok := healthySC["google"].(map[string]string)
+
+		if !ok || gMap["gmail"] != doctorStatusOK || gMap["drive"] != doctorStatusMissingScope || gMap["calendar"] != doctorStatusMissingScope {
+			t.Fatalf("unexpected post-rotation Google doctor map: %+v", healthySC["google"])
+		}
+
+		if googleTokenCalls.Load() != 1 {
+			t.Fatalf("expected 1 Google token POST on follow-up healthy check, got %d", googleTokenCalls.Load())
+		}
+	})
+
+	t.Run("google_confirmed_scopes_control_doctor_probes", func(t *testing.T) {
+		var (
+			tokenCalls atomic.Int32
+			gmailCalls atomic.Int32
+			driveCalls atomic.Int32
+			calCalls   atomic.Int32
+		)
+
+		googleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+
+			switch r.URL.Path {
+			case "/token":
+				tokenCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token": "acc-10",
+					"token_type":   "Bearer",
+					"expires_in":   3600,
+				})
+			case "/gmail/v1/users/me/profile", "/users/me/profile":
+				gmailCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"emailAddress": probeEmailMarker})
+			case "/drive/v3/files", "/files":
+				driveCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"files": []map[string]any{}})
+			case "/calendar/v3/users/me/calendarList", "/users/me/calendarList":
+				calCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": []map[string]any{}})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer googleSrv.Close()
+
+		store, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatalf("NewMemoryTokenStore: %v", err)
+		}
+
+		// 1. Partial consent: Drive + Slides requested, only openid/email/presentations confirmed.
+		partialTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "partial-none"}
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:   partialTenant,
+			Provider: ProviderGoogle,
+			Account:  "partial-none@example.com",
+			Scopes: []string{
+				"openid",
+				"email",
+				"https://www.googleapis.com/auth/drive.readonly",
+				"https://www.googleapis.com/auth/presentations",
+			},
+			ConfirmedScopes: []string{
+				"openid",
+				"email",
+				"https://www.googleapis.com/auth/presentations",
+			},
+			RefreshToken: "tok-10",
+		})
+
+		// 2. Mixed partial consent: Gmail + Drive + Calendar requested, only Gmail confirmed.
+		mixedTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "partial-mixed"}
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:   mixedTenant,
+			Provider: ProviderGoogle,
+			Account:  "partial-mixed@example.com",
+			Scopes: []string{
+				"https://www.googleapis.com/auth/gmail.readonly",
+				"https://www.googleapis.com/auth/drive.readonly",
+				"https://www.googleapis.com/auth/calendar.readonly",
+			},
+			ConfirmedScopes: []string{
+				"https://www.googleapis.com/auth/gmail.readonly",
+			},
+			RefreshToken: "tok-11",
+		})
+
+		// 3. Legacy credential: ConfirmedScopes == nil falls back to Scopes.
+		legacyTenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "legacy-nil"}
+		_ = store.Put(context.Background(), StoredCredential{
+			Tenant:   legacyTenant,
+			Provider: ProviderGoogle,
+			Account:  "legacy-nil@example.com",
+			Scopes: []string{
+				"https://www.googleapis.com/auth/gmail.readonly",
+				"https://www.googleapis.com/auth/drive.readonly",
+				"https://www.googleapis.com/auth/calendar.readonly",
+			},
+			RefreshToken: "tok-12",
+		})
+
+		srv, err := NewServer(Config{
+			BaseURL:            DefaultResourceURL,
+			ResourceURL:        DefaultResourceURL,
+			UpstreamIssuer:     DefaultUpstreamIssuer,
+			GoogleClientID:     "mcp-google-cid",
+			GoogleClientSecret: "mcp-google-csec",
+			GoogleTokenURL:     googleSrv.URL + "/token",
+			GoogleAPIEndpoint:  googleSrv.URL,
+			MasterKey:          testMasterKey(t),
+			TokenStore:         store,
+			UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+				StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+
+		t.Cleanup(func() { _ = srv.Close() })
+
+		resetCounters := func() {
+			tokenCalls.Store(0)
+			gmailCalls.Store(0)
+			driveCalls.Store(0)
+			calCalls.Store(0)
+		}
+
+		// Case 1: None of gmail/drive/calendar confirmed -> 0 token POSTs and 0 API requests.
+		tokPartial := mintTestDirectToken(t, priv, "partial-none", DefaultResourceURL, "workit:read workit:write")
+		sessPartial := initializeTestSession(t, srv, tokPartial)
+		respPartial := callMCPTool(t, srv, tokPartial, sessPartial, "workit_connection_status", map[string]any{"check": true})
+		scPartial := decodeStructuredResult(t, respPartial)
+
+		if tokenCalls.Load() != 0 || gmailCalls.Load() != 0 || driveCalls.Load() != 0 || calCalls.Load() != 0 {
+			t.Fatalf("partial consent with no doctor services confirmed should make 0 requests, got token=%d gmail=%d drive=%d cal=%d",
+				tokenCalls.Load(), gmailCalls.Load(), driveCalls.Load(), calCalls.Load())
+		}
+
+		gPartial := scPartial["google"].(map[string]any)
+		if gPartial["gmail"] != doctorStatusMissingScope || gPartial["drive"] != doctorStatusMissingScope || gPartial["calendar"] != doctorStatusMissingScope {
+			t.Fatalf("unexpected partial-consent google map: %+v", gPartial)
+		}
+
+		// Case 2: Mixed partial consent -> 1 token POST and ONLY 1 Gmail probe (0 Drive, 0 Calendar).
+		resetCounters()
+
+		tokMixed := mintTestDirectToken(t, priv, "partial-mixed", DefaultResourceURL, "workit:read workit:write")
+		sessMixed := initializeTestSession(t, srv, tokMixed)
+		respMixed := callMCPTool(t, srv, tokMixed, sessMixed, "workit_connection_status", map[string]any{"check": true})
+		scMixed := decodeStructuredResult(t, respMixed)
+
+		if tokenCalls.Load() != 1 || gmailCalls.Load() != 1 || driveCalls.Load() != 0 || calCalls.Load() != 0 {
+			t.Fatalf("mixed partial consent should make 1 token POST and 1 Gmail probe, got token=%d gmail=%d drive=%d cal=%d",
+				tokenCalls.Load(), gmailCalls.Load(), driveCalls.Load(), calCalls.Load())
+		}
+
+		gMixed := scMixed["google"].(map[string]any)
+		if gMixed["gmail"] != doctorStatusOK || gMixed["drive"] != doctorStatusMissingScope || gMixed["calendar"] != doctorStatusMissingScope {
+			t.Fatalf("unexpected mixed partial-consent google map: %+v", gMixed)
+		}
+
+		// Case 3: Legacy credential (ConfirmedScopes == nil) falls back to Scopes and probes all 3 services.
+		resetCounters()
+
+		tokLegacy := mintTestDirectToken(t, priv, "legacy-nil", DefaultResourceURL, "workit:read workit:write")
+		sessLegacy := initializeTestSession(t, srv, tokLegacy)
+		respLegacy := callMCPTool(t, srv, tokLegacy, sessLegacy, "workit_connection_status", map[string]any{"check": true})
+		scLegacy := decodeStructuredResult(t, respLegacy)
+
+		if tokenCalls.Load() != 1 || gmailCalls.Load() != 1 || driveCalls.Load() != 1 || calCalls.Load() != 1 {
+			t.Fatalf("legacy nil ConfirmedScopes should fall back to Scopes and probe all 3, got token=%d gmail=%d drive=%d cal=%d",
+				tokenCalls.Load(), gmailCalls.Load(), driveCalls.Load(), calCalls.Load())
+		}
+
+		gLegacy := scLegacy["google"].(map[string]any)
+		if gLegacy["gmail"] != doctorStatusOK || gLegacy["drive"] != doctorStatusOK || gLegacy["calendar"] != doctorStatusOK {
+			t.Fatalf("unexpected legacy google map: %+v", gLegacy)
+		}
+	})
 }

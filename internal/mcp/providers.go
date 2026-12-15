@@ -200,6 +200,125 @@ func (f *providerFactory) snapshotGoogleCredential(
 	return cred, expectedGen, nil
 }
 
+func (f *providerFactory) snapshotGoogleDoctorCredential(
+	ctx context.Context,
+	tenant TenantKey,
+	account string,
+) (StoredCredential, error) {
+	if !f.providerConfigured(ProviderGoogle) {
+		return StoredCredential{}, providerNotConfiguredErr(ProviderGoogle)
+	}
+
+	targetAccount := strings.TrimSpace(account)
+	if targetAccount == "" {
+		resolved, err := f.resolveCredential(ctx, tenant, ProviderGoogle, "")
+		if err != nil {
+			return StoredCredential{}, err
+		}
+
+		targetAccount = resolved.Account
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return StoredCredential{}, fmt.Errorf("load %s credential for %s: %w", ProviderGoogle, targetAccount, ctxErr)
+	}
+
+	type snapshotResult struct {
+		cred StoredCredential
+		err  error
+	}
+
+	resCh := make(chan snapshotResult, 1)
+
+	go func() {
+		lock := f.credentialLock(tenant, ProviderGoogle, targetAccount)
+
+		lock.Lock()
+		defer lock.Unlock()
+
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			resCh <- snapshotResult{err: fmt.Errorf("load %s credential for %s: %w", ProviderGoogle, targetAccount, ctxErr)}
+			return
+		}
+
+		cred, err := f.store.Get(ctx, tenant, ProviderGoogle, targetAccount)
+		if err != nil {
+			if errors.Is(err, ErrCredentialNotFound) && strings.TrimSpace(account) == "" {
+				resCh <- snapshotResult{err: fmt.Errorf(
+					"%w (%s): connect via /connections/%s/start or workit_connect_provider",
+					errNoConnectedAccount,
+					ProviderGoogle,
+					ProviderGoogle,
+				)}
+
+				return
+			}
+
+			resCh <- snapshotResult{err: fmt.Errorf("load %s credential for %s: %w", ProviderGoogle, targetAccount, err)}
+
+			return
+		}
+
+		resCh <- snapshotResult{cred: cred}
+	}()
+
+	select {
+	case res := <-resCh:
+		return res.cred, res.err
+	case <-ctx.Done():
+		return StoredCredential{}, fmt.Errorf("load %s credential for %s: %w", ProviderGoogle, targetAccount, ctx.Err())
+	}
+}
+
+func (f *providerFactory) googleDoctorHTTPClient(
+	ctx context.Context,
+	cred StoredCredential,
+) (*http.Client, error) {
+	if !f.providerConfigured(ProviderGoogle) {
+		return nil, providerNotConfiguredErr(ProviderGoogle)
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, fmt.Errorf("acquire google doctor access token: %w", ctxErr)
+	}
+
+	opts := []googleapi.MCPClientOption{
+		googleapi.WithMCPBaseTransport(f.googleBaseTransport),
+	}
+	if f.googleTokenURL != "" {
+		opts = append(opts, googleapi.WithMCPTokenURL(f.googleTokenURL))
+	}
+
+	ts, err := googleapi.NewRefreshTokenSource(
+		ctx,
+		f.googleClientID,
+		f.googleClientSecret,
+		cred.RefreshToken,
+		cred.Scopes,
+		opts...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create google doctor token source: %w", err)
+	}
+
+	tok, err := ts.Token()
+	if err != nil {
+		return nil, fmt.Errorf("acquire google doctor access token: %w", err)
+	}
+
+	baseTransport := f.googleBaseTransport
+	if baseTransport == nil {
+		baseTransport = googleapi.NewBaseTransport()
+	}
+
+	return &http.Client{
+		Transport: &oauth2.Transport{
+			Source: oauth2.StaticTokenSource(tok),
+			Base:   baseTransport,
+		},
+	}, nil
+}
+
 func (f *providerFactory) googleHTTPClientFromCredential(
 	ctx context.Context,
 	cred StoredCredential,
@@ -459,6 +578,145 @@ func (f *providerFactory) calendarService(ctx context.Context, tenant TenantKey,
 	}
 
 	return svc, cred, nil
+}
+
+type m365DoctorSession struct {
+	client      *msgraph.Client
+	canOutlook  bool
+	canCalendar bool
+	hasScopes   bool
+}
+
+func (f *providerFactory) m365DoctorClient(
+	ctx context.Context,
+	tenant TenantKey,
+	account string,
+) (m365DoctorSession, error) {
+	if !f.providerConfigured(ProviderM365) {
+		return m365DoctorSession{}, providerNotConfiguredErr(ProviderM365)
+	}
+
+	targetAccount := strings.TrimSpace(account)
+	if targetAccount == "" {
+		resolved, err := f.resolveCredential(ctx, tenant, ProviderM365, "")
+		if err != nil {
+			return m365DoctorSession{}, err
+		}
+
+		targetAccount = resolved.Account
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return m365DoctorSession{}, fmt.Errorf("refresh cancelled: %w", ctxErr)
+	}
+
+	type doctorScopes struct {
+		canOutlook  bool
+		canCalendar bool
+	}
+
+	type acquireResult struct {
+		session m365DoctorSession
+		err     error
+	}
+
+	scopesCh := make(chan doctorScopes, 1)
+	resCh := make(chan acquireResult, 1)
+
+	go func() {
+		lock := f.credentialLock(tenant, ProviderM365, targetAccount)
+
+		lock.Lock()
+		defer lock.Unlock()
+
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			resCh <- acquireResult{err: fmt.Errorf("refresh cancelled: %w", ctxErr)}
+			return
+		}
+
+		cred, err := f.store.Get(ctx, tenant, ProviderM365, targetAccount)
+		if err != nil {
+			if errors.Is(err, ErrCredentialNotFound) && strings.TrimSpace(account) == "" {
+				resCh <- acquireResult{err: fmt.Errorf(
+					"%w (%s): connect via /connections/%s/start or workit_connect_provider",
+					errNoConnectedAccount,
+					ProviderM365,
+					ProviderM365,
+				)}
+
+				return
+			}
+
+			resCh <- acquireResult{err: fmt.Errorf("load m365 connection for doctor: %w", err)}
+
+			return
+		}
+
+		canOutlook := hasAnyM365Scope(cred.Scopes, "Mail.Read", "Mail.ReadBasic", "Mail.ReadWrite")
+		canCalendar := hasAnyM365Scope(cred.Scopes, "Calendars.Read", "Calendars.ReadWrite")
+
+		session := m365DoctorSession{
+			canOutlook:  canOutlook,
+			canCalendar: canCalendar,
+			hasScopes:   true,
+		}
+		scopesCh <- doctorScopes{canOutlook: canOutlook, canCalendar: canCalendar}
+
+		if !canOutlook && !canCalendar {
+			resCh <- acquireResult{session: session}
+			return
+		}
+
+		scopes, err := m365GrantScopes(cred.Scopes)
+		if err != nil {
+			resCh <- acquireResult{session: session, err: err}
+			return
+		}
+
+		// Persist refresh-token rotation under the credential lock even if the
+		// caller cancels or the probe deadline expires while Entra is responding.
+		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultJWKSHTTPTime)
+		defer cancel()
+
+		tok, err := f.requestM365Refresh(refreshCtx, cred.RefreshToken, scopes)
+		if err != nil {
+			resCh <- acquireResult{session: session, err: err}
+			return
+		}
+
+		if rotated := strings.TrimSpace(tok.RefreshToken); rotated != "" && rotated != cred.RefreshToken {
+			cred.RefreshToken = rotated
+			if putErr := f.store.Put(refreshCtx, cred); putErr != nil {
+				resCh <- acquireResult{session: session, err: fmt.Errorf("persist rotated m365 refresh token: %w", putErr)}
+				return
+			}
+		}
+
+		var opts []msgraph.Option
+		if f.m365GraphBaseURL != "" {
+			opts = append(opts, msgraph.WithBaseURL(f.m365GraphBaseURL))
+		}
+
+		session.client = msgraph.NewClientWithTokenSource(oauth2.StaticTokenSource(tok), opts...)
+		resCh <- acquireResult{session: session}
+	}()
+
+	select {
+	case res := <-resCh:
+		return res.session, res.err
+	case <-ctx.Done():
+		var session m365DoctorSession
+
+		select {
+		case sc := <-scopesCh:
+			session.canOutlook = sc.canOutlook
+			session.canCalendar = sc.canCalendar
+			session.hasScopes = true
+		default:
+		}
+
+		return session, fmt.Errorf("refresh cancelled: %w", ctx.Err())
+	}
 }
 
 func (f *providerFactory) m365Client(ctx context.Context, tenant TenantKey, account string) (*msgraph.Client, StoredCredential, error) {

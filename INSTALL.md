@@ -10,17 +10,24 @@
 If you only need Workit inside an MCP-compatible AI client (Antigravity, Claude Code, Codex, Cursor), you do not need to install a binary or configure Google Cloud:
 
 - **Endpoint:** `https://workit.automagik.si/mcp` (MCP 2025-03-26+ Streamable HTTP, OAuth 2.1 + RFC 9728)
+- **Compact profile:** `https://workit.automagik.si/mcp?profile=core` — for clients with tighter context budgets or models that perform better with a smaller tool list (exposes only the 4 core `workit_*` tools instead of all dedicated service and DOCX tools, while retaining full read access across all 8 Google Workspace services via `workit_read`).
 - **Sign-in:** [Automagik ID](https://id.automagik.si)
 
 ```bash
 # Claude Code
 claude mcp add --transport http workit https://workit.automagik.si/mcp
 
+# Claude Code (compact tool profile)
+claude mcp add --transport http workit "https://workit.automagik.si/mcp?profile=core"
+
 # Codex
 codex mcp add workit --url https://workit.automagik.si/mcp
+
+# Codex (compact tool profile)
+codex mcp add workit --url "https://workit.automagik.si/mcp?profile=core"
 ```
 
-For Antigravity (`mcp_config.json`) or Cursor (`mcp.json`), add a remote server entry pointing to `https://workit.automagik.si/mcp` (see [README.md](README.md#hosted-mcp-server)).
+For Antigravity (`mcp_config.json`) or Cursor (`mcp.json`), add a remote server entry pointing to `https://workit.automagik.si/mcp` (or `https://workit.automagik.si/mcp?profile=core` for the compact tool list; see [README.md](README.md#hosted-mcp-server)).
 
 ---
 
@@ -84,7 +91,7 @@ The Unix installer places the following on your system:
 | Path | Description |
 |------|-------------|
 | `~/.local/bin/wk` | The `wk` CLI binary |
-| `~/.workit/plugin/` | Plugin directory containing 28 skill files |
+| `~/.workit/plugin/` | Plugin directory containing 29 skill files |
 | `~/.claude/plugins/workit` | Plugin link for Claude Code |
 | `~/.agents/skills/workit` | Skills link for Codex |
 

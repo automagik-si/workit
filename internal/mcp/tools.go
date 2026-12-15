@@ -15,26 +15,85 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/oauth2"
 	"google.golang.org/api/calendar/v3"
 	"google.golang.org/api/drive/v3"
 	"google.golang.org/api/gmail/v1"
 	gapi "google.golang.org/api/googleapi"
+	"google.golang.org/api/option"
 
 	"github.com/automagik-si/workit/internal/gmailmime"
+	"github.com/automagik-si/workit/internal/googleapi"
+	"github.com/automagik-si/workit/internal/msgraph"
 )
 
 const (
-	maxDriveReadBytes          = 1 << 20
-	maxGmailGetHTTPBytes       = 1 << 20
-	defaultToolListLimit       = 10
-	maxToolListLimit           = 100
-	maxGmailSearchResults      = 25
-	gmailSearchMetadataWorkers = 4
-	defaultGoogleExportDoc     = "text/plain"
-	defaultGoogleExportCSV     = "text/csv"
-	descGoogleAccount          = "Optional connected Google account email (for example \"user@example.com\"). Required only when more than one Google account is connected; defaults to the sole connected Google account."
-	descM365Account            = "Optional connected Microsoft 365 account email (for example \"user@contoso.com\"). Required only when more than one Microsoft 365 account is connected; defaults to the sole connected Microsoft 365 account."
+	maxDriveReadBytes            = 1 << 20
+	maxGmailGetHTTPBytes         = 1 << 20
+	defaultToolListLimit         = 10
+	maxToolListLimit             = 100
+	maxGmailSearchResults        = 25
+	gmailSearchMetadataWorkers   = 4
+	doctorProbeTimeout           = 10 * time.Second
+	defaultGoogleExportDoc       = "text/plain"
+	defaultGoogleExportCSV       = "text/csv"
+	descGoogleAccount            = "Optional connected Google account email (for example \"user@example.com\"). Required only when more than one Google account is connected; defaults to the sole connected Google account."
+	descM365Account              = "Optional connected Microsoft 365 account email (for example \"user@contoso.com\"). Required only when more than one Microsoft 365 account is connected; defaults to the sole connected Microsoft 365 account."
+	doctorStatusOK               = "ok"
+	doctorStatusMissingScope     = "missing_scope"
+	doctorStatusAuthError        = "auth_error"
+	doctorStatusRateLimited      = "rate_limited"
+	doctorStatusUnavailable      = "unavailable"
+	doctorStatusNotConnected     = "not_connected"
+	doctorStatusAmbiguousAccount = "ambiguous_account"
+	doctorWritesDisabledReadOnly = "disabled_readonly_server"
+	doctorWritesMissingScope     = "missing_write_scope"
+	doctorWritesAllowedUntested  = "allowed, not tested"
 )
+
+var (
+	googleDoctorGmailScopes = []string{
+		"https://www.googleapis.com/auth/gmail.readonly",
+		"https://www.googleapis.com/auth/gmail.modify",
+		"https://www.googleapis.com/auth/gmail.metadata",
+		"https://www.googleapis.com/auth/gmail.compose",
+		"https://mail.google.com/",
+	}
+	googleDoctorDriveScopes = []string{
+		"https://www.googleapis.com/auth/drive",
+		"https://www.googleapis.com/auth/drive.readonly",
+		"https://www.googleapis.com/auth/drive.file",
+		"https://www.googleapis.com/auth/drive.metadata.readonly",
+		"https://www.googleapis.com/auth/drive.metadata",
+	}
+	googleDoctorCalendarScopes = []string{
+		"https://www.googleapis.com/auth/calendar",
+		"https://www.googleapis.com/auth/calendar.readonly",
+		"https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+	}
+)
+
+type mcpProfileContextKey struct{}
+
+func withMCPProfile(ctx context.Context, profile string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	return context.WithValue(ctx, mcpProfileContextKey{}, profile)
+}
+
+func mcpProfileFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return mcpProfileFull
+	}
+
+	if profile, ok := ctx.Value(mcpProfileContextKey{}).(string); ok && strings.TrimSpace(profile) != "" {
+		return profile
+	}
+
+	return mcpProfileFull
+}
 
 var (
 	errInsufficientScope = errors.New("mcp: insufficient scope")
@@ -82,15 +141,24 @@ type mcpToolResult struct {
 }
 
 type toolRegistry struct {
-	readOnly    bool
-	connections *connectionManager
-	providers   *providerFactory
-	catalog     *googleReadCatalog
-	cursors     *cursorCodec
-	artifacts   *artifactStore
-	nowFn       func() time.Time
-	defs        []mcpToolDefinition
-	handlers    map[string]func(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error)
+	readOnly      bool
+	connections   *connectionManager
+	providers     *providerFactory
+	catalog       *googleReadCatalog
+	cursors       *cursorCodec
+	artifacts     *artifactStore
+	nowFn         func() time.Time
+	doctorTimeout time.Duration
+	defs          []mcpToolDefinition
+	handlers      map[string]func(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error)
+}
+
+func (r *toolRegistry) doctorProbeTimeout() time.Duration {
+	if r != nil && r.doctorTimeout > 0 {
+		return r.doctorTimeout
+	}
+
+	return doctorProbeTimeout
 }
 
 func newToolRegistry(
@@ -148,8 +216,17 @@ func newToolRegistry(
 		{
 			Name:        "workit_connection_status",
 			Description: connectionStatusToolDescription(googleEnabled, m365Enabled),
-			InputSchema: emptyObjectSchema(),
-			Annotations: toolAnnotations(true, false, true, false),
+			InputSchema: objectSchema(map[string]any{
+				"check": map[string]any{
+					"type":        paramTypeBoolean,
+					"description": "Optional boolean (default false). When true, runs one lightweight, metadata-only, zero-user-content health probe per configured and linked service to verify end-to-end setup in a single call.",
+				},
+				"account": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional connected account email to target when check is true and multiple accounts are linked for a provider (for example \"user@example.com\").",
+				},
+			}),
+			Annotations: toolAnnotations(true, false, true, true),
 			Requires:    scopeRead,
 			Core:        true,
 		},
@@ -615,13 +692,13 @@ func newToolRegistry(
 func connectionStatusToolDescription(googleEnabled, m365Enabled bool) string {
 	switch {
 	case googleEnabled && m365Enabled:
-		return "List connected Google Workspace and Microsoft 365 accounts and provider availability for the authenticated user (redacted)."
+		return "List connected Google Workspace and Microsoft 365 accounts and provider availability for the authenticated user (redacted). Set check=true to run lightweight metadata-only health probes across linked services."
 	case googleEnabled:
-		return "List connected Google Workspace accounts and provider availability for the authenticated user (redacted)."
+		return "List connected Google Workspace accounts and provider availability for the authenticated user (redacted). Set check=true to run lightweight metadata-only health probes across linked services."
 	case m365Enabled:
-		return "List connected Microsoft 365 accounts and provider availability for the authenticated user (redacted)."
+		return "List connected Microsoft 365 accounts and provider availability for the authenticated user (redacted). Set check=true to run lightweight metadata-only health probes across linked services."
 	default:
-		return "List connected workspace accounts and provider availability for the authenticated user (redacted)."
+		return "List connected workspace accounts and provider availability for the authenticated user (redacted). Set check=true to run lightweight metadata-only health probes across linked services."
 	}
 }
 
@@ -706,7 +783,7 @@ func (r *toolRegistry) call(
 		return mcpToolResult{}, -32601, fmt.Errorf("%w: %s", errUnknownTool, name)
 	}
 
-	out, err := handler(ctx, claims, rawArgs)
+	out, err := handler(withMCPProfile(ctx, profile), claims, rawArgs)
 	if err != nil {
 		return mcpToolResult{ //nolint:nilerr // Tool failures are returned as MCP IsError results.
 			Content: []mcpToolContent{{Type: "text", Text: err.Error()}},
@@ -750,17 +827,611 @@ func clampLimit(val int64) int64 {
 	return val
 }
 
-func (r *toolRegistry) toolConnectionStatus(ctx context.Context, claims TokenClaims, _ json.RawMessage) (any, error) {
+func (r *toolRegistry) toolConnectionStatus(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
+	args, err := decodeToolArgs[struct {
+		Check   bool   `json:"check"`
+		Account string `json:"account"`
+	}](rawArgs)
+	if err != nil {
+		return nil, err
+	}
+
 	list, err := r.connections.listConnections(ctx, claims.TenantKey())
 	if err != nil {
 		return nil, err
 	}
 
-	return map[string]any{
+	out := map[string]any{
 		"tenant":      claims.TenantKey(),
 		"connections": list,
 		"providers":   r.connections.providerAvailability(),
-	}, nil
+	}
+
+	if !args.Check {
+		return out, nil
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, fmt.Errorf("connection status check: %w", ctxErr)
+	}
+
+	var (
+		googleResult any = providerStatusUnavailable
+		m365Result   any = providerStatusUnavailable
+		googleErr    error
+		m365Err      error
+		wg           sync.WaitGroup
+	)
+
+	if r.providerConfigured(ProviderGoogle) {
+		targetAccount, status := selectDoctorAccount(list, ProviderGoogle, args.Account)
+		if status != "" {
+			googleResult = status
+		} else {
+			wg.Add(1)
+
+			go func() {
+				defer wg.Done()
+
+				googleResult, googleErr = r.probeGoogleDoctor(ctx, claims.TenantKey(), targetAccount)
+			}()
+		}
+	}
+
+	if r.providerConfigured(ProviderM365) {
+		targetAccount, status := selectDoctorAccount(list, ProviderM365, args.Account)
+		if status != "" {
+			m365Result = status
+		} else {
+			wg.Add(1)
+
+			go func() {
+				defer wg.Done()
+
+				m365Result, m365Err = r.probeM365Doctor(ctx, claims.TenantKey(), targetAccount)
+			}()
+		}
+	}
+
+	wg.Wait()
+
+	if googleErr != nil {
+		return nil, googleErr
+	}
+
+	if m365Err != nil {
+		return nil, m365Err
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, fmt.Errorf("connection status check: %w", ctxErr)
+	}
+
+	writes := doctorWritesAllowedUntested
+
+	switch {
+	case r.readOnly:
+		writes = doctorWritesDisabledReadOnly
+	case !claims.HasScope(scopeWrite):
+		writes = doctorWritesMissingScope
+	}
+
+	out["google"] = googleResult
+	out["m365"] = m365Result
+	out["writes"] = writes
+	out["next"] = doctorNextStep(googleResult, m365Result, claims.HasScope(scopeWrite), r.readOnly, mcpProfileFromContext(ctx))
+
+	return out, nil
+}
+
+func selectDoctorAccount(connections []redactedConnection, provider Provider, requested string) (string, string) {
+	var matched []redactedConnection
+
+	otherProviderMatch := false
+	reqTrimmed := strings.TrimSpace(requested)
+
+	for _, conn := range connections {
+		if conn.Provider == provider {
+			matched = append(matched, conn)
+			continue
+		}
+
+		if reqTrimmed != "" && strings.EqualFold(strings.TrimSpace(conn.Account), reqTrimmed) {
+			otherProviderMatch = true
+		}
+	}
+
+	if len(matched) == 0 {
+		return "", doctorStatusNotConnected
+	}
+
+	if reqTrimmed != "" {
+		for _, conn := range matched {
+			if strings.EqualFold(strings.TrimSpace(conn.Account), reqTrimmed) {
+				return conn.Account, ""
+			}
+		}
+
+		if !otherProviderMatch {
+			return "", doctorStatusNotConnected
+		}
+	}
+
+	if len(matched) > 1 {
+		return "", doctorStatusAmbiguousAccount
+	}
+
+	return matched[0].Account, ""
+}
+
+func (r *toolRegistry) probeGoogleDoctor(ctx context.Context, tenant TenantKey, account string) (any, error) {
+	providerCtx, cancel := context.WithTimeout(ctx, r.doctorProbeTimeout())
+	defer cancel()
+
+	cred, err := r.providers.snapshotGoogleDoctorCredential(providerCtx, tenant, account)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("connection status check: %w", ctx.Err())
+		}
+
+		switch {
+		case errors.Is(err, errNoConnectedAccount), errors.Is(err, ErrCredentialNotFound):
+			return doctorStatusNotConnected, nil
+		case errors.Is(err, errMultipleConnectedAccounts):
+			return doctorStatusAmbiguousAccount, nil
+		default:
+			return map[string]string{
+				"gmail":    doctorStatusUnavailable,
+				"drive":    doctorStatusUnavailable,
+				"calendar": doctorStatusUnavailable,
+			}, nil
+		}
+	}
+
+	effectiveScopes := cred.ConfirmedScopes
+	if len(effectiveScopes) == 0 {
+		effectiveScopes = cred.Scopes
+	}
+
+	canGmail := hasAnyGoogleScope(effectiveScopes, googleDoctorGmailScopes)
+	canDrive := hasAnyGoogleScope(effectiveScopes, googleDoctorDriveScopes)
+	canCalendar := hasAnyGoogleScope(effectiveScopes, googleDoctorCalendarScopes)
+
+	res := map[string]string{
+		"gmail":    doctorStatusMissingScope,
+		"drive":    doctorStatusMissingScope,
+		"calendar": doctorStatusMissingScope,
+	}
+
+	if !canGmail && !canDrive && !canCalendar {
+		return res, nil
+	}
+
+	hc, err := r.providers.googleDoctorHTTPClient(providerCtx, cred)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("connection status check: %w", ctx.Err())
+		}
+
+		status := classifyDoctorError(err)
+		if canGmail {
+			res["gmail"] = status
+		}
+
+		if canDrive {
+			res["drive"] = status
+		}
+
+		if canCalendar {
+			res["calendar"] = status
+		}
+
+		return res, nil
+	}
+
+	opts := []option.ClientOption{option.WithHTTPClient(hc)}
+	if r.providers.googleAPIEndpoint != "" {
+		opts = append(opts, option.WithEndpoint(r.providers.googleAPIEndpoint))
+	}
+
+	var (
+		mu sync.Mutex
+		wg sync.WaitGroup
+	)
+
+	runProbe := func(service string, fn func(probeCtx context.Context) error) {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			status := classifyDoctorError(fn(providerCtx))
+
+			mu.Lock()
+			res[service] = status
+
+			mu.Unlock()
+		}()
+	}
+
+	if canGmail {
+		runProbe("gmail", func(probeCtx context.Context) error {
+			svc, svcErr := gmail.NewService(probeCtx, opts...)
+			if svcErr != nil {
+				return fmt.Errorf("create gmail probe service: %w", svcErr)
+			}
+
+			if _, callErr := svc.Users.GetProfile("me").Fields("emailAddress").Context(probeCtx).Do(); callErr != nil {
+				return fmt.Errorf("probe gmail profile: %w", callErr)
+			}
+
+			return nil
+		})
+	}
+
+	if canDrive {
+		runProbe("drive", func(probeCtx context.Context) error {
+			svc, svcErr := drive.NewService(probeCtx, opts...)
+			if svcErr != nil {
+				return fmt.Errorf("create drive probe service: %w", svcErr)
+			}
+
+			if _, callErr := svc.Files.List().PageSize(1).Fields("files(id)").Context(probeCtx).Do(); callErr != nil {
+				return fmt.Errorf("probe drive files: %w", callErr)
+			}
+
+			return nil
+		})
+	}
+
+	if canCalendar {
+		runProbe("calendar", func(probeCtx context.Context) error {
+			svc, svcErr := calendar.NewService(probeCtx, opts...)
+			if svcErr != nil {
+				return fmt.Errorf("create calendar probe service: %w", svcErr)
+			}
+
+			if _, callErr := svc.CalendarList.List().MaxResults(1).Fields("items(id)").Context(probeCtx).Do(); callErr != nil {
+				return fmt.Errorf("probe calendar list: %w", callErr)
+			}
+
+			return nil
+		})
+	}
+
+	wg.Wait()
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, fmt.Errorf("connection status check: %w", ctxErr)
+	}
+
+	return res, nil
+}
+
+func (r *toolRegistry) probeM365Doctor(ctx context.Context, tenant TenantKey, account string) (any, error) {
+	providerCtx, cancel := context.WithTimeout(ctx, r.doctorProbeTimeout())
+	defer cancel()
+
+	session, err := r.providers.m365DoctorClient(providerCtx, tenant, account)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("connection status check: %w", ctx.Err())
+		}
+
+		switch {
+		case errors.Is(err, errNoConnectedAccount), errors.Is(err, ErrCredentialNotFound):
+			return doctorStatusNotConnected, nil
+		case errors.Is(err, errMultipleConnectedAccounts):
+			return doctorStatusAmbiguousAccount, nil
+		default:
+			if !session.hasScopes {
+				return map[string]string{
+					"outlook":  doctorStatusUnavailable,
+					"calendar": doctorStatusUnavailable,
+				}, nil
+			}
+
+			status := classifyDoctorError(err)
+			res := map[string]string{
+				"outlook":  doctorStatusMissingScope,
+				"calendar": doctorStatusMissingScope,
+			}
+
+			if session.canOutlook {
+				res["outlook"] = status
+			}
+
+			if session.canCalendar {
+				res["calendar"] = status
+			}
+
+			return res, nil
+		}
+	}
+
+	res := map[string]string{
+		"outlook":  doctorStatusMissingScope,
+		"calendar": doctorStatusMissingScope,
+	}
+
+	if !session.canOutlook && !session.canCalendar {
+		return res, nil
+	}
+
+	var (
+		mu sync.Mutex
+		wg sync.WaitGroup
+	)
+
+	runProbe := func(service string, fn func(probeCtx context.Context) error) {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			status := classifyDoctorError(fn(providerCtx))
+
+			mu.Lock()
+			res[service] = status
+
+			mu.Unlock()
+		}()
+	}
+
+	if session.canOutlook {
+		runProbe("outlook", session.client.ProbeMail)
+	}
+
+	if session.canCalendar {
+		runProbe("calendar", session.client.ProbeCalendar)
+	}
+
+	wg.Wait()
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, fmt.Errorf("connection status check: %w", ctxErr)
+	}
+
+	return res, nil
+}
+
+func hasAnyM365Scope(granted []string, required ...string) bool {
+	if len(required) == 0 {
+		return true
+	}
+
+	for _, raw := range granted {
+		norm := strings.TrimSpace(raw)
+		norm = strings.TrimPrefix(norm, "https://graph.microsoft.com/")
+
+		for _, req := range required {
+			if strings.EqualFold(norm, req) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func classifyGoogleForbiddenError(apiErr *gapi.Error) string {
+	reasons := make([]string, 0, len(apiErr.Errors)+len(apiErr.Details))
+
+	for _, item := range apiErr.Errors {
+		if r := strings.TrimSpace(item.Reason); r != "" {
+			reasons = append(reasons, r)
+		}
+	}
+
+	for _, detail := range apiErr.Details {
+		if obj, ok := detail.(map[string]any); ok {
+			if r, ok := obj["reason"].(string); ok && strings.TrimSpace(r) != "" {
+				reasons = append(reasons, strings.TrimSpace(r))
+			}
+		}
+	}
+
+	for _, reason := range reasons {
+		switch strings.ToLower(reason) {
+		case "ratelimitexceeded", "userratelimitexceeded", "quotaexceeded", "dailylimitexceeded", "rate_limit_exceeded":
+			return doctorStatusRateLimited
+		}
+	}
+
+	for _, reason := range reasons {
+		switch strings.ToLower(reason) {
+		case "accessnotconfigured", "service_disabled", "apinotenabled":
+			return doctorStatusUnavailable
+		}
+	}
+
+	if googleapi.IsAPINotEnabledError(apiErr) {
+		return doctorStatusUnavailable
+	}
+
+	for _, reason := range reasons {
+		switch strings.ToLower(reason) {
+		case "autherror", "invalid_grant", "unauthorized", "unauthenticated":
+			return doctorStatusAuthError
+		}
+	}
+
+	if len(reasons) == 0 {
+		return doctorStatusMissingScope
+	}
+
+	for _, reason := range reasons {
+		switch strings.ToLower(reason) {
+		case "insufficientpermissions", "insufficientscopes", "forbidden", "permission_denied", "access_token_scope_insufficient":
+			return doctorStatusMissingScope
+		}
+	}
+
+	return doctorStatusUnavailable
+}
+
+func classifyDoctorError(err error) string {
+	if err == nil {
+		return doctorStatusOK
+	}
+
+	var apiErr *gapi.Error
+	if errors.As(err, &apiErr) {
+		switch apiErr.Code {
+		case http.StatusUnauthorized:
+			return doctorStatusAuthError
+		case http.StatusForbidden:
+			return classifyGoogleForbiddenError(apiErr)
+		case http.StatusTooManyRequests:
+			return doctorStatusRateLimited
+		default:
+			return doctorStatusUnavailable
+		}
+	}
+
+	var graphErr *msgraph.GraphError
+	if errors.As(err, &graphErr) {
+		switch graphErr.Status {
+		case http.StatusUnauthorized:
+			return doctorStatusAuthError
+		case http.StatusForbidden:
+			return doctorStatusMissingScope
+		case http.StatusTooManyRequests:
+			return doctorStatusRateLimited
+		default:
+			return doctorStatusUnavailable
+		}
+	}
+
+	var retrieveErr *oauth2.RetrieveError
+	if errors.As(err, &retrieveErr) {
+		if retrieveErr.Response != nil {
+			switch retrieveErr.Response.StatusCode {
+			case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
+				return doctorStatusAuthError
+			case http.StatusTooManyRequests:
+				return doctorStatusRateLimited
+			default:
+				return doctorStatusUnavailable
+			}
+		}
+
+		return doctorStatusAuthError
+	}
+
+	if errors.Is(err, errConnExchangeFailed) {
+		msg := err.Error()
+		switch {
+		case strings.Contains(msg, "HTTP 429"):
+			return doctorStatusRateLimited
+		case strings.Contains(msg, "HTTP 400"), strings.Contains(msg, "HTTP 401"), strings.Contains(msg, "HTTP 403"):
+			return doctorStatusAuthError
+		default:
+			return doctorStatusUnavailable
+		}
+	}
+
+	return doctorStatusUnavailable
+}
+
+func doctorNextStep(googleResult, m365Result any, canWriteScope, readOnly bool, profile string) string {
+	isCore := profile == mcpProfileCore
+
+	if gMap, ok := googleResult.(map[string]string); ok {
+		switch {
+		case gMap["calendar"] == doctorStatusOK:
+			return "Try: what's on my calendar tomorrow?"
+		case gMap["gmail"] == doctorStatusOK:
+			return "Try: what's new in my inbox?"
+		case gMap["drive"] == doctorStatusOK:
+			return "Try: list my recent Drive files."
+		case gMap["gmail"] == doctorStatusAuthError || gMap["drive"] == doctorStatusAuthError || gMap["calendar"] == doctorStatusAuthError:
+			if !canWriteScope {
+				return "Re-authorize with workit:write scope (or reconnect Google Workspace via the Workit web UI or wk CLI) to refresh expired or revoked credentials."
+			}
+
+			return "Reconnect Google Workspace via workit_connect_provider to refresh expired or revoked credentials."
+		case gMap["gmail"] == doctorStatusMissingScope || gMap["drive"] == doctorStatusMissingScope || gMap["calendar"] == doctorStatusMissingScope:
+			if !canWriteScope {
+				return "Re-authorize with workit:write scope (or reconnect Google Workspace via the Workit web UI or wk CLI) to grant the services you want to access."
+			}
+
+			return "Reconnect Google Workspace via workit_connect_provider with the services you want to access."
+		}
+	}
+
+	if gStatus, ok := googleResult.(string); ok {
+		switch gStatus {
+		case doctorStatusNotConnected:
+			if !canWriteScope {
+				return "Re-authorize with workit:write scope (or link a Google Workspace account via the Workit web UI or wk CLI) before linking a provider."
+			}
+
+			if readOnly {
+				return "Call workit_connect_provider with readonly=true and read-only services to link a Google Workspace account."
+			}
+
+			return "Call workit_connect_provider to link a Google Workspace account."
+		case doctorStatusAmbiguousAccount:
+			return "Specify account in workit_connection_status to test a specific linked account."
+		}
+	}
+
+	if mMap, ok := m365Result.(map[string]string); ok {
+		switch {
+		case mMap["calendar"] == doctorStatusOK:
+			if isCore {
+				return "Microsoft 365 is healthy, but Microsoft 365 tools require the default full MCP profile (remove ?profile=core to use them)."
+			}
+
+			return "Try: what's on my Microsoft 365 calendar tomorrow?"
+		case mMap["outlook"] == doctorStatusOK:
+			if isCore {
+				return "Microsoft 365 is healthy, but Microsoft 365 tools require the default full MCP profile (remove ?profile=core to use them)."
+			}
+
+			return "Try: what's new in my Outlook inbox?"
+		case mMap["outlook"] == doctorStatusAuthError || mMap["calendar"] == doctorStatusAuthError:
+			if !canWriteScope {
+				return "Re-authorize with workit:write scope (or reconnect Microsoft 365 via the Workit web UI or wk CLI) to refresh expired or revoked credentials."
+			}
+
+			return "Reconnect Microsoft 365 via workit_connect_provider to refresh expired or revoked credentials."
+		case mMap["outlook"] == doctorStatusMissingScope || mMap["calendar"] == doctorStatusMissingScope:
+			if !canWriteScope {
+				return "Re-authorize with workit:write scope (or reconnect Microsoft 365 via the Workit web UI or wk CLI) to grant Mail.Read and Calendars.Read."
+			}
+
+			return "Reconnect Microsoft 365 via workit_connect_provider to grant Mail.Read and Calendars.Read."
+		}
+	}
+
+	if mStatus, ok := m365Result.(string); ok {
+		switch mStatus {
+		case doctorStatusNotConnected:
+			if !canWriteScope {
+				if isCore {
+					return "Re-authorize with workit:write scope (or link a Microsoft 365 account via the Workit web UI or wk CLI); Microsoft 365 tools also require the default full MCP profile (remove ?profile=core)."
+				}
+
+				return "Re-authorize with workit:write scope (or link a Microsoft 365 account via the Workit web UI or wk CLI) before linking a provider."
+			}
+
+			if isCore {
+				return "Call workit_connect_provider to link a Microsoft 365 account (note: Microsoft 365 tools require the default full MCP profile, without ?profile=core)."
+			}
+
+			return "Call workit_connect_provider to link a Microsoft 365 account."
+		case doctorStatusAmbiguousAccount:
+			return "Specify account in workit_connection_status to test a specific linked account."
+		}
+	}
+
+	if googleResult == providerStatusUnavailable && m365Result == providerStatusUnavailable {
+		return "No workspace providers are configured on this server; contact the server operator."
+	}
+
+	return "Retry workit_connection_status with check=true shortly; upstream services were temporarily unavailable."
 }
 
 func (r *toolRegistry) toolConnectProvider(_ context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
@@ -1685,14 +2356,6 @@ func summarizeCalendarEvent(ev *calendar.Event) map[string]any {
 	}
 
 	return out
-}
-
-func emptyObjectSchema() map[string]any {
-	return map[string]any{
-		"type":                 "object",
-		"properties":           map[string]any{},
-		"additionalProperties": false,
-	}
 }
 
 func objectSchema(props map[string]any, required ...string) map[string]any {

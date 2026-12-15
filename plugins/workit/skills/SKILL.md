@@ -65,6 +65,7 @@ Load `safety.md` before risky actions. Load `setup.md` for auth/account setup.
 | agent, help topics, exit codes, schema, generate-input, flags | `agent.md` |
 | config, configuration, config path, config set, config get | `config.md` |
 | templates, template list, template add, template inspect, placeholder | `templates.md` |
+| mcp, hosted mcp, profile=core, mcp vs cli, when to use mcp | `mcp-vs-cli.md` |
 
 ## Top-level shortcuts
 

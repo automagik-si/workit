@@ -142,6 +142,18 @@ Add to `.vscode/mcp.json`:
 }
 ```
 
+### Compact Tool Profile (`?profile=core`)
+
+For clients with tighter context budgets or models that perform better with a smaller tool list, append `?profile=core` to the MCP URL (`https://workit.automagik.si/mcp?profile=core`). It exposes only the 4 core `workit_*` router/status/catalog tools (`workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`) instead of all dedicated service and DOCX tools, while retaining full read access across all 8 Google Workspace services via `workit_read`:
+
+```bash
+# Claude Code (compact tool profile)
+claude mcp add --transport http workit "https://workit.automagik.si/mcp?profile=core"
+
+# Codex (compact tool profile)
+codex mcp add workit --url "https://workit.automagik.si/mcp?profile=core"
+```
+
 On first connection, your MCP client completes OAuth 2.1 sign-in with Automagik ID (`id.automagik.si`), then you can connect Google Workspace via the `workit_connect_provider` tool or `wk auth connect google`. Microsoft 365 (read-only pilot) is not enabled on the public hosted server (`https://workit.automagik.si`) yet and is available for self-hosted deployments configured with `WK_M365_CLIENT_ID`.
 
 ---
@@ -162,7 +174,7 @@ irm https://raw.githubusercontent.com/automagik-si/workit/dev/install.ps1 | iex
 
 This installs:
 - The `wk` binary to `~/.local/bin/wk` (or `%LOCALAPPDATA%\workit\bin\wk.exe` on Windows)
-- The Workit plugin (28 skill files) to `~/.workit/plugin/`, linked for Claude Code (`~/.claude/plugins/workit`) and Codex (`~/.agents/skills/workit`)
+- The Workit plugin (29 skill files) to `~/.workit/plugin/`, linked for Claude Code (`~/.claude/plugins/workit`) and Codex (`~/.agents/skills/workit`)
 
 ### Update
 
@@ -413,7 +425,7 @@ See [docs/commands.md](docs/commands.md) for the full DOCX and Workspace command
 
 `install.sh` and `install.ps1` install the Workit plugin alongside the `wk` binary:
 
-- 28 skill files covering Google Workspace services, authentication, safety defaults, and local DOCX editing
+- 29 skill files covering Google Workspace services, hosted MCP vs CLI routing, authentication, safety defaults, and local DOCX editing
 - Installed to `~/.workit/plugin/`, linked to `~/.claude/plugins/workit` (Claude Code) and `~/.agents/skills/workit` (Codex)
 - Intent-based routing with read-only and dry-run safety defaults
 

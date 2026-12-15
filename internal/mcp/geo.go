@@ -897,6 +897,13 @@ func (s *Server) renderLLMsTxt() string {
 
 	b.WriteString("## Hosted Streamable HTTP MCP Server\n\n")
 	fmt.Fprintf(&b, "- **Endpoint**: `%s`\n", endpoint)
+
+	if googleEnabled {
+		fmt.Fprintf(&b, "- **Compact Tool Profile (`?profile=core`)**: `%s?profile=core` — recommended for clients with tighter context budgets or models that perform better with a smaller tool list (exposes only the 4 core `workit_*` router/status/catalog tools instead of all dedicated service and DOCX tools, while retaining full read access across all 8 Google Workspace services via `workit_read`).\n", endpoint)
+	} else {
+		fmt.Fprintf(&b, "- **Compact Tool Profile (`?profile=core`)**: `%s?profile=core` — recommended for clients with tighter context budgets or models that perform better with a smaller tool list (exposes only the core `workit_*` status and account-linking tools).\n", endpoint)
+	}
+
 	b.WriteString("- **Protocol**: MCP 2025-03-26+ (`streamable-http`)\n")
 
 	if googleEnabled {
@@ -943,6 +950,14 @@ func (s *Server) renderLLMsTxt() string {
 	b.WriteString("Config file: `.vscode/mcp.json` (or user `mcp.json`).\n\n```json\n")
 	fmt.Fprintf(&b, "{\"servers\":{\"workit\":{\"type\":\"http\",\"url\":\"%s\"}}}\n", endpoint)
 	b.WriteString("```\n\n")
+
+	b.WriteString("### Compact Tool Profile (`?profile=core`)\n\n")
+
+	if googleEnabled {
+		fmt.Fprintf(&b, "Use `%s?profile=core` for clients with tighter context budgets or models that perform better with a smaller tool list — it exposes only the 4 core `workit_*` tools (`workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`) while retaining full read access across all 8 Google Workspace services via `workit_read`.\n\n", endpoint)
+	} else {
+		fmt.Fprintf(&b, "Use `%s?profile=core` for clients with tighter context budgets or models that perform better with a smaller tool list — it exposes only the core `workit_*` status and account-linking tools (`workit_connection_status`, `workit_connect_provider`).\n\n", endpoint)
+	}
 
 	b.WriteString("## Headless Agent Self-Connect (RFC 8628 Device Flow)\n\n")
 	b.WriteString("Interactive desktop/IDE clients use OAuth 2.1 Authorization Code + PKCE (`S256`) + Dynamic Client Registration (`/.well-known/oauth-authorization-server`).\n\n")

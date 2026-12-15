@@ -22,27 +22,30 @@ import (
 )
 
 const (
-	maxWorkitReadCalls          = 8
-	maxConcurrentReads          = 4
-	maxReadResponseBytes        = 512 * 1024 // 512 KiB
-	maxRepeatedParamValues      = 100
-	cursorDomainLabel           = "workit-mcp-cursor-v1"
-	cursorVersion               = 1
-	cursorTTL                   = 30 * time.Minute
-	artifactRefSchema           = "workit.artifact_ref.v1"
-	maxRedirectHops             = 3
-	maxErrorHintLen             = 240
-	maxArgsSummaryLen           = 160
-	workitReadToolDescLimit     = 30
-	errCodeInvalidArguments     = "invalid_arguments"
-	errCodeMissingRequiredParam = "missing_required_param"
-	errCodeInvalidCursor        = "invalid_cursor"
-	paramLocPath                = "path"
-	paramLocQuery               = "query"
-	paramTypeString             = "string"
-	paramTypeInteger            = "integer"
-	paramTypeNumber             = "number"
-	paramTypeBoolean            = "boolean"
+	maxWorkitReadCalls            = 8
+	maxConcurrentReads            = 4
+	maxReadResponseBytes          = 512 * 1024 // 512 KiB
+	maxRepeatedParamValues        = 100
+	cursorDomainLabel             = "workit-mcp-cursor-v1"
+	cursorVersion                 = 1
+	cursorTTL                     = 30 * time.Minute
+	artifactRefSchema             = "workit.artifact_ref.v1"
+	maxRedirectHops               = 3
+	maxErrorHintLen               = 240
+	maxArgsSummaryLen             = 160
+	workitReadToolDescLimit       = 30
+	maxDedicatedToolSuggestions   = 5
+	workitDescribeCatalogCoverage = "workit_describe searches the 51 compiled read-only Google Workspace API operations across gmail, drive, calendar, docs, sheets, slides, tasks, and people."
+	m365NotConfiguredDescribeNote = "Microsoft 365 is not configured on this server."
+	errCodeInvalidArguments       = "invalid_arguments"
+	errCodeMissingRequiredParam   = "missing_required_param"
+	errCodeInvalidCursor          = "invalid_cursor"
+	paramLocPath                  = "path"
+	paramLocQuery                 = "query"
+	paramTypeString               = "string"
+	paramTypeInteger              = "integer"
+	paramTypeNumber               = "number"
+	paramTypeBoolean              = "boolean"
 )
 
 var (
@@ -403,6 +406,19 @@ func (r *toolRegistry) toolWorkitDescribe(ctx context.Context, claims TokenClaim
 		"operations":    items,
 	}
 
+	if strings.TrimSpace(args.Query) != "" {
+		if dedicated := r.suggestDedicatedTools(mcpProfileFromContext(ctx), claims, args.Query, args.Service); len(dedicated) > 0 {
+			out["dedicated_tools"] = dedicated
+		}
+	}
+
+	if len(items) == 0 {
+		out["catalog_coverage"] = workitDescribeCatalogCoverage
+		if !r.providerConfigured(ProviderM365) && queryMentionsM365(args.Query) {
+			out["note"] = m365NotConfiguredDescribeNote
+		}
+	}
+
 	if grant.connected {
 		out["account"] = grant.account
 	} else {
@@ -410,6 +426,262 @@ func (r *toolRegistry) toolWorkitDescribe(ctx context.Context, claims TokenClaim
 	}
 
 	return out, nil
+}
+
+type describedDedicatedTool struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+var dedicatedToolKeywords = map[string][]string{
+	"gmail_send":                {"send", "email", "mail", "compose", "reply", "message", "gmail"},
+	"calendar_create_event":     {"create", "event", "schedule", "meeting", "invite", "calendar", "book"},
+	"workit_docx_inspect":       {"docx", "word", "document", "tracked", "changes", "redline", "inspect", "comments", "revisions"},
+	"workit_docx_track_replace": {"docx", "word", "tracked", "changes", "redline", "replace", "edit", "revisions"},
+	"workit_artifact_fetch":     {"artifact", "stage", "fetch", "download", "attachment", "docx", "file"},
+	"workit_artifact_upload":    {"upload", "artifact", "stage", "save", "drive", "docx", "export"},
+	"workit_connection_status":  {"connect", "connection", "link", "status", "doctor", "health", "check", "account", "accounts", "provider", "providers"},
+	"workit_connect_provider":   {"connect", "link", "authorize", "oauth", "account", "provider", "login", "setup"},
+	"m365_outlook_search":       {"outlook", "m365", "microsoft", "email", "mail", "inbox", "messages", "search"},
+	"m365_outlook_get":          {"outlook", "m365", "microsoft", "email", "mail", "message", "get", "read"},
+	"m365_calendar_events":      {"outlook", "m365", "microsoft", "calendar", "events", "schedule", "meetings"},
+	"m365_calendar_freebusy":    {"outlook", "m365", "microsoft", "calendar", "freebusy", "availability", "free", "busy", "schedule"},
+	"gmail_search":              {"gmail", "email", "mail", "inbox", "search", "messages"},
+	"gmail_get":                 {"gmail", "email", "mail", "message", "get", "read"},
+	"drive_list":                {"drive", "files", "list", "folder"},
+	"drive_search":              {"drive", "files", "search", "find"},
+	"drive_get":                 {"drive", "file", "metadata", "get"},
+	"drive_read":                {"drive", "file", "read", "export", "download", "content"},
+	"calendar_list_events":      {"calendar", "events", "list", "schedule", "meetings"},
+}
+
+func (r *toolRegistry) suggestDedicatedTools(
+	profile string,
+	claims TokenClaims,
+	query string,
+	serviceFilter string,
+) []describedDedicatedTool {
+	tokens := tokenizeDescribeQuery(query)
+	if len(tokens) == 0 {
+		return nil
+	}
+
+	normQuery := strings.ToLower(strings.TrimSpace(query))
+	normService := strings.ToLower(strings.TrimSpace(serviceFilter))
+
+	type scoredTool struct {
+		def           mcpToolDefinition
+		matchedTokens int
+		score         int
+	}
+
+	var scored []scoredTool
+
+	maxMatched := 0
+
+	for _, def := range r.defs {
+		if def.Name == "workit_describe" || def.Name == "workit_read" {
+			continue
+		}
+
+		if profile == mcpProfileCore && !def.Core {
+			continue
+		}
+
+		if def.Provider != "" && !r.providerConfigured(def.Provider) {
+			continue
+		}
+
+		if def.IsWrite && r.readOnly {
+			continue
+		}
+
+		if (def.IsWrite || def.Requires == scopeWrite) && !claims.HasScope(scopeWrite) {
+			continue
+		}
+
+		if normService != "" && !dedicatedToolMatchesService(def.Name, normService) {
+			continue
+		}
+
+		matched, score := scoreDedicatedTool(def, normQuery, tokens)
+		if matched == 0 || score <= 0 {
+			continue
+		}
+
+		if matched > maxMatched {
+			maxMatched = matched
+		}
+
+		scored = append(scored, scoredTool{
+			def:           def,
+			matchedTokens: matched,
+			score:         score,
+		})
+	}
+
+	if len(scored) == 0 {
+		return nil
+	}
+
+	minMatched := 1
+	if len(tokens) >= 2 && maxMatched >= 2 {
+		minMatched = 2
+	}
+
+	filtered := make([]scoredTool, 0, len(scored))
+	for _, item := range scored {
+		if item.matchedTokens >= minMatched {
+			filtered = append(filtered, item)
+		}
+	}
+
+	sort.Slice(filtered, func(i, j int) bool {
+		if filtered[i].matchedTokens != filtered[j].matchedTokens {
+			return filtered[i].matchedTokens > filtered[j].matchedTokens
+		}
+
+		if filtered[i].score != filtered[j].score {
+			return filtered[i].score > filtered[j].score
+		}
+
+		return filtered[i].def.Name < filtered[j].def.Name
+	})
+
+	if len(filtered) > maxDedicatedToolSuggestions {
+		filtered = filtered[:maxDedicatedToolSuggestions]
+	}
+
+	out := make([]describedDedicatedTool, 0, len(filtered))
+	for _, item := range filtered {
+		out = append(out, describedDedicatedTool{
+			Name:        item.def.Name,
+			Description: item.def.Description,
+		})
+	}
+
+	return out
+}
+
+func scoreDedicatedTool(def mcpToolDefinition, normQuery string, tokens []string) (int, int) {
+	nameLower := strings.ToLower(def.Name)
+	nameParts := strings.Split(nameLower, "_")
+	descLower := strings.ToLower(def.Description)
+	descWords := tokenizeRawWords(descLower)
+	keywords := dedicatedToolKeywords[def.Name]
+
+	matchedTokens := 0
+	score := 0
+
+	if normQuery != "" && (strings.Contains(nameLower, normQuery) || strings.Contains(descLower, normQuery)) {
+		score += 5
+	}
+
+	for _, tok := range tokens {
+		tokenScore := 0
+
+		for _, part := range nameParts {
+			if part == tok {
+				tokenScore = max(tokenScore, 6)
+			} else if len(tok) >= 4 && strings.HasPrefix(part, tok) {
+				tokenScore = max(tokenScore, 3)
+			}
+		}
+
+		for _, kw := range keywords {
+			if kw == tok {
+				tokenScore = max(tokenScore, 4)
+			} else if len(tok) >= 4 && strings.HasPrefix(kw, tok) {
+				tokenScore = max(tokenScore, 2)
+			}
+		}
+
+		if tokenScore == 0 {
+			for _, w := range descWords {
+				if w == tok {
+					tokenScore = 2
+					break
+				}
+			}
+		}
+
+		if tokenScore > 0 {
+			matchedTokens++
+			score += tokenScore
+		}
+	}
+
+	return matchedTokens, score
+}
+
+func dedicatedToolMatchesService(toolName, service string) bool {
+	switch service {
+	case "gmail":
+		return strings.HasPrefix(toolName, "gmail_") || toolName == "workit_artifact_fetch"
+	case "drive":
+		return strings.HasPrefix(toolName, "drive_") || toolName == "workit_artifact_fetch" || toolName == "workit_artifact_upload"
+	case "calendar":
+		return strings.HasPrefix(toolName, "calendar_")
+	default:
+		return strings.HasPrefix(toolName, service+"_")
+	}
+}
+
+func queryMentionsM365(query string) bool {
+	lower := strings.ToLower(strings.TrimSpace(query))
+	if lower == "" {
+		return false
+	}
+
+	if strings.Contains(lower, "microsoft 365") || strings.Contains(lower, "office 365") {
+		return true
+	}
+
+	for _, tok := range tokenizeRawWords(lower) {
+		switch tok {
+		case "outlook", "m365", "microsoft", "office365", "o365":
+			return true
+		}
+	}
+
+	return false
+}
+
+func tokenizeDescribeQuery(query string) []string {
+	raw := tokenizeRawWords(strings.ToLower(query))
+	if len(raw) == 0 {
+		return nil
+	}
+
+	seen := make(map[string]struct{}, len(raw))
+	filtered := make([]string, 0, len(raw))
+
+	for _, tok := range raw {
+		if _, dup := seen[tok]; dup {
+			continue
+		}
+
+		seen[tok] = struct{}{}
+
+		switch tok {
+		case "a", "an", "the", "to", "for", "of", "in", "on", "my", "with", "and", "or", "is", "by":
+			continue
+		default:
+			filtered = append(filtered, tok)
+		}
+	}
+
+	if len(filtered) == 0 {
+		return raw
+	}
+
+	return filtered
+}
+
+func tokenizeRawWords(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+	})
 }
 
 type preparedReadCall struct {

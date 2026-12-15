@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -209,6 +210,8 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 		"Apache-2.0",
 		"we unfold",
 		"https://mcp.example.com/mcp",
+		"https://mcp.example.com/mcp?profile=core",
+		"?profile=core",
 		"https://mcp.example.com/.well-known/oauth-protected-resource",
 		"https://selfhost.example.com/.well-known/oauth-authorization-server",
 		"https://id.automagik.si",
@@ -1495,15 +1498,23 @@ func TestGEO_RepoMetadataAndLicense(t *testing.T) {
 		t.Errorf("stale docs/CNAME should be removed (err=%v)", statErr)
 	}
 
-	// 5. Validate plugin manifests parse as valid JSON and declare Apache-2.0.
+	// 5. Validate plugin manifests parse as valid JSON, declare Apache-2.0, carry mcpServers, and stay version-synced.
+	type mcpServerManifestEntry struct {
+		Type string `json:"type"`
+		URL  string `json:"url"`
+	}
+
 	pluginBytes, err := os.ReadFile(filepath.Join(repoRoot, "plugins", "workit", "plugin.json"))
 	if err != nil {
 		t.Fatalf("read plugin.json: %v", err)
 	}
 
 	var pluginMeta struct {
-		License  string   `json:"license"`
-		Keywords []string `json:"keywords"`
+		Version    string                            `json:"version"`
+		License    string                            `json:"license"`
+		Keywords   []string                          `json:"keywords"`
+		Skills     string                            `json:"skills"`
+		MCPServers map[string]mcpServerManifestEntry `json:"mcpServers"`
 	}
 
 	if unmarshalErr := json.Unmarshal(pluginBytes, &pluginMeta); unmarshalErr != nil {
@@ -1514,20 +1525,64 @@ func TestGEO_RepoMetadataAndLicense(t *testing.T) {
 		t.Errorf("plugin.json license = %q, want Apache-2.0", pluginMeta.License)
 	}
 
+	if pluginMeta.Version != serverCardVersion {
+		t.Errorf("plugins/workit/plugin.json version = %q, want %q", pluginMeta.Version, serverCardVersion)
+	}
+
+	if pluginMeta.Skills != "./skills" {
+		t.Errorf("plugins/workit/plugin.json skills = %q, want ./skills", pluginMeta.Skills)
+	} else {
+		pluginSkillsDir := filepath.Join(repoRoot, "plugins", "workit", filepath.FromSlash(pluginMeta.Skills))
+		for _, wantSkill := range []string{"SKILL.md", "mcp-vs-cli.md"} {
+			if _, statErr := os.Stat(filepath.Join(pluginSkillsDir, wantSkill)); statErr != nil {
+				t.Errorf("plugins/workit/plugin.json skills path %q missing %s: %v", pluginMeta.Skills, wantSkill, statErr)
+			}
+		}
+	}
+
+	if entry := pluginMeta.MCPServers["workit"]; entry.Type != "http" || entry.URL != "https://workit.automagik.si/mcp" {
+		t.Errorf("plugins/workit/plugin.json mcpServers.workit = %+v, want http https://workit.automagik.si/mcp", entry)
+	}
+
 	for _, rel := range []string{
 		filepath.Join("plugins", "workit", "openclaw.plugin.json"),
 		filepath.Join("plugins", "workit", "package.json"),
-		filepath.Join(".claude-plugin", "marketplace.json"),
 	} {
 		raw, readErr := os.ReadFile(filepath.Join(repoRoot, rel))
 		if readErr != nil {
 			t.Fatalf("read %s: %v", rel, readErr)
 		}
 
-		var obj map[string]any
+		var obj struct {
+			Version string `json:"version"`
+		}
 		if parseErr := json.Unmarshal(raw, &obj); parseErr != nil {
 			t.Fatalf("parse %s: %v", rel, parseErr)
 		}
+
+		if obj.Version != serverCardVersion {
+			t.Errorf("%s version = %q, want %q", rel, obj.Version, serverCardVersion)
+		}
+	}
+
+	marketplaceBytes, err := os.ReadFile(filepath.Join(repoRoot, ".claude-plugin", "marketplace.json"))
+	if err != nil {
+		t.Fatalf("read .claude-plugin/marketplace.json: %v", err)
+	}
+
+	var marketplaceMeta struct {
+		Plugins []struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"plugins"`
+	}
+
+	if parseErr := json.Unmarshal(marketplaceBytes, &marketplaceMeta); parseErr != nil {
+		t.Fatalf("parse .claude-plugin/marketplace.json: %v", parseErr)
+	}
+
+	if len(marketplaceMeta.Plugins) == 0 || marketplaceMeta.Plugins[0].Version != serverCardVersion {
+		t.Errorf(".claude-plugin/marketplace.json plugins = %+v, want version %q", marketplaceMeta.Plugins, serverCardVersion)
 	}
 
 	claudePluginBytes, err := os.ReadFile(filepath.Join(repoRoot, ".claude-plugin", "plugin.json"))
@@ -1536,10 +1591,12 @@ func TestGEO_RepoMetadataAndLicense(t *testing.T) {
 	}
 
 	var claudePluginMeta struct {
-		License  string   `json:"license"`
-		Keywords []string `json:"keywords"`
-		Skills   []string `json:"skills"`
-		Commands []string `json:"commands"`
+		Version    string                            `json:"version"`
+		License    string                            `json:"license"`
+		Keywords   []string                          `json:"keywords"`
+		Skills     []string                          `json:"skills"`
+		Commands   []string                          `json:"commands"`
+		MCPServers map[string]mcpServerManifestEntry `json:"mcpServers"`
 	}
 
 	if unmarshalErr := json.Unmarshal(claudePluginBytes, &claudePluginMeta); unmarshalErr != nil {
@@ -1550,11 +1607,94 @@ func TestGEO_RepoMetadataAndLicense(t *testing.T) {
 		t.Errorf(".claude-plugin/plugin.json license = %q, want Apache-2.0", claudePluginMeta.License)
 	}
 
+	if claudePluginMeta.Version != serverCardVersion {
+		t.Errorf(".claude-plugin/plugin.json version = %q, want %q", claudePluginMeta.Version, serverCardVersion)
+	}
+
+	if entry := claudePluginMeta.MCPServers["workit"]; entry.Type != "http" || entry.URL != "https://workit.automagik.si/mcp" {
+		t.Errorf(".claude-plugin/plugin.json mcpServers.workit = %+v, want http https://workit.automagik.si/mcp", entry)
+	}
+
 	if !slices.Contains(claudePluginMeta.Keywords, "mcp") || len(claudePluginMeta.Skills) == 0 || len(claudePluginMeta.Commands) == 0 {
 		t.Errorf(".claude-plugin/plugin.json missing expected MCP keywords or skills/commands: %+v", claudePluginMeta)
 	}
 
-	// 6. Validate .goreleaser.yaml bundles LICENSE and NOTICE in both binary archives and plugin tarball.
+	var resolvedRouterPath, resolvedMCPVsCLIPath string
+
+	for _, skillEntry := range claudePluginMeta.Skills {
+		if !strings.HasPrefix(skillEntry, "./") {
+			t.Errorf(".claude-plugin/plugin.json skills entry %q must start with ./", skillEntry)
+		}
+
+		resolvedPath := filepath.Join(repoRoot, filepath.FromSlash(skillEntry))
+
+		info, statErr := os.Stat(resolvedPath)
+		if statErr != nil {
+			t.Errorf(".claude-plugin/plugin.json skills entry %q does not exist on disk: %v", skillEntry, statErr)
+			continue
+		}
+
+		if info.IsDir() {
+			routerCandidate := filepath.Join(resolvedPath, "SKILL.md")
+			if _, routerStatErr := os.Stat(routerCandidate); routerStatErr == nil {
+				resolvedRouterPath = routerCandidate
+			}
+
+			mcpVsCLICandidate := filepath.Join(resolvedPath, "mcp-vs-cli.md")
+			if _, mcpStatErr := os.Stat(mcpVsCLICandidate); mcpStatErr == nil {
+				resolvedMCPVsCLIPath = mcpVsCLICandidate
+			}
+		} else {
+			switch filepath.Base(resolvedPath) {
+			case "SKILL.md":
+				resolvedRouterPath = resolvedPath
+			case "mcp-vs-cli.md":
+				resolvedMCPVsCLIPath = resolvedPath
+			}
+		}
+	}
+
+	if resolvedRouterPath == "" {
+		t.Fatalf(".claude-plugin/plugin.json skills %v did not resolve to SKILL.md", claudePluginMeta.Skills)
+	}
+
+	if resolvedMCPVsCLIPath == "" {
+		t.Fatalf(".claude-plugin/plugin.json skills %v did not resolve to mcp-vs-cli.md", claudePluginMeta.Skills)
+	}
+
+	mcpVsCLISkillBytes, err := os.ReadFile(resolvedMCPVsCLIPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", resolvedMCPVsCLIPath, err)
+	}
+
+	mcpVsCLIText := string(mcpVsCLISkillBytes)
+	for _, wantFragment := range []string{"?profile=core", "wk sync start <local-path>", "wk auth id-status", "4 running concurrently"} {
+		if !strings.Contains(mcpVsCLIText, wantFragment) {
+			t.Errorf("mcp-vs-cli.md should document %q", wantFragment)
+		}
+	}
+
+	if strings.Contains(mcpVsCLIText, "wk drive sync") {
+		t.Errorf("mcp-vs-cli.md should not reference invalid command 'wk drive sync'")
+	}
+
+	routerSkillBytes, err := os.ReadFile(resolvedRouterPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", resolvedRouterPath, err)
+	}
+
+	if !strings.Contains(string(routerSkillBytes), "`mcp-vs-cli.md`") {
+		t.Errorf("SKILL.md missing routing entry for mcp-vs-cli.md")
+	}
+
+	// Verify no duplicate .mcp.json exists alongside plugin.json.
+	for _, dupRel := range []string{".mcp.json", filepath.Join("plugins", "workit", ".mcp.json")} {
+		if _, statErr := os.Stat(filepath.Join(repoRoot, dupRel)); !os.IsNotExist(statErr) {
+			t.Errorf("unexpected duplicate %s (err=%v)", dupRel, statErr)
+		}
+	}
+
+	// 6. Validate .goreleaser.yaml bundles LICENSE and NOTICE and stamps plugin versions before archiving.
 	goreleaserBytes, err := os.ReadFile(filepath.Join(repoRoot, ".goreleaser.yaml"))
 	if err != nil {
 		t.Fatalf("read .goreleaser.yaml: %v", err)
@@ -1589,11 +1729,107 @@ func TestGEO_RepoMetadataAndLicense(t *testing.T) {
 	hooksJoined := strings.Join(goreleaserCfg.Before.Hooks, "\n")
 	for _, wantHookFragment := range []string{
 		"workit-plugin_{{ .Version }}.tar.gz",
+		".github/scripts/stamp-plugin-version.sh",
 		"LICENSE",
 		"NOTICE",
 	} {
 		if !strings.Contains(hooksJoined, wantHookFragment) {
 			t.Errorf(".goreleaser.yaml before.hooks missing %q", wantHookFragment)
+		}
+	}
+
+	stampIdx := -1
+	tarIdx := -1
+
+	for i, hook := range goreleaserCfg.Before.Hooks {
+		if strings.Contains(hook, ".github/scripts/stamp-plugin-version.sh") {
+			stampIdx = i
+		}
+
+		if strings.Contains(hook, "tar -czf") {
+			tarIdx = i
+		}
+	}
+
+	if stampIdx < 0 || tarIdx < 0 || stampIdx >= tarIdx {
+		t.Errorf(".goreleaser.yaml before.hooks must run stamp-plugin-version.sh before tar -czf (stampIdx=%d, tarIdx=%d)", stampIdx, tarIdx)
+	}
+
+	// Execute .github/scripts/stamp-plugin-version.sh against a temporary copy of plugins/workit.
+	stampScript := filepath.Join(repoRoot, ".github", "scripts", "stamp-plugin-version.sh")
+	stageDir := filepath.Join(t.TempDir(), "workit")
+
+	if mkErr := os.MkdirAll(stageDir, 0o755); mkErr != nil {
+		t.Fatalf("mkdir stageDir: %v", mkErr)
+	}
+
+	stagedManifests := []string{"plugin.json", "package.json", "openclaw.plugin.json"}
+	for _, name := range stagedManifests {
+		src, readErr := os.ReadFile(filepath.Join(repoRoot, "plugins", "workit", name))
+		if readErr != nil {
+			t.Fatalf("read source %s: %v", name, readErr)
+		}
+
+		if writeErr := os.WriteFile(filepath.Join(stageDir, name), src, 0o600); writeErr != nil {
+			t.Fatalf("write staged %s: %v", name, writeErr)
+		}
+	}
+
+	stampCmd := exec.CommandContext(t.Context(), stampScript, "v2.261215.99", stageDir)
+	if out, runErr := stampCmd.CombinedOutput(); runErr != nil {
+		t.Fatalf("stamp-plugin-version.sh failed: %v\n%s", runErr, out)
+	}
+
+	for _, name := range stagedManifests {
+		stampedPath := filepath.Join(stageDir, name)
+
+		info, statErr := os.Stat(stampedPath)
+		if statErr != nil {
+			t.Fatalf("stat stamped %s: %v", name, statErr)
+		}
+
+		if perm := info.Mode().Perm(); perm != 0o644 {
+			t.Errorf("stamped %s mode = %#o, want 0644", name, perm)
+		}
+
+		raw, readErr := os.ReadFile(stampedPath)
+		if readErr != nil {
+			t.Fatalf("read stamped %s: %v", name, readErr)
+		}
+
+		var obj struct {
+			Version string `json:"version"`
+		}
+		if parseErr := json.Unmarshal(raw, &obj); parseErr != nil {
+			t.Fatalf("parse stamped %s: %v", name, parseErr)
+		}
+
+		if obj.Version != "2.261215.99" {
+			t.Errorf("stamped %s version = %q, want 2.261215.99", name, obj.Version)
+		}
+	}
+
+	for _, validVersion := range []string{"v2.261215.99-rc.1+build.01", "1.2.3-0a.1"} {
+		okCmd := exec.CommandContext(t.Context(), stampScript, validVersion, stageDir)
+		if out, runErr := okCmd.CombinedOutput(); runErr != nil {
+			t.Errorf("expected stamp-plugin-version.sh to accept valid semver %q, failed: %v\n%s", validVersion, runErr, out)
+		}
+	}
+
+	for _, badVersion := range []string{
+		"not-a-version",
+		"01.2.3",
+		"",
+		"1.2.3-01",
+		"1.2.3-alpha.01",
+		"1.2.3-alpha..1",
+		"1.2.3-",
+		"1.2.3+",
+		"1.2.3+build..1",
+	} {
+		badCmd := exec.CommandContext(t.Context(), stampScript, badVersion, stageDir)
+		if out, runErr := badCmd.CombinedOutput(); runErr == nil {
+			t.Errorf("expected stamp-plugin-version.sh to reject invalid version %q, succeeded with: %s", badVersion, out)
 		}
 	}
 

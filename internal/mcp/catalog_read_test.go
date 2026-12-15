@@ -1539,3 +1539,197 @@ func TestWorkitRead_DeduplicatesNextPageTokenWhenNotExplicitlyRequested(t *testi
 		}
 	}
 }
+
+func TestWorkitDescribe_DedicatedToolSuggestionsAndCoverage(t *testing.T) {
+	t.Parallel()
+
+	pub, priv, _ := generateTestEdDSAKey(t, "test-k1")
+
+	makeSrv := func(readOnly, enableM365 bool) *Server {
+		t.Helper()
+
+		store, err := NewMemoryTokenStore(nil)
+		if err != nil {
+			t.Fatalf("NewMemoryTokenStore: %v", err)
+		}
+
+		cfg := Config{
+			BaseURL:            DefaultResourceURL,
+			ResourceURL:        DefaultResourceURL,
+			UpstreamIssuer:     DefaultUpstreamIssuer,
+			GoogleClientID:     "mcp-google-cid",
+			GoogleClientSecret: "mcp-google-csec",
+			ReadOnly:           readOnly,
+			MasterKey:          testMasterKey(t),
+			TokenStore:         store,
+			UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+				StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+			}),
+		}
+		if enableM365 {
+			cfg.M365ClientID = "mcp-m365-cid"
+		}
+
+		srv, err := NewServer(cfg)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+
+		t.Cleanup(func() { _ = srv.Close() })
+
+		return srv
+	}
+
+	dedicatedToolNames := func(sc map[string]any) []string {
+		raw, ok := sc["dedicated_tools"].([]any)
+		if !ok {
+			return nil
+		}
+
+		names := make([]string, 0, len(raw))
+		for _, item := range raw {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+
+			name, _ := m["name"].(string)
+			desc, _ := m["description"].(string)
+
+			if name == "" || desc == "" {
+				t.Fatalf("dedicated_tools item missing name or description: %+v", m)
+			}
+
+			names = append(names, name)
+		}
+
+		return names
+	}
+
+	containsName := func(names []string, want string) bool {
+		for _, n := range names {
+			if n == want {
+				return true
+			}
+		}
+
+		return false
+	}
+
+	tokWrite := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+	tokRead := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read")
+
+	// 1. Google-only RW server: send email surfaces gmail_send for workit:write, omits it for workit:read.
+	srvGoogleOnly := makeSrv(false, false)
+	sessWrite := initializeTestSession(t, srvGoogleOnly, tokWrite)
+	sessRead := initializeTestSession(t, srvGoogleOnly, tokRead)
+
+	sendWriteSC := decodeStructuredResult(t, callMCPTool(t, srvGoogleOnly, tokWrite, sessWrite, "workit_describe", map[string]any{
+		"query": "send email",
+	}))
+	if names := dedicatedToolNames(sendWriteSC); !containsName(names, "gmail_send") {
+		t.Fatalf("expected gmail_send in dedicated_tools for query='send email' with workit:write, got %v", names)
+	}
+
+	sendReadSC := decodeStructuredResult(t, callMCPTool(t, srvGoogleOnly, tokRead, sessRead, "workit_describe", map[string]any{
+		"query": "send email",
+	}))
+	if names := dedicatedToolNames(sendReadSC); containsName(names, "gmail_send") {
+		t.Fatalf("expected gmail_send omitted for workit:read caller, got %v", names)
+	}
+
+	// 2. ReadOnly server omits gmail_send even with workit:write token.
+	srvReadOnly := makeSrv(true, false)
+	sessRO := initializeTestSession(t, srvReadOnly, tokWrite)
+
+	sendROSC := decodeStructuredResult(t, callMCPTool(t, srvReadOnly, tokWrite, sessRO, "workit_describe", map[string]any{
+		"query": "send email",
+	}))
+	if names := dedicatedToolNames(sendROSC); containsName(names, "gmail_send") {
+		t.Fatalf("expected gmail_send omitted on ReadOnly server, got %v", names)
+	}
+
+	// 3. ?profile=core session omits full-profile-only tools (gmail_send, workit_docx_*).
+	coreInitReq := httptest.NewRequest(http.MethodPost, "/mcp?profile=core", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`))
+	coreInitReq.Header.Set("Authorization", "Bearer "+tokWrite)
+	coreInitRec := httptest.NewRecorder()
+	srvGoogleOnly.Handler().ServeHTTP(coreInitRec, coreInitReq)
+
+	if coreInitRec.Code != http.StatusOK {
+		t.Fatalf("core initialize failed: %d %s", coreInitRec.Code, coreInitRec.Body.String())
+	}
+
+	sessCore := coreInitRec.Header().Get(headerMCPSessionID)
+
+	coreSendSC := decodeStructuredResult(t, callMCPTool(t, srvGoogleOnly, tokWrite, sessCore, "workit_describe", map[string]any{
+		"query": "send email",
+	}))
+	if names := dedicatedToolNames(coreSendSC); containsName(names, "gmail_send") {
+		t.Fatalf("expected gmail_send omitted in ?profile=core, got %v", names)
+	}
+
+	// 4. query: "outlook" with M365 unconfigured -> operations=[], catalog_coverage, note, no m365_*.
+	outlookUnconfSC := decodeStructuredResult(t, callMCPTool(t, srvGoogleOnly, tokWrite, sessWrite, "workit_describe", map[string]any{
+		"query": "outlook",
+	}))
+	if ops, ok := outlookUnconfSC["operations"].([]any); !ok || len(ops) != 0 {
+		t.Fatalf("expected operations=[] for outlook, got %+v", outlookUnconfSC["operations"])
+	}
+
+	if outlookUnconfSC["catalog_coverage"] != workitDescribeCatalogCoverage {
+		t.Fatalf("catalog_coverage = %v, want %q", outlookUnconfSC["catalog_coverage"], workitDescribeCatalogCoverage)
+	}
+
+	if outlookUnconfSC["note"] != m365NotConfiguredDescribeNote {
+		t.Fatalf("note = %v, want %q", outlookUnconfSC["note"], m365NotConfiguredDescribeNote)
+	}
+
+	for _, name := range dedicatedToolNames(outlookUnconfSC) {
+		if strings.HasPrefix(name, "m365_") {
+			t.Fatalf("unexpected m365_* suggestion when M365 is unconfigured: %q", name)
+		}
+	}
+
+	// 5. query: "outlook" with M365 configured -> suggests m365_outlook_search & m365_outlook_get, no unconfigured note.
+	srvWithM365 := makeSrv(false, true)
+	sessM365 := initializeTestSession(t, srvWithM365, tokWrite)
+
+	outlookConfSC := decodeStructuredResult(t, callMCPTool(t, srvWithM365, tokWrite, sessM365, "workit_describe", map[string]any{
+		"query": "outlook",
+	}))
+
+	m365Names := dedicatedToolNames(outlookConfSC)
+	if !containsName(m365Names, "m365_outlook_search") || !containsName(m365Names, "m365_outlook_get") {
+		t.Fatalf("expected m365_outlook_search and m365_outlook_get in dedicated_tools, got %v", m365Names)
+	}
+
+	if _, hasNote := outlookConfSC["note"]; hasNote {
+		t.Fatalf("expected no unconfigured note when M365 is configured, got %v", outlookConfSC["note"])
+	}
+
+	// 6. query: "docx tracked changes" -> suggests workit_docx_track_replace and workit_docx_inspect.
+	docxSC := decodeStructuredResult(t, callMCPTool(t, srvGoogleOnly, tokWrite, sessWrite, "workit_describe", map[string]any{
+		"query": "docx tracked changes",
+	}))
+
+	docxNames := dedicatedToolNames(docxSC)
+	if !containsName(docxNames, "workit_docx_track_replace") || !containsName(docxNames, "workit_docx_inspect") {
+		t.Fatalf("expected workit_docx_track_replace and workit_docx_inspect, got %v", docxNames)
+	}
+
+	// 7. query: "nonexistent_xyz" -> operations=[] plus catalog_coverage, no note.
+	noneSC := decodeStructuredResult(t, callMCPTool(t, srvGoogleOnly, tokWrite, sessWrite, "workit_describe", map[string]any{
+		"query": "nonexistent_xyz",
+	}))
+	if ops, ok := noneSC["operations"].([]any); !ok || len(ops) != 0 {
+		t.Fatalf("expected operations=[] for nonexistent_xyz, got %+v", noneSC["operations"])
+	}
+
+	if noneSC["catalog_coverage"] != workitDescribeCatalogCoverage {
+		t.Fatalf("catalog_coverage = %v, want %q", noneSC["catalog_coverage"], workitDescribeCatalogCoverage)
+	}
+
+	if _, hasNote := noneSC["note"]; hasNote {
+		t.Fatalf("expected no note for nonexistent_xyz, got %v", noneSC["note"])
+	}
+}
