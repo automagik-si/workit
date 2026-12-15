@@ -3102,3 +3102,127 @@ func TestArtifactStore_OwnedTempDirRelocationPreservesReplacementSentinel(t *tes
 		t.Fatalf("expected all owned files inside relocated temp dir to be removed through root, found %v", names)
 	}
 }
+
+func TestCleanupOwnedArtifactRoot_PreOpenNilRootVerifiesIdentity(t *testing.T) {
+	t.Parallel()
+
+	t.Run("preserves replacement regular file", func(t *testing.T) {
+		t.Parallel()
+
+		parent := t.TempDir()
+
+		origDir, err := os.MkdirTemp(parent, "workit-artifacts-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp: %v", err)
+		}
+
+		createdInfo, err := os.Lstat(origDir)
+		if err != nil {
+			t.Fatalf("Lstat origDir: %v", err)
+		}
+
+		relocated := filepath.Join(parent, "relocated-for-file")
+		if renameErr := os.Rename(origDir, relocated); renameErr != nil {
+			t.Fatalf("Rename origDir: %v", renameErr)
+		}
+
+		const payload = "replacement-file-must-survive"
+		if writeErr := os.WriteFile(origDir, []byte(payload), 0o600); writeErr != nil {
+			t.Fatalf("WriteFile replacement: %v", writeErr)
+		}
+
+		if cleanErr := cleanupOwnedArtifactRoot(origDir, nil, createdInfo); cleanErr != nil {
+			t.Fatalf("cleanupOwnedArtifactRoot(nil root, replacement file): %v", cleanErr)
+		}
+
+		got, readErr := os.ReadFile(origDir)
+		if readErr != nil {
+			t.Fatalf("expected replacement regular file to remain intact: %v", readErr)
+		}
+
+		if string(got) != payload {
+			t.Fatalf("replacement file content = %q, want %q", string(got), payload)
+		}
+	})
+
+	t.Run("preserves different empty replacement directory", func(t *testing.T) {
+		t.Parallel()
+
+		parent := t.TempDir()
+
+		origDir, err := os.MkdirTemp(parent, "workit-artifacts-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp: %v", err)
+		}
+
+		createdInfo, err := os.Lstat(origDir)
+		if err != nil {
+			t.Fatalf("Lstat origDir: %v", err)
+		}
+
+		// Keep the original directory relocated so the filesystem cannot reuse its inode
+		// immediately for the replacement empty directory.
+		relocated := filepath.Join(parent, "relocated-original")
+		if renameErr := os.Rename(origDir, relocated); renameErr != nil {
+			t.Fatalf("Rename origDir: %v", renameErr)
+		}
+
+		if mkErr := os.Mkdir(origDir, 0o700); mkErr != nil {
+			t.Fatalf("Mkdir replacement dir: %v", mkErr)
+		}
+
+		replacementInfo, err := os.Lstat(origDir)
+		if err != nil {
+			t.Fatalf("Lstat replacement dir: %v", err)
+		}
+
+		if os.SameFile(createdInfo, replacementInfo) {
+			t.Fatal("test setup failed: replacement dir shares identity with original dir")
+		}
+
+		if cleanErr := cleanupOwnedArtifactRoot(origDir, nil, createdInfo); cleanErr != nil {
+			t.Fatalf("cleanupOwnedArtifactRoot(nil root, replacement dir): %v", cleanErr)
+		}
+
+		afterInfo, statErr := os.Lstat(origDir)
+		if statErr != nil {
+			t.Fatalf("expected replacement empty directory to remain intact: %v", statErr)
+		}
+
+		if !afterInfo.IsDir() || !os.SameFile(replacementInfo, afterInfo) {
+			t.Fatal("expected replacement empty directory identity to remain unchanged")
+		}
+	})
+
+	t.Run("skips removal when createdInfo is nil and removes verified original dir", func(t *testing.T) {
+		t.Parallel()
+
+		parent := t.TempDir()
+
+		origDir, err := os.MkdirTemp(parent, "workit-artifacts-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp: %v", err)
+		}
+
+		createdInfo, err := os.Lstat(origDir)
+		if err != nil {
+			t.Fatalf("Lstat origDir: %v", err)
+		}
+
+		if cleanErr := cleanupOwnedArtifactRoot(origDir, nil, nil); cleanErr != nil {
+			t.Fatalf("cleanupOwnedArtifactRoot(nil root, nil info): %v", cleanErr)
+		}
+
+		if _, statErr := os.Lstat(origDir); statErr != nil {
+			t.Fatalf("expected dir to remain when createdInfo is nil: %v", statErr)
+		}
+
+		if cleanErr := cleanupOwnedArtifactRoot(origDir, nil, createdInfo); cleanErr != nil {
+			t.Fatalf("cleanupOwnedArtifactRoot(nil root, matching info): %v", cleanErr)
+		}
+
+		if _, statErr := os.Lstat(origDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected verified original dir to be removed, statErr=%v", statErr)
+		}
+	})
+}

@@ -322,10 +322,16 @@ func TestMCPServe_ArtifactFlagsPrecedenceDryRunAndEphemeralValidation(t *testing
 	unsetEnvForTest(t, "WK_ARTIFACT_DIR", "WK_ARTIFACT_MAX_TOTAL_BYTES", "WK_MCP_REQUIRE_EPHEMERAL_ARTIFACTS")
 
 	t.Run("db-sibling fallback and default max total bytes", func(t *testing.T) {
-		dbPath := filepath.Join(t.TempDir(), "state", "mcp_tokens.db")
+		tmpBase := t.TempDir()
+		canonBase, err := filepath.EvalSymlinks(tmpBase)
+		if err != nil {
+			t.Fatalf("EvalSymlinks(%q): %v", tmpBase, err)
+		}
+
+		dbPath := filepath.Join(tmpBase, "state", "mcp_tokens.db")
 		req := runMCPServeDryRunJSON(t, "--db-path", dbPath)
 
-		wantDir := filepath.Clean(filepath.Join(filepath.Dir(dbPath), "artifacts"))
+		wantDir := filepath.Clean(filepath.Join(canonBase, "state", "artifacts"))
 		if got := req["artifact_dir"]; got != wantDir {
 			t.Fatalf("artifact_dir = %v, want %q", got, wantDir)
 		}
@@ -609,10 +615,16 @@ func TestMCPServe_ArtifactFlagsPrecedenceDryRunAndEphemeralValidation(t *testing
 		}
 
 		// 2. file:///abs/path.db resolves its real sibling directory cleanly.
-		absStateDir := filepath.Join(t.TempDir(), "uri-state")
+		tmpStateBase := t.TempDir()
+		canonStateBase, err := filepath.EvalSymlinks(tmpStateBase)
+		if err != nil {
+			t.Fatalf("EvalSymlinks(%q): %v", tmpStateBase, err)
+		}
+
+		absStateDir := filepath.Join(tmpStateBase, "uri-state")
 		uriDB := "file://" + filepath.ToSlash(filepath.Join(absStateDir, "mcp_tokens.db")) + "?cache=shared"
 		reqURI := runMCPServeDryRunJSON(t, "--db-path", uriDB)
-		wantSibling := filepath.Clean(filepath.Join(absStateDir, "artifacts"))
+		wantSibling := filepath.Clean(filepath.Join(canonStateBase, "uri-state", "artifacts"))
 		if got := reqURI["artifact_dir"]; got != wantSibling {
 			t.Fatalf("artifact_dir = %v, want %q for file URI", got, wantSibling)
 		}
@@ -886,7 +898,12 @@ func TestMCPServe_ArtifactFlagsPrecedenceDryRunAndEphemeralValidation(t *testing
 			t.Fatalf("artifact_dir_source = %v, want db-sibling for plain mode=memory.db", got)
 		}
 
-		wantSibling := filepath.Clean(filepath.Join(wd, "artifacts"))
+		canonWD, err := filepath.EvalSymlinks(wd)
+		if err != nil {
+			t.Fatalf("EvalSymlinks(%q): %v", wd, err)
+		}
+
+		wantSibling := filepath.Clean(filepath.Join(canonWD, "artifacts"))
 		if got := req["artifact_dir"]; got != wantSibling {
 			t.Fatalf("artifact_dir = %v, want %q for plain mode=memory.db", got, wantSibling)
 		}
@@ -973,6 +990,120 @@ func TestMCPServe_ArtifactFlagsPrecedenceDryRunAndEphemeralValidation(t *testing
 					t.Fatalf("DSN %q file %q mode = %o, want 0600", tc.dsn, gotCanon, perm)
 				}
 			}
+		}
+	})
+
+	t.Run("default db-sibling artifact dir resolves symlinks before parent collapse in dry-run and startup", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			dbPath string
+			dbFile string
+		}{
+			{name: "plain alias/../tokens.db", dbPath: "alias/../tokens.db", dbFile: "tokens.db"},
+			{name: "uri file:alias/../tokens2.db", dbPath: "file:alias/../tokens2.db", dbFile: "tokens2.db"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				wd := t.TempDir()
+				t.Chdir(wd)
+
+				targetDir := filepath.Join(wd, "target")
+				if err := os.MkdirAll(filepath.Join(targetDir, "subdir"), 0o700); err != nil {
+					t.Fatalf("mkdir target/subdir: %v", err)
+				}
+
+				if err := os.Symlink(filepath.Join("target", "subdir"), filepath.Join(wd, "alias")); err != nil {
+					t.Skipf("symlink creation unavailable: %v", err)
+				}
+
+				canonTarget, err := filepath.EvalSymlinks(targetDir)
+				if err != nil {
+					t.Fatalf("EvalSymlinks(target): %v", err)
+				}
+
+				wantArtifactDir := filepath.Clean(filepath.Join(canonTarget, "artifacts"))
+
+				// 1. Dry-run must resolve alias before collapsing ".." and report <target>/artifacts.
+				req := runMCPServeDryRunJSON(t, "--db-path", tc.dbPath)
+				if got := req["artifact_dir"]; got != wantArtifactDir {
+					t.Fatalf("dry-run artifact_dir = %v, want %q", got, wantArtifactDir)
+				}
+
+				if got := req["artifact_dir_source"]; got != "db-sibling" {
+					t.Fatalf("dry-run artifact_dir_source = %v, want db-sibling", got)
+				}
+
+				if _, statErr := os.Stat(wantArtifactDir); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("expected dry-run not to create %q, statErr=%v", wantArtifactDir, statErr)
+				}
+
+				if _, statErr := os.Stat(filepath.Join(wd, "artifacts")); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("expected dry-run not to create ./artifacts, statErr=%v", statErr)
+				}
+
+				// 2. Startup must create both the SQLite DB and the artifact store under <target>/.
+				addrCh := make(chan string, 1)
+				errCh := make(chan error, 1)
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				cmd := &MCPServeCmd{
+					Addr:   "127.0.0.1:0",
+					DBPath: tc.dbPath,
+					onListen: func(addr net.Addr) {
+						addrCh <- addr.String()
+					},
+				}
+
+				go func() {
+					errCh <- cmd.Run(ctx, &RootFlags{ReadOnly: true})
+				}()
+
+				select {
+				case <-addrCh:
+				case runErr := <-errCh:
+					t.Fatalf("server exited early for %q: %v", tc.dbPath, runErr)
+				case <-time.After(5 * time.Second):
+					cancel()
+					t.Fatalf("timed out waiting for mcp server startup for %q", tc.dbPath)
+				}
+
+				if _, statErr := os.Stat(filepath.Join(canonTarget, tc.dbFile)); statErr != nil {
+					cancel()
+					t.Fatalf("expected SQLite DB at %q: %v", filepath.Join(canonTarget, tc.dbFile), statErr)
+				}
+
+				if _, statErr := os.Stat(filepath.Join(wantArtifactDir, ".workit-artifact-store-v1")); statErr != nil {
+					cancel()
+					t.Fatalf("expected artifact store marker in %q: %v", wantArtifactDir, statErr)
+				}
+
+				if _, statErr := os.Stat(filepath.Join(wantArtifactDir, ".workit-artifacts.lock")); statErr != nil {
+					cancel()
+					t.Fatalf("expected artifact store lock in %q: %v", wantArtifactDir, statErr)
+				}
+
+				if _, statErr := os.Stat(filepath.Join(wd, "artifacts")); !errors.Is(statErr, os.ErrNotExist) {
+					cancel()
+					t.Fatalf("expected ./artifacts to remain absent, statErr=%v", statErr)
+				}
+
+				if _, statErr := os.Stat(filepath.Join(wd, tc.dbFile)); !errors.Is(statErr, os.ErrNotExist) {
+					cancel()
+					t.Fatalf("expected ./%s to remain absent, statErr=%v", tc.dbFile, statErr)
+				}
+
+				cancel()
+
+				select {
+				case runErr := <-errCh:
+					if runErr != nil {
+						t.Fatalf("expected clean shutdown for %q, got %v", tc.dbPath, runErr)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatalf("timed out waiting for shutdown for %q", tc.dbPath)
+				}
+			})
 		}
 	})
 }

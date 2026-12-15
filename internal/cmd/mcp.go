@@ -304,12 +304,12 @@ func (c *MCPServeCmd) resolveArtifactSettings(diskDBPath string, dbInMemory bool
 	}
 
 	if !dbInMemory && diskDBPath != "" {
-		absDB, err := filepath.Abs(diskDBPath)
-		if err == nil {
-			return filepath.Clean(filepath.Join(filepath.Dir(absDB), "artifacts")), artifactDirSourceDBSibling, maxTotalBytes, false, nil
+		resolvedDB, err := resolveCanonicalWithMissingTail(diskDBPath)
+		if err != nil {
+			return "", "", 0, false, fmt.Errorf("resolve db-path for default artifact-dir: %w", err)
 		}
 
-		return filepath.Clean(filepath.Join(filepath.Dir(diskDBPath), "artifacts")), artifactDirSourceDBSibling, maxTotalBytes, false, nil
+		return filepath.Clean(filepath.Join(filepath.Dir(resolvedDB), "artifacts")), artifactDirSourceDBSibling, maxTotalBytes, false, nil
 	}
 
 	return "", artifactDirSourceTemp, maxTotalBytes, false, nil

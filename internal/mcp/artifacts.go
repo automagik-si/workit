@@ -214,7 +214,10 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 	dir := strings.TrimSpace(cfg.Dir)
 	ownedDir := false
 
-	var root *os.Root
+	var (
+		root        *os.Root
+		createdInfo os.FileInfo
+	)
 
 	switch {
 	case cfg.RequireEphemeral:
@@ -235,6 +238,10 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 			return nil, fmt.Errorf("create artifact temp dir: %w", err)
 		}
 
+		if info, lstatErr := os.Lstat(tmpDir); lstatErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+			createdInfo = info
+		}
+
 		dir = tmpDir
 		ownedDir = true
 	default:
@@ -246,7 +253,7 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 	cleanupDir := func() {
 		if root != nil {
 			if ownedDir {
-				_ = cleanupOwnedArtifactRoot(root, dir)
+				_ = cleanupOwnedArtifactRoot(dir, root, createdInfo)
 				return
 			}
 
@@ -256,7 +263,7 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 		}
 
 		if ownedDir {
-			_ = os.Remove(dir)
+			_ = cleanupOwnedArtifactRoot(dir, nil, createdInfo)
 		}
 	}
 
@@ -972,7 +979,7 @@ func (s *artifactStore) finalizeDirAndLock() error {
 
 		if root != nil {
 			if s.ownedDir {
-				if err := cleanupOwnedArtifactRoot(root, s.dir); err != nil {
+				if err := cleanupOwnedArtifactRoot(s.dir, root, nil); err != nil {
 					errs = append(errs, err)
 				}
 			} else if err := root.Close(); err != nil {
@@ -1020,25 +1027,37 @@ func removeRootContents(root *os.Root) error {
 	return errors.Join(errs...)
 }
 
-func cleanupOwnedArtifactRoot(root *os.Root, dir string) error {
-	var errs []error
+func cleanupOwnedArtifactRoot(dir string, root *os.Root, createdInfo os.FileInfo) error {
+	var (
+		errs         []error
+		expectedInfo os.FileInfo
+		statErr      error
+	)
 
-	rootInfo, statErr := root.Stat(".")
+	if root != nil {
+		expectedInfo, statErr = root.Stat(".")
 
-	if rmErr := removeRootContents(root); rmErr != nil {
-		errs = append(errs, rmErr)
-	}
+		if rmErr := removeRootContents(root); rmErr != nil {
+			errs = append(errs, rmErr)
+		}
 
-	if closeErr := root.Close(); closeErr != nil {
-		errs = append(errs, fmt.Errorf("close artifact dir root: %w", closeErr))
-	}
+		if closeErr := root.Close(); closeErr != nil {
+			errs = append(errs, fmt.Errorf("close artifact dir root: %w", closeErr))
+		}
 
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
+		if len(errs) > 0 {
+			return errors.Join(errs...)
+		}
 
-	if statErr != nil {
-		return fmt.Errorf("stat artifact dir root: %w", statErr)
+		if statErr != nil {
+			return fmt.Errorf("stat artifact dir root: %w", statErr)
+		}
+	} else {
+		if createdInfo == nil || createdInfo.Mode()&os.ModeSymlink != 0 || !createdInfo.IsDir() {
+			return nil
+		}
+
+		expectedInfo = createdInfo
 	}
 
 	pathInfo, lstatErr := os.Lstat(dir)
@@ -1050,7 +1069,7 @@ func cleanupOwnedArtifactRoot(root *os.Root, dir string) error {
 		return fmt.Errorf("lstat ephemeral artifact dir: %w", lstatErr)
 	}
 
-	if pathInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(rootInfo, pathInfo) {
+	if pathInfo.Mode()&os.ModeSymlink != 0 || !pathInfo.IsDir() || !os.SameFile(expectedInfo, pathInfo) {
 		return nil
 	}
 
