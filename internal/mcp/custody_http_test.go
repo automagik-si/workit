@@ -171,27 +171,45 @@ func TestCustodyEndpointsDisabledByDefaultAndIdentitySeparation(t *testing.T) {
 		}
 	}
 
-	// Collision with MasterKey (raw seed, SHA-256 digest, or derived subkey) MUST fail
-	// even when BrokerSigningKey is explicitly configured to a distinct key.
+	// Collision with MasterKey (raw seed, SHA-256 digest, or ANY registered service master-derived subkey)
+	// MUST fail even when BrokerSigningKey is explicitly configured to a distinct key.
 	masterSeedPriv := ed25519.NewKeyFromSeed(masterKey)
 	masterDigest := sha256.Sum256(masterKey)
 	masterDigestPriv := ed25519.NewKeyFromSeed(masterDigest[:])
 
-	derivedBrokerSeed, err := deriveSubkey(masterKey, "workit-mcp:broker-ed25519")
-	if err != nil {
-		t.Fatalf("deriveSubkey: %v", err)
-	}
-
-	derivedBrokerPriv := ed25519.NewKeyFromSeed(derivedBrokerSeed)
-
-	for _, tc := range []struct {
+	type masterCollisionCase struct {
 		name string
 		key  ed25519.PrivateKey
-	}{
-		{name: "master_key_seed", key: masterSeedPriv},
-		{name: "sha256_master_key", key: masterDigestPriv},
-		{name: "derived_master_subkey", key: derivedBrokerPriv},
-	} {
+	}
+
+	masterCollisionCases := make([]masterCollisionCase, 0, 2+3*len(serviceMasterSubkeyDomains))
+	masterCollisionCases = append(
+		masterCollisionCases,
+		masterCollisionCase{name: "master_key_seed", key: masterSeedPriv},
+		masterCollisionCase{name: "sha256_master_key", key: masterDigestPriv},
+	)
+
+	for _, domain := range serviceMasterSubkeyDomains {
+		sub, subErr := deriveSubkey(masterKey, domain)
+		if subErr != nil {
+			t.Fatalf("deriveSubkey(%q): %v", domain, subErr)
+		}
+
+		subPriv := ed25519.NewKeyFromSeed(sub)
+		subDigest := sha256.Sum256(sub)
+		subDigestPriv := ed25519.NewKeyFromSeed(subDigest[:])
+		subFullDigest := sha256.Sum256(subPriv)
+		subFullDigestPriv := ed25519.NewKeyFromSeed(subFullDigest[:])
+
+		masterCollisionCases = append(
+			masterCollisionCases,
+			masterCollisionCase{name: "subkey_seed:" + domain, key: subPriv},
+			masterCollisionCase{name: "subkey_sha256:" + domain, key: subDigestPriv},
+			masterCollisionCase{name: "subkey_ed25519_sha256:" + domain, key: subFullDigestPriv},
+		)
+	}
+
+	for _, tc := range masterCollisionCases {
 		if _, srvErr := NewServer(Config{
 			BaseURL:             "https://workit.example.test",
 			ResourceURL:         "https://workit.example.test",

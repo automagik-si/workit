@@ -652,7 +652,7 @@ func writeCustodyEngineError(w http.ResponseWriter, err error) {
 		writeOAuthError(w, http.StatusGone, errCodeOfferNotFound, err.Error())
 	case errors.Is(err, errCustodyProposalRejected):
 		writeOAuthError(w, http.StatusForbidden, errCodeProposalRejected, err.Error())
-	case errors.Is(err, errCustodyOutboxFull):
+	case errors.Is(err, errCustodyOutboxFull), errors.Is(err, errCustodyEngineClosed):
 		writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", err.Error())
 	case errors.Is(err, errProviderNotConfigured):
 		writeOAuthError(w, http.StatusServiceUnavailable, errCodeInvalidRequest, err.Error())

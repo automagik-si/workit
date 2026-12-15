@@ -210,7 +210,7 @@ type SealedStartResponse struct {
 }
 
 func newConnectionManager(cfg connectionManagerConfig) (*connectionManager, error) {
-	connKey, err := deriveSubkey(cfg.MasterKey, "workit-mcp:connections")
+	connKey, err := deriveSubkey(cfg.MasterKey, subkeyDomainConnections)
 	if err != nil {
 		return nil, err
 	}

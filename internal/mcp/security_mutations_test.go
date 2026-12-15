@@ -5276,10 +5276,11 @@ func TestSecurityMutation_23_ClientCustodyEndToEndAndCrashSafety(t *testing.T) {
 					sharedControlRefresh,
 					1,
 					&offlineExpectedGrantHead{
-						GrantID:          grantID,
-						Generation:       1,
-						State:            GrantStateCurrent,
-						WantPendingUntil: false,
+						GrantID:      grantID,
+						Generation:   1,
+						State:        GrantStateCurrent,
+						ExpiresAt:    int64(wantDefaultExp),
+						PendingUntil: nil,
 					},
 					[]string{sealedGoogleRefresh1, sealedGoogleRefresh2},
 					[][]byte{recLocal.Blob},
@@ -5411,6 +5412,7 @@ func TestSecurityMutation_23_ClientCustodyEndToEndAndCrashSafety(t *testing.T) {
 
 					// Offline SQLite + KEK capture check WHILE gen 2 replacement is STAGED (pending)!
 					if backend.isSQLite {
+						wantPendingSec := now.Add(defaultSealedPendingTTL).Unix()
 						assertOfflineSQLiteCustodyClean(
 							ctx,
 							t,
@@ -5420,10 +5422,11 @@ func TestSecurityMutation_23_ClientCustodyEndToEndAndCrashSafety(t *testing.T) {
 							sharedControlRefresh,
 							1,
 							&offlineExpectedGrantHead{
-								GrantID:          grantID,
-								Generation:       2,
-								State:            GrantStatePending,
-								WantPendingUntil: true,
+								GrantID:      grantID,
+								Generation:   2,
+								State:        GrantStatePending,
+								ExpiresAt:    int64(wantDefaultExp),
+								PendingUntil: &wantPendingSec,
 							},
 							[]string{sealedGoogleRefresh1, sealedGoogleRefresh2},
 							[][]byte{recLocal.Blob, stagedGen2Blob},
@@ -5542,10 +5545,11 @@ func TestSecurityMutation_23_ClientCustodyEndToEndAndCrashSafety(t *testing.T) {
 					sharedControlRefresh,
 					1,
 					&offlineExpectedGrantHead{
-						GrantID:          grantID,
-						Generation:       2,
-						State:            GrantStateLocked,
-						WantPendingUntil: false,
+						GrantID:      grantID,
+						Generation:   2,
+						State:        GrantStateLocked,
+						ExpiresAt:    int64(wantDefaultExp),
+						PendingUntil: nil,
 					},
 					[]string{sealedGoogleRefresh1, sealedGoogleRefresh2},
 					[][]byte{recLocal.Blob, stagedGen2Blob},
@@ -5803,9 +5807,26 @@ func TestSecurityMutation_23_ClientCustodyEndToEndAndCrashSafety(t *testing.T) {
 				}
 
 				// 11c. Rotation where provider returns an EVEN SHORTER refresh_token_expires_in = 300s (< remaining 50m):
-				//      nextBinding.ExpiresAt MUST clamp earlier to now+300s (never extend).
+				//      BOTH nextBinding.ExpiresAt AND mcp_grant_heads.expires_at MUST clamp earlier to now+300s
+				//      BEFORE and AFTER replacement ACK!
 				rotNext.Store(true)
 				rotRefreshTTL.Store(300)
+
+				wantClampedExp := nowFn().Add(300 * time.Second).Unix()
+				observedPreAckHead := GrantHead{}
+				sawPreAckGen3 := false
+
+				ttlAPI.onBeforeAck = func(ackReq grantclient.AckRequest) {
+					if ackReq.Generation == 3 {
+						h, hErr := ttlGrantStore.GetGrant(ctx, aliceTenant, ackReq.GrantID)
+						if hErr != nil {
+							t.Fatalf("GetGrant staged gen 3 before ACK: %v", hErr)
+						}
+
+						observedPreAckHead = h
+						sawPreAckGen3 = true
+					}
+				}
 
 				rotClamped, err := ttlAdapter.ExecuteRead(ctx, grantclient.ReadRequest{
 					GrantID:    gid1h,
@@ -5817,8 +5838,30 @@ func TestSecurityMutation_23_ClientCustodyEndToEndAndCrashSafety(t *testing.T) {
 						"calls":   []map[string]any{{"id": "ttl-r2", "op": "gmail.users.messages.list"}},
 					},
 				})
+				ttlAPI.onBeforeAck = nil
+
 				if err != nil || !rotClamped.Rotated || rotClamped.Generation != 3 {
 					t.Fatalf("rotation clamping earlier = (%+v, %v)", rotClamped, err)
+				}
+
+				if !sawPreAckGen3 ||
+					observedPreAckHead.Generation != 3 ||
+					observedPreAckHead.State != GrantStatePending ||
+					observedPreAckHead.ExpiresAt != wantClampedExp ||
+					observedPreAckHead.PendingUntil == nil ||
+					*observedPreAckHead.PendingUntil != wantClampedExp {
+					t.Fatalf(
+						"pre-ACK gen 3 mcp_grant_heads = (saw=%v head=%+v), want gen=3 state=pending expires_at=%d pending_until=%d",
+						sawPreAckGen3,
+						observedPreAckHead,
+						wantClampedExp,
+						wantClampedExp,
+					)
+				}
+
+				head1hGen3, err := ttlGrantStore.GetGrant(ctx, aliceTenant, gid1h)
+				if err != nil || head1hGen3.Generation != 3 || head1hGen3.State != GrantStateCurrent || head1hGen3.ExpiresAt != wantClampedExp || head1hGen3.PendingUntil != nil {
+					t.Fatalf("post-ACK gen 3 mcp_grant_heads = (%+v, %v), want current gen=3 expires_at=%d nil pending_until", head1hGen3, err, wantClampedExp)
 				}
 
 				rec1hGen3, err := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, gid1h)
@@ -5827,10 +5870,108 @@ func TestSecurityMutation_23_ClientCustodyEndToEndAndCrashSafety(t *testing.T) {
 				}
 
 				b1hGen3, _, err := grantseal.InspectGrant(rec1hGen3.Blob)
-
-				wantClampedExp := nowFn().Add(300 * time.Second).Unix()
 				if err != nil || int64(b1hGen3.ExpiresAt) != wantClampedExp {
 					t.Fatalf("gen 3 GrantBinding.ExpiresAt = %d (err=%v), want clamped %d", b1hGen3.ExpiresAt, err, wantClampedExp)
+				}
+
+				// 11c2. Strictly shorter refresh_token_expires_in = 180s with UNCHANGED refresh token and UNCHANGED scopes:
+				//       MUST still stage and ACK replacement gen 4 with shortened deadline on BOTH binding and server head!
+				rotNext.Store(false)
+				rotRefreshTTL.Store(180)
+
+				wantShortOnlyExp := nowFn().Add(180 * time.Second).Unix()
+				observedPreAckGen4 := GrantHead{}
+				sawPreAckGen4 := false
+
+				ttlAPI.onBeforeAck = func(ackReq grantclient.AckRequest) {
+					if ackReq.Generation == 4 {
+						h, hErr := ttlGrantStore.GetGrant(ctx, aliceTenant, ackReq.GrantID)
+						if hErr != nil {
+							t.Fatalf("GetGrant staged gen 4 before ACK: %v", hErr)
+						}
+
+						observedPreAckGen4 = h
+						sawPreAckGen4 = true
+					}
+				}
+
+				rotShortOnly, err := ttlAdapter.ExecuteRead(ctx, grantclient.ReadRequest{
+					GrantID:    gid1h,
+					ClientID:   "cli-direct",
+					ToolName:   "workit_read",
+					AllowedOps: []string{"gmail.users.messages.list"},
+					ToolArguments: map[string]any{
+						"account": "alice-ttl-0@example.test",
+						"calls":   []map[string]any{{"id": "ttl-r3", "op": "gmail.users.messages.list"}},
+					},
+				})
+				ttlAPI.onBeforeAck = nil
+
+				if err != nil || !rotShortOnly.Rotated || rotShortOnly.Generation != 4 {
+					t.Fatalf("shorter-lifetime-only read = (%+v, %v), want rotated gen=4", rotShortOnly, err)
+				}
+
+				if !sawPreAckGen4 ||
+					observedPreAckGen4.Generation != 4 ||
+					observedPreAckGen4.State != GrantStatePending ||
+					observedPreAckGen4.ExpiresAt != wantShortOnlyExp ||
+					observedPreAckGen4.PendingUntil == nil ||
+					*observedPreAckGen4.PendingUntil != wantShortOnlyExp {
+					t.Fatalf(
+						"pre-ACK gen 4 mcp_grant_heads = (saw=%v head=%+v), want gen=4 state=pending expires_at=%d pending_until=%d",
+						sawPreAckGen4,
+						observedPreAckGen4,
+						wantShortOnlyExp,
+						wantShortOnlyExp,
+					)
+				}
+
+				head1hGen4, err := ttlGrantStore.GetGrant(ctx, aliceTenant, gid1h)
+				if err != nil || head1hGen4.Generation != 4 || head1hGen4.State != GrantStateCurrent || head1hGen4.ExpiresAt != wantShortOnlyExp || head1hGen4.PendingUntil != nil {
+					t.Fatalf("post-ACK gen 4 mcp_grant_heads = (%+v, %v), want current gen=4 expires_at=%d", head1hGen4, err, wantShortOnlyExp)
+				}
+
+				rec1hGen4, err := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, gid1h)
+				if err != nil {
+					t.Fatalf("LoadRecord 1h gen 4: %v", err)
+				}
+
+				b1hGen4, _, err := grantseal.InspectGrant(rec1hGen4.Blob)
+				if err != nil || int64(b1hGen4.ExpiresAt) != wantShortOnlyExp {
+					t.Fatalf("gen 4 GrantBinding.ExpiresAt = %d (err=%v), want shortened %d", b1hGen4.ExpiresAt, err, wantShortOnlyExp)
+				}
+
+				// Equal (180s), longer (7200s), and omitted (0 -> omitted in mock) refresh_token_expires_in with
+				// unchanged token and scopes MUST stay on the non-rotating FinishGrantExchange path (gen remains 4).
+				for _, keepCase := range []struct {
+					label string
+					ttl   int64
+				}{
+					{label: "equal", ttl: 180},
+					{label: "longer", ttl: 7200},
+					{label: "omitted", ttl: 0},
+				} {
+					rotNext.Store(false)
+					rotRefreshTTL.Store(keepCase.ttl)
+
+					nonRotRes, nonRotErr := ttlAdapter.ExecuteRead(ctx, grantclient.ReadRequest{
+						GrantID:    gid1h,
+						ClientID:   "cli-direct",
+						ToolName:   "workit_read",
+						AllowedOps: []string{"gmail.users.messages.list"},
+						ToolArguments: map[string]any{
+							"account": "alice-ttl-0@example.test",
+							"calls":   []map[string]any{{"id": "ttl-keep-" + keepCase.label, "op": "gmail.users.messages.list"}},
+						},
+					})
+					if nonRotErr != nil || nonRotRes.Rotated || nonRotRes.Generation != 4 {
+						t.Fatalf("non-rotating %s refresh = (%+v, %v), want rotated=false gen=4", keepCase.label, nonRotRes, nonRotErr)
+					}
+
+					keepHead, keepErr := ttlGrantStore.GetGrant(ctx, aliceTenant, gid1h)
+					if keepErr != nil || keepHead.Generation != 4 || keepHead.State != GrantStateCurrent || keepHead.ExpiresAt != wantShortOnlyExp {
+						t.Fatalf("head after %s non-rotating refresh = (%+v, %v), want gen=4 current expires_at=%d", keepCase.label, keepHead, keepErr, wantShortOnlyExp)
+					}
 				}
 
 				// 11d. Short refresh_token_expires_in = 120s (< 5m pending window): pending_until MUST be capped to grantExpiresAt!
@@ -6159,6 +6300,7 @@ func TestSecurityMutation_24_M365ClientCustodyRotationAndReplacementAck(t *testi
 
 			// Offline SQLite + KEK capture check WHILE M365 gen 1 is ACTIVE (current),
 			// with synthetic shared positive control verified through the exact same scanner!
+			wantM365DefaultExp := now.Add(defaultGrantMaxLifetime).Unix()
 			if isSQLite {
 				if putErr := sqliteStore.Put(ctx, StoredCredential{
 					Tenant:       bobTenant,
@@ -6180,10 +6322,11 @@ func TestSecurityMutation_24_M365ClientCustodyRotationAndReplacementAck(t *testi
 					m365SharedControlRT,
 					1,
 					&offlineExpectedGrantHead{
-						GrantID:          grantID,
-						Generation:       1,
-						State:            GrantStateCurrent,
-						WantPendingUntil: false,
+						GrantID:      grantID,
+						Generation:   1,
+						State:        GrantStateCurrent,
+						ExpiresAt:    wantM365DefaultExp,
+						PendingUntil: nil,
 					},
 					[]string{m365Tok1, m365Tok2},
 					[][]byte{rec1.Blob},
@@ -6239,6 +6382,7 @@ func TestSecurityMutation_24_M365ClientCustodyRotationAndReplacementAck(t *testi
 
 			// Offline SQLite + KEK capture check WHILE M365 gen 2 replacement is STAGED (pending)!
 			if isSQLite {
+				wantM365PendingUntil := now.Add(defaultSealedPendingTTL).Unix()
 				assertOfflineSQLiteCustodyClean(
 					ctx,
 					t,
@@ -6248,10 +6392,11 @@ func TestSecurityMutation_24_M365ClientCustodyRotationAndReplacementAck(t *testi
 					m365SharedControlRT,
 					1,
 					&offlineExpectedGrantHead{
-						GrantID:          grantID,
-						Generation:       2,
-						State:            GrantStatePending,
-						WantPendingUntil: true,
+						GrantID:      grantID,
+						Generation:   2,
+						State:        GrantStatePending,
+						ExpiresAt:    wantM365DefaultExp,
+						PendingUntil: &wantM365PendingUntil,
 					},
 					[]string{m365Tok1, m365Tok2},
 					[][]byte{rec1.Blob, use1.Blob},
@@ -6395,10 +6540,11 @@ func TestSecurityMutation_24_M365ClientCustodyRotationAndReplacementAck(t *testi
 					m365SharedControlRT,
 					1,
 					&offlineExpectedGrantHead{
-						GrantID:          grantID,
-						Generation:       3,
-						State:            GrantStateCurrent,
-						WantPendingUntil: false,
+						GrantID:      grantID,
+						Generation:   3,
+						State:        GrantStateCurrent,
+						ExpiresAt:    wantM365DefaultExp,
+						PendingUntil: nil,
 					},
 					[]string{m365Tok1, m365Tok2},
 					[][]byte{rec1.Blob, use1.Blob, rec3.Blob},
@@ -6436,6 +6582,358 @@ func TestSecurityMutation_24_M365ClientCustodyRotationAndReplacementAck(t *testi
 					[][]byte{rec1.Blob, use1.Blob, rec3.Blob},
 				)
 			}
+
+			// 5. M365 refresh_token_expires_in propagation & validation across M365 refresh paths:
+			//    omitted, shorter positive (both rotating and scope/non-token-change), zero, and negative!
+			t.Run("m365_refresh_lifetime", func(t *testing.T) {
+				var (
+					ttlModeMu   sync.Mutex
+					includeTTL  bool
+					nextTTL     int64
+					nextRT      string
+					nextScope   = "offline_access Mail.Read Calendars.Read"
+					profileMail = "alice-m365-ttl-a@example.test"
+				)
+
+				setRefreshBehavior := func(withTTL bool, ttlSec int64, rt string, scope string) {
+					ttlModeMu.Lock()
+					includeTTL = withTTL
+					nextTTL = ttlSec
+					nextRT = rt
+					nextScope = scope
+					ttlModeMu.Unlock()
+				}
+
+				setProfileMail := func(mail string) {
+					ttlModeMu.Lock()
+					profileMail = mail
+					ttlModeMu.Unlock()
+				}
+
+				mockM365TTL := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					ttlModeMu.Lock()
+					withTTL := includeTTL
+					ttlVal := nextTTL
+					rtVal := nextRT
+					scVal := nextScope
+					mailVal := profileMail
+					ttlModeMu.Unlock()
+
+					switch {
+					case strings.HasSuffix(r.URL.Path, "/oauth2/v2.0/token"):
+						_ = r.ParseForm()
+
+						w.Header().Set("Content-Type", "application/json")
+
+						if r.Form.Get("grant_type") == "authorization_code" {
+							_ = json.NewEncoder(w).Encode(map[string]any{
+								"access_token":  "at-m365-ttl-0",
+								"refresh_token": "rt-m365-ttl-1111",
+								"token_type":    "Bearer",
+								"expires_in":    3600,
+								"scope":         "offline_access Mail.Read Calendars.Read",
+							})
+
+							return
+						}
+
+						resp := map[string]any{
+							"access_token": "at-m365-ttl-1",
+							"token_type":   "Bearer",
+							"expires_in":   3600,
+							"scope":        scVal,
+						}
+						if rtVal != "" {
+							resp["refresh_token"] = rtVal
+						}
+
+						if withTTL {
+							resp["refresh_token_expires_in"] = ttlVal
+						}
+
+						_ = json.NewEncoder(w).Encode(resp)
+
+					case r.URL.Path == "/m365/me":
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]any{"mail": mailVal})
+
+					case strings.HasPrefix(r.URL.Path, "/graph/me/messages"):
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"value": []map[string]any{{"id": "m365-ttl-msg-1", "subject": "TTL Check"}},
+						})
+
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				t.Cleanup(mockM365TTL.Close)
+
+				var (
+					ttlStore      ProviderTokenStore
+					ttlGrantStore GrantStore
+				)
+
+				if isSQLite {
+					st, stErr := NewSQLiteTokenStore(ctx, filepath.Join(t.TempDir(), "case24-ttl.db"), masterKey)
+					if stErr != nil {
+						t.Fatalf("NewSQLiteTokenStore(m365-ttl): %v", stErr)
+					}
+					st.nowFn = func() time.Time { return now }
+
+					t.Cleanup(func() { _ = st.Close() })
+					ttlStore = st
+					ttlGrantStore = st
+				} else {
+					st, stErr := NewMemoryTokenStore(masterKey)
+					if stErr != nil {
+						t.Fatalf("NewMemoryTokenStore(m365-ttl): %v", stErr)
+					}
+					st.nowFn = func() time.Time { return now }
+					ttlStore = st
+					ttlGrantStore = st
+				}
+
+				ttlSrv, srvErr := NewServer(Config{
+					BaseURL:             "https://workit.example.test",
+					ResourceURL:         "https://workit.example.test",
+					UpstreamIssuer:      aliceTenant.Issuer,
+					MasterKey:           masterKey,
+					TokenStore:          ttlStore,
+					BearerValidator:     validator,
+					BrokerSigningKey:    brokerKey,
+					EnableClientCustody: true,
+					Environment:         "staging",
+					GuestSignerKey:      guestPriv,
+					GuestSignerID:       guestID,
+					M365ClientID:        "m365-ttl-cid",
+					M365TenantID:        "common",
+					M365AuthBaseURL:     mockM365TTL.URL,
+					M365GraphBaseURL:    mockM365TTL.URL + "/graph",
+					M365GraphMeURL:      mockM365TTL.URL + "/m365/me",
+					Now:                 func() time.Time { return now },
+				})
+				if srvErr != nil {
+					t.Fatalf("NewServer(m365-ttl): %v", srvErr)
+				}
+
+				t.Cleanup(func() { _ = ttlSrv.Close() })
+
+				ttlLocalStore, lsErr := grantclient.NewStore(t.TempDir(), newTestOSClientSeedStore())
+				if lsErr != nil {
+					t.Fatalf("NewStore(m365-ttl): %v", lsErr)
+				}
+
+				ttlAPI := &inProcessCustodyAPI{srv: ttlSrv, bearer: "tok-aaa-1"}
+
+				ttlAdapter, adErr := grantclient.NewAdapter(grantclient.AdapterConfig{
+					Store:           ttlLocalStore,
+					API:             ttlAPI,
+					TrustSet:        trustSet,
+					Environment:     "staging",
+					ResourceURL:     "https://workit.example.test",
+					ExpectedIssuer:  aliceTenant.Issuer,
+					ExpectedSubject: aliceTenant.Subject,
+					PollInterval:    time.Millisecond,
+					Now:             func() time.Time { return now },
+					ApproveFunc:     func(context.Context, grantclient.ApprovalPrompt) error { return nil },
+				})
+				if adErr != nil {
+					t.Fatalf("NewAdapter(m365-ttl): %v", adErr)
+				}
+
+				enrollM365 := func(code string) []byte {
+					enr, enrErr := ttlAdapter.Enroll(ctx, grantclient.EnrollRequest{
+						Provider: "m365",
+						Services: []string{"outlook", "calendar"},
+						Readonly: &roTrue,
+						OnAuthorizeURL: func(authURL string) error {
+							cbRec, _ := runConnectionConsentFlow(ctx, t, ttlSrv, ProviderM365, authURL, code)
+							if cbRec.Code != http.StatusOK {
+								return fmt.Errorf("%w: m365 ttl callback HTTP %d", errTestCustodyHTTP, cbRec.Code)
+							}
+
+							return nil
+						},
+					})
+					if enrErr != nil {
+						t.Fatalf("Enroll M365 (%s): %v", code, enrErr)
+					}
+
+					gid, decErr := decodeCanonicalBase64URL(enr.GrantID, grantIDLen)
+					if decErr != nil {
+						t.Fatalf("decode grant id: %v", decErr)
+					}
+
+					return gid
+				}
+
+				gidA := enrollM365("code-m365-ttl-a")
+
+				// 5a. Omitted refresh_token_expires_in with unchanged token & scopes:
+				//     preserves 90d default deadline (does NOT mistake access expires_in=3600) and stays non-rotating.
+				setRefreshBehavior(false, 0, "", "offline_access Mail.Read Calendars.Read")
+
+				resOmitted, err := ttlAdapter.ExecuteRead(ctx, grantclient.ReadRequest{
+					GrantID:    gidA,
+					ClientID:   "cli-m365",
+					ToolName:   "m365_outlook_search",
+					AllowedOps: []string{"m365_outlook_search"},
+					ToolArguments: map[string]any{
+						"account": "alice-m365-ttl-a@example.test",
+						"query":   "TTL",
+						"top":     5,
+					},
+				})
+				if err != nil || resOmitted.Rotated || resOmitted.Generation != 1 {
+					t.Fatalf("m365 omitted refresh_token_expires_in = (%+v, %v), want non-rotating gen=1", resOmitted, err)
+				}
+
+				headOmitted, err := ttlGrantStore.GetGrant(ctx, aliceTenant, gidA)
+				if err != nil || headOmitted.ExpiresAt != wantM365DefaultExp {
+					t.Fatalf("m365 omitted head expires_at = %d (err=%v), want %d", headOmitted.ExpiresAt, err, wantM365DefaultExp)
+				}
+
+				// 5b. Shorter positive M365 refresh_token_expires_in = 240s on rotating refresh (new RT, expires_in=3600):
+				//     BOTH GrantBinding.ExpiresAt AND mcp_grant_heads.expires_at clamp to now+240s before and after ACK!
+				setRefreshBehavior(true, 240, "rt-m365-ttl-2222", "offline_access Mail.Read Calendars.Read")
+
+				want240Exp := now.Add(240 * time.Second).Unix()
+				var preAckGen2 GrantHead
+				sawPreAckGen2 := false
+
+				ttlAPI.onBeforeAck = func(ackReq grantclient.AckRequest) {
+					if ackReq.Generation == 2 {
+						h, hErr := ttlGrantStore.GetGrant(ctx, aliceTenant, ackReq.GrantID)
+						if hErr != nil {
+							t.Fatalf("GetGrant m365 staged gen 2: %v", hErr)
+						}
+
+						preAckGen2 = h
+						sawPreAckGen2 = true
+					}
+				}
+
+				resShortRot, err := ttlAdapter.ExecuteRead(ctx, grantclient.ReadRequest{
+					GrantID:    gidA,
+					ClientID:   "cli-m365",
+					ToolName:   "m365_outlook_search",
+					AllowedOps: []string{"m365_outlook_search"},
+					ToolArguments: map[string]any{
+						"account": "alice-m365-ttl-a@example.test",
+						"query":   "TTL",
+						"top":     5,
+					},
+				})
+				ttlAPI.onBeforeAck = nil
+
+				if err != nil || !resShortRot.Rotated || resShortRot.Generation != 2 {
+					t.Fatalf("m365 shorter rotating refresh = (%+v, %v), want rotated gen=2", resShortRot, err)
+				}
+
+				if !sawPreAckGen2 || preAckGen2.State != GrantStatePending || preAckGen2.ExpiresAt != want240Exp || preAckGen2.PendingUntil == nil || *preAckGen2.PendingUntil != want240Exp {
+					t.Fatalf("m365 pre-ACK gen 2 head = (saw=%v %+v), want pending expires_at=%d pending_until=%d", sawPreAckGen2, preAckGen2, want240Exp, want240Exp)
+				}
+
+				head240, err := ttlGrantStore.GetGrant(ctx, aliceTenant, gidA)
+				if err != nil || head240.State != GrantStateCurrent || head240.Generation != 2 || head240.ExpiresAt != want240Exp {
+					t.Fatalf("m365 post-ACK gen 2 head = (%+v, %v), want current gen=2 expires_at=%d", head240, err, want240Exp)
+				}
+
+				rec240, err := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, gidA)
+				if err != nil {
+					t.Fatalf("LoadRecord m365 gen 2: %v", err)
+				}
+
+				b240, _, err := grantseal.InspectGrant(rec240.Blob)
+				if err != nil || int64(b240.ExpiresAt) != want240Exp {
+					t.Fatalf("m365 gen 2 binding expires_at = %d (err=%v), want %d", b240.ExpiresAt, err, want240Exp)
+				}
+
+				// 5c. Shorter positive M365 refresh_token_expires_in = 120s WITHOUT refresh token rotation
+				//     (same RT omitted, scopes narrowed): clamps BOTH binding and server head to now+120s!
+				setRefreshBehavior(true, 120, "", "offline_access Mail.Read")
+
+				want120Exp := now.Add(120 * time.Second).Unix()
+
+				resShortScope, err := ttlAdapter.ExecuteRead(ctx, grantclient.ReadRequest{
+					GrantID:    gidA,
+					ClientID:   "cli-m365",
+					ToolName:   "m365_outlook_search",
+					AllowedOps: []string{"m365_outlook_search"},
+					ToolArguments: map[string]any{
+						"account": "alice-m365-ttl-a@example.test",
+						"query":   "TTL",
+						"top":     5,
+					},
+				})
+				if err != nil || !resShortScope.Rotated || resShortScope.Generation != 3 {
+					t.Fatalf("m365 shorter scope-change refresh = (%+v, %v), want rotated gen=3", resShortScope, err)
+				}
+
+				head120, err := ttlGrantStore.GetGrant(ctx, aliceTenant, gidA)
+				if err != nil || head120.State != GrantStateCurrent || head120.Generation != 3 || head120.ExpiresAt != want120Exp {
+					t.Fatalf("m365 gen 3 head = (%+v, %v), want current gen=3 expires_at=%d", head120, err, want120Exp)
+				}
+
+				rec120, err := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, gidA)
+				if err != nil {
+					t.Fatalf("LoadRecord m365 gen 3: %v", err)
+				}
+
+				b120, _, err := grantseal.InspectGrant(rec120.Blob)
+				if err != nil || int64(b120.ExpiresAt) != want120Exp {
+					t.Fatalf("m365 gen 3 binding expires_at = %d (err=%v), want %d", b120.ExpiresAt, err, want120Exp)
+				}
+
+				// 5d. M365 refresh_token_expires_in = 0 (with access expires_in = 3600) MUST fail exchange & lock grant!
+				setRefreshBehavior(true, 0, "rt-m365-ttl-3333", "offline_access Mail.Read")
+
+				if _, zeroErr := ttlAdapter.ExecuteRead(ctx, grantclient.ReadRequest{
+					GrantID:    gidA,
+					ClientID:   "cli-m365",
+					ToolName:   "m365_outlook_search",
+					AllowedOps: []string{"m365_outlook_search"},
+					ToolArguments: map[string]any{
+						"account": "alice-m365-ttl-a@example.test",
+						"query":   "TTL",
+						"top":     5,
+					},
+				}); zeroErr == nil {
+					t.Fatal("expected M365 refresh with refresh_token_expires_in=0 to fail")
+				}
+
+				headAfterZero, err := ttlGrantStore.GetGrant(ctx, aliceTenant, gidA)
+				if err != nil || headAfterZero.State != GrantStateLocked || headAfterZero.PendingUntil != nil {
+					t.Fatalf("m365 head after refresh_token_expires_in=0 = (%+v, %v), want state=locked", headAfterZero, err)
+				}
+
+				// 5e. Fresh M365 grant with negative refresh_token_expires_in = -60 (access expires_in = 3600)
+				//     MUST fail exchange & lock grant cleanly!
+				setProfileMail("alice-m365-ttl-b@example.test")
+				gidB := enrollM365("code-m365-ttl-b")
+
+				setRefreshBehavior(true, -60, "", "offline_access Mail.Read Calendars.Read")
+
+				if _, negErr := ttlAdapter.ExecuteRead(ctx, grantclient.ReadRequest{
+					GrantID:    gidB,
+					ClientID:   "cli-m365",
+					ToolName:   "m365_outlook_search",
+					AllowedOps: []string{"m365_outlook_search"},
+					ToolArguments: map[string]any{
+						"account": "alice-m365-ttl-b@example.test",
+						"query":   "TTL",
+						"top":     5,
+					},
+				}); negErr == nil {
+					t.Fatal("expected M365 refresh with negative refresh_token_expires_in=-60 to fail")
+				}
+
+				headAfterNeg, err := ttlGrantStore.GetGrant(ctx, aliceTenant, gidB)
+				if err != nil || headAfterNeg.State != GrantStateLocked || headAfterNeg.PendingUntil != nil {
+					t.Fatalf("m365 head after refresh_token_expires_in=-60 = (%+v, %v), want state=locked", headAfterNeg, err)
+				}
+			})
 		})
 	}
 }
@@ -6446,17 +6944,19 @@ type offlineCaptureNeedle struct {
 }
 
 type offlineGrantHeadSnapshot struct {
-	GrantID         []byte
-	Generation      int64
-	State           GrantState
-	HasPendingUntil bool
+	GrantID      []byte
+	Generation   int64
+	State        GrantState
+	ExpiresAt    int64
+	PendingUntil *int64
 }
 
 type offlineExpectedGrantHead struct {
-	GrantID          []byte
-	Generation       int64
-	State            GrantState
-	WantPendingUntil bool
+	GrantID      []byte
+	Generation   int64
+	State        GrantState
+	ExpiresAt    int64
+	PendingUntil *int64
 }
 
 type offlineCaptureReport struct {
@@ -6551,7 +7051,7 @@ func inspectOfflineSQLiteCapture(
 	}
 	defer func() { _ = offlineDB.Close() }()
 
-	headRows, headErr := offlineDB.QueryContext(ctx, `SELECT grant_id, generation, state, pending_until FROM mcp_grant_heads`)
+	headRows, headErr := offlineDB.QueryContext(ctx, `SELECT grant_id, generation, state, expires_at, pending_until FROM mcp_grant_heads`)
 	if headErr != nil {
 		t.Fatalf("offline snapshot query mcp_grant_heads: %v", headErr)
 	}
@@ -6562,17 +7062,26 @@ func inspectOfflineSQLiteCapture(
 			gid          []byte
 			gen          int64
 			stateStr     string
+			expiresAt    int64
 			pendingUntil sql.NullInt64
 		)
-		if scanErr := headRows.Scan(&gid, &gen, &stateStr, &pendingUntil); scanErr != nil {
+		if scanErr := headRows.Scan(&gid, &gen, &stateStr, &expiresAt, &pendingUntil); scanErr != nil {
 			t.Fatalf("offline snapshot scan mcp_grant_heads: %v", scanErr)
 		}
 
+		var pendingPtr *int64
+
+		if pendingUntil.Valid {
+			v := pendingUntil.Int64
+			pendingPtr = &v
+		}
+
 		report.grantHeads = append(report.grantHeads, offlineGrantHeadSnapshot{
-			GrantID:         bytes.Clone(gid),
-			Generation:      gen,
-			State:           GrantState(stateStr),
-			HasPendingUntil: pendingUntil.Valid,
+			GrantID:      bytes.Clone(gid),
+			Generation:   gen,
+			State:        GrantState(stateStr),
+			ExpiresAt:    expiresAt,
+			PendingUntil: pendingPtr,
 		})
 	}
 
@@ -6633,7 +7142,7 @@ func assertOfflineSQLiteCustodyClean(
 	masterKey []byte,
 	phase string,
 	sharedPositiveToken string,
-	wantMinGrantHeads int,
+	wantGrantHeads int,
 	wantHead *offlineExpectedGrantHead,
 	forbiddenRefreshTokens []string,
 	forbiddenBlobs [][]byte,
@@ -6642,6 +7151,10 @@ func assertOfflineSQLiteCustodyClean(
 
 	if sharedPositiveToken == "" {
 		t.Fatalf("[%s] offline capture requires non-empty shared positive control token", phase)
+	}
+
+	if len(forbiddenRefreshTokens) == 0 {
+		t.Fatalf("[%s] offline capture requires at least one expected forbidden refresh token", phase)
 	}
 
 	if len(forbiddenBlobs) == 0 {
@@ -6700,12 +7213,8 @@ func assertOfflineSQLiteCustodyClean(
 		t.Fatalf("[%s] offline SQLite+WAL+KEK positive control FAILED to recover shared credential token", phase)
 	}
 
-	if wantMinGrantHeads == 0 {
-		if report.grantHeadCount != 0 {
-			t.Fatalf("[%s] offline snapshot grant head count = %d, want 0", phase, report.grantHeadCount)
-		}
-	} else if report.grantHeadCount < wantMinGrantHeads {
-		t.Fatalf("[%s] offline snapshot grant head count = %d, want >= %d", phase, report.grantHeadCount, wantMinGrantHeads)
+	if report.grantHeadCount != wantGrantHeads {
+		t.Fatalf("[%s] offline snapshot grant head count = %d, want exact %d", phase, report.grantHeadCount, wantGrantHeads)
 	}
 
 	if wantHead != nil {
@@ -6713,16 +7222,24 @@ func assertOfflineSQLiteCustodyClean(
 
 		for _, got := range report.grantHeads {
 			if bytes.Equal(got.GrantID, wantHead.GrantID) {
-				if got.Generation != wantHead.Generation || got.State != wantHead.State || got.HasPendingUntil != wantHead.WantPendingUntil {
+				pendingMatch := (got.PendingUntil == nil && wantHead.PendingUntil == nil) ||
+					(got.PendingUntil != nil && wantHead.PendingUntil != nil && *got.PendingUntil == *wantHead.PendingUntil)
+
+				if got.Generation != wantHead.Generation ||
+					got.State != wantHead.State ||
+					got.ExpiresAt != wantHead.ExpiresAt ||
+					!pendingMatch {
 					t.Fatalf(
-						"[%s] offline snapshot mcp_grant_heads row = (gen=%d state=%q pending_until=%v), want (gen=%d state=%q pending_until=%v)",
+						"[%s] offline snapshot mcp_grant_heads row = (gen=%d state=%q expires_at=%d pending_until=%v), want (gen=%d state=%q expires_at=%d pending_until=%v)",
 						phase,
 						got.Generation,
 						got.State,
-						got.HasPendingUntil,
+						got.ExpiresAt,
+						formatOptionalInt64(got.PendingUntil),
 						wantHead.Generation,
 						wantHead.State,
-						wantHead.WantPendingUntil,
+						wantHead.ExpiresAt,
+						formatOptionalInt64(wantHead.PendingUntil),
 					)
 				}
 
@@ -6742,6 +7259,14 @@ func assertOfflineSQLiteCustodyClean(
 			t.Fatalf("[%s] offline SQLite+WAL+KEK capture leaked forbidden sealed material %q (raw=%v decrypted=%v)", phase, lbl, report.matchedRaw[lbl], report.matchedDecrypted[lbl])
 		}
 	}
+}
+
+func formatOptionalInt64(v *int64) string {
+	if v == nil {
+		return "<nil>"
+	}
+
+	return fmt.Sprintf("%d", *v)
 }
 
 type faultInjectingGrantStore struct {
@@ -6771,13 +7296,14 @@ func (f *faultInjectingGrantStore) StageGrantReplacement(
 	nextGeneration int64,
 	nextBlobHash []byte,
 	nextBindingHash []byte,
+	nextExpiresAt int64,
 	pendingUntil int64,
 ) (GrantHead, error) {
 	if f.failStageErr != nil {
 		return GrantHead{}, f.failStageErr
 	}
 
-	head, err := f.GrantStore.StageGrantReplacement(ctx, expected, nextGeneration, nextBlobHash, nextBindingHash, pendingUntil)
+	head, err := f.GrantStore.StageGrantReplacement(ctx, expected, nextGeneration, nextBlobHash, nextBindingHash, nextExpiresAt, pendingUntil)
 	if err != nil {
 		return GrantHead{}, fmt.Errorf("fault store stage grant replacement: %w", err)
 	}
@@ -9070,5 +9596,314 @@ func TestClientCustodyR2_Finding5_RefCountedGrantLockRegistryAndSerialization(t 
 				t.Fatalf("sealedGrantLockCount() after concurrent contention = %d, want 0", gotLocks)
 			}
 		})
+	}
+}
+
+func TestClientCustodyFinding4_ShutdownDuringInFlightRefreshLeavesRAMEmpty(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	masterKey := testFixedBytes(0x91, masterKeyLen)
+	brokerKey := ed25519.NewKeyFromSeed(testFixedBytes(0x92, ed25519.SeedSize))
+	guestPriv, guestPub, guestID := newTestGuestIdentity(0x93)
+	trustSet := map[string]ed25519.PublicKey{string(guestID): guestPub}
+
+	aliceTenant := TenantKey{Issuer: "https://id.example.test", Subject: "alice-shutdown-f4"}
+	now := time.Date(2026, 12, 15, 19, 0, 0, 0, time.UTC)
+
+	validator := &staticDirectValidator{
+		tokens: map[string]TokenClaims{
+			"tok-alice-f4": {
+				Issuer:   aliceTenant.Issuer,
+				Subject:  aliceTenant.Subject,
+				ClientID: "cli-f4",
+				JTI:      "jti-f4-1",
+				Scopes:   []string{scopeRead, scopeWrite},
+			},
+		},
+	}
+
+	roTrue := true
+
+	for _, isSQLite := range []bool{false, true} {
+		storeName := "memory"
+		if isSQLite {
+			storeName = "sqlite"
+		}
+
+		for _, rotating := range []bool{true, false} {
+			modeName := "non_rotating"
+			if rotating {
+				modeName = "rotating"
+			}
+
+			t.Run(storeName+"/"+modeName, func(t *testing.T) {
+				t.Parallel()
+
+				refreshEntered := make(chan struct{})
+				releaseRefresh := make(chan struct{})
+
+				mockM365 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case strings.HasSuffix(r.URL.Path, "/oauth2/v2.0/token"):
+						_ = r.ParseForm()
+
+						w.Header().Set("Content-Type", "application/json")
+
+						if r.Form.Get("grant_type") == "authorization_code" {
+							_ = json.NewEncoder(w).Encode(map[string]any{
+								"access_token":  "at-f4-0",
+								"refresh_token": "rt-f4-1111",
+								"token_type":    "Bearer",
+								"expires_in":    3600,
+								"scope":         "offline_access Mail.Read",
+							})
+
+							return
+						}
+
+						close(refreshEntered)
+						<-releaseRefresh
+
+						resp := map[string]any{
+							"access_token": "at-f4-1",
+							"token_type":   "Bearer",
+							"expires_in":   3600,
+							"scope":        "offline_access Mail.Read",
+						}
+						if rotating {
+							resp["refresh_token"] = "rt-f4-2222"
+						}
+
+						_ = json.NewEncoder(w).Encode(resp)
+
+					case r.URL.Path == "/m365/me":
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]any{"mail": "alice-f4@example.test"})
+
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				t.Cleanup(mockM365.Close)
+
+				var (
+					store      ProviderTokenStore
+					grantStore GrantStore
+				)
+
+				if isSQLite {
+					st, stErr := NewSQLiteTokenStore(ctx, filepath.Join(t.TempDir(), "f4.db"), masterKey)
+					if stErr != nil {
+						t.Fatalf("NewSQLiteTokenStore: %v", stErr)
+					}
+					st.nowFn = func() time.Time { return now }
+
+					t.Cleanup(func() { _ = st.Close() })
+					store = st
+					grantStore = st
+				} else {
+					st, stErr := NewMemoryTokenStore(masterKey)
+					if stErr != nil {
+						t.Fatalf("NewMemoryTokenStore: %v", stErr)
+					}
+					st.nowFn = func() time.Time { return now }
+					store = st
+					grantStore = st
+				}
+
+				srv, err := NewServer(Config{
+					BaseURL:             "https://workit.example.test",
+					ResourceURL:         "https://workit.example.test",
+					UpstreamIssuer:      aliceTenant.Issuer,
+					MasterKey:           masterKey,
+					TokenStore:          store,
+					BearerValidator:     validator,
+					BrokerSigningKey:    brokerKey,
+					EnableClientCustody: true,
+					Environment:         "staging",
+					GuestSignerKey:      guestPriv,
+					GuestSignerID:       guestID,
+					M365ClientID:        "m365-f4-cid",
+					M365TenantID:        "common",
+					M365AuthBaseURL:     mockM365.URL,
+					M365GraphBaseURL:    mockM365.URL + "/graph",
+					M365GraphMeURL:      mockM365.URL + "/m365/me",
+					Now:                 func() time.Time { return now },
+				})
+				if err != nil {
+					t.Fatalf("NewServer: %v", err)
+				}
+
+				t.Cleanup(func() { _ = srv.Close() })
+
+				localStore, err := grantclient.NewStore(t.TempDir(), newTestOSClientSeedStore())
+				if err != nil {
+					t.Fatalf("NewStore: %v", err)
+				}
+
+				api := &inProcessCustodyAPI{srv: srv, bearer: "tok-alice-f4"}
+
+				adapter, err := grantclient.NewAdapter(grantclient.AdapterConfig{
+					Store:           localStore,
+					API:             api,
+					TrustSet:        trustSet,
+					Environment:     "staging",
+					ResourceURL:     "https://workit.example.test",
+					ExpectedIssuer:  aliceTenant.Issuer,
+					ExpectedSubject: aliceTenant.Subject,
+					PollInterval:    time.Millisecond,
+					Now:             func() time.Time { return now },
+					ApproveFunc:     func(context.Context, grantclient.ApprovalPrompt) error { return nil },
+				})
+				if err != nil {
+					t.Fatalf("NewAdapter: %v", err)
+				}
+
+				enrolled, err := adapter.Enroll(ctx, grantclient.EnrollRequest{
+					Provider: "m365",
+					Services: []string{"outlook"},
+					Readonly: &roTrue,
+					OnAuthorizeURL: func(authURL string) error {
+						cbRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderM365, authURL, "code-f4-1")
+						if cbRec.Code != http.StatusOK {
+							return fmt.Errorf("%w: callback HTTP %d", errTestCustodyHTTP, cbRec.Code)
+						}
+
+						return nil
+					},
+				})
+				if err != nil {
+					t.Fatalf("Enroll: %v", err)
+				}
+
+				grantID, _ := decodeCanonicalBase64URL(enrolled.GrantID, grantIDLen)
+
+				rec1, err := localStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID)
+				if err != nil {
+					t.Fatalf("LoadRecord: %v", err)
+				}
+
+				ownerPriv, err := localStore.LoadPrivateKey("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID)
+				if err != nil {
+					t.Fatalf("LoadPrivateKey: %v", err)
+				}
+
+				mcpBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"m365_outlook_search","arguments":{"account":"alice-f4@example.test","query":"Hi","top":5}}}`)
+				prop := grantseal.OperationProposal{
+					Action:              custodyActionMCPRead,
+					ClientID:            "cli-f4",
+					AllowedOps:          []string{"m365_outlook_search"},
+					ResourceConstraints: map[string]string{"provider": "m365", "account": "alice-f4@example.test", "tool": "m365_outlook_search"},
+					MaxCalls:            1,
+					Deadline:            uint64(now.Add(30 * time.Second).Unix()),
+					RequestHash:         sha256.Sum256(mcpBody),
+				}
+
+				offerResp, err := api.OfferClientCustody(ctx, grantclient.OfferRequest{
+					Blob:           rec1.Blob,
+					SignerID:       rec1.SignerID,
+					Receipt:        rec1.Receipt,
+					OwnerPublicKey: ownerPriv.PublicKeyBytes(),
+					Proposal:       prop,
+				})
+				if err != nil {
+					t.Fatalf("OfferClientCustody: %v", err)
+				}
+
+				gPub, _ := grantseal.ParsePublicKey(offerResp.GuestPublicKey)
+				binding, blobDigest, _ := grantseal.InspectGrant(rec1.Blob)
+				transcriptBytes, _ := (grantseal.GuestOfferTranscript{
+					Binding:        binding,
+					BlobDigest:     blobDigest,
+					Proposal:       prop,
+					BootID:         offerResp.BootID,
+					Challenge:      offerResp.Challenge,
+					GuestPublicKey: gPub,
+					OfferExpiry:    offerResp.OfferExpiry,
+				}).MarshalBinary()
+				dek, _, _ := grantseal.OpenGrantDEK(ownerPriv, rec1.Blob)
+				frame, _ := grantseal.SealGuestUse(gPub, dek, transcriptBytes)
+				clear(dek)
+
+				type useResult struct {
+					resp grantclient.UseResponse
+					err  error
+				}
+
+				useDone := make(chan useResult, 1)
+
+				go func() {
+					resp, useErr := api.UseClientCustody(ctx, grantclient.UseRequest{
+						OfferID:    offerResp.OfferID,
+						GuestFrame: frame,
+					})
+					useDone <- useResult{resp: resp, err: useErr}
+				}()
+
+				// Wait deterministically until the in-flight provider refresh request is inside the mock server.
+				<-refreshEntered
+
+				// Close the server mid-exchange, then release the mock provider response.
+				if closeErr := srv.Close(); closeErr != nil {
+					t.Fatalf("srv.Close: %v", closeErr)
+				}
+
+				close(releaseRefresh)
+
+				res := <-useDone
+				if res.err == nil {
+					t.Fatalf("expected UseClientCustody to fail after mid-exchange Close(), got %+v", res.resp)
+				}
+
+				// Post-close OfferClientCustody MUST also fail and never repopulate RAM.
+				if _, postOfferErr := api.OfferClientCustody(ctx, grantclient.OfferRequest{
+					Blob:           rec1.Blob,
+					SignerID:       rec1.SignerID,
+					Receipt:        rec1.Receipt,
+					OwnerPublicKey: ownerPriv.PublicKeyBytes(),
+					Proposal:       prop,
+				}); postOfferErr == nil {
+					t.Fatal("expected OfferClientCustody after Close() to fail")
+				}
+
+				// Assert ZERO entries across ALL custody RAM maps and nil sweep timer!
+				srv.custody.mu.Lock()
+				gotClaims := len(srv.custody.claims)
+				gotOffers := len(srv.custody.offers)
+				gotHandles := len(srv.custody.handles)
+				gotGrantAccounts := len(srv.custody.grantAccounts)
+				gotTimerNil := srv.custody.sweepTimer == nil
+				gotClosed := srv.custody.closed
+				srv.custody.mu.Unlock()
+
+				if !gotClosed || gotClaims != 0 || gotOffers != 0 || gotHandles != 0 || gotGrantAccounts != 0 || !gotTimerNil {
+					t.Fatalf(
+						"closed custody engine RAM not clean: closed=%v claims=%d offers=%d handles=%d grantAccounts=%d timerNil=%v",
+						gotClosed,
+						gotClaims,
+						gotOffers,
+						gotHandles,
+						gotGrantAccounts,
+						gotTimerNil,
+					)
+				}
+
+				// Assert durable grant head was cleanly transitioned (NEVER left in exchanging)!
+				head, err := grantStore.GetGrant(ctx, aliceTenant, grantID)
+				if err != nil {
+					t.Fatalf("GetGrant after mid-exchange Close(): %v", err)
+				}
+
+				wantState := GrantStateCurrent
+				if rotating {
+					wantState = GrantStateLocked
+				}
+
+				if head.State != wantState || head.PendingUntil != nil {
+					t.Fatalf("durable grant head after %s mid-exchange Close() = %+v, want state=%q nil pending_until", modeName, head, wantState)
+				}
+			})
+		}
 	}
 }

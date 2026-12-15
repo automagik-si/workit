@@ -195,6 +195,7 @@ type GrantStore interface {
 		nextGeneration int64,
 		nextBlobHash []byte,
 		nextBindingHash []byte,
+		nextExpiresAt int64,
 		pendingUntil int64,
 	) (GrantHead, error)
 	ReplaceGrantCurrent(

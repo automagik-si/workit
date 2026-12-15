@@ -1038,11 +1038,13 @@ func (f *providerFactory) m365DoctorClient(
 		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultJWKSHTTPTime)
 		defer cancel()
 
-		tok, err := f.requestM365Refresh(refreshCtx, cred.RefreshToken, scopes)
+		refreshed, err := f.requestM365Refresh(refreshCtx, cred.RefreshToken, scopes)
 		if err != nil {
 			resCh <- acquireResult{session: session, err: err}
 			return
 		}
+
+		tok := refreshed.Token
 
 		if rotated := strings.TrimSpace(tok.RefreshToken); rotated != "" && rotated != cred.RefreshToken {
 			cred.RefreshToken = rotated
@@ -1170,10 +1172,12 @@ func (f *providerFactory) refreshM365(ctx context.Context, tenant TenantKey, acc
 	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultJWKSHTTPTime)
 	defer cancel()
 
-	tok, err := f.requestM365Refresh(refreshCtx, cred.RefreshToken, scopes)
+	refreshed, err := f.requestM365Refresh(refreshCtx, cred.RefreshToken, scopes)
 	if err != nil {
 		return StoredCredential{}, nil, err
 	}
+
+	tok := refreshed.Token
 
 	if rotated := strings.TrimSpace(tok.RefreshToken); rotated != "" && rotated != cred.RefreshToken {
 		cred.RefreshToken = rotated
@@ -1216,7 +1220,13 @@ func (f *providerFactory) persistRotatedM365Credential(ctx context.Context, cred
 	return nil
 }
 
-func (f *providerFactory) requestM365Refresh(ctx context.Context, refreshToken string, scopes []string) (*oauth2.Token, error) {
+type m365RefreshResult struct {
+	Token                 *oauth2.Token
+	Scope                 string
+	RefreshTokenExpiresIn *int64
+}
+
+func (f *providerFactory) requestM365Refresh(ctx context.Context, refreshToken string, scopes []string) (m365RefreshResult, error) {
 	tokenURL := f.m365AuthBaseURL + "/" + url.PathEscape(f.m365TenantID) + "/oauth2/v2.0/token"
 	form := url.Values{
 		"client_id":     {f.m365ClientID},
@@ -1227,7 +1237,7 @@ func (f *providerFactory) requestM365Refresh(ctx context.Context, refreshToken s
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return nil, fmt.Errorf("build m365 refresh request: %w", err)
+		return m365RefreshResult{}, fmt.Errorf("build m365 refresh request: %w", err)
 	}
 
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -1239,29 +1249,30 @@ func (f *providerFactory) requestM365Refresh(ctx context.Context, refreshToken s
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("refresh m365 token: %w", err)
+		return m365RefreshResult{}, fmt.Errorf("refresh m365 token: %w", err)
 	}
 
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: m365 refresh returned HTTP %d", errConnExchangeFailed, resp.StatusCode)
+		return m365RefreshResult{}, fmt.Errorf("%w: m365 refresh returned HTTP %d", errConnExchangeFailed, resp.StatusCode)
 	}
 
 	body, err := readLimitedBody(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("read m365 refresh response: %w", err)
+		return m365RefreshResult{}, fmt.Errorf("read m365 refresh response: %w", err)
 	}
 
 	var raw struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		TokenType    string `json:"token_type"`
-		ExpiresIn    int    `json:"expires_in"`
-		Scope        string `json:"scope"`
+		AccessToken           string `json:"access_token"`
+		RefreshToken          string `json:"refresh_token"`
+		TokenType             string `json:"token_type"`
+		ExpiresIn             int    `json:"expires_in"`
+		RefreshTokenExpiresIn *int64 `json:"refresh_token_expires_in"`
+		Scope                 string `json:"scope"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("decode m365 refresh response: %w", err)
+		return m365RefreshResult{}, fmt.Errorf("decode m365 refresh response: %w", err)
 	}
 
 	tok := &oauth2.Token{AccessToken: raw.AccessToken, RefreshToken: raw.RefreshToken, TokenType: raw.TokenType}
@@ -1274,7 +1285,11 @@ func (f *providerFactory) requestM365Refresh(ctx context.Context, refreshToken s
 		tok.Expiry = nowFn().UTC().Add(time.Duration(raw.ExpiresIn) * time.Second)
 	}
 
-	return tok.WithExtra(map[string]any{"scope": raw.Scope}), nil
+	return m365RefreshResult{
+		Token:                 tok.WithExtra(map[string]any{"scope": raw.Scope}),
+		Scope:                 raw.Scope,
+		RefreshTokenExpiresIn: raw.RefreshTokenExpiresIn,
+	}, nil
 }
 
 func m365GrantScopes(scopes []string) ([]string, error) {
