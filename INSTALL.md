@@ -228,11 +228,11 @@ See [docs/apps-id-contract.md](docs/apps-id-contract.md#6-self-hosted-oci-runtim
 
 ## 7. Build from Source (Developer / Contributor)
 
-If you want to contribute to Workit or build a custom binary, you need Go 1.25+ and GNU Make.
+If you want to contribute to Workit or build a custom binary, you need Go 1.26+ and GNU Make.
 
 ### Requirements
 
-- Go 1.25 or newer — [go.dev/doc/install](https://go.dev/doc/install) (matches `go.mod`)
+- Go 1.26 or newer — [go.dev/doc/install](https://go.dev/doc/install) (matches `go.mod`)
 - GNU Make
 
 ### Steps

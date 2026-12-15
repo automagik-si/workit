@@ -32,7 +32,7 @@ Guidance for contributors and coding agents working in `automagik-si/workit`.
 
 ## Build, Test & Verification
 
-Requires Go 1.25+ (see `go.mod`) and GNU Make.
+Requires Go 1.26+ (see `go.mod`) and GNU Make.
 
 ```bash
 make build       # Build ./bin/wk
