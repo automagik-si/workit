@@ -44,43 +44,45 @@ var (
 
 // Config configures the Streamable HTTP MCP server and OAuth 2.1 AS/broker.
 type Config struct {
-	Addr                 string
-	BaseURL              string
-	ResourceURL          string
-	UpstreamIssuer       string
-	UpstreamAuthURL      string
-	UpstreamTokenURL     string
-	UpstreamJWKSURL      string
-	UpstreamClientID     string
-	UpstreamClientSecret string
-	GoogleClientID       string
-	GoogleClientSecret   string
-	GoogleAuthURL        string
-	GoogleTokenURL       string
-	GoogleUserinfoURL    string
-	GoogleAPIEndpoint    string
-	M365ClientID         string
-	M365TenantID         string
-	M365AuthBaseURL      string
-	M365GraphMeURL       string
-	M365GraphBaseURL     string
-	MasterKey            []byte
-	TokenStore           ProviderTokenStore
-	BearerValidator      BearerValidator
-	UpstreamJWKS         *EdDSAJWKSValidator
-	BrokerSigningKey     ed25519.PrivateKey
-	HTTPClient           *http.Client
-	CIMDClient           *http.Client
-	AllowedOrigins       []string
-	ReadOnly             bool
-	AppName              string
-	ServerVersion        string
-	SupportEmail         string
-	OperatorName         string
-	SessionTTL           time.Duration
-	HeartbeatInterval    time.Duration
-	ArtifactDir          string
-	Now                  func() time.Time
+	Addr                      string
+	BaseURL                   string
+	ResourceURL               string
+	UpstreamIssuer            string
+	UpstreamAuthURL           string
+	UpstreamTokenURL          string
+	UpstreamJWKSURL           string
+	UpstreamClientID          string
+	UpstreamClientSecret      string
+	GoogleClientID            string
+	GoogleClientSecret        string
+	GoogleAuthURL             string
+	GoogleTokenURL            string
+	GoogleUserinfoURL         string
+	GoogleAPIEndpoint         string
+	M365ClientID              string
+	M365TenantID              string
+	M365AuthBaseURL           string
+	M365GraphMeURL            string
+	M365GraphBaseURL          string
+	MasterKey                 []byte
+	TokenStore                ProviderTokenStore
+	BearerValidator           BearerValidator
+	UpstreamJWKS              *EdDSAJWKSValidator
+	BrokerSigningKey          ed25519.PrivateKey
+	HTTPClient                *http.Client
+	CIMDClient                *http.Client
+	AllowedOrigins            []string
+	ReadOnly                  bool
+	AppName                   string
+	ServerVersion             string
+	SupportEmail              string
+	OperatorName              string
+	SessionTTL                time.Duration
+	HeartbeatInterval         time.Duration
+	ArtifactDir               string
+	ArtifactMaxTotalBytes     int64
+	RequireEphemeralArtifacts bool
+	Now                       func() time.Time
 }
 
 type mcpSession struct {
@@ -212,8 +214,10 @@ func NewServer(cfg Config) (*Server, error) {
 	conns.providers = providers
 
 	artifacts, err := newArtifactStore(artifactStoreConfig{
-		Dir: cfg.ArtifactDir,
-		Now: cfg.Now,
+		Dir:              cfg.ArtifactDir,
+		MaxTotalBytes:    cfg.ArtifactMaxTotalBytes,
+		RequireEphemeral: cfg.RequireEphemeralArtifacts,
+		Now:              cfg.Now,
 	})
 	if err != nil {
 		return nil, err

@@ -18,7 +18,6 @@ import (
 	"math"
 	"net/url"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -272,7 +271,12 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 
 	// Lock the database file down before SQLite touches it: the -wal and -shm
 	// sidecars inherit the mode of the main file when WAL mode creates them.
-	dbFile, onDisk := sqliteDiskPath(trimmedPath)
+	dbFile, inMemory, resolveErr := ResolveSQLiteDBPath(trimmedPath)
+	if resolveErr != nil {
+		return nil, resolveErr
+	}
+
+	onDisk := !inMemory && dbFile != ""
 	if onDisk {
 		if restrictErr := restrictSQLiteFiles(dbFile, sqliteCreatesFile(trimmedPath)); restrictErr != nil {
 			return nil, restrictErr
@@ -319,52 +323,100 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 	return store, nil
 }
 
-func isMemorySQLitePath(dbPath string) bool {
-	lower := strings.ToLower(strings.TrimSpace(dbPath))
-	return lower == ":memory:" || strings.Contains(lower, "mode=memory")
-}
+var (
+	errInvalidSQLiteURI      = errors.New("mcp: invalid sqlite file URI")
+	errConflictingSQLiteMode = errors.New("mcp: conflicting sqlite URI mode parameters")
+)
 
-// sqliteDiskPath maps a SQLite DSN to the file it names on disk. It reports
-// false for in-memory databases, which have no file to protect.
-func sqliteDiskPath(dsn string) (string, bool) {
-	if isMemorySQLitePath(dsn) {
-		return "", false
+// ResolveSQLiteDBPath maps a SQLite DSN or path to the on-disk database file
+// path (preserving uncleaned path segments so callers can resolve symlinks in
+// filesystem order before collapsing ".."), reporting inMemory=true for
+// in-memory or unnamed ephemeral DSNs.
+func ResolveSQLiteDBPath(raw string) (string, bool, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == ":memory:" {
+		return "", true, nil
 	}
 
-	name, _, _ := strings.Cut(dsn, "?")
+	if rest, isURI := strings.CutPrefix(trimmed, "file:"); isURI {
+		uriBody, _, _ := strings.Cut(rest, "#")
+		name, query, hasQuery := strings.Cut(uriBody, "?")
 
-	if rest, isURI := strings.CutPrefix(name, "file:"); isURI {
-		name = rest
 		if strings.HasPrefix(name, "//") {
 			// file://<authority>/<path>: drop the (empty or localhost) authority.
 			slash := strings.IndexByte(name[2:], '/')
 			if slash < 0 {
-				return "", false
+				return "", false, fmt.Errorf("%w %q: missing path", errInvalidSQLiteURI, raw)
 			}
 
 			name = name[2+slash:]
 		}
 
-		// SQLite decodes %HH escapes in the path of a file: URI. Plain
-		// filesystem paths are used as written.
-		if decoded, err := url.PathUnescape(name); err == nil {
-			name = decoded
+		// SQLite decodes %HH escapes in the path of a file: URI.
+		decoded, err := url.PathUnescape(name)
+		if err != nil {
+			return "", false, fmt.Errorf("%w %q: %w", errInvalidSQLiteURI, raw, err)
 		}
+
+		if hasQuery {
+			values, parseErr := url.ParseQuery(query)
+			if parseErr != nil {
+				return "", false, fmt.Errorf("%w %q: %w", errInvalidSQLiteURI, raw, parseErr)
+			}
+
+			if modes := values["mode"]; len(modes) > 0 {
+				firstMode := modes[0]
+				for _, mode := range modes[1:] {
+					if mode != firstMode {
+						return "", false, fmt.Errorf("%w in %q", errConflictingSQLiteMode, raw)
+					}
+				}
+
+				if firstMode == "memory" {
+					return "", true, nil
+				}
+			}
+		}
+
+		if decoded == "" || decoded == ":memory:" {
+			return "", true, nil
+		}
+
+		return decoded, false, nil
+	}
+
+	// Non-URI path: match modernc.org/sqlite's query separator rule (only strip
+	// "?..." when "?" is at index >= 1 so a literal leading "?" filename such
+	// as "?tokens.db" stays a disk file, while "data/tokens.db?_pragma=..."
+	// strips driver parameters). Plain filenames like "mode=memory.db" also
+	// resolve as regular disk files.
+	name := trimmed
+	if pos := strings.IndexByte(trimmed, '?'); pos >= 1 {
+		name = trimmed[:pos]
 	}
 
 	if name == "" || name == ":memory:" {
-		return "", false
+		return "", true, nil
 	}
 
-	return filepath.Clean(name), true
+	return name, false, nil
 }
 
 // sqliteCreatesFile reports whether opening dsn may create a missing database
 // file. A file: URI with mode=ro or mode=rw makes SQLite reject a missing
 // database, so the store must not create one ahead of it either.
 func sqliteCreatesFile(dsn string) bool {
-	name, query, _ := strings.Cut(strings.TrimSpace(dsn), "?")
-	if !strings.HasPrefix(name, "file:") {
+	trimmed := strings.TrimSpace(dsn)
+
+	rest, isURI := strings.CutPrefix(trimmed, "file:")
+	if !isURI {
+		return true
+	}
+
+	uriBody, _, _ := strings.Cut(rest, "#")
+
+	_, query, hasQuery := strings.Cut(uriBody, "?")
+	if !hasQuery {
 		return true
 	}
 

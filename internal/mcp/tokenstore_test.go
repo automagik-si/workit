@@ -342,6 +342,29 @@ func TestSQLiteTokenStore_DatabaseAndSidecarsAreOwnerOnly(t *testing.T) {
 		}
 	})
 
+	t.Run("conflicting URI mode parameters fail before creating file", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "b.db")
+		dsn := "file:" + dbPath + "?mode=memory&mode=rwc"
+
+		store, err := NewSQLiteTokenStore(ctx, dsn, key)
+		if err == nil {
+			_ = store.Close()
+
+			t.Fatalf("expected error for conflicting sqlite URI modes %q", dsn)
+		}
+
+		if !errors.Is(err, errConflictingSQLiteMode) {
+			t.Fatalf("expected errConflictingSQLiteMode, got %v", err)
+		}
+
+		if _, statErr := os.Stat(dbPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected conflicting mode URI not to create %q, statErr=%v", dbPath, statErr)
+		}
+	})
+
 	t.Run("uncreatable database path fails before opening", func(t *testing.T) {
 		t.Parallel()
 
@@ -351,6 +374,36 @@ func TestSQLiteTokenStore_DatabaseAndSidecarsAreOwnerOnly(t *testing.T) {
 			t.Fatal("expected an error when the database file cannot be created")
 		}
 	})
+}
+
+func TestSQLiteTokenStore_LeadingQuestionMarkFilenameIsOwnerOnly(t *testing.T) {
+	ctx := context.Background()
+	key := testMasterKey(t)
+
+	cred := StoredCredential{
+		Tenant:       TenantKey{Issuer: "https://id.example.com", Subject: "alice"},
+		Provider:     ProviderGoogle,
+		Account:      "alice@example.com",
+		RefreshToken: "synthetic-refresh-token",
+	}
+
+	wd := t.TempDir()
+	t.Chdir(wd)
+
+	store, err := NewSQLiteTokenStore(ctx, "?tokens.db", key)
+	if err != nil {
+		t.Fatalf("NewSQLiteTokenStore(?tokens.db): %v", err)
+	}
+
+	defer func() { _ = store.Close() }()
+
+	if putErr := store.Put(ctx, cred); putErr != nil {
+		t.Fatalf("Put: %v", putErr)
+	}
+
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		assertFileMode(t, filepath.Join(wd, "?tokens.db"+suffix), 0o600)
+	}
 }
 
 func TestSQLiteCreatesFile(t *testing.T) {
@@ -377,27 +430,54 @@ func TestSQLiteDiskPath(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		dsn    string
-		want   string
-		onDisk bool
+		dsn      string
+		want     string
+		inMemory bool
+		wantErr  error
 	}{
-		{dsn: "/var/lib/workit/mcp_tokens.db", want: "/var/lib/workit/mcp_tokens.db", onDisk: true},
-		{dsn: "data/tokens.db?_pragma=busy_timeout(5000)", want: "data/tokens.db", onDisk: true},
-		{dsn: "file:tokens.db", want: "tokens.db", onDisk: true},
-		{dsn: "file:/data/tokens.db?cache=shared", want: "/data/tokens.db", onDisk: true},
-		{dsn: "file:///data/tokens.db", want: "/data/tokens.db", onDisk: true},
-		{dsn: "file://localhost/data/tokens.db", want: "/data/tokens.db", onDisk: true},
-		{dsn: "file:/data/state%20dir/tokens%20db.db", want: "/data/state dir/tokens db.db", onDisk: true},
-		{dsn: "/data/state%20dir/tokens.db", want: "/data/state%20dir/tokens.db", onDisk: true},
-		{dsn: ":memory:"},
-		{dsn: "file::memory:?cache=shared"},
-		{dsn: "file:tokens.db?mode=memory&cache=shared"},
-		{dsn: "file:"},
-		{dsn: "file://localhost"},
+		{dsn: "/var/lib/workit/mcp_tokens.db", want: "/var/lib/workit/mcp_tokens.db"},
+		{dsn: "data/tokens.db?_pragma=busy_timeout(5000)", want: "data/tokens.db"},
+		{dsn: "file:tokens.db", want: "tokens.db"},
+		{dsn: "file:/data/tokens.db?cache=shared", want: "/data/tokens.db"},
+		{dsn: "file:///data/tokens.db", want: "/data/tokens.db"},
+		{dsn: "file://localhost/data/tokens.db", want: "/data/tokens.db"},
+		{dsn: "file:/data/state%20dir/tokens%20db.db", want: "/data/state dir/tokens db.db"},
+		{dsn: "/data/state%20dir/tokens.db", want: "/data/state%20dir/tokens.db"},
+		{dsn: "mode=memory.db", want: "mode=memory.db"},
+		{dsn: "/var/lib/mode=memory/tokens.db", want: "/var/lib/mode=memory/tokens.db"},
+		{dsn: "file:mode=memory.db", want: "mode=memory.db"},
+		{dsn: "file:mode=memory.db?cache=shared", want: "mode=memory.db"},
+		{dsn: "tokens.db?mode=memory", want: "tokens.db"},
+		{dsn: "?tokens.db", want: "?tokens.db"},
+		{dsn: "alias/../tokens.db", want: "alias/../tokens.db"},
+		{dsn: "file:alias/../tokens2.db", want: "alias/../tokens2.db"},
+		{dsn: ":memory:", inMemory: true},
+		{dsn: ":memory:?_pragma=busy_timeout(5000)", inMemory: true},
+		{dsn: "file::memory:?cache=shared", inMemory: true},
+		{dsn: "file:tokens.db?mode=memory&cache=shared", inMemory: true},
+		{dsn: "file:tokens.db?cache=shared&mode=memory", inMemory: true},
+		{dsn: "file:tokens.db?mode=memory&mode=memory", inMemory: true},
+		{dsn: "file:", inMemory: true},
+		{dsn: "file://localhost", wantErr: errInvalidSQLiteURI},
+		{dsn: "file:artifacts/b.db?mode=memory&mode=rwc", wantErr: errConflictingSQLiteMode},
+		{dsn: "file:artifacts/b.db?mode=rwc&mode=memory", wantErr: errConflictingSQLiteMode},
+		{dsn: "file:artifacts/b.db?mode=ro&mode=rw", wantErr: errConflictingSQLiteMode},
 	} {
-		got, onDisk := sqliteDiskPath(tc.dsn)
-		if got != tc.want || onDisk != tc.onDisk {
-			t.Fatalf("sqliteDiskPath(%q) = (%q, %t), want (%q, %t)", tc.dsn, got, onDisk, tc.want, tc.onDisk)
+		got, inMemory, err := ResolveSQLiteDBPath(tc.dsn)
+		if tc.wantErr != nil {
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ResolveSQLiteDBPath(%q) err = %v, want %v", tc.dsn, err, tc.wantErr)
+			}
+
+			continue
+		}
+
+		if err != nil {
+			t.Fatalf("ResolveSQLiteDBPath(%q) unexpected error: %v", tc.dsn, err)
+		}
+
+		if got != tc.want || inMemory != tc.inMemory {
+			t.Fatalf("ResolveSQLiteDBPath(%q) = (%q, %t), want (%q, %t)", tc.dsn, got, inMemory, tc.want, tc.inMemory)
 		}
 	}
 }

@@ -1,6 +1,7 @@
 package docx_test
 
 import (
+	"bytes"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -553,6 +554,43 @@ func TestSaveBounded_EnforcesCompressedAndUncompressedLimits(t *testing.T) {
 	outComp := filepath.Join(t.TempDir(), "too-big-comp.docx")
 	if err := session.SaveBounded(outComp, 128, 0); !errors.Is(err, docx.ErrOutputTooLarge) {
 		t.Fatalf("expected ErrOutputTooLarge for compressed cap, got %v", err)
+	}
+
+	var partialBuf bytes.Buffer
+
+	written, err := session.SaveToWriterBounded(&partialBuf, 128, 0)
+	if !errors.Is(err, docx.ErrOutputTooLarge) {
+		t.Fatalf("expected ErrOutputTooLarge from SaveToWriterBounded compressed cap, got %v", err)
+	}
+
+	if written != int64(partialBuf.Len()) || written > 128 {
+		t.Fatalf("unexpected SaveToWriterBounded partial write count: written=%d buf=%d", written, partialBuf.Len())
+	}
+
+	var fullBuf bytes.Buffer
+
+	fullWritten, err := session.SaveToWriterBounded(&fullBuf, 1<<20, 1<<20)
+	if err != nil {
+		t.Fatalf("SaveToWriterBounded full: %v", err)
+	}
+
+	if fullWritten != int64(fullBuf.Len()) || fullWritten == 0 {
+		t.Fatalf("unexpected SaveToWriterBounded full count: written=%d buf=%d", fullWritten, fullBuf.Len())
+	}
+
+	reopened, err := docx.OpenReaderAt(bytes.NewReader(fullBuf.Bytes()), fullWritten)
+	if err != nil {
+		t.Fatalf("OpenReaderAt: %v", err)
+	}
+	defer reopened.Close()
+
+	valRes, err := docx.ValidateReaderAt(bytes.NewReader(fullBuf.Bytes()), fullWritten)
+	if err != nil {
+		t.Fatalf("ValidateReaderAt: %v", err)
+	}
+
+	if !valRes.Valid {
+		t.Fatalf("expected valid DOCX from SaveToWriterBounded, errors=%v", valRes.Errors)
 	}
 }
 

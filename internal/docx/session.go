@@ -50,21 +50,40 @@ func Open(path string) (*EditSession, error) {
 		return nil, fmt.Errorf("open docx %s: %w", path, err)
 	}
 
+	session, err := openFromZipReader(&zr.Reader, path, zr)
+	if err != nil {
+		_ = zr.Close()
+		return nil, err
+	}
+
+	return session, nil
+}
+
+// OpenReaderAt opens a DOCX archive directly from an io.ReaderAt bounded to size
+// bytes and returns an EditSession without performing any path-based file opens.
+func OpenReaderAt(r io.ReaderAt, size int64) (*EditSession, error) {
+	zr, err := zip.NewReader(r, size)
+	if err != nil {
+		return nil, fmt.Errorf("open docx reader: %w", err)
+	}
+
+	return openFromZipReader(zr, "", nil)
+}
+
+func openFromZipReader(zr *zip.Reader, path string, rc *zip.ReadCloser) (*EditSession, error) {
 	// Read all raw entries eagerly so we can copy them on Save.
 	rawData := make(map[string][]byte, len(zr.File))
 
 	for _, f := range zr.File {
-		rc, err := f.Open()
+		entryRC, err := f.Open()
 		if err != nil {
-			_ = zr.Close()
 			return nil, fmt.Errorf("open entry %s: %w", f.Name, err)
 		}
 
-		data, err := io.ReadAll(rc)
-		_ = rc.Close()
+		data, err := io.ReadAll(entryRC)
+		_ = entryRC.Close()
 
 		if err != nil {
-			_ = zr.Close()
 			return nil, fmt.Errorf("read entry %s: %w", f.Name, err)
 		}
 
@@ -73,7 +92,7 @@ func Open(path string) (*EditSession, error) {
 
 	return &EditSession{
 		path:    path,
-		zipFile: zr,
+		zipFile: rc,
 		parts:   make(map[string]*xmlDoc),
 		dirty:   make(map[string]bool),
 		rawData: rawData,
@@ -150,6 +169,84 @@ func (s *EditSession) Save(outputPath string) error {
 	return s.SaveBounded(outputPath, 0, 0)
 }
 
+// SaveToWriterBounded streams the DOCX ZIP archive directly into w while
+// enforcing optional positive limits on total compressed bytes written and
+// total uncompressed entry bytes. It returns the number of compressed bytes
+// written to w (including any partial write before an error).
+func (s *EditSession) SaveToWriterBounded(w io.Writer, maxCompressedBytes, maxUncompressedBytes int64) (int64, error) {
+	compWriter := &boundedWriter{w: w, limit: maxCompressedBytes}
+	zw := zip.NewWriter(compWriter)
+
+	// Collect entry names in a deterministic order.
+	names := s.ListParts()
+
+	var totalUncompressed int64
+
+	for _, name := range names {
+		entryOut, err := zw.Create(name)
+		if err != nil {
+			_ = zw.Close()
+
+			return compWriter.written, fmt.Errorf("create zip entry %s: %w", name, err)
+		}
+
+		if s.dirty[name] {
+			// Stream-serialize the modified DOM directly into the bounded ZIP entry.
+			xd, ok := s.parts[name]
+			if !ok || xd.doc == nil {
+				_ = zw.Close()
+
+				return compWriter.written, fmt.Errorf("%w: %s", errDirtyPartNoParsed, name)
+			}
+
+			var entryLimit int64
+			if maxUncompressedBytes > 0 {
+				entryLimit = maxUncompressedBytes - totalUncompressed
+				if entryLimit <= 0 {
+					_ = zw.Close()
+
+					return compWriter.written, fmt.Errorf("serialize %s: %w", name, ErrOutputTooLarge)
+				}
+			}
+
+			// Serialize without Indent so whitespace-only xml:space="preserve" leaves
+			// (such as preserved spaces between runs or in <w:delText>) are never stripped.
+			entryWriter := &boundedWriter{w: entryOut, limit: entryLimit}
+
+			n, err := xd.doc.WriteTo(entryWriter)
+			if err != nil {
+				_ = zw.Close()
+
+				return compWriter.written, fmt.Errorf("serialize %s: %w", name, err)
+			}
+
+			totalUncompressed += n
+		} else {
+			raw := s.rawData[name]
+			if maxUncompressedBytes > 0 && totalUncompressed+int64(len(raw)) > maxUncompressedBytes {
+				_ = zw.Close()
+
+				return compWriter.written, fmt.Errorf("copy %s: %w", name, ErrOutputTooLarge)
+			}
+
+			// Copy unmodified entry verbatim.
+			if _, err := entryOut.Write(raw); err != nil {
+				_ = zw.Close()
+
+				return compWriter.written, fmt.Errorf("copy %s: %w", name, err)
+			}
+
+			totalUncompressed += int64(len(raw))
+		}
+	}
+
+	if err := zw.Close(); err != nil {
+		return compWriter.written, fmt.Errorf("close zip writer: %w", err)
+	}
+
+	return compWriter.written, nil
+}
+
 // SaveBounded writes the DOCX to outputPath while enforcing optional positive
 // limits on the total compressed ZIP size and total uncompressed entry bytes.
 func (s *EditSession) SaveBounded(outputPath string, maxCompressedBytes, maxUncompressedBytes int64) error {
@@ -170,82 +267,10 @@ func (s *EditSession) SaveBounded(outputPath string, maxCompressedBytes, maxUnco
 		}
 	}()
 
-	compWriter := &boundedWriter{w: tmp, limit: maxCompressedBytes}
-	zw := zip.NewWriter(compWriter)
-
-	// Collect entry names in a deterministic order.
-	names := s.ListParts()
-
-	var totalUncompressed int64
-
-	for _, name := range names {
-		w, err := zw.Create(name)
-		if err != nil {
-			_ = zw.Close()
-			_ = tmp.Close()
-
-			return fmt.Errorf("create zip entry %s: %w", name, err)
-		}
-
-		if s.dirty[name] {
-			// Stream-serialize the modified DOM directly into the bounded ZIP entry.
-			xd, ok := s.parts[name]
-			if !ok || xd.doc == nil {
-				_ = zw.Close()
-				_ = tmp.Close()
-
-				return fmt.Errorf("%w: %s", errDirtyPartNoParsed, name)
-			}
-
-			var entryLimit int64
-			if maxUncompressedBytes > 0 {
-				entryLimit = maxUncompressedBytes - totalUncompressed
-				if entryLimit <= 0 {
-					_ = zw.Close()
-					_ = tmp.Close()
-
-					return fmt.Errorf("serialize %s: %w", name, ErrOutputTooLarge)
-				}
-			}
-
-			// Serialize without Indent so whitespace-only xml:space="preserve" leaves
-			// (such as preserved spaces between runs or in <w:delText>) are never stripped.
-			entryWriter := &boundedWriter{w: w, limit: entryLimit}
-
-			n, err := xd.doc.WriteTo(entryWriter)
-			if err != nil {
-				_ = zw.Close()
-				_ = tmp.Close()
-
-				return fmt.Errorf("serialize %s: %w", name, err)
-			}
-
-			totalUncompressed += n
-		} else {
-			raw := s.rawData[name]
-			if maxUncompressedBytes > 0 && totalUncompressed+int64(len(raw)) > maxUncompressedBytes {
-				_ = zw.Close()
-				_ = tmp.Close()
-
-				return fmt.Errorf("copy %s: %w", name, ErrOutputTooLarge)
-			}
-
-			// Copy unmodified entry verbatim.
-			if _, err := w.Write(raw); err != nil {
-				_ = zw.Close()
-				_ = tmp.Close()
-
-				return fmt.Errorf("copy %s: %w", name, err)
-			}
-
-			totalUncompressed += int64(len(raw))
-		}
-	}
-
-	if err := zw.Close(); err != nil {
+	if _, err := s.SaveToWriterBounded(tmp, maxCompressedBytes, maxUncompressedBytes); err != nil {
 		_ = tmp.Close()
 
-		return fmt.Errorf("close zip writer: %w", err)
+		return err
 	}
 
 	if err := tmp.Close(); err != nil {

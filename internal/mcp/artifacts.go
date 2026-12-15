@@ -5,38 +5,45 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 	"unicode"
-
-	"github.com/gofrs/flock"
 )
 
 const (
-	maxArtifactBytes            = 16 << 20 // 16 MiB per artifact
-	maxArtifactsPerTenant       = 32
-	maxTenantArtifactBytes      = 64 << 20 // 64 MiB total per tenant
-	defaultArtifactTTL          = 30 * time.Minute
-	defaultArtifactReapInterval = 1 * time.Minute
-	artifactIDPrefix            = "art_"
-	artifactIDRandomBytes       = 16 // 128-bit random ID -> 32 hex chars
-	maxArtifactFilenameRunes    = 200
-	maxDOCXZipEntries           = 1000
-	maxDOCXUncompressedBytes    = 64 << 20 // 64 MiB total decompressed limit
-	artifactLockFilename        = ".workit-artifacts.lock"
-	artifactMarkerFilename      = ".workit-artifact-store-v1"
-	artifactMarkerTempPrefix    = ".workit-marker-tmp-"
-	artifactMarkerContent       = "workit-artifact-store-v1\n"
+	// DefaultArtifactMaxTotalBytes is the default store-wide byte budget across
+	// all tenants and in-flight staging/scratch bytes (96 MiB), leaving headroom
+	// below a 128 MiB tmpfs mount for filesystem metadata and transient overhead.
+	DefaultArtifactMaxTotalBytes = 96 << 20
+
+	maxArtifactBytes             = 16 << 20 // 16 MiB per artifact
+	maxArtifactsPerTenant        = 32
+	maxTenantArtifactBytes       = 64 << 20 // 64 MiB total per tenant
+	defaultArtifactMaxTotalBytes = DefaultArtifactMaxTotalBytes
+	defaultArtifactTTL           = 30 * time.Minute
+	defaultArtifactReapInterval  = 1 * time.Minute
+	artifactIDPrefix             = "art_"
+	artifactIDRandomBytes        = 16 // 128-bit random ID -> 32 hex chars
+	maxArtifactFilenameRunes     = 200
+	maxDOCXZipEntries            = 1000
+	maxDOCXUncompressedBytes     = 64 << 20 // 64 MiB total decompressed limit
+	artifactLockFilename         = ".workit-artifacts.lock"
+	artifactMarkerFilename       = ".workit-artifact-store-v1"
+	artifactMarkerTempPrefix     = ".workit-marker-tmp-"
+	artifactMarkerContent        = "workit-artifact-store-v1\n"
 )
 
 type artifactMarkerState uint8
@@ -48,15 +55,19 @@ const (
 )
 
 var (
-	errArtifactNotFound       = errors.New("mcp: artifact not found")
-	errArtifactTooLarge       = errors.New("mcp: artifact_too_large")
-	errArtifactQuotaExceeded  = errors.New("mcp: artifact_quota_exceeded")
-	errArtifactIntegrity      = errors.New("mcp: artifact integrity verification failed")
-	errArtifactStoreClosed    = errors.New("mcp: artifact store is closed")
-	errArtifactAccountRevoked = errors.New("mcp: artifact account revoked")
-	errArtifactDirLocked      = errors.New("mcp: artifact directory is locked by another instance")
-	errArtifactDirConflict    = errors.New("mcp: artifact directory contains pre-existing conflicting files")
-	errDOCXUnsafeArchive      = errors.New("mcp: unsafe docx archive")
+	errArtifactNotFound          = errors.New("mcp: artifact not found")
+	errArtifactTooLarge          = errors.New("mcp: artifact_too_large")
+	errArtifactQuotaExceeded     = errors.New("mcp: artifact_quota_exceeded")
+	errArtifactStoreFull         = errors.New("mcp: artifact_store_full")
+	errArtifactEphemeralRequired = errors.New("mcp: artifact_ephemeral_required")
+	errArtifactInvalidConfig     = errors.New("mcp: invalid artifact store configuration")
+	errArtifactIntegrity         = errors.New("mcp: artifact integrity verification failed")
+	errArtifactStoreClosed       = errors.New("mcp: artifact store is closed")
+	errArtifactAccountRevoked    = errors.New("mcp: artifact account revoked")
+	errArtifactDirLocked         = errors.New("mcp: artifact directory is locked by another instance")
+	errArtifactDirConflict       = errors.New("mcp: artifact directory contains pre-existing conflicting files")
+	errArtifactTempNameExhausted = errors.New("mcp: exhausted unique temporary names")
+	errDOCXUnsafeArchive         = errors.New("mcp: unsafe docx archive")
 )
 
 type artifactStoreConfig struct {
@@ -66,6 +77,8 @@ type artifactStoreConfig struct {
 	MaxArtifactBytes   int64
 	MaxTenantArtifacts int
 	MaxTenantBytes     int64
+	MaxTotalBytes      int64
+	RequireEphemeral   bool
 	Now                func() time.Time
 }
 
@@ -115,30 +128,64 @@ type artifactPutParams struct {
 	IsDerivativeExport bool
 }
 
+// VerifyEphemeralArtifactDir verifies that dir satisfies the platform's
+// ephemeral tmpfs artifact directory requirements for a store with budget
+// minCapacityBytes without creating or modifying any files.
+func VerifyEphemeralArtifactDir(dir string, minCapacityBytes int64) error {
+	if minCapacityBytes < 0 {
+		return fmt.Errorf("%w: max total bytes must be non-negative", errArtifactInvalidConfig)
+	}
+
+	if minCapacityBytes == 0 {
+		minCapacityBytes = defaultArtifactMaxTotalBytes
+	}
+
+	return verifyEphemeralTmpfsDir(dir, minCapacityBytes)
+}
+
 type artifactEntry struct {
 	meta    artifactMeta
-	path    string
+	name    string
 	refs    int
 	removed bool
+}
+
+type pendingRemoval struct {
+	name       string
+	tenant     TenantKey
+	sizeBytes  int64
+	isArtifact bool
+	isDir      bool
 }
 
 type artifactStore struct {
 	dir                string
 	ownedDir           bool
-	dirLock            *flock.Flock
+	rootMu             sync.RWMutex
+	root               *os.Root
+	dirLock            artifactDirLock
 	ttl                time.Duration
 	reapInterval       time.Duration
 	maxArtifactBytes   int64
 	maxTenantArtifacts int
 	maxTenantBytes     int64
+	maxTotalBytes      int64
 	nowFn              func() time.Time
 
-	mu              sync.Mutex
-	closed          bool
-	activeRefs      int
-	items           map[string]*artifactEntry
-	accountGen      map[artifactAccountKey]uint64
-	trackedWorkDirs map[string]struct{}
+	mu                   sync.Mutex
+	closed               bool
+	activeRefs           int
+	finalized            bool
+	finalizeErr          error
+	committedBytes       int64
+	tenantCommittedBytes map[TenantKey]int64
+	tenantCommittedCount map[TenantKey]int
+	reservedBytes        int64
+	tenantReserved       map[TenantKey]int64
+	items                map[string]*artifactEntry
+	pendingRemovals      map[string]*pendingRemoval
+	accountGen           map[artifactAccountKey]uint64
+	trackedWorkDirs      map[string]struct{}
 
 	stopCh       chan struct{}
 	doneCh       chan struct{}
@@ -146,57 +193,105 @@ type artifactStore struct {
 	finalizeOnce sync.Once
 }
 
+type artifactByteReservation struct {
+	store    *artifactStore
+	tenant   TenantKey
+	bytes    int64
+	limitErr error
+	released bool
+}
+
 func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
+	if cfg.MaxTotalBytes < 0 {
+		return nil, fmt.Errorf("%w: max total bytes must be non-negative", errArtifactInvalidConfig)
+	}
+
+	maxTotalBytes := cfg.MaxTotalBytes
+	if maxTotalBytes == 0 {
+		maxTotalBytes = defaultArtifactMaxTotalBytes
+	}
+
 	dir := strings.TrimSpace(cfg.Dir)
 	ownedDir := false
 
-	if dir == "" {
+	var (
+		root        *os.Root
+		createdInfo os.FileInfo
+	)
+
+	switch {
+	case cfg.RequireEphemeral:
+		if dir == "" {
+			return nil, fmt.Errorf("%w: explicit artifact directory is required", errArtifactEphemeralRequired)
+		}
+
+		verifiedRoot, cleanedDir, verifyErr := openAndVerifyEphemeralTmpfsRoot(dir, maxTotalBytes)
+		if verifyErr != nil {
+			return nil, verifyErr
+		}
+
+		root = verifiedRoot
+		dir = cleanedDir
+	case dir == "":
 		tmpDir, err := os.MkdirTemp("", "workit-artifacts-*")
 		if err != nil {
 			return nil, fmt.Errorf("create artifact temp dir: %w", err)
 		}
 
+		if info, lstatErr := os.Lstat(tmpDir); lstatErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+			createdInfo = info
+		}
+
 		dir = tmpDir
 		ownedDir = true
-	} else {
+	default:
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, fmt.Errorf("create artifact dir: %w", err)
 		}
 	}
 
 	cleanupDir := func() {
+		if root != nil {
+			if ownedDir {
+				_ = cleanupOwnedArtifactRoot(dir, root, createdInfo)
+				return
+			}
+
+			_ = root.Close()
+
+			return
+		}
+
 		if ownedDir {
-			_ = os.RemoveAll(dir)
+			_ = cleanupOwnedArtifactRoot(dir, nil, createdInfo)
 		}
 	}
 
-	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // private directory requires 0700 traverse bit.
-		cleanupDir()
+	if !cfg.RequireEphemeral {
+		if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // private directory requires 0700 traverse bit.
+			cleanupDir()
 
-		return nil, fmt.Errorf("chmod artifact dir: %w", err)
+			return nil, fmt.Errorf("chmod artifact dir: %w", err)
+		}
+
+		openedRoot, openErr := os.OpenRoot(dir)
+		if openErr != nil {
+			cleanupDir()
+
+			return nil, fmt.Errorf("open artifact dir root: %w", openErr)
+		}
+
+		root = openedRoot
 	}
 
-	lockPath := filepath.Join(dir, artifactLockFilename)
-	dirLock := flock.New(lockPath)
-
-	locked, err := dirLock.TryLock()
+	dirLock, err := acquireArtifactDirLock(root, dir)
 	if err != nil {
 		cleanupDir()
 
-		return nil, fmt.Errorf("lock artifact dir: %w", err)
+		return nil, err
 	}
 
-	if !locked {
-		cleanupDir()
-
-		return nil, errArtifactDirLocked
-	}
-
-	_ = os.Chmod(lockPath, 0o600)
-
-	markerPath := filepath.Join(dir, artifactMarkerFilename)
-
-	markerState, markerErr := validateArtifactMarker(markerPath)
+	markerState, markerErr := validateArtifactMarker(root)
 	if markerErr != nil {
 		_ = dirLock.Unlock()
 
@@ -207,7 +302,7 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 
 	switch markerState {
 	case artifactMarkerMissing, artifactMarkerEmpty:
-		if conflictErr := checkUnmarkedArtifactDirConflicts(dir); conflictErr != nil {
+		if conflictErr := checkUnmarkedArtifactDirConflicts(root); conflictErr != nil {
 			_ = dirLock.Unlock()
 
 			cleanupDir()
@@ -215,7 +310,7 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 			return nil, conflictErr
 		}
 
-		if writeErr := writeArtifactMarker(dir); writeErr != nil {
+		if writeErr := writeArtifactMarker(root); writeErr != nil {
 			_ = dirLock.Unlock()
 
 			cleanupDir()
@@ -223,7 +318,7 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 			return nil, writeErr
 		}
 	case artifactMarkerValid:
-		if sweepErr := sweepOwnedArtifactEntries(dir); sweepErr != nil {
+		if sweepErr := sweepOwnedArtifactEntries(root); sweepErr != nil {
 			_ = dirLock.Unlock()
 
 			cleanupDir()
@@ -263,20 +358,26 @@ func newArtifactStore(cfg artifactStoreConfig) (*artifactStore, error) {
 	}
 
 	store := &artifactStore{
-		dir:                dir,
-		ownedDir:           ownedDir,
-		dirLock:            dirLock,
-		ttl:                ttl,
-		reapInterval:       reapInterval,
-		maxArtifactBytes:   maxBytes,
-		maxTenantArtifacts: maxCount,
-		maxTenantBytes:     maxTenantBytes,
-		nowFn:              nowFn,
-		items:              make(map[string]*artifactEntry),
-		accountGen:         make(map[artifactAccountKey]uint64),
-		trackedWorkDirs:    make(map[string]struct{}),
-		stopCh:             make(chan struct{}),
-		doneCh:             make(chan struct{}),
+		dir:                  dir,
+		ownedDir:             ownedDir,
+		root:                 root,
+		dirLock:              dirLock,
+		ttl:                  ttl,
+		reapInterval:         reapInterval,
+		maxArtifactBytes:     maxBytes,
+		maxTenantArtifacts:   maxCount,
+		maxTenantBytes:       maxTenantBytes,
+		maxTotalBytes:        maxTotalBytes,
+		nowFn:                nowFn,
+		tenantCommittedBytes: make(map[TenantKey]int64),
+		tenantCommittedCount: make(map[TenantKey]int),
+		tenantReserved:       make(map[TenantKey]int64),
+		items:                make(map[string]*artifactEntry),
+		pendingRemovals:      make(map[string]*pendingRemoval),
+		accountGen:           make(map[artifactAccountKey]uint64),
+		trackedWorkDirs:      make(map[string]struct{}),
+		stopCh:               make(chan struct{}),
+		doneCh:               make(chan struct{}),
 	}
 
 	go store.reaperLoop()
@@ -330,10 +431,82 @@ func isOwnedDOCXWorkDirName(name string) bool {
 	return isASCIIDigits(strings.TrimPrefix(name, ".docx-work-"))
 }
 
-func validateArtifactMarker(markerPath string) (artifactMarkerState, error) {
-	info, err := os.Lstat(markerPath)
+func randomASCIIDigits() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate random suffix: %w", err)
+	}
+
+	return strconv.FormatUint(binary.BigEndian.Uint64(b[:]), 10), nil
+}
+
+func createTempFileInRoot(root *os.Root, prefix string) (*os.File, string, error) {
+	const maxAttempts = 64
+
+	for range maxAttempts {
+		suffix, err := randomASCIIDigits()
+		if err != nil {
+			return nil, "", err
+		}
+
+		name := prefix + suffix
+
+		f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			return f, name, nil
+		}
+
+		if !errors.Is(err, os.ErrExist) {
+			return nil, "", fmt.Errorf("open temp file %q in root: %w", name, err)
+		}
+	}
+
+	return nil, "", fmt.Errorf("create temp file with prefix %q: %w", prefix, errArtifactTempNameExhausted)
+}
+
+func createWorkDirInRoot(root *os.Root) (string, error) {
+	const maxAttempts = 64
+
+	for range maxAttempts {
+		suffix, err := randomASCIIDigits()
+		if err != nil {
+			return "", err
+		}
+
+		name := ".docx-work-" + suffix
+
+		err = root.Mkdir(name, 0o700)
+		if err == nil {
+			return name, nil
+		}
+
+		if !errors.Is(err, os.ErrExist) {
+			return "", fmt.Errorf("mkdir %q in root: %w", name, err)
+		}
+	}
+
+	return "", fmt.Errorf("create docx work dir: %w", errArtifactTempNameExhausted)
+}
+
+func readRootDirEntries(root *os.Root) ([]os.DirEntry, error) {
+	dirFile, err := root.Open(".")
 	if err != nil {
-		if os.IsNotExist(err) {
+		return nil, fmt.Errorf("open artifact dir: %w", err)
+	}
+	defer dirFile.Close()
+
+	entries, err := dirFile.ReadDir(-1)
+	if err != nil {
+		return nil, fmt.Errorf("read artifact dir: %w", err)
+	}
+
+	return entries, nil
+}
+
+func validateArtifactMarker(root *os.Root) (artifactMarkerState, error) {
+	info, err := root.Lstat(artifactMarkerFilename)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			return artifactMarkerMissing, nil
 		}
 
@@ -352,7 +525,7 @@ func validateArtifactMarker(markerPath string) (artifactMarkerState, error) {
 		return artifactMarkerMissing, fmt.Errorf("%w: marker %s has invalid content", errArtifactDirConflict, artifactMarkerFilename)
 	}
 
-	data, err := os.ReadFile(markerPath) //nolint:gosec // markerPath is inside validated artifact dir.
+	data, err := root.ReadFile(artifactMarkerFilename)
 	if err != nil {
 		return artifactMarkerMissing, fmt.Errorf("read artifact store marker: %w", err)
 	}
@@ -364,18 +537,17 @@ func validateArtifactMarker(markerPath string) (artifactMarkerState, error) {
 	return artifactMarkerValid, nil
 }
 
-func writeArtifactMarker(dir string) error {
-	f, err := os.CreateTemp(dir, artifactMarkerTempPrefix+"*")
+func writeArtifactMarker(root *os.Root) error {
+	f, tmpName, err := createTempFileInRoot(root, artifactMarkerTempPrefix)
 	if err != nil {
 		return fmt.Errorf("create artifact store marker temp file: %w", err)
 	}
 
-	tmpPath := f.Name()
 	cleanup := true
 
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpPath)
+			_ = root.Remove(tmpName)
 		}
 	}()
 
@@ -401,27 +573,26 @@ func writeArtifactMarker(dir string) error {
 		return fmt.Errorf("close artifact store marker: %w", err)
 	}
 
-	markerPath := filepath.Join(dir, artifactMarkerFilename)
-	if err := os.Rename(tmpPath, markerPath); err != nil {
+	if err := root.Rename(tmpName, artifactMarkerFilename); err != nil {
 		return fmt.Errorf("rename artifact store marker: %w", err)
 	}
 
 	cleanup = false
 
-	if err := syncDir(dir); err != nil {
+	if err := syncRootDir(root); err != nil {
 		return fmt.Errorf("sync artifact store dir: %w", err)
 	}
 
 	return nil
 }
 
-func syncDir(dir string) error {
+func syncRootDir(root *os.Root) error {
 	if runtime.GOOS == "windows" {
 		// Windows FlushFileBuffers rejects read-only directory handles with ACCESS_DENIED.
 		return nil
 	}
 
-	dirFile, err := os.Open(dir) //nolint:gosec // dir is the validated artifact store directory.
+	dirFile, err := root.Open(".")
 	if err != nil {
 		return fmt.Errorf("open artifact dir for sync: %w", err)
 	}
@@ -445,10 +616,10 @@ func isOwnedGeneratedName(name string) bool {
 		isOwnedDOCXWorkDirName(name)
 }
 
-func checkUnmarkedArtifactDirConflicts(dir string) error {
-	entries, err := os.ReadDir(dir)
+func checkUnmarkedArtifactDirConflicts(root *os.Root) error {
+	entries, err := readRootDirEntries(root)
 	if err != nil {
-		return fmt.Errorf("read artifact dir: %w", err)
+		return err
 	}
 
 	for _, entry := range entries {
@@ -477,10 +648,10 @@ func isOwnedArtifactEntry(entry os.DirEntry) bool {
 	return false
 }
 
-func sweepOwnedArtifactEntries(dir string) error {
-	entries, err := os.ReadDir(dir)
+func sweepOwnedArtifactEntries(root *os.Root) error {
+	entries, err := readRootDirEntries(root)
 	if err != nil {
-		return fmt.Errorf("read artifact dir: %w", err)
+		return err
 	}
 
 	for _, entry := range entries {
@@ -488,16 +659,14 @@ func sweepOwnedArtifactEntries(dir string) error {
 			continue
 		}
 
-		fullPath := filepath.Join(dir, entry.Name())
-
 		var rmErr error
 		if entry.Type().IsDir() {
-			rmErr = os.RemoveAll(fullPath)
+			rmErr = root.RemoveAll(entry.Name())
 		} else {
-			rmErr = os.Remove(fullPath)
+			rmErr = root.Remove(entry.Name())
 		}
 
-		if rmErr != nil && !os.IsNotExist(rmErr) {
+		if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 			return fmt.Errorf("remove abandoned artifact entry %s: %w", entry.Name(), rmErr)
 		}
 	}
@@ -521,19 +690,221 @@ func (s *artifactStore) reaperLoop() {
 	}
 }
 
-func (s *artifactStore) reapExpired() {
+func (s *artifactStore) removeInRoot(relPath string, isDir bool) error {
+	s.rootMu.RLock()
+	defer s.rootMu.RUnlock()
+
+	if s.root == nil {
+		return errArtifactStoreClosed
+	}
+
+	if isDir {
+		if err := s.root.RemoveAll(relPath); err != nil {
+			return fmt.Errorf("remove dir %q in root: %w", relPath, err)
+		}
+
+		return nil
+	}
+
+	if err := s.root.Remove(relPath); err != nil {
+		return fmt.Errorf("remove %q in root: %w", relPath, err)
+	}
+
+	return nil
+}
+
+func (s *artifactStore) renameInRoot(oldName, newName string) error {
+	s.rootMu.RLock()
+	defer s.rootMu.RUnlock()
+
+	if s.root == nil {
+		return errArtifactStoreClosed
+	}
+
+	if err := s.root.Rename(oldName, newName); err != nil {
+		return fmt.Errorf("rename %q to %q in root: %w", oldName, newName, err)
+	}
+
+	return nil
+}
+
+func (s *artifactStore) openInRoot(relPath string) (*os.File, error) {
+	s.rootMu.RLock()
+	defer s.rootMu.RUnlock()
+
+	if s.root == nil {
+		return nil, errArtifactStoreClosed
+	}
+
+	f, err := s.root.Open(relPath)
+	if err != nil {
+		return nil, fmt.Errorf("open %q in root: %w", relPath, err)
+	}
+
+	return f, nil
+}
+
+func (s *artifactStore) openFileInRoot(relPath string, flag int, perm os.FileMode) (*os.File, error) {
+	s.rootMu.RLock()
+	defer s.rootMu.RUnlock()
+
+	if s.root == nil {
+		return nil, errArtifactStoreClosed
+	}
+
+	f, err := s.root.OpenFile(relPath, flag, perm)
+	if err != nil {
+		return nil, fmt.Errorf("open file %q in root: %w", relPath, err)
+	}
+
+	return f, nil
+}
+
+func (s *artifactStore) statInRoot(relPath string) (os.FileInfo, error) {
+	s.rootMu.RLock()
+	defer s.rootMu.RUnlock()
+
+	if s.root == nil {
+		return nil, errArtifactStoreClosed
+	}
+
+	info, err := s.root.Stat(relPath)
+	if err != nil {
+		return nil, fmt.Errorf("stat %q in root: %w", relPath, err)
+	}
+
+	return info, nil
+}
+
+func (s *artifactStore) removeScratchFile(relPath string, res *artifactByteReservation) error {
+	err := s.removeInRoot(relPath, false)
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		if res != nil {
+			res.release()
+		}
+
+		return nil
+	}
+
+	// Keep reserved bytes charged until the file is confirmed removed or absent.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.closed || len(s.items) == 0 {
+	var (
+		sizeBytes int64
+		tenant    TenantKey
+	)
+
+	if res != nil && !res.released {
+		sizeBytes = res.bytes
+		tenant = res.tenant
+		res.released = true
+		res.bytes = 0
+	}
+
+	if existing, ok := s.pendingRemovals[relPath]; ok {
+		existing.sizeBytes += sizeBytes
+	} else {
+		s.pendingRemovals[relPath] = &pendingRemoval{
+			name:       relPath,
+			tenant:     tenant,
+			sizeBytes:  sizeBytes,
+			isArtifact: false,
+			isDir:      false,
+		}
+	}
+
+	return err
+}
+
+func (s *artifactStore) drainPendingRemovals() error {
+	s.mu.Lock()
+
+	if len(s.pendingRemovals) == 0 {
+		s.mu.Unlock()
+		return nil
+	}
+
+	snapshot := make([]*pendingRemoval, 0, len(s.pendingRemovals))
+	for _, pr := range s.pendingRemovals {
+		snapshot = append(snapshot, pr)
+	}
+
+	s.mu.Unlock()
+
+	var firstErr error
+
+	for _, pr := range snapshot {
+		err := s.removeInRoot(pr.name, pr.isDir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("remove pending artifact path %s: %w", pr.name, err)
+			}
+
+			continue
+		}
+
+		s.mu.Lock()
+
+		if cur, ok := s.pendingRemovals[pr.name]; ok && cur == pr {
+			delete(s.pendingRemovals, pr.name)
+
+			if pr.isDir {
+				delete(s.trackedWorkDirs, pr.name)
+			}
+
+			if pr.isArtifact {
+				s.committedBytes -= pr.sizeBytes
+				if pr.tenant.Subject != "" {
+					s.tenantCommittedBytes[pr.tenant] -= pr.sizeBytes
+					if s.tenantCommittedBytes[pr.tenant] <= 0 {
+						delete(s.tenantCommittedBytes, pr.tenant)
+					}
+
+					s.tenantCommittedCount[pr.tenant]--
+					if s.tenantCommittedCount[pr.tenant] <= 0 {
+						delete(s.tenantCommittedCount, pr.tenant)
+					}
+				}
+			} else if pr.sizeBytes > 0 {
+				s.reservedBytes -= pr.sizeBytes
+				if pr.tenant.Subject != "" {
+					s.tenantReserved[pr.tenant] -= pr.sizeBytes
+					if s.tenantReserved[pr.tenant] <= 0 {
+						delete(s.tenantReserved, pr.tenant)
+					}
+				}
+			}
+		}
+
+		s.mu.Unlock()
+	}
+
+	return firstErr
+}
+
+func (s *artifactStore) reapExpired() {
+	s.mu.Lock()
+
+	if s.closed {
+		s.mu.Unlock()
 		return
 	}
 
-	s.pruneExpiredLocked(s.nowFn().UTC())
+	if len(s.items) > 0 {
+		s.pruneExpiredLocked(s.nowFn().UTC())
+	}
+
+	hasPending := len(s.pendingRemovals) > 0
+	s.mu.Unlock()
+
+	if hasPending {
+		_ = s.drainPendingRemovals()
+	}
 }
 
 func (s *artifactStore) Close() error {
-	var closeErr error
+	var immediateDrainErr error
 
 	s.closeOnce.Do(func() {
 		close(s.stopCh)
@@ -546,57 +917,167 @@ func (s *artifactStore) Close() error {
 			s.deleteEntryLocked(id, entry)
 		}
 
-		canFinalize := s.activeRefs == 0
+		hasRefs := s.activeRefs > 0
 		s.mu.Unlock()
 
-		if canFinalize {
-			closeErr = s.finalizeDirAndLock()
+		if hasRefs {
+			immediateDrainErr = s.drainPendingRemovals()
 		}
 	})
 
-	return closeErr
+	s.mu.Lock()
+	finalized := s.finalized
+	finErr := s.finalizeErr
+	canFinalize := s.closed && s.activeRefs == 0 && !s.finalized
+	s.mu.Unlock()
+
+	if canFinalize {
+		return s.finalizeDirAndLock()
+	}
+
+	if finalized {
+		return finErr
+	}
+
+	return immediateDrainErr
 }
 
 func (s *artifactStore) finalizeDirAndLock() error {
-	var retErr error
-
 	s.finalizeOnce.Do(func() {
-		if s.ownedDir {
-			if s.dirLock != nil {
-				_ = s.dirLock.Unlock()
-			}
+		var errs []error
 
-			if err := os.RemoveAll(s.dir); err != nil {
-				retErr = fmt.Errorf("remove ephemeral artifact dir: %w", err)
-			}
-
-			return
+		if drainErr := s.drainPendingRemovals(); drainErr != nil {
+			errs = append(errs, drainErr)
 		}
 
 		s.mu.Lock()
 
 		workDirs := make([]string, 0, len(s.trackedWorkDirs))
-		for p := range s.trackedWorkDirs {
-			workDirs = append(workDirs, p)
+		for name := range s.trackedWorkDirs {
+			workDirs = append(workDirs, name)
 		}
 
 		clear(s.trackedWorkDirs)
 		s.mu.Unlock()
 
-		for _, p := range workDirs {
-			if err := os.RemoveAll(p); err != nil && !os.IsNotExist(err) && retErr == nil {
-				retErr = fmt.Errorf("remove tracked work dir: %w", err)
+		for _, name := range workDirs {
+			if err := s.removeInRoot(name, true); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("remove tracked work dir: %w", err))
 			}
 		}
 
 		if s.dirLock != nil {
-			if err := s.dirLock.Unlock(); err != nil && retErr == nil {
-				retErr = fmt.Errorf("unlock artifact dir: %w", err)
+			if err := s.dirLock.Unlock(); err != nil {
+				errs = append(errs, fmt.Errorf("unlock artifact dir: %w", err))
 			}
 		}
+
+		s.rootMu.Lock()
+		root := s.root
+		s.root = nil
+		s.rootMu.Unlock()
+
+		if root != nil {
+			if s.ownedDir {
+				if err := cleanupOwnedArtifactRoot(s.dir, root, nil); err != nil {
+					errs = append(errs, err)
+				}
+			} else if err := root.Close(); err != nil {
+				errs = append(errs, fmt.Errorf("close artifact dir root: %w", err))
+			}
+		}
+
+		s.mu.Lock()
+		s.finalizeErr = errors.Join(errs...)
+		s.finalized = true
+		s.mu.Unlock()
 	})
 
+	s.mu.Lock()
+	retErr := s.finalizeErr
+	s.mu.Unlock()
+
 	return retErr
+}
+
+func removeRootContents(root *os.Root) error {
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return fmt.Errorf("open artifact dir root for cleanup: %w", err)
+	}
+
+	entries, readErr := dirFile.ReadDir(-1)
+	closeErr := dirFile.Close()
+
+	if readErr != nil {
+		return fmt.Errorf("read artifact dir root entries: %w", readErr)
+	}
+
+	var errs []error
+	if closeErr != nil {
+		errs = append(errs, fmt.Errorf("close artifact dir root handle: %w", closeErr))
+	}
+
+	for _, entry := range entries {
+		if rmErr := root.RemoveAll(entry.Name()); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("remove %q from ephemeral artifact dir: %w", entry.Name(), rmErr))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+func cleanupOwnedArtifactRoot(dir string, root *os.Root, createdInfo os.FileInfo) error {
+	var (
+		errs         []error
+		expectedInfo os.FileInfo
+		statErr      error
+	)
+
+	if root != nil {
+		expectedInfo, statErr = root.Stat(".")
+
+		if rmErr := removeRootContents(root); rmErr != nil {
+			errs = append(errs, rmErr)
+		}
+
+		if closeErr := root.Close(); closeErr != nil {
+			errs = append(errs, fmt.Errorf("close artifact dir root: %w", closeErr))
+		}
+
+		if len(errs) > 0 {
+			return errors.Join(errs...)
+		}
+
+		if statErr != nil {
+			return fmt.Errorf("stat artifact dir root: %w", statErr)
+		}
+	} else {
+		if createdInfo == nil || createdInfo.Mode()&os.ModeSymlink != 0 || !createdInfo.IsDir() {
+			return nil
+		}
+
+		expectedInfo = createdInfo
+	}
+
+	pathInfo, lstatErr := os.Lstat(dir)
+	if lstatErr != nil {
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			return nil
+		}
+
+		return fmt.Errorf("lstat ephemeral artifact dir: %w", lstatErr)
+	}
+
+	if pathInfo.Mode()&os.ModeSymlink != 0 || !pathInfo.IsDir() || !os.SameFile(expectedInfo, pathInfo) {
+		return nil
+	}
+
+	if err := os.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove ephemeral artifact dir: %w", err)
+	}
+
+	return nil
 }
 
 func (s *artifactStore) createWorkDir() (string, func(), error) {
@@ -609,41 +1090,71 @@ func (s *artifactStore) createWorkDir() (string, func(), error) {
 
 	s.mu.Unlock()
 
-	tmpDir, err := os.MkdirTemp(s.dir, ".docx-work-*")
+	s.rootMu.RLock()
+
+	if s.root == nil {
+		s.rootMu.RUnlock()
+		return "", nil, errArtifactStoreClosed
+	}
+
+	workName, err := createWorkDirInRoot(s.root)
 	if err != nil {
+		s.rootMu.RUnlock()
 		return "", nil, fmt.Errorf("create docx work dir: %w", err)
 	}
 
-	if chmodErr := os.Chmod(tmpDir, 0o700); chmodErr != nil { //nolint:gosec // private directory requires 0700 traverse bit.
-		_ = os.RemoveAll(tmpDir)
+	if chmodErr := s.root.Chmod(workName, 0o700); chmodErr != nil {
+		_ = s.root.RemoveAll(workName)
+		s.rootMu.RUnlock()
 
 		return "", nil, fmt.Errorf("chmod docx work dir: %w", chmodErr)
 	}
+
+	s.rootMu.RUnlock()
 
 	s.mu.Lock()
 
 	if s.closed {
 		s.mu.Unlock()
-		_ = os.RemoveAll(tmpDir)
+		_ = s.removeInRoot(workName, true)
 
 		return "", nil, errArtifactStoreClosed
 	}
 
-	s.trackedWorkDirs[tmpDir] = struct{}{}
+	s.trackedWorkDirs[workName] = struct{}{}
 	s.mu.Unlock()
 
 	var once sync.Once
 	cleanup := func() {
 		once.Do(func() {
-			s.mu.Lock()
-			delete(s.trackedWorkDirs, tmpDir)
-			s.mu.Unlock()
+			rmErr := s.removeInRoot(workName, true)
+			if rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
+				s.mu.Lock()
+				delete(s.trackedWorkDirs, workName)
+				hasPending := len(s.pendingRemovals) > 0
+				s.mu.Unlock()
 
-			_ = os.RemoveAll(tmpDir)
+				if hasPending {
+					_ = s.drainPendingRemovals()
+				}
+
+				return
+			}
+
+			s.mu.Lock()
+
+			if _, exists := s.pendingRemovals[workName]; !exists {
+				s.pendingRemovals[workName] = &pendingRemoval{
+					name:  workName,
+					isDir: true,
+				}
+			}
+
+			s.mu.Unlock()
 		})
 	}
 
-	return tmpDir, cleanup, nil
+	return workName, cleanup, nil
 }
 
 func (s *artifactStore) CaptureGeneration(tenant TenantKey, provider Provider, account string) uint64 {
@@ -653,6 +1164,280 @@ func (s *artifactStore) CaptureGeneration(tenant TenantKey, provider Provider, a
 	defer s.mu.Unlock()
 
 	return s.accountGen[key]
+}
+
+func (s *artifactStore) pruneAndDrain() error {
+	s.mu.Lock()
+
+	if s.closed {
+		s.mu.Unlock()
+		return errArtifactStoreClosed
+	}
+
+	s.pruneExpiredLocked(s.nowFn().UTC())
+	hasPending := len(s.pendingRemovals) > 0
+	s.mu.Unlock()
+
+	if hasPending {
+		_ = s.drainPendingRemovals()
+	}
+
+	return nil
+}
+
+func (s *artifactStore) reserveBytes(tenant TenantKey, n int64) (*artifactByteReservation, error) {
+	if n < 0 {
+		return nil, fmt.Errorf("%w: reservation size must be non-negative", errArtifactInvalidConfig)
+	}
+
+	normTenant := tenant.normalized()
+
+	if err := s.pruneAndDrain(); err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed {
+		return nil, errArtifactStoreClosed
+	}
+
+	if err := s.checkCapacityLocked(normTenant, n); err != nil {
+		return nil, err
+	}
+
+	if n > 0 {
+		s.reservedBytes += n
+		if normTenant.Subject != "" {
+			s.tenantReserved[normTenant] += n
+		}
+	}
+
+	return &artifactByteReservation{
+		store:  s,
+		tenant: normTenant,
+		bytes:  n,
+	}, nil
+}
+
+// reserveUpTo atomically reserves up to maxDesired bytes within both tenant
+// and global remaining capacity, recording the sentinel error representing the
+// binding limit (errArtifactTooLarge, errArtifactQuotaExceeded, or
+// errArtifactStoreFull) on the returned reservation.
+func (s *artifactStore) reserveUpTo(tenant TenantKey, maxDesired int64) (*artifactByteReservation, error) {
+	if maxDesired <= 0 {
+		return nil, fmt.Errorf("%w: reservation ceiling must be positive", errArtifactInvalidConfig)
+	}
+
+	normTenant := tenant.normalized()
+
+	if err := s.pruneAndDrain(); err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed {
+		return nil, errArtifactStoreClosed
+	}
+
+	availTenant := int64(math.MaxInt64)
+
+	if normTenant.Subject != "" {
+		tenantUsed := s.tenantCommittedBytes[normTenant] + s.tenantReserved[normTenant]
+
+		availTenant = s.maxTenantBytes - tenantUsed
+		if availTenant <= 0 {
+			return nil, fmt.Errorf(
+				"%w: max %d artifacts and %d bytes per tenant",
+				errArtifactQuotaExceeded,
+				s.maxTenantArtifacts,
+				s.maxTenantBytes,
+			)
+		}
+	}
+
+	globalUsed := s.committedBytes + s.reservedBytes
+
+	availGlobal := s.maxTotalBytes - globalUsed
+	if availGlobal <= 0 {
+		return nil, fmt.Errorf(
+			"%w: global artifact store capacity %d bytes exceeded",
+			errArtifactStoreFull,
+			s.maxTotalBytes,
+		)
+	}
+
+	budget := maxDesired
+	limitErr := errArtifactTooLarge
+
+	if normTenant.Subject != "" && availTenant < budget && availTenant <= availGlobal {
+		budget = availTenant
+		limitErr = errArtifactQuotaExceeded
+	} else if availGlobal < budget {
+		budget = availGlobal
+		limitErr = errArtifactStoreFull
+	}
+
+	s.reservedBytes += budget
+	if normTenant.Subject != "" {
+		s.tenantReserved[normTenant] += budget
+	}
+
+	return &artifactByteReservation{
+		store:    s,
+		tenant:   normTenant,
+		bytes:    budget,
+		limitErr: limitErr,
+	}, nil
+}
+
+func (s *artifactStore) checkCapacityLocked(normTenant TenantKey, delta int64) error {
+	if delta <= 0 {
+		return nil
+	}
+
+	if normTenant.Subject != "" {
+		tenantUsed := s.tenantCommittedBytes[normTenant] + s.tenantReserved[normTenant]
+		if tenantUsed >= s.maxTenantBytes || delta > s.maxTenantBytes-tenantUsed {
+			return fmt.Errorf(
+				"%w: max %d artifacts and %d bytes per tenant",
+				errArtifactQuotaExceeded,
+				s.maxTenantArtifacts,
+				s.maxTenantBytes,
+			)
+		}
+	}
+
+	globalUsed := s.committedBytes + s.reservedBytes
+	if globalUsed >= s.maxTotalBytes || delta > s.maxTotalBytes-globalUsed {
+		return fmt.Errorf(
+			"%w: global artifact store capacity %d bytes exceeded",
+			errArtifactStoreFull,
+			s.maxTotalBytes,
+		)
+	}
+
+	return nil
+}
+
+func (r *artifactByteReservation) grow(delta int64) error {
+	if delta <= 0 {
+		return nil
+	}
+
+	if err := r.store.pruneAndDrain(); err != nil {
+		return err
+	}
+
+	r.store.mu.Lock()
+	defer r.store.mu.Unlock()
+
+	if r.released || r.store.closed {
+		return errArtifactStoreClosed
+	}
+
+	if err := r.store.checkCapacityLocked(r.tenant, delta); err != nil {
+		return err
+	}
+
+	r.store.reservedBytes += delta
+	r.bytes += delta
+
+	if r.tenant.Subject != "" {
+		r.store.tenantReserved[r.tenant] += delta
+	}
+
+	return nil
+}
+
+func (r *artifactByteReservation) shrinkTo(target int64) {
+	if target < 0 {
+		target = 0
+	}
+
+	r.store.mu.Lock()
+	defer r.store.mu.Unlock()
+
+	if r.released || target >= r.bytes {
+		return
+	}
+
+	diff := r.bytes - target
+	r.bytes = target
+	r.store.reservedBytes -= diff
+
+	if r.tenant.Subject != "" {
+		r.store.tenantReserved[r.tenant] -= diff
+		if r.store.tenantReserved[r.tenant] <= 0 {
+			delete(r.store.tenantReserved, r.tenant)
+		}
+	}
+}
+
+func (r *artifactByteReservation) reserved() int64 {
+	r.store.mu.Lock()
+	defer r.store.mu.Unlock()
+
+	return r.bytes
+}
+
+func (r *artifactByteReservation) release() {
+	r.store.mu.Lock()
+	defer r.store.mu.Unlock()
+
+	r.releaseLocked()
+}
+
+func (r *artifactByteReservation) releaseLocked() {
+	if r.released {
+		return
+	}
+
+	r.released = true
+
+	if r.bytes <= 0 {
+		return
+	}
+
+	r.store.reservedBytes -= r.bytes
+
+	if r.tenant.Subject != "" {
+		r.store.tenantReserved[r.tenant] -= r.bytes
+		if r.store.tenantReserved[r.tenant] <= 0 {
+			delete(r.store.tenantReserved, r.tenant)
+		}
+	}
+
+	r.bytes = 0
+}
+
+func (s *artifactStore) acquireActiveRef() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed {
+		return errArtifactStoreClosed
+	}
+
+	s.activeRefs++
+
+	return nil
+}
+
+func (s *artifactStore) releaseActiveRef() {
+	s.mu.Lock()
+
+	s.activeRefs--
+	shouldFinalize := s.closed && s.activeRefs == 0
+
+	s.mu.Unlock()
+
+	if shouldFinalize {
+		_ = s.finalizeDirAndLock()
+	}
 }
 
 func (s *artifactStore) Put(tenant TenantKey, params artifactPutParams, expectedGen uint64, r io.Reader) (artifactMeta, error) {
@@ -671,7 +1456,18 @@ func (s *artifactStore) Put(tenant TenantKey, params artifactPutParams, expected
 		return artifactMeta{}, err
 	}
 
-	tmpPath, sizeBytes, sumHex, err := s.writeBoundedTempFile(r)
+	if refErr := s.acquireActiveRef(); refErr != nil {
+		return artifactMeta{}, refErr
+	}
+	defer s.releaseActiveRef()
+
+	res, err := s.reserveBytes(normTenant, 0)
+	if err != nil {
+		return artifactMeta{}, err
+	}
+	defer res.release()
+
+	tmpName, sizeBytes, sumHex, err := s.writeBoundedTempFile(r, res)
 	if err != nil {
 		return artifactMeta{}, err
 	}
@@ -680,12 +1476,16 @@ func (s *artifactStore) Put(tenant TenantKey, params artifactPutParams, expected
 
 	defer func() {
 		if cleanupTmp {
-			_ = os.Remove(tmpPath)
+			_ = s.removeScratchFile(tmpName, res)
 		}
 	}()
 
-	finalPath := filepath.Join(s.dir, id+".bin")
+	finalName := id + ".bin"
 	acctKey := makeArtifactAccountKey(normTenant, params.Provider, params.Account)
+
+	if err := s.pruneAndDrain(); err != nil {
+		return artifactMeta{}, err
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -701,21 +1501,8 @@ func (s *artifactStore) Put(tenant TenantKey, params artifactPutParams, expected
 	}
 
 	now := s.nowFn().UTC()
-	s.pruneExpiredLocked(now)
 
-	var (
-		tenantCount int
-		tenantBytes int64
-	)
-
-	for _, entry := range s.items {
-		if entry.meta.Tenant == normTenant {
-			tenantCount++
-			tenantBytes += entry.meta.SizeBytes
-		}
-	}
-
-	if tenantCount >= s.maxTenantArtifacts || tenantBytes+sizeBytes > s.maxTenantBytes {
+	if s.tenantCommittedCount[normTenant] >= s.maxTenantArtifacts {
 		return artifactMeta{}, fmt.Errorf(
 			"%w: max %d artifacts and %d bytes per tenant",
 			errArtifactQuotaExceeded,
@@ -724,11 +1511,17 @@ func (s *artifactStore) Put(tenant TenantKey, params artifactPutParams, expected
 		)
 	}
 
-	if err := os.Rename(tmpPath, finalPath); err != nil {
+	if err := s.renameInRoot(tmpName, finalName); err != nil {
 		return artifactMeta{}, fmt.Errorf("commit artifact file: %w", err)
 	}
 
 	cleanupTmp = false
+
+	res.releaseLocked()
+
+	s.committedBytes += sizeBytes
+	s.tenantCommittedBytes[normTenant] += sizeBytes
+	s.tenantCommittedCount[normTenant]++
 
 	mimeType := strings.TrimSpace(params.MimeType)
 	if mimeType == "" {
@@ -756,67 +1549,125 @@ func (s *artifactStore) Put(tenant TenantKey, params artifactPutParams, expected
 
 	s.items[id] = &artifactEntry{
 		meta: meta,
-		path: finalPath,
+		name: finalName,
 	}
 
 	return meta, nil
 }
 
-func (s *artifactStore) writeBoundedTempFile(r io.Reader) (string, int64, string, error) {
-	tmpFile, err := os.CreateTemp(s.dir, ".art-tmp-*")
-	if err != nil {
-		return "", 0, "", fmt.Errorf("create artifact temp file: %w", err)
-	}
+func (s *artifactStore) writeBoundedTempFile(r io.Reader, res *artifactByteReservation) (string, int64, string, error) {
+	var (
+		tmpFile *os.File
+		tmpName string
+		written int64
+	)
 
-	tmpPath := tmpFile.Name()
 	cleanup := true
 
 	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
+		if tmpFile != nil {
+			_ = tmpFile.Close()
+		}
+
+		if cleanup && tmpName != "" {
+			_ = s.removeScratchFile(tmpName, res)
 		}
 	}()
 
-	if err := tmpFile.Chmod(0o600); err != nil {
-		_ = tmpFile.Close()
-		return "", 0, "", fmt.Errorf("chmod artifact temp file: %w", err)
+	ensureTempFile := func() error {
+		if tmpFile != nil {
+			return nil
+		}
+
+		s.rootMu.RLock()
+
+		if s.root == nil {
+			s.rootMu.RUnlock()
+			return errArtifactStoreClosed
+		}
+
+		f, name, err := createTempFileInRoot(s.root, ".art-tmp-")
+		s.rootMu.RUnlock()
+
+		if err != nil {
+			return fmt.Errorf("create artifact temp file: %w", err)
+		}
+
+		tmpFile = f
+		tmpName = name
+
+		if err := f.Chmod(0o600); err != nil {
+			return fmt.Errorf("chmod artifact temp file: %w", err)
+		}
+
+		return nil
 	}
 
 	hasher := sha256.New()
-	limited := io.LimitReader(r, s.maxArtifactBytes+1)
+	buf := make([]byte, 32*1024)
 
-	written, copyErr := io.Copy(io.MultiWriter(tmpFile, hasher), limited)
-	closeErr := tmpFile.Close()
+	for {
+		n, readErr := r.Read(buf)
+		if n > 0 {
+			if int64(n) > s.maxArtifactBytes-written {
+				return "", 0, "", fmt.Errorf(
+					"%w: artifact exceeds %d byte limit",
+					errArtifactTooLarge,
+					s.maxArtifactBytes,
+				)
+			}
 
-	if copyErr != nil {
-		return "", 0, "", fmt.Errorf("write artifact bytes: %w", copyErr)
+			if res != nil {
+				if err := res.grow(int64(n)); err != nil {
+					return "", 0, "", err
+				}
+			}
+
+			if err := ensureTempFile(); err != nil {
+				return "", 0, "", err
+			}
+
+			if _, err := tmpFile.Write(buf[:n]); err != nil {
+				return "", 0, "", fmt.Errorf("write artifact bytes: %w", err)
+			}
+
+			_, _ = hasher.Write(buf[:n])
+			written += int64(n)
+		}
+
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+
+			return "", 0, "", fmt.Errorf("write artifact bytes: %w", readErr)
+		}
 	}
+
+	if err := ensureTempFile(); err != nil {
+		return "", 0, "", err
+	}
+
+	closeErr := tmpFile.Close()
+	tmpFile = nil
 
 	if closeErr != nil {
 		return "", 0, "", fmt.Errorf("close artifact temp file: %w", closeErr)
 	}
 
-	if written > s.maxArtifactBytes {
-		return "", 0, "", fmt.Errorf(
-			"%w: artifact exceeds %d byte limit",
-			errArtifactTooLarge,
-			s.maxArtifactBytes,
-		)
-	}
-
 	cleanup = false
 
-	return tmpPath, written, hex.EncodeToString(hasher.Sum(nil)), nil
+	return tmpName, written, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
-func (s *artifactStore) OpenVerified(tenant TenantKey, id string) (artifactMeta, string, func(), error) {
+func (s *artifactStore) OpenVerified(tenant TenantKey, id string) (artifactMeta, *os.File, func(), error) {
 	if err := tenant.Validate(); err != nil {
-		return artifactMeta{}, "", nil, err
+		return artifactMeta{}, nil, nil, err
 	}
 
 	trimmedID := strings.TrimSpace(id)
 	if !isValidArtifactID(trimmedID) {
-		return artifactMeta{}, "", nil, errArtifactNotFound
+		return artifactMeta{}, nil, nil, errArtifactNotFound
 	}
 
 	normTenant := tenant.normalized()
@@ -825,7 +1676,7 @@ func (s *artifactStore) OpenVerified(tenant TenantKey, id string) (artifactMeta,
 
 	if s.closed {
 		s.mu.Unlock()
-		return artifactMeta{}, "", nil, errArtifactStoreClosed
+		return artifactMeta{}, nil, nil, errArtifactStoreClosed
 	}
 
 	now := s.nowFn().UTC()
@@ -833,45 +1684,58 @@ func (s *artifactStore) OpenVerified(tenant TenantKey, id string) (artifactMeta,
 	entry, ok := s.items[trimmedID]
 	if !ok {
 		s.mu.Unlock()
-		return artifactMeta{}, "", nil, errArtifactNotFound
+		return artifactMeta{}, nil, nil, errArtifactNotFound
 	}
 
 	if !now.Before(entry.meta.ExpiresAt) {
 		s.deleteEntryLocked(trimmedID, entry)
 		s.mu.Unlock()
+		_ = s.drainPendingRemovals()
 
-		return artifactMeta{}, "", nil, errArtifactNotFound
+		return artifactMeta{}, nil, nil, errArtifactNotFound
 	}
 
 	// Strictly hide existence across tenants.
 	if entry.meta.Tenant != normTenant {
 		s.mu.Unlock()
-		return artifactMeta{}, "", nil, errArtifactNotFound
+		return artifactMeta{}, nil, nil, errArtifactNotFound
 	}
 
 	entry.refs++
 	s.activeRefs++
 	meta := entry.meta
 	meta.accountGen = s.accountGen[makeArtifactAccountKey(entry.meta.Tenant, entry.meta.Provider, entry.meta.Account)]
-	filePath := entry.path
+	fileName := entry.name
 
 	s.mu.Unlock()
+
+	var verifiedFile *os.File
 
 	var releaseOnce sync.Once
 	release := func() {
 		releaseOnce.Do(func() {
+			if verifiedFile != nil {
+				_ = verifiedFile.Close()
+				verifiedFile = nil
+			}
+
 			s.mu.Lock()
 
 			entry.refs--
 			s.activeRefs--
-			shouldRemove := entry.removed && entry.refs == 0
+			shouldDrain := false
+
+			if entry.removed && entry.refs == 0 {
+				s.enqueueArtifactRemovalLocked(entry)
+				shouldDrain = true
+			}
+
 			shouldFinalize := s.closed && s.activeRefs == 0
-			p := entry.path
 
 			s.mu.Unlock()
 
-			if shouldRemove {
-				_ = os.Remove(p)
+			if shouldDrain && !shouldFinalize {
+				_ = s.drainPendingRemovals()
 			}
 
 			if shouldFinalize {
@@ -880,19 +1744,21 @@ func (s *artifactStore) OpenVerified(tenant TenantKey, id string) (artifactMeta,
 		})
 	}
 
-	if err := verifyArtifactFile(filePath, meta.SHA256, meta.SizeBytes); err != nil {
+	f, err := s.openAndVerifyArtifactFile(fileName, meta.SHA256, meta.SizeBytes)
+	if err != nil {
 		release()
-		return artifactMeta{}, "", nil, err
+		return artifactMeta{}, nil, nil, err
 	}
 
-	return meta, filePath, release, nil
+	verifiedFile = f
+
+	return meta, f, release, nil
 }
 
 func (s *artifactStore) PurgeAccount(tenant TenantKey, provider Provider, account string) int {
 	key := makeArtifactAccountKey(tenant, provider, account)
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	s.accountGen[key]++
 
@@ -932,6 +1798,13 @@ func (s *artifactStore) PurgeAccount(tenant TenantKey, provider Provider, accoun
 		}
 	}
 
+	hasPending := len(s.pendingRemovals) > 0
+	s.mu.Unlock()
+
+	if hasPending {
+		_ = s.drainPendingRemovals()
+	}
+
 	return purged
 }
 
@@ -944,11 +1817,29 @@ func (s *artifactStore) pruneExpiredLocked(now time.Time) {
 }
 
 func (s *artifactStore) deleteEntryLocked(id string, entry *artifactEntry) {
+	if entry.removed {
+		return
+	}
+
 	delete(s.items, id)
 	entry.removed = true
 
 	if entry.refs == 0 {
-		_ = os.Remove(entry.path)
+		s.enqueueArtifactRemovalLocked(entry)
+	}
+}
+
+func (s *artifactStore) enqueueArtifactRemovalLocked(entry *artifactEntry) {
+	if _, exists := s.pendingRemovals[entry.name]; exists {
+		return
+	}
+
+	s.pendingRemovals[entry.name] = &pendingRemoval{
+		name:       entry.name,
+		tenant:     entry.meta.Tenant,
+		sizeBytes:  entry.meta.SizeBytes,
+		isArtifact: true,
+		isDir:      false,
 	}
 }
 
@@ -981,42 +1872,48 @@ func isValidArtifactID(id string) bool {
 	return true
 }
 
-func verifyArtifactFile(filePath, expectedSHA256 string, expectedSize int64) error {
-	f, err := os.Open(filePath) //nolint:gosec // filePath is generated from validated artifact ID inside store dir.
+func (s *artifactStore) openAndVerifyArtifactFile(fileName, expectedSHA256 string, expectedSize int64) (*os.File, error) {
+	f, err := s.openInRoot(fileName)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return errArtifactNotFound
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, errArtifactNotFound
 		}
 
-		return fmt.Errorf("%w: open file: %w", errArtifactIntegrity, err)
+		return nil, fmt.Errorf("%w: open file: %w", errArtifactIntegrity, err)
 	}
-	defer f.Close()
 
 	hasher := sha256.New()
 
-	n, err := io.Copy(hasher, f)
+	n, err := io.Copy(hasher, io.LimitReader(f, expectedSize+1))
 	if err != nil {
-		return fmt.Errorf("%w: read file: %w", errArtifactIntegrity, err)
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: read file: %w", errArtifactIntegrity, err)
 	}
 
 	if n != expectedSize {
-		return fmt.Errorf("%w: size mismatch", errArtifactIntegrity)
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: size mismatch", errArtifactIntegrity)
 	}
 
 	actualHex := hex.EncodeToString(hasher.Sum(nil))
 	if subtle.ConstantTimeCompare([]byte(actualHex), []byte(expectedSHA256)) != 1 {
-		return fmt.Errorf("%w: sha256 mismatch", errArtifactIntegrity)
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: sha256 mismatch", errArtifactIntegrity)
 	}
 
-	return nil
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: rewind file: %w", errArtifactIntegrity, err)
+	}
+
+	return f, nil
 }
 
-func validateDOCXZipSafety(filePath string) error {
-	zr, err := zip.OpenReader(filePath)
+func validateDOCXZipSafety(r io.ReaderAt, size int64) error {
+	zr, err := zip.NewReader(r, size)
 	if err != nil {
 		return fmt.Errorf("%w: invalid zip archive: %w", errDOCXUnsafeArchive, err)
 	}
-	defer zr.Close()
 
 	if len(zr.File) == 0 {
 		return fmt.Errorf("%w: empty zip archive", errDOCXUnsafeArchive)
