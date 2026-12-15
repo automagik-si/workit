@@ -242,6 +242,7 @@ export function createVaultClient(shell, config) {
   let unlockedRecipientPk = null;
   let cachedManifest = null;
   let cachedUnlockedGrants = [];
+  let manifestRequestSeq = 0;
 
   const pinnedTrustSet =
     cfg.pinnedTrustSet !== undefined
@@ -280,6 +281,7 @@ export function createVaultClient(shell, config) {
     }
     unlockedEpoch = 0;
     unlockedRevision = 0;
+    manifestRequestSeq += 1;
     cachedManifest = null;
     cachedUnlockedGrants = [];
   }
@@ -374,8 +376,12 @@ export function createVaultClient(shell, config) {
 
   async function loadManifest() {
     const gen = currentGen();
+    const reqSeq = ++manifestRequestSeq;
     const res = await shell.fetchVaultAPI("/vault/v1/manifest", "GET", undefined, gen);
     assertOpCurrent(gen);
+    if (reqSeq !== manifestRequestSeq) {
+      return null;
+    }
     cachedManifest = res.data;
     reconcileUnlockedGrantsWithManifest(cachedManifest);
     if (cachedManifest && cachedManifest.has_vault && cachedManifest.vault) {
@@ -393,6 +399,23 @@ export function createVaultClient(shell, config) {
       shell.setText("vault-grants-list", "No vault grants enrolled");
     }
     return cachedManifest;
+  }
+
+  async function resolveManifest(opts, allowCached) {
+    if (opts && opts.manifest) {
+      return opts.manifest;
+    }
+    if (allowCached && cachedManifest) {
+      return cachedManifest;
+    }
+    const loaded = await loadManifest();
+    if (loaded) {
+      return loaded;
+    }
+    if (cachedManifest) {
+      return cachedManifest;
+    }
+    throw new Error("vault manifest refresh was superseded; retry");
   }
 
   async function buildFreshEpochMaterial(
@@ -554,7 +577,7 @@ export function createVaultClient(shell, config) {
 
   async function createVault(opts) {
     const gen = currentGen();
-    const manifest = (opts && opts.manifest) || (await loadManifest());
+    const manifest = await resolveManifest(opts, false);
     assertOpCurrent(gen);
     if (manifest.has_vault) {
       throw new Error("vault already exists for this account");
@@ -627,7 +650,7 @@ export function createVaultClient(shell, config) {
 
   async function unlockWithPasskey(opts) {
     const gen = currentGen();
-    const manifest = (opts && opts.manifest) || (await loadManifest());
+    const manifest = await resolveManifest(opts, false);
     assertOpCurrent(gen);
     if (!manifest || !manifest.has_vault || !manifest.vault) {
       throw new Error("no vault enrolled for this account");
@@ -798,7 +821,7 @@ export function createVaultClient(shell, config) {
 
   async function unlockWithRecoveryCode(opts) {
     const gen = currentGen();
-    const manifest = (opts && opts.manifest) || (await loadManifest());
+    const manifest = await resolveManifest(opts, false);
     assertOpCurrent(gen);
     if (!manifest || !manifest.has_vault || !manifest.vault) {
       throw new Error("no vault enrolled for this account");
@@ -909,7 +932,7 @@ export function createVaultClient(shell, config) {
 
   async function addPasskeySlot(opts) {
     const gen = currentGen();
-    const manifest = (opts && opts.manifest) || (await loadManifest());
+    const manifest = await resolveManifest(opts, false);
     assertOpCurrent(gen);
     if (!manifest || !manifest.has_vault || !manifest.vault) {
       throw new Error("no vault enrolled");
@@ -1030,7 +1053,7 @@ export function createVaultClient(shell, config) {
 
   async function removePasskeySlot(opts) {
     const gen = currentGen();
-    const manifest = (opts && opts.manifest) || (await loadManifest());
+    const manifest = await resolveManifest(opts, false);
     assertOpCurrent(gen);
     if (!manifest || !manifest.has_vault || !manifest.vault) {
       throw new Error("no vault enrolled");
@@ -1068,7 +1091,7 @@ export function createVaultClient(shell, config) {
 
   async function recoverVault(opts) {
     const gen = currentGen();
-    const manifest = (opts && opts.manifest) || (await loadManifest());
+    const manifest = await resolveManifest(opts, false);
     assertOpCurrent(gen);
     if (!manifest || !manifest.has_vault || !manifest.vault) {
       throw new Error("no vault enrolled");
@@ -1162,7 +1185,7 @@ export function createVaultClient(shell, config) {
 
   async function destructiveResetVault(opts) {
     const gen = currentGen();
-    const manifest = (opts && opts.manifest) || (await loadManifest());
+    const manifest = await resolveManifest(opts, false);
     assertOpCurrent(gen);
     if (!manifest || !manifest.has_vault || !manifest.vault) {
       throw new Error("no vault enrolled");
@@ -1249,7 +1272,7 @@ export function createVaultClient(shell, config) {
 
   async function startVaultGrant(opts) {
     const gen = currentGen();
-    const manifest = (opts && opts.manifest) || (await loadManifest());
+    const manifest = await resolveManifest(opts, false);
     assertOpCurrent(gen);
     if (!manifest || !manifest.has_vault || !manifest.vault) {
       throw new Error("vault must exist before connecting a provider");
@@ -1293,7 +1316,7 @@ export function createVaultClient(shell, config) {
 
   async function ackPendingGrant(opts) {
     const gen = currentGen();
-    const manifest = (opts && opts.manifest) || cachedManifest || (await loadManifest());
+    const manifest = await resolveManifest(opts, true);
     assertOpCurrent(gen);
     if (!manifest || !manifest.has_vault || !manifest.vault) {
       throw new Error("no vault enrolled");
@@ -1380,7 +1403,7 @@ export function createVaultClient(shell, config) {
 
   async function executeInteractiveRead(opts) {
     const gen = currentGen();
-    const manifest = (opts && opts.manifest) || cachedManifest || (await loadManifest());
+    const manifest = await resolveManifest(opts, true);
     assertOpCurrent(gen);
     if (!manifest || !manifest.has_vault || !manifest.vault) {
       throw new Error("no vault enrolled");
@@ -1568,7 +1591,7 @@ export function createVaultClient(shell, config) {
 
   async function deleteVaultGrant(opts) {
     const gen = currentGen();
-    const manifest = (opts && opts.manifest) || (await loadManifest());
+    const manifest = await resolveManifest(opts, false);
     assertOpCurrent(gen);
     const grant = opts && opts.grant;
     if (!grant || !grant.grant_id) {

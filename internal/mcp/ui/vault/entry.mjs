@@ -220,6 +220,7 @@ export function bootstrapVaultBrowserUI(win, doc) {
   let displayedLeaseProposal = null;
   let displayedLeaseGrant = null;
   let leaseLookupSeq = 0;
+  let activeLeasesSeq = 0;
   const blankedSelects = new Set();
 
   function cancelPendingRecoveryConfirm(reason) {
@@ -232,6 +233,7 @@ export function bootstrapVaultBrowserUI(win, doc) {
 
   shell.onClear(() => {
     leaseLookupSeq += 1;
+    activeLeasesSeq += 1;
     displayedVaultVersion = null;
     displayedSlotsById = new Map();
     displayedGrantsById = new Map();
@@ -482,8 +484,15 @@ export function bootstrapVaultBrowserUI(win, doc) {
       }
     }
     const manifest = await client.loadManifest();
-    renderManifestState(manifest);
-    return manifest;
+    if (manifest) {
+      renderManifestState(manifest);
+      return manifest;
+    }
+    const current = client.getManifest();
+    if (!current) {
+      throw new Error("vault manifest refresh was superseded; retry");
+    }
+    return current;
   }
 
   function findGrantById(manifest, grantId) {
@@ -589,7 +598,9 @@ export function bootstrapVaultBrowserUI(win, doc) {
           confirmRecoveryCode: requestRecoveryConfirmation,
         });
         const updated = await client.loadManifest();
-        renderManifestState(updated);
+        if (updated) {
+          renderManifestState(updated);
+        }
       })().catch((err) => reportError(err, "Vault creation failed"));
     });
 
@@ -597,7 +608,9 @@ export function bootstrapVaultBrowserUI(win, doc) {
       void (async () => {
         const manifest = await ensureSessionAndManifest();
         await client.unlockWithPasskey({ manifest });
-        renderManifestState(manifest);
+        if (client.getManifest() === manifest) {
+          renderManifestState(manifest);
+        }
       })().catch((err) => reportError(err, "Unlock failed"));
     });
 
@@ -618,7 +631,9 @@ export function bootstrapVaultBrowserUI(win, doc) {
           confirmNewRecoveryCode: requestRecoveryConfirmation,
         });
         const updated = await client.loadManifest();
-        renderManifestState(updated);
+        if (updated) {
+          renderManifestState(updated);
+        }
       })().catch((err) => reportError(err, "Recovery unlock and epoch renewal failed"));
     });
 
@@ -633,7 +648,9 @@ export function bootstrapVaultBrowserUI(win, doc) {
           transports: credMeta && credMeta.transports,
         });
         const updated = await client.loadManifest();
-        renderManifestState(updated);
+        if (updated) {
+          renderManifestState(updated);
+        }
       })().catch((err) => reportError(err, "Add passkey slot failed"));
     });
 
@@ -672,7 +689,9 @@ export function bootstrapVaultBrowserUI(win, doc) {
         await client.removePasskeySlot({ manifest, slotId: capturedSlotId, kind: "passkey" });
         setCheckboxChecked(doc, "vault-remove-slot-confirm", false);
         const updated = await client.loadManifest();
-        renderManifestState(updated);
+        if (updated) {
+          renderManifestState(updated);
+        }
       })().catch((err) => reportError(err, "Remove passkey slot failed"));
     });
 
@@ -698,7 +717,9 @@ export function bootstrapVaultBrowserUI(win, doc) {
         setCheckboxChecked(doc, "vault-reset-confirm-check", false);
         setInputValue(doc, "vault-reset-confirm-text", "");
         const updated = await client.loadManifest();
-        renderManifestState(updated);
+        if (updated) {
+          renderManifestState(updated);
+        }
       })().catch((err) => reportError(err, "Destructive vault reset failed"));
     });
 
@@ -738,7 +759,9 @@ export function bootstrapVaultBrowserUI(win, doc) {
         if (!grant.blob || !client.getUnlockedState().unlocked) {
           // Returning-tab flow: fetch verified grant bodies via passkey unlock if not yet unlocked.
           await client.unlockWithPasskey({ manifest });
-          renderManifestState(manifest);
+          if (client.getManifest() === manifest) {
+            renderManifestState(manifest);
+          }
           grant = findGrantById(manifest, targetGrantId);
         }
         if (!grant) {
@@ -758,7 +781,9 @@ export function bootstrapVaultBrowserUI(win, doc) {
           );
         }
         const updated = await client.loadManifest();
-        renderManifestState(updated);
+        if (updated) {
+          renderManifestState(updated);
+        }
       })().catch((err) => reportError(err, "Pending grant ACK failed"));
     });
 
@@ -785,7 +810,9 @@ export function bootstrapVaultBrowserUI(win, doc) {
         await client.deleteVaultGrant({ manifest, grant: freshGrant, action: "vault_connect" });
         setCheckboxChecked(doc, "vault-delete-grant-confirm", false);
         const updated = await client.loadManifest();
-        renderManifestState(updated);
+        if (updated) {
+          renderManifestState(updated);
+        }
       })().catch((err) => reportError(err, "Grant deletion failed"));
     });
 
@@ -832,7 +859,9 @@ export function bootstrapVaultBrowserUI(win, doc) {
         }
         if (!grant.blob || !client.getUnlockedState().unlocked) {
           await client.unlockWithPasskey({ manifest });
-          renderManifestState(manifest);
+          if (client.getManifest() === manifest) {
+            renderManifestState(manifest);
+          }
           grant = findGrantById(manifest, capturedGrantId);
           if (!grant || !grant.blob || !sameGrantTarget(capturedGrant, grant)) {
             setCheckboxChecked(doc, "vault-exec-approve-check", false);
@@ -856,7 +885,9 @@ export function bootstrapVaultBrowserUI(win, doc) {
         });
         setCheckboxChecked(doc, "vault-exec-approve-check", false);
         const updated = await client.loadManifest();
-        renderManifestState(updated);
+        if (updated) {
+          renderManifestState(updated);
+        }
       })().catch((err) => reportError(err, "Interactive read execution failed"));
     });
 
@@ -935,10 +966,18 @@ export function bootstrapVaultBrowserUI(win, doc) {
       );
     };
 
+    const fetchAndRenderActiveLeases = async () => {
+      const reqSeq = ++activeLeasesSeq;
+      const leases = await client.listActiveLeases();
+      if (reqSeq !== activeLeasesSeq) {
+        return;
+      }
+      renderActiveLeases(leases);
+    };
+
     const refreshActiveLeases = async () => {
       try {
-        const leases = await client.listActiveLeases();
-        renderActiveLeases(leases);
+        await fetchAndRenderActiveLeases();
       } catch {
         // Delegated leases may be disabled (404); leave list silent on bootstrap.
       }
@@ -1062,7 +1101,9 @@ export function bootstrapVaultBrowserUI(win, doc) {
         }
         if (!grant.blob || !client.getUnlockedState().unlocked) {
           await client.unlockWithPasskey({ manifest });
-          renderManifestState(manifest);
+          if (client.getManifest() === manifest) {
+            renderManifestState(manifest);
+          }
           assertReviewTargetCurrent();
           grant = findGrantById(manifest, capturedGrant.grant_id);
         }
@@ -1088,7 +1129,9 @@ export function bootstrapVaultBrowserUI(win, doc) {
           shell.setText("lease-proposal-summary", "");
         }
         const updated = await client.loadManifest();
-        renderManifestState(updated);
+        if (updated) {
+          renderManifestState(updated);
+        }
         await refreshActiveLeases();
       })().catch((err) => reportError(err, "Delegated lease approval failed"));
     });
@@ -1096,8 +1139,7 @@ export function bootstrapVaultBrowserUI(win, doc) {
     bindClick(doc, "lease-refresh-btn", () => {
       void (async () => {
         await ensureSessionAndManifest();
-        const leases = await client.listActiveLeases();
-        renderActiveLeases(leases);
+        await fetchAndRenderActiveLeases();
       })().catch((err) => reportError(err, "Refresh active leases failed"));
     });
 
@@ -1109,8 +1151,7 @@ export function bootstrapVaultBrowserUI(win, doc) {
         }
         await ensureSessionAndManifest();
         await client.revokeLease(leaseId);
-        const leases = await client.listActiveLeases();
-        renderActiveLeases(leases);
+        await fetchAndRenderActiveLeases();
       })().catch((err) => reportError(err, "Lease revocation failed"));
     });
 
@@ -1119,9 +1160,11 @@ export function bootstrapVaultBrowserUI(win, doc) {
         return client
           .loadManifest()
           .then((manifest) => {
-            renderManifestState(manifest);
-            if (manifest && manifest.delegated_leases_enabled === true) {
-              return refreshActiveLeases().then(() => manifest);
+            if (manifest) {
+              renderManifestState(manifest);
+              if (manifest.delegated_leases_enabled === true) {
+                return refreshActiveLeases().then(() => manifest);
+              }
             }
             return manifest;
           })

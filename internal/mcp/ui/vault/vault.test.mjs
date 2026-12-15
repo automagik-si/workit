@@ -3414,3 +3414,730 @@ test("Phase 2B-7 R2 Finding 2: clearing input or unchecking confirm during appro
   assert.equal(summaryEl.textContent.includes("broker-client-r2-b-newer"), true, "completed old approval must NOT clear newer proposal summary");
   assert.equal(confirmBox.checked, true, "completed old approval must NOT clear newer confirmation checkbox");
 });
+
+test("Phase 2B-7 R3: delayed rev 1 manifest GET cannot roll back rev 2 or cancel newer lease approval, while forward rev 3 still invalidates confirmation", async () => {
+  const code = readFileSync(bundlePath, "utf8");
+  const nodeCrypto = await import("node:crypto");
+  const vecs = JSON.parse(readFileSync(vectorsPath, "utf8"));
+  const vCase = vecs.cases[1];
+  const signerIdBytes = fromHex(vCase.signer_id_hex);
+  const signerSeed = fromHex(vCase.signer_seed_hex);
+  const pkcs8Prefix = Buffer.from("302e020100300506032b657004220420", "hex");
+  const signerPriv = nodeCrypto.createPrivateKey({
+    key: Buffer.concat([pkcs8Prefix, Buffer.from(signerSeed)]),
+    format: "der",
+    type: "pkcs8",
+  });
+
+  const credBytes1 = new Uint8Array(16).fill(0x91);
+  const credId1 = vault.encodeBase64URL(credBytes1);
+  const credBytes2 = new Uint8Array(16).fill(0x92);
+  const credId2 = vault.encodeBase64URL(credBytes2);
+  const credBytes3 = new Uint8Array(16).fill(0x93);
+  const credId3 = vault.encodeBase64URL(credBytes3);
+  const prfInput1 = new Uint8Array(32).fill(0x94);
+  const prfInput2 = new Uint8Array(32).fill(0x95);
+  const prfInput3 = new Uint8Array(32).fill(0x96);
+  const prfOut = new Uint8Array(32).fill(0x97);
+  const vmk = new Uint8Array(32).fill(0x98);
+  const salt = new Uint8Array(32).fill(0x99);
+  const seedSalt = new Uint8Array(32).fill(0x9a);
+  const vaultIdBytes = new Uint8Array(16).fill(0x9b);
+  const grantIdBytes = new Uint8Array(16).fill(0x9c);
+  const kp = await vault.generateXWingKeyPair();
+  const guestKP = await vault.generateXWingKeyPair();
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const vBytes = vault.buildVaultContextV({
+    environment: "production",
+    resourceURL: "https://workit.automagik.si",
+    issuer: "https://id.automagik.si",
+    subject: "user-lease-r3",
+    rpId: "automagik.si",
+    vaultId: vaultIdBytes,
+    epoch: 1n,
+    vaultPublicKey: kp.publicKey,
+  });
+  const pkSlot1 = {
+    kind: "passkey",
+    slotId: credBytes1,
+    prfInput: prfInput1,
+    salt,
+    wrappedVMK: null,
+  };
+  pkSlot1.wrappedVMK = await vault.wrapVMK(vBytes, pkSlot1, prfOut, vmk);
+  const wrappedSeed = await vault.wrapSeed(vBytes, seedSalt, vmk, kp.seed);
+
+  const signedGrant = await makePinnedSignedVaultGrant({
+    environment: "production",
+    resourceURL: "https://workit.automagik.si",
+    issuer: "https://id.automagik.si",
+    subject: "user-lease-r3",
+    vaultIdBytes,
+    epoch: 1,
+    grantIdBytes,
+    generation: 1,
+    provider: "google",
+    account: "lease-r3@example.test",
+    recipientPk: kp.publicKey,
+    issuedAt: nowSec - 60,
+    expiresAt: nowSec + 86400,
+    state: "current",
+    revision: 1,
+  });
+
+  const pairingRefA = vault.encodeBase64URL(new Uint8Array(32).fill(0xa1));
+  const pairingRefB = vault.encodeBase64URL(new Uint8Array(32).fill(0xa2));
+  const proposalDigestBytesA = vault.sha256Digest(vault.utf8Bytes("immutable-lease-r3-proposal-a"));
+  const proposalDigestBytesB = vault.sha256Digest(vault.utf8Bytes("immutable-lease-r3-proposal-b"));
+  const proposalDigestA = vault.encodeBase64URL(proposalDigestBytesA);
+  const proposalDigestB = vault.encodeBase64URL(proposalDigestBytesB);
+  const offerIdA = vault.encodeBase64URL(new Uint8Array(32).fill(0xa3));
+  const offerIdB = vault.encodeBase64URL(new Uint8Array(32).fill(0xa4));
+  const bootId = new Uint8Array(16).fill(0xa5);
+  const challengeA = new Uint8Array(32).fill(0xa6);
+  const challengeB = new Uint8Array(32).fill(0xa7);
+  const sidA = vault.encodeBase64URL(new Uint8Array(16).fill(0xa8));
+  const sidB = vault.encodeBase64URL(new Uint8Array(16).fill(0xa9));
+  const leaseIdA = vault.encodeBase64URL(new Uint8Array(16).fill(0xaa));
+  const leaseIdB = vault.encodeBase64URL(new Uint8Array(16).fill(0xab));
+  const deadline = nowSec + 1800;
+  const offerExpiry = nowSec + 55;
+
+  function signOffer(clientId, sid, requestHashBytes, challengeBytes) {
+    const qBytes = vault.marshalOperationProposal({
+      action: "lease_approve",
+      clientId,
+      sid,
+      allowedOps: ["gmail_search"],
+      resourceConstraints: { account: "lease-r3@example.test", provider: "google" },
+      maxCalls: 5n,
+      deadline: BigInt(deadline),
+      requestHash: requestHashBytes,
+    });
+    const tBytes = vault.marshalGuestOfferTranscript({
+      bindingBytes: signedGrant.outerB,
+      blobDigest: signedGrant.blobDigest,
+      proposalBytes: qBytes,
+      bootId,
+      challenge: challengeBytes,
+      guestPublicKey: guestKP.publicKey,
+      offerExpiry: BigInt(offerExpiry),
+    });
+    const offerMsg = vault.encodeFields(vault.utf8Bytes("workit/offer/v1"), tBytes);
+    return new Uint8Array(nodeCrypto.sign(null, Buffer.from(offerMsg), signerPriv));
+  }
+
+  const offerSigA = signOffer("broker-client-r3-a", sidA, proposalDigestBytesA, challengeA);
+  const offerSigB = signOffer("broker-client-r3-b", sidB, proposalDigestBytesB, challengeB);
+
+  function buildManifestForRevision(rev) {
+    const slots = [{ kind: "passkey", slot_id: credId1, epoch: 1, prf_input: vault.encodeBase64URL(prfInput1) }];
+    const credentials = [{ credential_id: credId1, active: true }];
+    if (rev >= 2) {
+      slots.push({ kind: "passkey", slot_id: credId2, epoch: 1, prf_input: vault.encodeBase64URL(prfInput2) });
+      credentials.push({ credential_id: credId2, active: true });
+    }
+    if (rev >= 3) {
+      slots.push({ kind: "passkey", slot_id: credId3, epoch: 1, prf_input: vault.encodeBase64URL(prfInput3) });
+      credentials.push({ credential_id: credId3, active: true });
+    }
+    return {
+      environment: "production",
+      resource_url: "https://workit.automagik.si",
+      issuer: "https://id.automagik.si",
+      subject: "user-lease-r3",
+      rp_id: "automagik.si",
+      has_vault: true,
+      delegated_leases_enabled: true,
+      vault: {
+        vault_id: vault.encodeBase64URL(vaultIdBytes),
+        epoch: 1,
+        revision: rev,
+        slots,
+      },
+      credentials,
+      grants: [signedGrant.grantRow],
+    };
+  }
+
+  async function mountHarness() {
+    const { window, document, elements } = makeTemplateDOM();
+    let currentRevision = 1;
+    let permitSeq = 0;
+    let verifyCount = 0;
+    let pauseOnVerifySeq = 0;
+    let releaseVerify = null;
+    let holdManifestAfterApproveA = false;
+    let holdNextManifest = false;
+    let heldManifest = null;
+    let holdNextLeases = false;
+    let heldLeases = null;
+    let leasesCompletedCount = 0;
+    let activeLeases = [];
+    const offerRequests = [];
+    const approveRequests = [];
+
+    window.fetch = async (url, init) => {
+      const method = (init && init.method) || "GET";
+      if (url === "/vault/v1/session") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            authenticated: true,
+            subject: "user-lease-r3",
+            csrf_token: "csrf-lease-r3",
+            scopes: ["workit:read", "workit:write"],
+          }),
+        };
+      }
+      if (url === "/vault/v1/manifest") {
+        const snapshotRev = currentRevision;
+        const payload = buildManifestForRevision(snapshotRev);
+        if (holdNextManifest) {
+          holdNextManifest = false;
+          await new Promise((resolve) => {
+            heldManifest = { rev: snapshotRev, release: resolve };
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => payload,
+        };
+      }
+      if (url === "/vault/v1/challenge") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            challenge_id: vault.encodeBase64URL(new Uint8Array(32).fill(1)),
+            challenge: vault.encodeBase64URL(new Uint8Array(32).fill(2)),
+            rp_id: "automagik.si",
+          }),
+        };
+      }
+      if (url === "/vault/v1/verify") {
+        verifyCount += 1;
+        const curVerify = verifyCount;
+        if (pauseOnVerifySeq === curVerify) {
+          await new Promise((resolve) => {
+            releaseVerify = resolve;
+          });
+        }
+        permitSeq += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            permit_id: vault.encodeBase64URL(new Uint8Array(32).fill(40 + permitSeq)),
+          }),
+        };
+      }
+      if (url === "/vault/v1/unlock") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            vault_id: vault.encodeBase64URL(vaultIdBytes),
+            epoch: 1,
+            revision: currentRevision,
+            recipient_pk: vault.encodeBase64URL(kp.publicKey),
+            seed_salt: vault.encodeBase64URL(seedSalt),
+            wrapped_seed: vault.encodeBase64URL(wrappedSeed),
+            slots: [
+              {
+                kind: "passkey",
+                slot_id: credId1,
+                epoch: 1,
+                prf_input: vault.encodeBase64URL(prfInput1),
+                salt: vault.encodeBase64URL(salt),
+                wrapped_vmk: vault.encodeBase64URL(pkSlot1.wrappedVMK),
+              },
+            ],
+            grants: [signedGrant.grantRow],
+          }),
+        };
+      }
+      if (url === "/leases/v1/proposals/lookup" && method === "POST") {
+        const body = JSON.parse(init.body);
+        const isB = body.pairing_ref === pairingRefB;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            pairing_ref: isB ? pairingRefB : pairingRefA,
+            proposal_digest: isB ? proposalDigestB : proposalDigestA,
+            client_id: isB ? "broker-client-r3-b" : "broker-client-r3-a",
+            sid: isB ? sidB : sidA,
+            provider: "google",
+            account: "lease-r3@example.test",
+            allowed_ops: ["gmail_search"],
+            resource_constraints: { account: "lease-r3@example.test", provider: "google" },
+            requested_duration_s: 1800,
+            max_calls: 5,
+            data_categories: ["Gmail messages"],
+            disclosure_summary: isB ? "Reviewed lease proposal B" : "Reviewed lease proposal A",
+            expires_at: new Date((nowSec + 300) * 1000).toISOString(),
+            max_expires_at: new Date((nowSec + 1800) * 1000).toISOString(),
+            grant: signedGrant.grantRow,
+          }),
+        };
+      }
+      if (url === "/leases/v1/proposals/offer" && method === "POST") {
+        const body = JSON.parse(init.body);
+        offerRequests.push(body);
+        const isB = body.pairing_ref === pairingRefB;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            offer_id: isB ? offerIdB : offerIdA,
+            grant_id: signedGrant.grantRow.grant_id,
+            generation: 1,
+            boot_id: vault.encodeBase64URL(bootId),
+            challenge: vault.encodeBase64URL(isB ? challengeB : challengeA),
+            guest_public_key: vault.encodeBase64URL(guestKP.publicKey),
+            offer_expiry: offerExpiry,
+            signer_id: vault.encodeBase64URL(signerIdBytes),
+            offer_signature: vault.encodeBase64URL(isB ? offerSigB : offerSigA),
+            proposal: {
+              action: "lease_approve",
+              client_id: isB ? "broker-client-r3-b" : "broker-client-r3-a",
+              sid: isB ? sidB : sidA,
+              allowed_ops: ["gmail_search"],
+              resource_constraints: { account: "lease-r3@example.test", provider: "google" },
+              max_calls: 5,
+              deadline,
+              request_hash: isB ? proposalDigestB : proposalDigestA,
+            },
+          }),
+        };
+      }
+      if (url === "/leases/v1/approve" && method === "POST") {
+        const body = JSON.parse(init.body);
+        approveRequests.push(body);
+        const isB = body.pairing_ref === pairingRefB;
+        if (!isB && holdManifestAfterApproveA) {
+          holdManifestAfterApproveA = false;
+          holdNextManifest = true;
+        }
+        const approvedLease = {
+          lease_id: isB ? leaseIdB : leaseIdA,
+          client_id: isB ? "broker-client-r3-b" : "broker-client-r3-a",
+          provider: "google",
+          account: "lease-r3@example.test",
+          allowed_ops: ["gmail_search"],
+          resource_constraints: { account: "lease-r3@example.test", provider: "google" },
+          max_calls: 5,
+          used_calls: 0,
+          generation: 1,
+          rotated: false,
+          expires_at: new Date(deadline * 1000).toISOString(),
+        };
+        activeLeases = activeLeases.concat([approvedLease]);
+        return {
+          ok: true,
+          status: 201,
+          json: async () => approvedLease,
+        };
+      }
+      if (url === "/leases/v1" && method === "GET") {
+        const snapshot = activeLeases.slice();
+        if (holdNextLeases) {
+          holdNextLeases = false;
+          await new Promise((resolve) => {
+            heldLeases = { snapshot, release: resolve };
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => {
+            leasesCompletedCount += 1;
+            return { leases: snapshot };
+          },
+        };
+      }
+      throw new Error("unexpected fetch " + method + " " + url);
+    };
+
+    window.navigator = {
+      credentials: {
+        get: async () => ({
+          rawId: credBytes1.buffer,
+          response: {
+            clientDataJSON: vault.utf8Bytes("{}").buffer,
+            authenticatorData: new Uint8Array(37).buffer,
+            signature: new Uint8Array(64).buffer,
+          },
+          getClientExtensionResults: () => ({ prf: { results: { first: prfOut.buffer } } }),
+        }),
+      },
+    };
+    window.setTimeout = () => 1;
+    window.clearTimeout = () => {};
+
+    const sandbox = {
+      window,
+      document,
+      crypto: globalThis.crypto,
+      TextEncoder,
+      TextDecoder,
+      Uint8Array,
+      ArrayBuffer,
+      DataView,
+      BigInt,
+      btoa,
+      atob,
+      Buffer,
+      URL,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+    };
+    vm.runInNewContext(code, sandbox);
+
+    await waitForCondition(
+      () => elements.get("vault-meta").textContent.includes("rev 1") &&
+        elements.get("vault-grants-list").textContent.includes("lease-r3@example.test"),
+      "initial bootstrap loaded rev 1 manifest",
+      elements,
+    );
+    elements.get("vault-unlock-btn").click();
+    await waitForCondition(
+      () => elements.get("vault-status").textContent.includes("unlocked"),
+      "vault unlocked via passkey",
+      elements,
+    );
+
+    return {
+      elements,
+      offerRequests,
+      approveRequests,
+      setRevision(rev) {
+        currentRevision = rev;
+      },
+      setHoldManifestAfterApproveA(val) {
+        holdManifestAfterApproveA = val;
+      },
+      setHoldNextLeases(val) {
+        holdNextLeases = val;
+      },
+      setActiveLeases(list) {
+        activeLeases = list.slice();
+      },
+      getHeldManifest() {
+        return heldManifest;
+      },
+      clearHeldManifest() {
+        heldManifest = null;
+      },
+      getHeldLeases() {
+        return heldLeases;
+      },
+      clearHeldLeases() {
+        heldLeases = null;
+      },
+      getVerifyCount() {
+        return verifyCount;
+      },
+      setPauseOnVerifySeq(seq) {
+        pauseOnVerifySeq = seq;
+        releaseVerify = null;
+      },
+      getReleaseVerify() {
+        return releaseVerify;
+      },
+      getLeasesCompletedCount() {
+        return leasesCompletedCount;
+      },
+    };
+  }
+
+  // Sub-case (i): Delayed rev 1 GET without Approve clicked for B.
+  {
+    const h = await mountHarness();
+    const refInput = h.elements.get("lease-pairing-ref-input");
+    const summaryEl = h.elements.get("lease-proposal-summary");
+    const confirmBox = h.elements.get("lease-approve-confirm");
+    const vaultMetaEl = h.elements.get("vault-meta");
+    const vaultSlotsEl = h.elements.get("vault-slots-list");
+    const errorEl = h.elements.get("vault-error");
+
+    h.setHoldManifestAfterApproveA(true);
+    refInput.value = pairingRefA;
+    h.elements.get("lease-lookup-btn").click();
+    await waitForCondition(
+      () => summaryEl.textContent.includes("broker-client-r3-a"),
+      "proposal A displayed for sub-case (i)",
+      h.elements,
+    );
+    confirmBox.checked = true;
+    h.elements.get("lease-approve-btn").click();
+    await waitForCondition(
+      () => h.getHeldManifest() !== null && h.getHeldManifest().rev === 1,
+      "approval A returned 201 and its rev 1 manifest GET is held",
+      h.elements,
+    );
+    assert.equal(h.approveRequests.length, 1, "approval A posted HTTP 201");
+    assert.equal(h.approveRequests[0].pairing_ref, pairingRefA);
+
+    // Advance mock vault to epoch 1, rev 2 (added passkey slot, same grant) and look up B.
+    h.setRevision(2);
+    refInput.value = pairingRefB;
+    refInput.dispatch("input");
+    h.elements.get("lease-lookup-btn").click();
+    await waitForCondition(
+      () => summaryEl.textContent.includes("broker-client-r3-b") && vaultMetaEl.textContent.includes("rev 2"),
+      "proposal B looked up at rev 2",
+      h.elements,
+    );
+    assert.equal(vaultSlotsEl.textContent.includes("2 passkey slot(s)"), true, "rev 2 slot count rendered");
+    confirmBox.checked = true;
+
+    // Deliver A's delayed rev 1 manifest response and wait for A's subsequent GET /leases/v1.
+    const leasesBefore = h.getLeasesCompletedCount();
+    const releaseRev1 = h.getHeldManifest().release;
+    h.clearHeldManifest();
+    releaseRev1();
+    await waitForCondition(
+      () => h.getLeasesCompletedCount() >= leasesBefore + 1,
+      "approval A follow-up GET /leases/v1 completed after delayed rev 1 manifest",
+      h.elements,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(vaultMetaEl.textContent.includes("rev 2"), true, "delayed rev 1 GET must NOT roll back vault-meta from rev 2");
+    assert.equal(vaultSlotsEl.textContent.includes("2 passkey slot(s)"), true, "delayed rev 1 GET must NOT roll back slot list");
+    assert.equal(refInput.value, pairingRefB, "B pairing ref must survive delayed rev 1 GET");
+    assert.equal(summaryEl.textContent.includes("broker-client-r3-b"), true, "B proposal summary must survive delayed rev 1 GET");
+    assert.equal(confirmBox.checked, true, "B confirmation checkbox must stay checked after delayed rev 1 GET");
+    assert.equal(errorEl.textContent, "", "no error should be reported");
+    assert.equal(
+      h.elements.get("lease-active-list").textContent.includes("broker-client-r3-a"),
+      true,
+      "approval A follow-up active lease refresh must still render lease A",
+    );
+
+    // Sub-case (iii): Genuine forward change control (rev 2 -> rev 3 MUST advance vault-meta and clear confirmation).
+    h.setRevision(3);
+    h.elements.get("lease-refresh-btn").click();
+    await waitForCondition(
+      () => vaultMetaEl.textContent.includes("rev 3"),
+      "genuinely newer manifest refresh advanced vault-meta to rev 3",
+      h.elements,
+    );
+    assert.equal(vaultSlotsEl.textContent.includes("3 passkey slot(s)"), true, "rev 3 slot count rendered");
+    assert.equal(
+      confirmBox.checked,
+      false,
+      "genuine forward rev 3 refresh MUST still clear lease-approve-confirm",
+    );
+
+    // Also verify out-of-order GET /leases/v1 responses cannot overwrite a newer lease list.
+    const olderLeases = [
+      {
+        lease_id: leaseIdA,
+        client_id: "broker-client-r3-older-stale",
+        provider: "google",
+        account: "lease-r3@example.test",
+        max_calls: 5,
+        used_calls: 0,
+        expires_at: new Date(deadline * 1000).toISOString(),
+      },
+    ];
+    const newerLeases = [
+      {
+        lease_id: leaseIdB,
+        client_id: "broker-client-r3-newer-fresh",
+        provider: "google",
+        account: "lease-r3@example.test",
+        max_calls: 5,
+        used_calls: 1,
+        expires_at: new Date(deadline * 1000).toISOString(),
+      },
+    ];
+    h.setActiveLeases(olderLeases);
+    h.setHoldNextLeases(true);
+    h.elements.get("lease-refresh-btn").click();
+    await waitForCondition(
+      () => h.getHeldLeases() !== null,
+      "older GET /leases/v1 held in flight",
+      h.elements,
+    );
+    h.setActiveLeases(newerLeases);
+    h.elements.get("lease-refresh-btn").click();
+    await waitForCondition(
+      () => h.elements.get("lease-active-list").textContent.includes("broker-client-r3-newer-fresh"),
+      "newer GET /leases/v1 rendered",
+      h.elements,
+    );
+    const leasesBeforeStaleRelease = h.getLeasesCompletedCount();
+    const releaseStaleLeases = h.getHeldLeases().release;
+    h.clearHeldLeases();
+    releaseStaleLeases();
+    await waitForCondition(
+      () => h.getLeasesCompletedCount() >= leasesBeforeStaleRelease + 1,
+      "older GET /leases/v1 resolved after newer list",
+      h.elements,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(
+      h.elements.get("lease-active-list").textContent.includes("broker-client-r3-newer-fresh"),
+      true,
+      "stale GET /leases/v1 must NOT overwrite newer active lease list",
+    );
+    assert.equal(
+      h.elements.get("lease-active-list").textContent.includes("broker-client-r3-older-stale"),
+      false,
+      "stale GET /leases/v1 client must not appear in newer list",
+    );
+  }
+
+  // Sub-case (ii): Delayed rev 1 GET while B's Approve verification is paused -> B succeeds with HTTP 201 at rev 2.
+  {
+    const h = await mountHarness();
+    const refInput = h.elements.get("lease-pairing-ref-input");
+    const summaryEl = h.elements.get("lease-proposal-summary");
+    const confirmBox = h.elements.get("lease-approve-confirm");
+    const vaultMetaEl = h.elements.get("vault-meta");
+    const vaultSlotsEl = h.elements.get("vault-slots-list");
+    const errorEl = h.elements.get("vault-error");
+
+    h.setHoldManifestAfterApproveA(true);
+    refInput.value = pairingRefA;
+    h.elements.get("lease-lookup-btn").click();
+    await waitForCondition(
+      () => summaryEl.textContent.includes("broker-client-r3-a"),
+      "proposal A displayed for sub-case (ii)",
+      h.elements,
+    );
+    confirmBox.checked = true;
+    h.elements.get("lease-approve-btn").click();
+    await waitForCondition(
+      () => h.getHeldManifest() !== null && h.getHeldManifest().rev === 1,
+      "approval A returned 201 and its rev 1 manifest GET is held",
+      h.elements,
+    );
+
+    h.setRevision(2);
+    refInput.value = pairingRefB;
+    refInput.dispatch("input");
+    h.elements.get("lease-lookup-btn").click();
+    await waitForCondition(
+      () => summaryEl.textContent.includes("broker-client-r3-b") && vaultMetaEl.textContent.includes("rev 2"),
+      "proposal B looked up at rev 2 for sub-case (ii)",
+      h.elements,
+    );
+    confirmBox.checked = true;
+
+    // Click Approve for B and pause B's first WebAuthn verification response.
+    h.setPauseOnVerifySeq(h.getVerifyCount() + 1);
+    h.elements.get("lease-approve-btn").click();
+    await waitForCondition(
+      () => typeof h.getReleaseVerify() === "function",
+      "B first WebAuthn verification paused",
+      h.elements,
+    );
+
+    // Deliver A's delayed rev 1 manifest response and wait for A's follow-up GET /leases/v1.
+    const leasesBefore = h.getLeasesCompletedCount();
+    const releaseRev1 = h.getHeldManifest().release;
+    h.clearHeldManifest();
+    releaseRev1();
+    await waitForCondition(
+      () => h.getLeasesCompletedCount() >= leasesBefore + 1,
+      "approval A follow-up GET /leases/v1 completed while B verify paused",
+      h.elements,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(vaultMetaEl.textContent.includes("rev 2"), true, "rev 2 must survive while B verify is paused");
+    assert.equal(vaultSlotsEl.textContent.includes("2 passkey slot(s)"), true, "rev 2 slots must survive while B verify is paused");
+    assert.equal(confirmBox.checked, true, "B confirmation must remain checked while B verify is paused");
+    assert.equal(errorEl.textContent, "", "delayed rev 1 GET must not abort paused B approval");
+
+    // Resume B's verification and assert B's approval POST succeeds cleanly at rev 2!
+    const releaseBVerify = h.getReleaseVerify();
+    releaseBVerify();
+    await waitForCondition(
+      () => h.approveRequests.length === 2,
+      "proposal B approval POST succeeded after resuming verification",
+      h.elements,
+    );
+    await waitForCondition(
+      () => h.elements.get("lease-active-list").textContent.includes("broker-client-r3-b"),
+      "active leases list refreshed with lease B",
+      h.elements,
+    );
+    assert.equal(errorEl.textContent, "", "B approval must complete with zero error");
+    assert.equal(h.approveRequests[1].pairing_ref, pairingRefB, "second approval POST must be for proposal B");
+    assert.equal(h.approveRequests[1].expected_revision, 2, "B approval POST must bind expected_revision=2");
+    assert.equal(
+      h.offerRequests[h.offerRequests.length - 1].expected_revision,
+      2,
+      "B offer POST must bind expected_revision=2",
+    );
+    assert.equal(vaultMetaEl.textContent.includes("rev 2"), true, "vault-meta must remain at rev 2 after B approval");
+  }
+
+  // Direct client-level check against the committed bundle: superseded loadManifest() returns null and preserves cachedManifest rev 2.
+  {
+    const { window, document, elements } = makeTemplateDOM();
+    let manifestCall = 0;
+    let releaseFirstManifest = null;
+    window.fetch = async (url) => {
+      if (url === "/vault/v1/session") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            authenticated: true,
+            subject: "user-lease-r3",
+            csrf_token: "csrf-lease-r3-client",
+            scopes: ["workit:read"],
+          }),
+        };
+      }
+      if (url === "/vault/v1/manifest") {
+        manifestCall += 1;
+        if (manifestCall === 1) {
+          const rev1 = buildManifestForRevision(1);
+          await new Promise((resolve) => {
+            releaseFirstManifest = resolve;
+          });
+          return { ok: true, status: 200, json: async () => rev1 };
+        }
+        return { ok: true, status: 200, json: async () => buildManifestForRevision(2) };
+      }
+      throw new Error("unexpected fetch " + url);
+    };
+    const shell = vault.createVaultShell({
+      window,
+      document,
+      fetch: window.fetch,
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+    });
+    const client = vault.createVaultClient(shell, { pinnedTrustSet: vault.getPinnedGuestTrustSet() });
+    await shell.loadSession();
+
+    const pRev1 = client.loadManifest();
+    await waitForCondition(() => typeof releaseFirstManifest === "function", "first loadManifest in flight", elements);
+    const rev2 = await client.loadManifest();
+    assert.equal(rev2.vault.revision, 2, "newer loadManifest returns rev 2");
+    assert.equal(client.getManifest().vault.revision, 2, "client cachedManifest is rev 2");
+
+    releaseFirstManifest();
+    const staleResult = await pRev1;
+    assert.equal(staleResult, null, "superseded loadManifest must return null");
+    assert.equal(client.getManifest().vault.revision, 2, "superseded loadManifest must leave cachedManifest at rev 2");
+    assert.equal(
+      elements.get("vault-meta").textContent.includes("rev 2"),
+      true,
+      "superseded loadManifest must leave vault-meta at rev 2",
+    );
+  }
+});
