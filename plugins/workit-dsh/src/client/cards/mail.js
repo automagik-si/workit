@@ -152,7 +152,6 @@ export function createMailCard() {
         )
         const account = firstString(obj.account, args.account)
         const truncated = obj.truncated === true || obj.complete === false
-        const hint = firstString(obj.hint)
 
         return h(
           Card,
@@ -202,10 +201,10 @@ export function createMailCard() {
             : !isError
               ? h('div', { style: styles.muted }, done ? 'No messages found.' : 'Loading messages…')
               : null,
-          truncated && hint
-            ? h('div', { style: styles.muted }, truncateText(hint, 180))
+          !isError && truncated && !hasMore
+            ? h('div', { style: styles.muted }, 'More results available')
             : null,
-          hasMore
+          !isError && hasMore
             ? h('div', { style: styles.muted }, 'More results available (paginated)')
             : null,
         )

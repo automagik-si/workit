@@ -14,7 +14,7 @@ import {
   truncateText,
 } from '../payload.js'
 import { firstValidGoogleDocsUrl, GOOGLE_DOCS_ALLOWED_HOSTS } from '../safe-url.js'
-import { Card, ErrorBanner, h, PreviewButton, SafeExternalLink, styles } from '../ui.js'
+import { Badge, Card, ErrorBanner, h, PreviewButton, SafeExternalLink, styles } from '../ui.js'
 import {
   extractMirrorPathFromPayload,
   isPreviewableDocPath,
@@ -363,7 +363,10 @@ function DocxDiffCard({ omni, cardProps }) {
   } = state
 
   const diffs = normalizeDiffItems(obj, args)
-  const warnings = asArray(obj.validation_warnings || obj.warnings).filter((w) => typeof w === 'string' && w.trim())
+  const validationWarningsCount = asArray(obj.validation_warnings).filter(
+    (w) => typeof w === 'string' && w.trim(),
+  ).length
+  const warningsCount = asArray(obj.warnings).filter((w) => typeof w === 'string' && w.trim()).length
 
   const uploadSucceeded = Boolean(done && !isError && firstString(obj.file_id, obj.id))
   const fetchSucceeded = Boolean(done && !isError && firstString(obj.artifact_id))
@@ -421,7 +424,12 @@ function DocxDiffCard({ omni, cardProps }) {
     metaParts.push(`${Number(obj.comments_count)} comments`)
   }
 
-  const hasContent = metaParts.length > 0 || diffs.length > 0 || Boolean(relPath) || Boolean(googleDocsLink)
+  const hasContent =
+    metaParts.length > 0 ||
+    diffs.length > 0 ||
+    Boolean(relPath) ||
+    Boolean(googleDocsLink) ||
+    (!isError && (validationWarningsCount > 0 || warningsCount > 0))
 
   return h(
     Card,
@@ -468,11 +476,22 @@ function DocxDiffCard({ omni, cardProps }) {
       : !isError && !hasContent
         ? h('div', { style: styles.muted }, done ? 'No document details returned.' : 'Working on document…')
         : null,
-    warnings.length > 0
+    !isError && (validationWarningsCount > 0 || warningsCount > 0)
       ? h(
           'div',
-          { style: styles.muted },
-          `Warnings: ${truncateText(warnings.slice(0, 2).join('; '), 180)}`,
+          { style: styles.actionsRow },
+          validationWarningsCount > 0
+            ? h(Badge, {
+                label: `${validationWarningsCount} validation warning${validationWarningsCount === 1 ? '' : 's'}`,
+                tone: 'warning',
+              })
+            : null,
+          warningsCount > 0
+            ? h(Badge, {
+                label: `${warningsCount} warning${warningsCount === 1 ? '' : 's'}`,
+                tone: 'warning',
+              })
+            : null,
         )
       : null,
     relPath || googleDocsLink

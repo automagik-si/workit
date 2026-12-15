@@ -2053,7 +2053,10 @@ function DocxDiffCard({ omni: omni2, cardProps }) {
     sessionId
   } = state;
   const diffs = normalizeDiffItems(obj, args);
-  const warnings = asArray(obj.validation_warnings || obj.warnings).filter((w) => typeof w === "string" && w.trim());
+  const validationWarningsCount = asArray(obj.validation_warnings).filter(
+    (w) => typeof w === "string" && w.trim()
+  ).length;
+  const warningsCount = asArray(obj.warnings).filter((w) => typeof w === "string" && w.trim()).length;
   const uploadSucceeded = Boolean(done && !isError && firstString(obj.file_id, obj.id));
   const fetchSucceeded = Boolean(done && !isError && firstString(obj.artifact_id));
   const titleByTool = {
@@ -2104,7 +2107,7 @@ function DocxDiffCard({ omni: omni2, cardProps }) {
   if (Number.isFinite(Number(obj.comments_count)) && Number(obj.comments_count) > 0) {
     metaParts.push(`${Number(obj.comments_count)} comments`);
   }
-  const hasContent = metaParts.length > 0 || diffs.length > 0 || Boolean(relPath) || Boolean(googleDocsLink);
+  const hasContent = metaParts.length > 0 || diffs.length > 0 || Boolean(relPath) || Boolean(googleDocsLink) || !isError && (validationWarningsCount > 0 || warningsCount > 0);
   return h(
     Card,
     {
@@ -2136,10 +2139,17 @@ function DocxDiffCard({ omni: omni2, cardProps }) {
         )
       )
     ) : !isError && !hasContent ? h("div", { style: styles.muted }, done ? "No document details returned." : "Working on document…") : null,
-    warnings.length > 0 ? h(
+    !isError && (validationWarningsCount > 0 || warningsCount > 0) ? h(
       "div",
-      { style: styles.muted },
-      `Warnings: ${truncateText(warnings.slice(0, 2).join("; "), 180)}`
+      { style: styles.actionsRow },
+      validationWarningsCount > 0 ? h(Badge, {
+        label: `${validationWarningsCount} validation warning${validationWarningsCount === 1 ? "" : "s"}`,
+        tone: "warning"
+      }) : null,
+      warningsCount > 0 ? h(Badge, {
+        label: `${warningsCount} warning${warningsCount === 1 ? "" : "s"}`,
+        tone: "warning"
+      }) : null
     ) : null,
     relPath || googleDocsLink ? h(
       "div",
@@ -2716,7 +2726,6 @@ function createMailCard() {
         );
         const account = firstString(obj.account, args.account);
         const truncated = obj.truncated === true || obj.complete === false;
-        const hint = firstString(obj.hint);
         return h(
           Card,
           {
@@ -2753,8 +2762,8 @@ function createMailCard() {
               )
             )
           ) : !isError ? h("div", { style: styles.muted }, done ? "No messages found." : "Loading messages…") : null,
-          truncated && hint ? h("div", { style: styles.muted }, truncateText(hint, 180)) : null,
-          hasMore ? h("div", { style: styles.muted }, "More results available (paginated)") : null
+          !isError && truncated && !hasMore ? h("div", { style: styles.muted }, "More results available") : null,
+          !isError && hasMore ? h("div", { style: styles.muted }, "More results available (paginated)") : null
         );
       } catch {
         return null;
@@ -2802,7 +2811,7 @@ function isRosterEntryWritable(entry) {
   if (entry.writable === false || entry.canSend === false || entry.can_send === false) {
     return false;
   }
-  if (entry.readOnly === true || entry.readonly === true || entry.read_only === true || entry.disabled === true) {
+  if (Boolean(entry.readOnly) || Boolean(entry.readonly) || Boolean(entry.read_only) || Boolean(entry.disabled)) {
     return false;
   }
   const status = firstString(entry.status, entry.state).toLowerCase();
@@ -2891,9 +2900,34 @@ function computePreviewFingerprint(opId, obj, args, callId) {
   };
   return fnv1aHex(JSON.stringify(payload));
 }
+var NEGATIVE_WRITE_OUTCOMES = /* @__PURE__ */ new Set([
+  "rejected",
+  "failed",
+  "error",
+  "not_sent",
+  "not_applied",
+  "not_created",
+  "cancelled",
+  "canceled",
+  "denied",
+  "aborted"
+]);
+var TERMINAL_APPROVAL_STATUSES = /* @__PURE__ */ new Set([
+  "expired",
+  "resolved",
+  "allowed",
+  "rejected",
+  "canceled",
+  "cancelled",
+  "denied",
+  "completed",
+  "closed"
+]);
 function resolveWriteOutcome(toolName, data, args, done, isError) {
   const outcome = firstString(data.outcome).toLowerCase();
+  const hasRawOutcome = data.outcome !== void 0 && data.outcome !== null && data.outcome !== "";
   const hasStructuredError = Boolean(data.error);
+  const requestDryRun = args.dry_run === true || args.dry_run === "true";
   if (outcome === "applied") {
     if (isError || hasStructuredError) {
       return {
@@ -2913,7 +2947,7 @@ function resolveWriteOutcome(toolName, data, args, done, isError) {
         needsReconcile: false
       };
     }
-    if (toolName === "workit_apply" && data.dry_run !== true && args.dry_run !== true) {
+    if (toolName === "workit_apply" && data.dry_run === false && !requestDryRun) {
       return {
         key: "executed",
         label: "Executed",
@@ -2939,7 +2973,7 @@ function resolveWriteOutcome(toolName, data, args, done, isError) {
       needsReconcile: true
     };
   }
-  if (isError || hasStructuredError || outcome === "rejected" || outcome === "failed" || outcome === "error") {
+  if (isError || hasStructuredError || NEGATIVE_WRITE_OUTCOMES.has(outcome)) {
     return {
       key: "failed",
       label: "Failed",
@@ -2948,7 +2982,7 @@ function resolveWriteOutcome(toolName, data, args, done, isError) {
       needsReconcile: false
     };
   }
-  if (toolName === "workit_apply" && (data.dry_run === true || !done && args.dry_run === true)) {
+  if (toolName === "workit_apply" && (data.dry_run === true || !done && requestDryRun)) {
     return {
       key: "dry_run",
       label: "Dry Run",
@@ -2966,7 +3000,16 @@ function resolveWriteOutcome(toolName, data, args, done, isError) {
       needsReconcile: false
     };
   }
-  if (toolName === "gmail_send" && (Boolean(firstString(data.message_id, data.id)) || data.sent === true)) {
+  if (outcome || hasRawOutcome) {
+    return {
+      key: "unverified",
+      label: "Unverified",
+      tone: "neutral",
+      isDryRun: false,
+      needsReconcile: false
+    };
+  }
+  if (toolName === "gmail_send" && Boolean(firstString(data.message_id, data.id))) {
     return {
       key: "executed",
       label: "Executed",
@@ -2975,7 +3018,7 @@ function resolveWriteOutcome(toolName, data, args, done, isError) {
       needsReconcile: false
     };
   }
-  if (toolName === "calendar_create_event" && (Boolean(firstString(isPlainObject(data.event) ? data.event.id : "", data.event_id, data.id)) || data.created === true)) {
+  if (toolName === "calendar_create_event" && Boolean(firstString(isPlainObject(data.event) ? data.event.id : "", data.id))) {
     return {
       key: "executed",
       label: "Executed",
@@ -3056,12 +3099,12 @@ function resolveAnswerableApproval(safeProps, sessionId, callId) {
     if (!id) {
       continue;
     }
-    if (candidate.answerable === false || candidate.resolved === true || candidate.answered === true) {
+    if (candidate.answerable !== true || candidate.resolved === true || candidate.answered === true || candidate.expired === true) {
       continue;
     }
-    const status = firstString(candidate.status, candidate.state).toLowerCase();
-    const isPendingOrAnswerable = candidate.answerable === true || candidate.pending === true || status === "pending";
-    if (!isPendingOrAnswerable) {
+    const status = firstString(candidate.status).toLowerCase();
+    const state = firstString(candidate.state).toLowerCase();
+    if (status && TERMINAL_APPROVAL_STATUSES.has(status) || state && TERMINAL_APPROVAL_STATUSES.has(state)) {
       continue;
     }
     const apprCallId = firstString(

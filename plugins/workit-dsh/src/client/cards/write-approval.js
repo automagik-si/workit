@@ -58,7 +58,12 @@ function isRosterEntryWritable(entry) {
   if (entry.writable === false || entry.canSend === false || entry.can_send === false) {
     return false
   }
-  if (entry.readOnly === true || entry.readonly === true || entry.read_only === true || entry.disabled === true) {
+  if (
+    Boolean(entry.readOnly) ||
+    Boolean(entry.readonly) ||
+    Boolean(entry.read_only) ||
+    Boolean(entry.disabled)
+  ) {
     return false
   }
   const status = firstString(entry.status, entry.state).toLowerCase()
@@ -163,9 +168,36 @@ function computePreviewFingerprint(opId, obj, args, callId) {
   return fnv1aHex(JSON.stringify(payload))
 }
 
+const NEGATIVE_WRITE_OUTCOMES = new Set([
+  'rejected',
+  'failed',
+  'error',
+  'not_sent',
+  'not_applied',
+  'not_created',
+  'cancelled',
+  'canceled',
+  'denied',
+  'aborted',
+])
+
+const TERMINAL_APPROVAL_STATUSES = new Set([
+  'expired',
+  'resolved',
+  'allowed',
+  'rejected',
+  'canceled',
+  'cancelled',
+  'denied',
+  'completed',
+  'closed',
+])
+
 function resolveWriteOutcome(toolName, data, args, done, isError) {
   const outcome = firstString(data.outcome).toLowerCase()
+  const hasRawOutcome = data.outcome !== undefined && data.outcome !== null && data.outcome !== ''
   const hasStructuredError = Boolean(data.error)
+  const requestDryRun = args.dry_run === true || args.dry_run === 'true'
 
   // Precedence 1: definitive `applied` outcome (never invert to Failed even if response read failed).
   if (outcome === 'applied') {
@@ -187,7 +219,7 @@ function resolveWriteOutcome(toolName, data, args, done, isError) {
         needsReconcile: false,
       }
     }
-    if (toolName === 'workit_apply' && data.dry_run !== true && args.dry_run !== true) {
+    if (toolName === 'workit_apply' && data.dry_run === false && !requestDryRun) {
       return {
         key: 'executed',
         label: 'Executed',
@@ -216,14 +248,8 @@ function resolveWriteOutcome(toolName, data, args, done, isError) {
     }
   }
 
-  // Precedence 3: explicit error or rejected/failed write.
-  if (
-    isError ||
-    hasStructuredError ||
-    outcome === 'rejected' ||
-    outcome === 'failed' ||
-    outcome === 'error'
-  ) {
+  // Precedence 3: explicit error or negative/failed write outcome.
+  if (isError || hasStructuredError || NEGATIVE_WRITE_OUTCOMES.has(outcome)) {
     return {
       key: 'failed',
       label: 'Failed',
@@ -234,7 +260,7 @@ function resolveWriteOutcome(toolName, data, args, done, isError) {
   }
 
   // Precedence 4: workit_apply dry-run preview (only workit_apply supports dry_run).
-  if (toolName === 'workit_apply' && (data.dry_run === true || (!done && args.dry_run === true))) {
+  if (toolName === 'workit_apply' && (data.dry_run === true || (!done && requestDryRun))) {
     return {
       key: 'dry_run',
       label: 'Dry Run',
@@ -255,7 +281,17 @@ function resolveWriteOutcome(toolName, data, args, done, isError) {
   }
 
   // Precedence 5: affirmative tool-specific success evidence (done && !isError).
-  if (toolName === 'gmail_send' && (Boolean(firstString(data.message_id, data.id)) || data.sent === true)) {
+  // Reject any unrecognized non-empty outcome before checking IDs.
+  if (outcome || hasRawOutcome) {
+    return {
+      key: 'unverified',
+      label: 'Unverified',
+      tone: 'neutral',
+      isDryRun: false,
+      needsReconcile: false,
+    }
+  }
+  if (toolName === 'gmail_send' && Boolean(firstString(data.message_id, data.id))) {
     return {
       key: 'executed',
       label: 'Executed',
@@ -266,8 +302,7 @@ function resolveWriteOutcome(toolName, data, args, done, isError) {
   }
   if (
     toolName === 'calendar_create_event' &&
-    (Boolean(firstString(isPlainObject(data.event) ? data.event.id : '', data.event_id, data.id)) ||
-      data.created === true)
+    Boolean(firstString(isPlainObject(data.event) ? data.event.id : '', data.id))
   ) {
     return {
       key: 'executed',
@@ -360,13 +395,20 @@ function resolveAnswerableApproval(safeProps, sessionId, callId) {
     if (!id) {
       continue
     }
-    if (candidate.answerable === false || candidate.resolved === true || candidate.answered === true) {
+    if (
+      candidate.answerable !== true ||
+      candidate.resolved === true ||
+      candidate.answered === true ||
+      candidate.expired === true
+    ) {
       continue
     }
-    const status = firstString(candidate.status, candidate.state).toLowerCase()
-    const isPendingOrAnswerable =
-      candidate.answerable === true || candidate.pending === true || status === 'pending'
-    if (!isPendingOrAnswerable) {
+    const status = firstString(candidate.status).toLowerCase()
+    const state = firstString(candidate.state).toLowerCase()
+    if (
+      (status && TERMINAL_APPROVAL_STATUSES.has(status)) ||
+      (state && TERMINAL_APPROVAL_STATUSES.has(state))
+    ) {
       continue
     }
     const apprCallId = firstString(

@@ -619,6 +619,104 @@ test('all 6 card families never leak sensitive JSON fields or free-form error te
       }
     }
   }
+
+  // R3-3: Mail hint and DOCX warnings/validation_warnings must NEVER print free-form text (success OR failure),
+  // and must suppress summaries completely on failure while showing fixed safe summaries on success.
+  const syntheticR3Diagnostic = 'Provider returned {"client_secret":"SYNTHETIC_R3"}'
+  const mailSearchCard = host.findCard('mcp__workit__gmail_search')
+  const docxInspectCard = host.findCard('mcp__workit__workit_docx_inspect')
+  const docxReplaceCard = host.findCard('mcp__workit__workit_docx_track_replace')
+
+  const failedMailHintEl = mailSearchCard.render({
+    tool: 'mcp__workit__gmail_search',
+    call: { name: 'mcp__workit__gmail_search', callId: 'r3-mail-err', isError: true },
+    sessionId: 'sess-r3',
+    done: true,
+    content: JSON.stringify({
+      truncated: true,
+      hint: syntheticR3Diagnostic,
+      error: { code: 'provider_error', message: syntheticR3Diagnostic },
+    }),
+  })
+  const failedMailHintText = host.flattenText(failedMailHintEl)
+  assert.ok(!failedMailHintText.includes('SYNTHETIC_R3'), `failed gmail_search must never render hint: ${failedMailHintText}`)
+  assert.ok(!failedMailHintText.includes('More results available'), 'failed gmail_search must suppress truncation summary')
+  assert.ok(failedMailHintText.includes('provider_error'))
+
+  const okMailHintEl = mailSearchCard.render({
+    tool: 'mcp__workit__gmail_search',
+    call: { name: 'mcp__workit__gmail_search', callId: 'r3-mail-ok', isError: false },
+    sessionId: 'sess-r3',
+    done: true,
+    content: JSON.stringify({
+      truncated: true,
+      hint: syntheticR3Diagnostic,
+      messages: [{ id: 'm1', subject: 'Hello', from: 'ops@example.com' }],
+    }),
+  })
+  const okMailHintText = host.flattenText(okMailHintEl)
+  assert.ok(!okMailHintText.includes('SYNTHETIC_R3'), `gmail_search must never render free-form hint: ${okMailHintText}`)
+  assert.ok(okMailHintText.includes('More results available'), 'truncated gmail_search must render fixed safe summary')
+
+  const failedInspectWarnEl = docxInspectCard.render({
+    tool: 'mcp__workit__workit_docx_inspect',
+    call: { name: 'mcp__workit__workit_docx_inspect', callId: 'r3-inspect-err', isError: true },
+    sessionId: 'sess-r3',
+    done: true,
+    content: JSON.stringify({
+      filename: 'contract.docx',
+      warnings: [syntheticR3Diagnostic],
+      error: { code: 'provider_error', message: syntheticR3Diagnostic },
+    }),
+  })
+  const failedInspectWarnText = host.flattenText(failedInspectWarnEl)
+  assert.ok(!failedInspectWarnText.includes('SYNTHETIC_R3'), `failed workit_docx_inspect must never render warnings: ${failedInspectWarnText}`)
+  assert.ok(!failedInspectWarnText.includes('warning'), 'failed workit_docx_inspect must suppress warning badge')
+  assert.ok(failedInspectWarnText.includes('provider_error'))
+
+  const okInspectWarnEl = docxInspectCard.render({
+    tool: 'mcp__workit__workit_docx_inspect',
+    call: { name: 'mcp__workit__workit_docx_inspect', callId: 'r3-inspect-ok', isError: false },
+    sessionId: 'sess-r3',
+    done: true,
+    content: JSON.stringify({
+      filename: 'contract.docx',
+      warnings: [syntheticR3Diagnostic],
+    }),
+  })
+  const okInspectWarnText = host.flattenText(okInspectWarnEl)
+  assert.ok(!okInspectWarnText.includes('SYNTHETIC_R3'), `workit_docx_inspect must never render free-form warning text: ${okInspectWarnText}`)
+  assert.ok(okInspectWarnText.includes('1 warning'), `workit_docx_inspect must render safe warning count badge: ${okInspectWarnText}`)
+
+  const failedReplaceWarnEl = docxReplaceCard.render({
+    tool: 'mcp__workit__workit_docx_track_replace',
+    call: { name: 'mcp__workit__workit_docx_track_replace', callId: 'r3-replace-err', isError: true },
+    sessionId: 'sess-r3',
+    done: true,
+    content: JSON.stringify({
+      filename: 'contract.docx',
+      validation_warnings: [syntheticR3Diagnostic],
+      error: { code: 'provider_error', message: syntheticR3Diagnostic },
+    }),
+  })
+  const failedReplaceWarnText = host.flattenText(failedReplaceWarnEl)
+  assert.ok(!failedReplaceWarnText.includes('SYNTHETIC_R3'), `failed workit_docx_track_replace must never render validation_warnings: ${failedReplaceWarnText}`)
+  assert.ok(!failedReplaceWarnText.includes('warning'), 'failed workit_docx_track_replace must suppress warning badge')
+  assert.ok(failedReplaceWarnText.includes('provider_error'))
+
+  const okReplaceWarnEl = docxReplaceCard.render({
+    tool: 'mcp__workit__workit_docx_track_replace',
+    call: { name: 'mcp__workit__workit_docx_track_replace', callId: 'r3-replace-ok', isError: false },
+    sessionId: 'sess-r3',
+    done: true,
+    content: JSON.stringify({
+      filename: 'contract.docx',
+      validation_warnings: [syntheticR3Diagnostic, 'second warning'],
+    }),
+  })
+  const okReplaceWarnText = host.flattenText(okReplaceWarnEl)
+  assert.ok(!okReplaceWarnText.includes('SYNTHETIC_R3'), `workit_docx_track_replace must never render free-form validation_warnings: ${okReplaceWarnText}`)
+  assert.ok(okReplaceWarnText.includes('2 validation warnings'), `workit_docx_track_replace must render safe validation warning count badge: ${okReplaceWarnText}`)
 })
 
 test('write card honors 2-arg actions.send, reject on answerApproval, affirmative success evidence, and real DSH getters', async () => {
@@ -754,6 +852,31 @@ test('write card honors 2-arg actions.send, reject on answerApproval, affirmativ
     'Confirm & Execute must be omitted for non-writable roster',
   )
 
+  // R3-1: Host roster.readOnly is a non-empty reason string (or null); any truthy readOnly must hide Confirm & Execute.
+  const sentBeforeReadOnly = sentCalls.length
+  const reasonReadOnlyRosterEl = buildDryRunRender('call-dry-ro-reason', 'Change', {
+    roster: { readOnly: 'The Bot team is read-only while the update is being checked.' },
+  })
+  assert.equal(
+    host.collectElements(reasonReadOnlyRosterEl, (el) => el.type === 'button' && el.props?.['data-workit-action'] === 'confirm-execute-write').length,
+    0,
+    'Confirm & Execute must be hidden when roster.readOnly is a non-empty reason string',
+  )
+  assert.equal(sentCalls.length, sentBeforeReadOnly, 'read-only reason string roster must emit 0 sends')
+
+  const nullReadOnlyRosterEl = buildDryRunRender('call-dry-ro-null', 'Change', {
+    roster: { readOnly: null },
+  })
+  const nullReadOnlyButtons = host.collectElements(
+    nullReadOnlyRosterEl,
+    (el) => el.type === 'button' && el.props?.['data-workit-action'] === 'confirm-execute-write',
+  )
+  assert.equal(
+    nullReadOnlyButtons.length,
+    1,
+    'Confirm & Execute must be shown when roster.readOnly is null',
+  )
+
   // Finding 2: bare call.approvalId without an answerable host approval object bound to (callId, sessionId)
   // must NOT render approval buttons (leave native host UI in charge).
   const unboundApprovalEl = card.render({
@@ -775,16 +898,41 @@ test('write card honors 2-arg actions.send, reject on answerApproval, affirmativ
     'bare call.approvalId without bound answerable approval must not render buttons',
   )
 
-  // Mismatched sessionId or answerable: false must also omit approval buttons.
-  const mismatchedApprovalEl = card.render({
-    tool: 'mcp__workit__gmail_send',
-    call: { name: 'mcp__workit__gmail_send', callId: 'call-appr-1' },
-    sessionId: 'sess-A',
-    approval: { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-OTHER', status: 'pending', answerable: true },
-    done: false,
-    actions: { answerApproval() {} },
-  })
-  assert.equal(host.collectElements(mismatchedApprovalEl, (el) => el.type === 'button').length, 0)
+  // Mismatched sessionId, missing answerable, explicit answerable: false, or terminal status must omit approval buttons.
+  const nonAnswerableApprovals = [
+    { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-OTHER', status: 'pending', answerable: true },
+    { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', status: 'pending' },
+    { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', pending: true },
+    { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', status: 'pending', answerable: false },
+    { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', status: 'expired', answerable: true },
+    { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', status: 'resolved', answerable: true },
+    { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', status: 'allowed', answerable: true },
+    { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', status: 'rejected', answerable: true },
+    { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', status: 'canceled', answerable: true },
+    { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', status: 'cancelled', answerable: true },
+    { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', status: 'denied', answerable: true },
+    { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', status: 'completed', answerable: true },
+    { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', status: 'closed', answerable: true },
+  ]
+  for (const approval of nonAnswerableApprovals) {
+    const blockedApprovalEl = card.render({
+      tool: 'mcp__workit__gmail_send',
+      call: { name: 'mcp__workit__gmail_send', callId: 'call-appr-1' },
+      sessionId: 'sess-A',
+      approval,
+      done: false,
+      actions: {
+        answerApproval() {
+          throw new Error('must not be called for non-answerable or terminal approval')
+        },
+      },
+    })
+    assert.equal(
+      host.collectElements(blockedApprovalEl, (el) => el.type === 'button').length,
+      0,
+      `approval ${JSON.stringify(approval)} must render 0 buttons`,
+    )
+  }
 
   // Real answerable host approval bound to exact (callId, sessionId) emits 'allow' and 'reject' (NEVER 'deny').
   const approvalAnswers = []
@@ -833,9 +981,21 @@ test('write card honors 2-arg actions.send, reject on answerApproval, affirmativ
     { tool: 'mcp__workit__workit_apply', done: true, content: '', argValue: { op: 'docs.documents.batchUpdate', dry_run: true }, expectNot: 'Executed', expectHas: 'Unverified' },
     { tool: 'mcp__workit__workit_apply', done: true, content: '{}', argValue: { op: 'docs.documents.batchUpdate', dry_run: false }, expectNot: 'Executed', expectHas: 'Unverified' },
     { tool: 'mcp__workit__workit_apply', done: true, content: '{malformed', argValue: { op: 'docs.documents.batchUpdate', dry_run: false }, expectNot: 'Executed', expectHas: 'Unverified' },
+    // R3-2: strict affirmative live-write evidence (reject missing/non-boolean dry_run, conflicting request dry_run, negative/unrecognized outcomes, and weak boolean/event_id markers)
+    { tool: 'mcp__workit__workit_apply', done: true, content: JSON.stringify({ outcome: 'applied', dry_run: 'true' }), argValue: { op: 'docs.documents.batchUpdate' }, expectNot: 'Executed', expectHas: 'Unverified' },
+    { tool: 'mcp__workit__workit_apply', done: true, content: JSON.stringify({ outcome: 'applied' }), argValue: { op: 'docs.documents.batchUpdate' }, expectNot: 'Executed', expectHas: 'Unverified' },
+    { tool: 'mcp__workit__workit_apply', done: true, content: JSON.stringify({ outcome: 'applied', dry_run: false }), argValue: { op: 'docs.documents.batchUpdate', dry_run: true }, expectNot: 'Executed', expectHas: 'Unverified' },
     { tool: 'mcp__workit__gmail_send', done: true, content: '', argValue: { to: 'team@example.com' }, expectNot: 'Executed', expectHas: 'Unverified' },
     { tool: 'mcp__workit__gmail_send', done: true, content: '{}', argValue: { to: 'team@example.com' }, expectNot: 'Executed', expectHas: 'Unverified' },
+    { tool: 'mcp__workit__gmail_send', done: true, content: JSON.stringify({ sent: true }), argValue: { to: 'team@example.com' }, expectNot: 'Executed', expectHas: 'Unverified' },
+    { tool: 'mcp__workit__gmail_send', done: true, content: JSON.stringify({ outcome: 'not_sent', id: 'm' }), argValue: { to: 'team@example.com' }, expectNot: 'Executed', expectHas: 'Failed' },
+    { tool: 'mcp__workit__gmail_send', done: true, content: JSON.stringify({ outcome: 'failed', message_id: 'm' }), argValue: { to: 'team@example.com' }, expectNot: 'Executed', expectHas: 'Failed' },
+    { tool: 'mcp__workit__gmail_send', done: true, content: JSON.stringify({ outcome: 'cancelled', message_id: 'm' }), argValue: { to: 'team@example.com' }, expectNot: 'Executed', expectHas: 'Failed' },
+    { tool: 'mcp__workit__gmail_send', done: true, content: JSON.stringify({ outcome: 'queued', message_id: 'm' }), argValue: { to: 'team@example.com' }, expectNot: 'Executed', expectHas: 'Unverified' },
     { tool: 'mcp__workit__calendar_create_event', done: true, content: '{}', argValue: { summary: 'Sync' }, expectNot: 'Executed', expectHas: 'Unverified' },
+    { tool: 'mcp__workit__calendar_create_event', done: true, content: JSON.stringify({ created: true }), argValue: { summary: 'Sync' }, expectNot: 'Executed', expectHas: 'Unverified' },
+    { tool: 'mcp__workit__calendar_create_event', done: true, content: JSON.stringify({ event_id: 'x' }), argValue: { summary: 'Sync' }, expectNot: 'Executed', expectHas: 'Unverified' },
+    { tool: 'mcp__workit__calendar_create_event', done: true, content: JSON.stringify({ outcome: 'cancelled', event: { id: 'ev-1' } }), argValue: { summary: 'Sync' }, expectNot: 'Executed', expectHas: 'Failed' },
   ]
   for (const tc of nonExecutedCases) {
     const el = card.render({
