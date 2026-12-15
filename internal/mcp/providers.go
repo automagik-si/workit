@@ -200,12 +200,86 @@ func (f *providerFactory) snapshotGoogleCredential(
 	return cred, expectedGen, nil
 }
 
+func (f *providerFactory) snapshotGoogleDoctorCredential(
+	ctx context.Context,
+	tenant TenantKey,
+	account string,
+) (StoredCredential, error) {
+	if !f.providerConfigured(ProviderGoogle) {
+		return StoredCredential{}, providerNotConfiguredErr(ProviderGoogle)
+	}
+
+	targetAccount := strings.TrimSpace(account)
+	if targetAccount == "" {
+		resolved, err := f.resolveCredential(ctx, tenant, ProviderGoogle, "")
+		if err != nil {
+			return StoredCredential{}, err
+		}
+
+		targetAccount = resolved.Account
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return StoredCredential{}, fmt.Errorf("load %s credential for %s: %w", ProviderGoogle, targetAccount, ctxErr)
+	}
+
+	type snapshotResult struct {
+		cred StoredCredential
+		err  error
+	}
+
+	resCh := make(chan snapshotResult, 1)
+
+	go func() {
+		lock := f.credentialLock(tenant, ProviderGoogle, targetAccount)
+
+		lock.Lock()
+		defer lock.Unlock()
+
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			resCh <- snapshotResult{err: fmt.Errorf("load %s credential for %s: %w", ProviderGoogle, targetAccount, ctxErr)}
+			return
+		}
+
+		cred, err := f.store.Get(ctx, tenant, ProviderGoogle, targetAccount)
+		if err != nil {
+			if errors.Is(err, ErrCredentialNotFound) && strings.TrimSpace(account) == "" {
+				resCh <- snapshotResult{err: fmt.Errorf(
+					"%w (%s): connect via /connections/%s/start or workit_connect_provider",
+					errNoConnectedAccount,
+					ProviderGoogle,
+					ProviderGoogle,
+				)}
+
+				return
+			}
+
+			resCh <- snapshotResult{err: fmt.Errorf("load %s credential for %s: %w", ProviderGoogle, targetAccount, err)}
+
+			return
+		}
+
+		resCh <- snapshotResult{cred: cred}
+	}()
+
+	select {
+	case res := <-resCh:
+		return res.cred, res.err
+	case <-ctx.Done():
+		return StoredCredential{}, fmt.Errorf("load %s credential for %s: %w", ProviderGoogle, targetAccount, ctx.Err())
+	}
+}
+
 func (f *providerFactory) googleDoctorHTTPClient(
 	ctx context.Context,
 	cred StoredCredential,
 ) (*http.Client, error) {
 	if !f.providerConfigured(ProviderGoogle) {
 		return nil, providerNotConfiguredErr(ProviderGoogle)
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, fmt.Errorf("acquire google doctor access token: %w", ctxErr)
 	}
 
 	opts := []googleapi.MCPClientOption{

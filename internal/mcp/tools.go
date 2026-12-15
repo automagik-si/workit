@@ -968,7 +968,7 @@ func (r *toolRegistry) probeGoogleDoctor(ctx context.Context, tenant TenantKey, 
 	providerCtx, cancel := context.WithTimeout(ctx, r.doctorProbeTimeout())
 	defer cancel()
 
-	cred, _, err := r.providers.snapshotGoogleCredential(providerCtx, tenant, account, nil)
+	cred, err := r.providers.snapshotGoogleDoctorCredential(providerCtx, tenant, account)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("connection status check: %w", ctx.Err())
@@ -988,9 +988,14 @@ func (r *toolRegistry) probeGoogleDoctor(ctx context.Context, tenant TenantKey, 
 		}
 	}
 
-	canGmail := hasAnyGoogleScope(cred.Scopes, googleDoctorGmailScopes)
-	canDrive := hasAnyGoogleScope(cred.Scopes, googleDoctorDriveScopes)
-	canCalendar := hasAnyGoogleScope(cred.Scopes, googleDoctorCalendarScopes)
+	effectiveScopes := cred.ConfirmedScopes
+	if len(effectiveScopes) == 0 {
+		effectiveScopes = cred.Scopes
+	}
+
+	canGmail := hasAnyGoogleScope(effectiveScopes, googleDoctorGmailScopes)
+	canDrive := hasAnyGoogleScope(effectiveScopes, googleDoctorDriveScopes)
+	canCalendar := hasAnyGoogleScope(effectiveScopes, googleDoctorCalendarScopes)
 
 	res := map[string]string{
 		"gmail":    doctorStatusMissingScope,
