@@ -925,6 +925,9 @@ func (s *Server) renderLLMsTxt() string {
 	fmt.Fprintf(&b, "- **MCP Server Card**: `%s/.well-known/mcp.json`\n\n", baseURL)
 
 	b.WriteString("## Connect an MCP Client\n\n")
+	b.WriteString("### Automagik\n\n")
+	fmt.Fprintf(&b, "Enable the built-in Workit connector in **Settings > Apps** (`%s`, OAuth 2.1 via Automagik ID). Install the `@automagik/workit-dsh` visual DSH 0.3 plugin (`plugins/workit-dsh/`) for rich Gmail, Calendar, Drive, Microsoft 365, tracked-change DOCX diff, and dry-run write preview cards, plus native DSH sidebar preview for workspace-mirrored `.workit/docs/` files.\n\n", endpoint)
+
 	b.WriteString("### Claude Code\n\n```bash\n")
 	fmt.Fprintf(&b, "claude mcp add --transport http workit %s\n", endpoint)
 	b.WriteString("```\n\n")
