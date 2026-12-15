@@ -97,12 +97,13 @@ func (p Provider) Validate() error {
 
 // StoredCredential represents a tenant-scoped workspace OAuth refresh token.
 type StoredCredential struct {
-	Tenant       TenantKey `json:"tenant"`
-	Provider     Provider  `json:"provider"`
-	Account      string    `json:"account"`
-	Scopes       []string  `json:"scopes,omitempty"`
-	RefreshToken string    `json:"refresh_token,omitempty"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	Tenant          TenantKey `json:"tenant"`
+	Provider        Provider  `json:"provider"`
+	Account         string    `json:"account"`
+	Scopes          []string  `json:"scopes,omitempty"`
+	ConfirmedScopes []string  `json:"confirmed_scopes,omitempty"`
+	RefreshToken    string    `json:"refresh_token,omitempty"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 // ProviderTokenStore persists encrypted per-tenant OAuth refresh tokens.
@@ -472,6 +473,7 @@ func initSQLiteTokenSchema(ctx context.Context, db *sql.DB) error {
 		provider TEXT NOT NULL,
 		account TEXT NOT NULL,
 		scopes_json TEXT NOT NULL,
+		confirmed_scopes_json TEXT,
 		refresh_token_ct BLOB NOT NULL,
 		updated_at TEXT NOT NULL,
 		PRIMARY KEY (issuer, subject, provider, account)
@@ -520,8 +522,30 @@ func initSQLiteTokenSchema(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("create sqlite token table: %w", err)
 	}
 
+	if err := ensureProviderTokenConfirmedScopesColumn(ctx, db); err != nil {
+		return err
+	}
+
 	if err := ensureOAuthRefreshFamilyOwnerColumn(ctx, db); err != nil {
 		return err
+	}
+
+	return nil
+}
+
+func ensureProviderTokenConfirmedScopesColumn(ctx context.Context, db *sql.DB) error {
+	hasColumn, err := sqliteTableHasColumn(ctx, db, "mcp_provider_tokens", "confirmed_scopes_json")
+	if err != nil {
+		return err
+	}
+
+	if !hasColumn {
+		if _, alterErr := db.ExecContext(
+			ctx,
+			`ALTER TABLE mcp_provider_tokens ADD COLUMN confirmed_scopes_json TEXT`,
+		); alterErr != nil {
+			return fmt.Errorf("add confirmed_scopes_json column to mcp_provider_tokens: %w", alterErr)
+		}
 	}
 
 	return nil
@@ -620,6 +644,20 @@ func (s *SQLiteTokenStore) Put(ctx context.Context, cred StoredCredential) error
 		return fmt.Errorf("marshal scopes: %w", err)
 	}
 
+	var confirmedScopesJSON sql.NullString
+
+	if len(norm.ConfirmedScopes) > 0 {
+		rawConfirmed, marshalErr := json.Marshal(norm.ConfirmedScopes)
+		if marshalErr != nil {
+			return fmt.Errorf("marshal confirmed scopes: %w", marshalErr)
+		}
+
+		confirmedScopesJSON = sql.NullString{
+			String: string(rawConfirmed),
+			Valid:  true,
+		}
+	}
+
 	aad := credentialAAD(norm.Tenant, norm.Provider, norm.Account)
 
 	ct, err := encryptWithAAD(s.masterKey, aad, []byte(norm.RefreshToken))
@@ -646,10 +684,11 @@ func (s *SQLiteTokenStore) Put(ctx context.Context, cred StoredCredential) error
 
 	const upsert = `
 	INSERT INTO mcp_provider_tokens (
-		issuer, subject, provider, account, scopes_json, refresh_token_ct, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?)
+		issuer, subject, provider, account, scopes_json, confirmed_scopes_json, refresh_token_ct, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT (issuer, subject, provider, account) DO UPDATE SET
 		scopes_json = excluded.scopes_json,
+		confirmed_scopes_json = excluded.confirmed_scopes_json,
 		refresh_token_ct = excluded.refresh_token_ct,
 		updated_at = excluded.updated_at;`
 
@@ -661,6 +700,7 @@ func (s *SQLiteTokenStore) Put(ctx context.Context, cred StoredCredential) error
 		string(norm.Provider),
 		norm.Account,
 		string(scopesJSON),
+		confirmedScopesJSON,
 		ct,
 		norm.UpdatedAt.UTC().Format(time.RFC3339Nano),
 	); err != nil {
@@ -700,7 +740,7 @@ func (s *SQLiteTokenStore) Get(
 	}
 
 	const query = `
-	SELECT account, scopes_json, refresh_token_ct, updated_at
+	SELECT account, scopes_json, confirmed_scopes_json, refresh_token_ct, updated_at
 	FROM mcp_provider_tokens
 	WHERE issuer = ? AND subject = ? AND provider = ? AND account COLLATE mcp_account = ?
 	ORDER BY account
@@ -708,6 +748,7 @@ func (s *SQLiteTokenStore) Get(
 
 	var storedAccount string
 	var scopesJSON string
+	var confirmedScopesJSON sql.NullString
 	var ct []byte
 	var updatedRaw string
 
@@ -718,7 +759,7 @@ func (s *SQLiteTokenStore) Get(
 		normTenant.Subject,
 		string(provider),
 		normAccount,
-	).Scan(&storedAccount, &scopesJSON, &ct, &updatedRaw)
+	).Scan(&storedAccount, &scopesJSON, &confirmedScopesJSON, &ct, &updatedRaw)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return StoredCredential{}, ErrCredentialNotFound
@@ -727,7 +768,7 @@ func (s *SQLiteTokenStore) Get(
 		return StoredCredential{}, fmt.Errorf("query sqlite token: %w", err)
 	}
 
-	return s.decodeRow(normTenant, provider, storedAccount, scopesJSON, ct, updatedRaw)
+	return s.decodeRow(normTenant, provider, storedAccount, scopesJSON, confirmedScopesJSON, ct, updatedRaw)
 }
 
 // List returns all credentials owned by the specified tenant.
@@ -742,9 +783,9 @@ func (s *SQLiteTokenStore) List(ctx context.Context, tenant TenantKey) ([]Stored
 	}
 
 	const query = `
-	SELECT provider, account, scopes_json, refresh_token_ct, updated_at
+	SELECT provider, account, scopes_json, confirmed_scopes_json, refresh_token_ct, updated_at
 	FROM (
-		SELECT provider, account, scopes_json, refresh_token_ct, updated_at,
+		SELECT provider, account, scopes_json, confirmed_scopes_json, refresh_token_ct, updated_at,
 			row_number() OVER (
 				PARTITION BY provider, account COLLATE mcp_account
 				ORDER BY account
@@ -768,14 +809,15 @@ func (s *SQLiteTokenStore) List(ctx context.Context, tenant TenantKey) ([]Stored
 		var providerRaw string
 		var account string
 		var scopesJSON string
+		var confirmedScopesJSON sql.NullString
 		var ct []byte
 		var updatedRaw string
 
-		if scanErr := rows.Scan(&providerRaw, &account, &scopesJSON, &ct, &updatedRaw); scanErr != nil {
+		if scanErr := rows.Scan(&providerRaw, &account, &scopesJSON, &confirmedScopesJSON, &ct, &updatedRaw); scanErr != nil {
 			return nil, fmt.Errorf("scan sqlite token row: %w", scanErr)
 		}
 
-		cred, decErr := s.decodeRow(normTenant, Provider(providerRaw), account, scopesJSON, ct, updatedRaw)
+		cred, decErr := s.decodeRow(normTenant, Provider(providerRaw), account, scopesJSON, confirmedScopesJSON, ct, updatedRaw)
 		if decErr != nil {
 			return nil, decErr
 		}
@@ -841,6 +883,7 @@ func (s *SQLiteTokenStore) decodeRow(
 	provider Provider,
 	account string,
 	scopesJSON string,
+	confirmedScopesJSON sql.NullString,
 	ct []byte,
 	updatedRaw string,
 ) (StoredCredential, error) {
@@ -863,18 +906,28 @@ func (s *SQLiteTokenStore) decodeRow(
 		}
 	}
 
+	var confirmedScopes []string
+	if confirmedScopesJSON.Valid && strings.TrimSpace(confirmedScopesJSON.String) != "" {
+		if unmarshalErr := json.Unmarshal([]byte(confirmedScopesJSON.String), &confirmedScopes); unmarshalErr != nil {
+			return StoredCredential{}, fmt.Errorf("unmarshal confirmed scopes: %w", unmarshalErr)
+		}
+
+		confirmedScopes = normalizeConfirmedScopes(confirmedScopes)
+	}
+
 	updatedAt, err := time.Parse(time.RFC3339Nano, updatedRaw)
 	if err != nil {
 		return StoredCredential{}, fmt.Errorf("parse updated_at: %w", err)
 	}
 
 	return StoredCredential{
-		Tenant:       tenant,
-		Provider:     provider,
-		Account:      normalizeAccount(account),
-		Scopes:       scopes,
-		RefreshToken: string(plain),
-		UpdatedAt:    updatedAt,
+		Tenant:          tenant,
+		Provider:        provider,
+		Account:         normalizeAccount(account),
+		Scopes:          scopes,
+		ConfirmedScopes: confirmedScopes,
+		RefreshToken:    string(plain),
+		UpdatedAt:       updatedAt,
 	}, nil
 }
 
@@ -886,9 +939,10 @@ type memoryCredKey struct {
 }
 
 type memoryCredEntry struct {
-	scopes         []string
-	refreshTokenCT []byte
-	updatedAt      time.Time
+	scopes          []string
+	confirmedScopes []string
+	refreshTokenCT  []byte
+	updatedAt       time.Time
 }
 
 // MemoryTokenStore is an in-memory encrypted ProviderTokenStore primarily for tests.
@@ -953,9 +1007,10 @@ func (m *MemoryTokenStore) Put(ctx context.Context, cred StoredCredential) error
 	defer m.mu.Unlock()
 
 	m.entries[key] = memoryCredEntry{
-		scopes:         append([]string(nil), norm.Scopes...),
-		refreshTokenCT: ct,
-		updatedAt:      norm.UpdatedAt,
+		scopes:          cloneStringSlice(norm.Scopes),
+		confirmedScopes: cloneStringSlice(norm.ConfirmedScopes),
+		refreshTokenCT:  ct,
+		updatedAt:       norm.UpdatedAt,
 	}
 
 	return nil
@@ -1009,12 +1064,13 @@ func (m *MemoryTokenStore) Get(
 	}
 
 	return StoredCredential{
-		Tenant:       normTenant,
-		Provider:     provider,
-		Account:      normAccount,
-		Scopes:       append([]string(nil), entry.scopes...),
-		RefreshToken: string(plain),
-		UpdatedAt:    entry.updatedAt,
+		Tenant:          normTenant,
+		Provider:        provider,
+		Account:         normAccount,
+		Scopes:          cloneStringSlice(entry.scopes),
+		ConfirmedScopes: cloneStringSlice(entry.confirmedScopes),
+		RefreshToken:    string(plain),
+		UpdatedAt:       entry.updatedAt,
 	}, nil
 }
 
@@ -1047,12 +1103,13 @@ func (m *MemoryTokenStore) List(ctx context.Context, tenant TenantKey) ([]Stored
 		}
 
 		matched = append(matched, StoredCredential{
-			Tenant:       normTenant,
-			Provider:     k.provider,
-			Account:      k.account,
-			Scopes:       append([]string(nil), entry.scopes...),
-			RefreshToken: string(plain),
-			UpdatedAt:    entry.updatedAt,
+			Tenant:          normTenant,
+			Provider:        k.provider,
+			Account:         k.account,
+			Scopes:          cloneStringSlice(entry.scopes),
+			ConfirmedScopes: cloneStringSlice(entry.confirmedScopes),
+			RefreshToken:    string(plain),
+			UpdatedAt:       entry.updatedAt,
 		})
 	}
 
@@ -1138,13 +1195,53 @@ func normalizeAndValidateCred(cred StoredCredential) (StoredCredential, error) {
 	}
 
 	return StoredCredential{
-		Tenant:       normTenant,
-		Provider:     cred.Provider,
-		Account:      account,
-		Scopes:       append([]string(nil), cred.Scopes...),
-		RefreshToken: cred.RefreshToken,
-		UpdatedAt:    updatedAt.UTC(),
+		Tenant:          normTenant,
+		Provider:        cred.Provider,
+		Account:         account,
+		Scopes:          cloneStringSlice(cred.Scopes),
+		ConfirmedScopes: normalizeConfirmedScopes(cred.ConfirmedScopes),
+		RefreshToken:    cred.RefreshToken,
+		UpdatedAt:       updatedAt.UTC(),
 	}, nil
+}
+
+func cloneStringSlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+
+	return append([]string(nil), in...)
+}
+
+func normalizeConfirmedScopes(scopes []string) []string {
+	if len(scopes) == 0 {
+		return nil
+	}
+
+	seen := make(map[string]struct{}, len(scopes))
+	out := make([]string, 0, len(scopes))
+
+	for _, raw := range scopes {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+
+		if _, exists := seen[trimmed]; exists {
+			continue
+		}
+
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+
+	if len(out) == 0 {
+		return nil
+	}
+
+	sort.Strings(out)
+
+	return out
 }
 
 type refreshRotateStatus int

@@ -722,12 +722,22 @@ func (m *connectionManager) handleCallback(w http.ResponseWriter, r *http.Reques
 		SameSite: http.SameSiteLaxMode,
 	})
 
-	var accountEmail string
-	var refreshToken string
+	var (
+		accountEmail    string
+		refreshToken    string
+		confirmedScopes []string
+	)
 
 	switch provider {
 	case ProviderGoogle:
-		accountEmail, refreshToken, err = m.exchangeGoogleCode(r.Context(), code, pending.PKCEVerifier)
+		var res googleCodeExchangeResult
+
+		res, err = m.exchangeGoogleCode(r.Context(), code, pending.PKCEVerifier)
+		if err == nil {
+			accountEmail = res.Email
+			refreshToken = res.RefreshToken
+			confirmedScopes = intersectConfirmedScopes(pending.Scopes, res.Scopes)
+		}
 	case ProviderM365:
 		accountEmail, refreshToken, err = m.exchangeM365Code(r.Context(), code, pending.PKCEVerifier)
 	}
@@ -738,12 +748,13 @@ func (m *connectionManager) handleCallback(w http.ResponseWriter, r *http.Reques
 	}
 
 	cred := StoredCredential{
-		Tenant:       pending.Tenant,
-		Provider:     provider,
-		Account:      accountEmail,
-		Scopes:       pending.Scopes,
-		RefreshToken: refreshToken,
-		UpdatedAt:    m.nowFn().UTC(),
+		Tenant:          pending.Tenant,
+		Provider:        provider,
+		Account:         accountEmail,
+		Scopes:          pending.Scopes,
+		ConfirmedScopes: confirmedScopes,
+		RefreshToken:    refreshToken,
+		UpdatedAt:       m.nowFn().UTC(),
 	}
 
 	lock := m.providers.credentialLock(cred.Tenant, provider, cred.Account)
@@ -1074,13 +1085,54 @@ func (m *connectionManager) openAndConsumeState(provider Provider, token, bindCo
 	return st, nil
 }
 
+type googleCodeExchangeResult struct {
+	Email        string
+	RefreshToken string
+	Scopes       []string
+}
+
+func intersectConfirmedScopes(requested, returned []string) []string {
+	if len(requested) == 0 || len(returned) == 0 {
+		return nil
+	}
+
+	returnedSet := make(map[string]struct{}, len(returned))
+	for _, raw := range returned {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+
+		returnedSet[trimmed] = struct{}{}
+	}
+
+	if len(returnedSet) == 0 {
+		return nil
+	}
+
+	var confirmed []string
+
+	for _, raw := range requested {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+
+		if _, ok := returnedSet[trimmed]; ok {
+			confirmed = append(confirmed, trimmed)
+		}
+	}
+
+	return normalizeConfirmedScopes(confirmed)
+}
+
 func (m *connectionManager) exchangeGoogleCode(
 	ctx context.Context,
 	code string,
 	verifier string,
-) (email string, refreshToken string, err error) {
+) (googleCodeExchangeResult, error) {
 	if !m.providerConfigured(ProviderGoogle) {
-		return "", "", providerNotConfiguredErr(ProviderGoogle)
+		return googleCodeExchangeResult{}, providerNotConfiguredErr(ProviderGoogle)
 	}
 
 	form := url.Values{}
@@ -1093,7 +1145,7 @@ func (m *connectionManager) exchangeGoogleCode(
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.googleTokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", "", fmt.Errorf("%w: %w", errConnExchangeFailed, err)
+		return googleCodeExchangeResult{}, fmt.Errorf("%w: %w", errConnExchangeFailed, err)
 	}
 
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -1101,50 +1153,61 @@ func (m *connectionManager) exchangeGoogleCode(
 
 	resp, err := m.httpClient.Do(req)
 	if err != nil {
-		return "", "", fmt.Errorf("%w: %w", errConnExchangeFailed, err)
+		return googleCodeExchangeResult{}, fmt.Errorf("%w: %w", errConnExchangeFailed, err)
 	}
 
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := readLimitedBody(resp.Body)
 	if err != nil {
-		return "", "", fmt.Errorf("%w: %w", errConnExchangeFailed, err)
+		return googleCodeExchangeResult{}, fmt.Errorf("%w: %w", errConnExchangeFailed, err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return "", "", fmt.Errorf("%w: status %d", errConnExchangeFailed, resp.StatusCode)
+		return googleCodeExchangeResult{}, fmt.Errorf("%w: status %d", errConnExchangeFailed, resp.StatusCode)
 	}
 
 	var tokResp struct {
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
 		IDToken      string `json:"id_token"`
+		Scope        string `json:"scope"`
 	}
 
 	if unmarshalErr := json.Unmarshal(body, &tokResp); unmarshalErr != nil {
-		return "", "", fmt.Errorf("%w: decode response: %w", errConnExchangeFailed, unmarshalErr)
+		return googleCodeExchangeResult{}, fmt.Errorf("%w: decode response: %w", errConnExchangeFailed, unmarshalErr)
 	}
 
 	if strings.TrimSpace(tokResp.RefreshToken) == "" {
-		return "", "", errConnMissingRefreshToken
+		return googleCodeExchangeResult{}, errConnMissingRefreshToken
 	}
+
+	returnedScopes := strings.Fields(tokResp.Scope)
 
 	if strings.TrimSpace(tokResp.IDToken) != "" {
 		if idEmail, idErr := unverifiedEmailFromIDToken(tokResp.IDToken); idErr == nil && idEmail != "" {
-			return idEmail, tokResp.RefreshToken, nil
+			return googleCodeExchangeResult{
+				Email:        idEmail,
+				RefreshToken: tokResp.RefreshToken,
+				Scopes:       returnedScopes,
+			}, nil
 		}
 	}
 
 	if strings.TrimSpace(tokResp.AccessToken) == "" {
-		return "", "", errConnMissingAccountEmail
+		return googleCodeExchangeResult{}, errConnMissingAccountEmail
 	}
 
-	email, err = m.fetchGoogleUserinfoEmail(ctx, tokResp.AccessToken)
+	email, err := m.fetchGoogleUserinfoEmail(ctx, tokResp.AccessToken)
 	if err != nil {
-		return "", "", err
+		return googleCodeExchangeResult{}, err
 	}
 
-	return email, tokResp.RefreshToken, nil
+	return googleCodeExchangeResult{
+		Email:        email,
+		RefreshToken: tokResp.RefreshToken,
+		Scopes:       returnedScopes,
+	}, nil
 }
 
 func (m *connectionManager) fetchGoogleUserinfoEmail(ctx context.Context, accessToken string) (string, error) {
