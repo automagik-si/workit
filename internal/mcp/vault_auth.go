@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -57,8 +58,12 @@ const (
 	vaultMaxRSAModulusBits    = 8192
 	vaultMaxCBORDepth         = 8
 	vaultMaxCBORItems         = 64
+	vaultMaxCBORTotalItems    = 256
+	vaultMaxCBORExtKeyBytes   = 256
 	vaultWebAuthnFlagUP       = 0x01
 	vaultWebAuthnFlagUV       = 0x04
+	vaultWebAuthnFlagBE       = 0x08
+	vaultWebAuthnFlagBS       = 0x10
 	vaultWebAuthnFlagAT       = 0x40
 	vaultWebAuthnFlagED       = 0x80
 	vaultCBORMajorUint        = 0
@@ -102,6 +107,7 @@ const (
 var (
 	errVaultHTTPSRequired      = errors.New("mcp: browser vault requires https resource url or explicit loopback http")
 	errVaultAuthClosed         = errors.New("mcp: browser vault auth manager is closed")
+	errVaultSessionInactive    = errors.New("mcp: browser vault session is inactive or expired")
 	errVaultRAMCapacity        = errors.New("mcp: browser vault RAM capacity exceeded")
 	errVaultPermitNotFound     = errors.New("mcp: browser vault action permit not found or expired")
 	errVaultPermitMismatch     = errors.New("mcp: browser vault action permit binding mismatch")
@@ -393,7 +399,7 @@ func (m *vaultAuthManager) Sweep(now time.Time) {
 
 func (m *vaultAuthManager) sweepLocked(now time.Time) {
 	for id, st := range m.loginStates {
-		if now.After(st.ExpiresAt) {
+		if !now.Before(st.ExpiresAt) {
 			st.PKCEVerifier = ""
 			st.BindHash = ""
 
@@ -402,21 +408,21 @@ func (m *vaultAuthManager) sweepLocked(now time.Time) {
 	}
 
 	for id, sess := range m.sessions {
-		if now.After(sess.ExpiresAt) {
+		if !now.Before(sess.ExpiresAt) {
 			sess.wipe()
 			delete(m.sessions, id)
 		}
 	}
 
 	for id, ch := range m.challenges {
-		if now.After(ch.ExpiresAt) {
+		if !now.Before(ch.ExpiresAt) {
 			ch.wipe()
 			delete(m.challenges, id)
 		}
 	}
 
 	for id, p := range m.permits {
-		if now.After(p.ExpiresAt) {
+		if !now.Before(p.ExpiresAt) {
 			p.wipe()
 			delete(m.permits, id)
 		}
@@ -689,7 +695,7 @@ func (m *vaultAuthManager) consumeLoginState(state string, now time.Time) (*vaul
 	delete(m.loginStates, state)
 	m.rescheduleSweepLocked(now)
 
-	if now.After(st.ExpiresAt) {
+	if !now.Before(st.ExpiresAt) {
 		st.PKCEVerifier = ""
 		st.BindHash = ""
 
@@ -775,7 +781,7 @@ func (m *vaultAuthManager) handleAuthCallback(w http.ResponseWriter, r *http.Req
 		sessionExp = maxExp
 	}
 
-	if !sessionExp.After(now) {
+	if !now.Before(sessionExp) {
 		writeOAuthError(w, http.StatusUnauthorized, errCodeVaultUnauthorized, "upstream access token expired")
 		return
 	}
@@ -913,25 +919,41 @@ func (m *vaultAuthManager) exchangeVaultAuthCode(
 		return TokenClaims{}, "", fmt.Errorf("%w: direct human identity required", errUpstreamExchange)
 	}
 
-	if idTok := strings.TrimSpace(tokenResp.IDToken); idTok != "" {
-		idClaims, idErr := m.upstreamJWKS.Verify(ctx, idTok, VerifyOptions{
-			ExpectedIssuer:   m.upstreamIssuer,
-			ExpectedAudience: m.upstreamClientID,
-			AllowedTypes:     []string{"JWT", ""},
-			Now:              m.now,
-		})
-		if idErr != nil {
-			return TokenClaims{}, "", fmt.Errorf("%w: verify id_token: %w", errUpstreamExchange, idErr)
-		}
+	now := m.now()
+	if !now.Before(accessClaims.ExpiresAt.UTC()) {
+		return TokenClaims{}, "", fmt.Errorf("%w: upstream access_token expired", errUpstreamExchange)
+	}
 
-		if idClaims.Subject != accessClaims.Subject {
-			return TokenClaims{}, "", fmt.Errorf("%w: id_token subject mismatch", errUpstreamExchange)
-		}
+	idTok := strings.TrimSpace(tokenResp.IDToken)
+	if idTok == "" {
+		return TokenClaims{}, "", fmt.Errorf("%w: missing upstream id_token", errUpstreamExchange)
+	}
 
-		gotNonce, okNonce := rawStringClaim(idClaims.RawClaims, "nonce")
-		if !okNonce || subtle.ConstantTimeCompare([]byte(gotNonce), []byte(expectedNonce)) != 1 {
-			return TokenClaims{}, "", fmt.Errorf("%w: id_token nonce mismatch", errUpstreamExchange)
-		}
+	idClaims, idErr := m.upstreamJWKS.Verify(ctx, idTok, VerifyOptions{
+		ExpectedIssuer:   m.upstreamIssuer,
+		ExpectedAudience: m.upstreamClientID,
+		AllowedTypes:     []string{"JWT", ""},
+		Now:              m.now,
+	})
+	if idErr != nil {
+		return TokenClaims{}, "", fmt.Errorf("%w: verify id_token: %w", errUpstreamExchange, idErr)
+	}
+
+	if idClaims.Issuer != m.upstreamIssuer {
+		return TokenClaims{}, "", fmt.Errorf("%w: id_token issuer mismatch", errUpstreamExchange)
+	}
+
+	if !now.Before(idClaims.ExpiresAt.UTC()) {
+		return TokenClaims{}, "", fmt.Errorf("%w: id_token expired", errUpstreamExchange)
+	}
+
+	if idClaims.Subject != accessClaims.Subject {
+		return TokenClaims{}, "", fmt.Errorf("%w: id_token subject mismatch", errUpstreamExchange)
+	}
+
+	gotNonce, okNonce := rawStringClaim(idClaims.RawClaims, "nonce")
+	if expectedNonce == "" || !okNonce || subtle.ConstantTimeCompare([]byte(gotNonce), []byte(expectedNonce)) != 1 {
+		return TokenClaims{}, "", fmt.Errorf("%w: id_token nonce mismatch", errUpstreamExchange)
 	}
 
 	return accessClaims, accessToken, nil
@@ -962,7 +984,7 @@ func (m *vaultAuthManager) loadActiveSession(r *http.Request) (vaultSession, boo
 		return vaultSession{}, false
 	}
 
-	if now.After(sess.ExpiresAt) {
+	if !now.Before(sess.ExpiresAt) {
 		sess.wipe()
 		delete(m.sessions, sessionID)
 		m.rescheduleSweepLocked(now)
@@ -1253,12 +1275,10 @@ func (m *vaultAuthManager) handleChallenge(w http.ResponseWriter, r *http.Reques
 
 	now := m.now()
 
-	expiresAt := now.Add(vaultChallengeTTL)
-	if expiresAt.After(sess.ExpiresAt) {
-		expiresAt = sess.ExpiresAt
-	}
-
 	challengeID := encodeCanonicalBase64URL(challengeIDBytes)
+	// Base64url-encode the challenge BEFORE publishing ch under m.mu so concurrent
+	// logout/expiry/Close zeroization never races with response encoding.
+	challengeB64 := encodeCanonicalBase64URL(challengeBytes)
 	ch := &vaultChallenge{
 		ChallengeID:    challengeID,
 		Challenge:      challengeBytes,
@@ -1271,11 +1291,17 @@ func (m *vaultAuthManager) handleChallenge(w http.ResponseWriter, r *http.Reques
 		Revision:       req.Revision,
 		ProposalDigest: proposalDigest,
 		CredentialID:   credentialID,
-		ExpiresAt:      expiresAt,
 	}
 
-	if insErr := m.insertChallenge(ch, now); insErr != nil {
+	expiresAt, insErr := m.insertChallenge(ch, sess, now)
+	if insErr != nil {
 		ch.wipe()
+
+		if errors.Is(insErr, errVaultSessionInactive) || errors.Is(insErr, errVaultAuthClosed) {
+			writeOAuthError(w, http.StatusUnauthorized, errCodeVaultUnauthorized, "active browser vault session required")
+			return
+		}
+
 		writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", insErr.Error())
 
 		return
@@ -1283,7 +1309,7 @@ func (m *vaultAuthManager) handleChallenge(w http.ResponseWriter, r *http.Reques
 
 	writeJSONResponse(w, http.StatusOK, vaultChallengeHTTPResponse{
 		ChallengeID:      challengeID,
-		Challenge:        encodeCanonicalBase64URL(challengeBytes),
+		Challenge:        challengeB64,
 		RPID:             m.rpID,
 		Action:           action,
 		UserVerification: "required",
@@ -1291,24 +1317,52 @@ func (m *vaultAuthManager) handleChallenge(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-func (m *vaultAuthManager) insertChallenge(ch *vaultChallenge, now time.Time) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
+func (m *vaultAuthManager) boundedLiveSessionDeadlineLocked(
+	sess vaultSession,
+	now time.Time,
+	ttl time.Duration,
+) (time.Time, error) {
 	if m.closed {
-		return errVaultAuthClosed
+		return time.Time{}, errVaultAuthClosed
 	}
 
 	m.sweepLocked(now)
 
-	if len(m.challenges) >= vaultMaxRAMEntries {
-		return errVaultRAMCapacity
+	liveSess, ok := m.sessions[sess.SessionID]
+	if !ok || liveSess.Tenant != sess.Tenant || liveSess.Subject != sess.Subject || !now.Before(liveSess.ExpiresAt) {
+		return time.Time{}, errVaultSessionInactive
 	}
 
+	expiresAt := now.Add(ttl)
+	if expiresAt.After(liveSess.ExpiresAt) {
+		expiresAt = liveSess.ExpiresAt
+	}
+
+	if !now.Before(expiresAt) {
+		return time.Time{}, errVaultSessionInactive
+	}
+
+	return expiresAt, nil
+}
+
+func (m *vaultAuthManager) insertChallenge(ch *vaultChallenge, sess vaultSession, now time.Time) (time.Time, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	expiresAt, err := m.boundedLiveSessionDeadlineLocked(sess, now, vaultChallengeTTL)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	if len(m.challenges) >= vaultMaxRAMEntries {
+		return time.Time{}, errVaultRAMCapacity
+	}
+
+	ch.ExpiresAt = expiresAt
 	m.challenges[ch.ChallengeID] = ch
 	m.rescheduleSweepLocked(now)
 
-	return nil
+	return expiresAt, nil
 }
 
 func (m *vaultAuthManager) consumeChallenge(challengeID string, sess vaultSession, now time.Time) (*vaultChallenge, bool) {
@@ -1332,7 +1386,7 @@ func (m *vaultAuthManager) consumeChallenge(challengeID string, sess vaultSessio
 	delete(m.challenges, challengeID)
 	m.rescheduleSweepLocked(now)
 
-	if now.After(ch.ExpiresAt) {
+	if !now.Before(ch.ExpiresAt) {
 		ch.wipe()
 		return nil, false
 	}
@@ -1459,6 +1513,8 @@ func (m *vaultAuthManager) handleVerify(w http.ResponseWriter, r *http.Request) 
 		ch.Challenge,
 		ch.Origin,
 		ch.RPID,
+		lookupCred.DeviceType,
+		lookupCred.BackedUp,
 		clientDataBytes,
 		authDataBytes,
 		sigBytes,
@@ -1494,31 +1550,28 @@ func (m *vaultAuthManager) handleVerify(w http.ResponseWriter, r *http.Request) 
 
 	now = m.now()
 
-	permitExp := now.Add(vaultPermitTTL)
-	if permitExp.After(sess.ExpiresAt) {
-		permitExp = sess.ExpiresAt
-	}
-
-	if !permitExp.After(now) {
-		writeOAuthError(w, http.StatusUnauthorized, errCodeVaultUnauthorized, "session expired during verification")
-		return
-	}
-
 	permitID := encodeCanonicalBase64URL(permitIDBytes)
+	actionName := ch.Action
 	permit := &vaultPermit{
 		PermitID:       permitID,
 		Tenant:         ch.Tenant,
 		SessionID:      ch.SessionID,
 		CredentialID:   cloneBytes(rawIDBytes),
-		Action:         ch.Action,
+		Action:         actionName,
 		Epoch:          ch.Epoch,
 		Revision:       ch.Revision,
 		ProposalDigest: cloneBytes(ch.ProposalDigest),
-		ExpiresAt:      permitExp,
 	}
 
-	if insErr := m.insertPermit(permit, now); insErr != nil {
+	permitExp, insErr := m.insertPermit(permit, sess, now)
+	if insErr != nil {
 		permit.wipe()
+
+		if errors.Is(insErr, errVaultSessionInactive) || errors.Is(insErr, errVaultAuthClosed) {
+			writeOAuthError(w, http.StatusUnauthorized, errCodeVaultUnauthorized, "session inactive or expired during verification")
+			return
+		}
+
 		writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", insErr.Error())
 
 		return
@@ -1526,29 +1579,29 @@ func (m *vaultAuthManager) handleVerify(w http.ResponseWriter, r *http.Request) 
 
 	writeJSONResponse(w, http.StatusOK, vaultVerifyHTTPResponse{
 		PermitID:  permitID,
-		Action:    ch.Action,
+		Action:    actionName,
 		ExpiresAt: permitExp,
 	})
 }
 
-func (m *vaultAuthManager) insertPermit(p *vaultPermit, now time.Time) error {
+func (m *vaultAuthManager) insertPermit(p *vaultPermit, sess vaultSession, now time.Time) (time.Time, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.closed {
-		return errVaultAuthClosed
+	permitExp, err := m.boundedLiveSessionDeadlineLocked(sess, now, vaultPermitTTL)
+	if err != nil {
+		return time.Time{}, err
 	}
-
-	m.sweepLocked(now)
 
 	if len(m.permits) >= vaultMaxRAMEntries {
-		return errVaultRAMCapacity
+		return time.Time{}, errVaultRAMCapacity
 	}
 
+	p.ExpiresAt = permitExp
 	m.permits[p.PermitID] = p
 	m.rescheduleSweepLocked(now)
 
-	return nil
+	return permitExp, nil
 }
 
 // consumePermit atomically consumes a single-use action-bound verification permit for Phase 2B-6 handlers.
@@ -1585,7 +1638,7 @@ func (m *vaultAuthManager) consumePermit(
 
 	defer p.wipe()
 
-	if now.After(p.ExpiresAt) {
+	if !now.Before(p.ExpiresAt) {
 		return nil, errVaultPermitNotFound
 	}
 
@@ -1827,7 +1880,10 @@ func (m *vaultAuthManager) verifyPasskeyLookupProofJWS(
 		return idPasskeyProofPayload{}, fmt.Errorf("%w: invalid proofJws payload json: %w", errVaultProofInvalid, decErr)
 	}
 
-	nowUnix := m.now().Unix()
+	now := m.now()
+	iatTime := time.Unix(proof.IAT, 0).UTC()
+	expTime := time.Unix(proof.EXP, 0).UTC()
+
 	if proof.Iss != m.upstreamIssuer ||
 		proof.Aud != m.resourceURL ||
 		proof.Sub != expectedSub ||
@@ -1835,9 +1891,9 @@ func (m *vaultAuthManager) verifyPasskeyLookupProofJWS(
 		subtle.ConstantTimeCompare([]byte(proof.Nonce), []byte(expectedNonce)) != 1 ||
 		proof.IAT <= 0 ||
 		proof.EXP <= 0 ||
-		proof.EXP < proof.IAT ||
-		proof.IAT > nowUnix+vaultProofClockSkewSec ||
-		nowUnix > proof.EXP {
+		proof.EXP <= proof.IAT ||
+		iatTime.After(now.Add(vaultProofClockSkewSec*time.Second)) ||
+		!now.Before(expTime) {
 		return idPasskeyProofPayload{}, fmt.Errorf("%w: proofJws claims verification failed", errVaultProofInvalid)
 	}
 
@@ -1992,6 +2048,8 @@ func verifyWebAuthnAssertion(
 	expectedChallenge []byte,
 	expectedOrigin string,
 	expectedRPID string,
+	deviceType string,
+	backedUp bool,
 	clientDataJSON []byte,
 	authData []byte,
 	signature []byte,
@@ -2005,7 +2063,7 @@ func verifyWebAuthnAssertion(
 		return 0, cdErr
 	}
 
-	signCount, err := validateWebAuthnAuthData(authData, expectedRPID)
+	signCount, err := validateWebAuthnAuthData(authData, expectedRPID, deviceType, backedUp)
 	if err != nil {
 		return 0, err
 	}
@@ -2052,7 +2110,7 @@ func validateWebAuthnClientData(clientDataJSON []byte, expectedChallenge []byte,
 	return nil
 }
 
-func validateWebAuthnAuthData(authData []byte, expectedRPID string) (uint32, error) {
+func validateWebAuthnAuthData(authData []byte, expectedRPID string, deviceType string, backedUp bool) (uint32, error) {
 	if len(authData) < vaultMinAuthDataBytes {
 		return 0, fmt.Errorf("%w: authenticatorData too short", errVaultAssertionInvalid)
 	}
@@ -2075,6 +2133,31 @@ func validateWebAuthnAuthData(authData []byte, expectedRPID string) (uint32, err
 		return 0, fmt.Errorf("%w: unexpected AT flag on assertion", errVaultAssertionInvalid)
 	}
 
+	be := flags&vaultWebAuthnFlagBE != 0
+	bs := flags&vaultWebAuthnFlagBS != 0
+
+	// WebAuthn L3 §7.2: BS=1 with BE=0 is always invalid.
+	if bs && !be {
+		return 0, fmt.Errorf("%w: invalid BS=1 with BE=0", errVaultAssertionInvalid)
+	}
+
+	switch deviceType {
+	case "":
+		if backedUp && !be {
+			return 0, fmt.Errorf("%w: backed-up credential requires BE=1", errVaultAssertionInvalid)
+		}
+	case "singleDevice":
+		if backedUp || be || bs {
+			return 0, fmt.Errorf("%w: singleDevice credential requires BE=0 and BS=0", errVaultAssertionInvalid)
+		}
+	case "multiDevice":
+		if !be {
+			return 0, fmt.Errorf("%w: multiDevice credential requires BE=1", errVaultAssertionInvalid)
+		}
+	default:
+		return 0, fmt.Errorf("%w: unsupported credential deviceType %q", errVaultAssertionInvalid, deviceType)
+	}
+
 	if flags&vaultWebAuthnFlagED == 0 {
 		if len(authData) != vaultMinAuthDataBytes {
 			return 0, fmt.Errorf("%w: unexpected trailing authenticatorData bytes", errVaultAssertionInvalid)
@@ -2084,9 +2167,8 @@ func validateWebAuthnAuthData(authData []byte, expectedRPID string) (uint32, err
 			return 0, fmt.Errorf("%w: ED flag set without extension data", errVaultAssertionInvalid)
 		}
 
-		dec := &strictCBORDecoder{data: authData[vaultMinAuthDataBytes:]}
-		if err := dec.skipItem(0); err != nil || dec.pos != len(dec.data) {
-			return 0, fmt.Errorf("%w: malformed authenticatorData extension CBOR", errVaultAssertionInvalid)
+		if err := validateWebAuthnExtensionMap(authData[vaultMinAuthDataBytes:]); err != nil {
+			return 0, fmt.Errorf("%w: malformed authenticatorData extension CBOR: %w", errVaultAssertionInvalid, err)
 		}
 	}
 
@@ -2178,8 +2260,9 @@ func verifyCOSESignature(pubKey any, alg int64, signedData, signature []byte) er
 }
 
 type strictCBORDecoder struct {
-	data []byte
-	pos  int
+	data       []byte
+	pos        int
+	totalItems int
 }
 
 func (d *strictCBORDecoder) readHead() (byte, uint64, error) {
@@ -2294,8 +2377,78 @@ func (d *strictCBORDecoder) readBytes(maxLen int) ([]byte, error) {
 	return out, nil
 }
 
+func (d *strictCBORDecoder) readTextString(maxLen int) (string, error) {
+	major, length, err := d.readHead()
+	if err != nil || major != vaultCBORMajorText {
+		return "", errVaultCBORInvalid
+	}
+
+	if length > uint64(maxLen) || int(length) > len(d.data)-d.pos { //nolint:gosec // Bounded by maxLen.
+		return "", errVaultCBORInvalid
+	}
+
+	raw := d.data[d.pos : d.pos+int(length)] //nolint:gosec // Bounded by maxLen.
+	if !utf8.Valid(raw) {
+		return "", errVaultCBORInvalid
+	}
+
+	d.pos += int(length) //nolint:gosec // Bounded by maxLen.
+
+	return string(raw), nil
+}
+
+func validateWebAuthnExtensionMap(extBytes []byte) error {
+	if len(extBytes) == 0 || len(extBytes) > vaultMaxAuthDataBytes {
+		return errVaultCBORInvalid
+	}
+
+	dec := &strictCBORDecoder{data: extBytes}
+
+	major, count, err := dec.readHead()
+	if err != nil || major != vaultCBORMajorMap || count > vaultMaxCBORItems {
+		return errVaultCBORInvalid
+	}
+
+	dec.totalItems++
+
+	seen := make(map[string]struct{}, count)
+
+	for range int(count) {
+		key, keyErr := dec.readTextString(vaultMaxCBORExtKeyBytes)
+		if keyErr != nil || key == "" {
+			return errVaultCBORInvalid
+		}
+
+		dec.totalItems++
+		if dec.totalItems > vaultMaxCBORTotalItems {
+			return errVaultCBORInvalid
+		}
+
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("%w: duplicate extension identifier key", errVaultCBORInvalid)
+		}
+
+		seen[key] = struct{}{}
+
+		if valErr := dec.skipItem(1); valErr != nil {
+			return valErr
+		}
+	}
+
+	if dec.pos != len(dec.data) {
+		return errVaultCBORInvalid
+	}
+
+	return nil
+}
+
 func (d *strictCBORDecoder) skipItem(depth int) error {
 	if depth > vaultMaxCBORDepth {
+		return errVaultCBORInvalid
+	}
+
+	d.totalItems++
+	if d.totalItems > vaultMaxCBORTotalItems {
 		return errVaultCBORInvalid
 	}
 
@@ -2307,9 +2460,22 @@ func (d *strictCBORDecoder) skipItem(depth int) error {
 	switch major {
 	case vaultCBORMajorUint, vaultCBORMajorNegInt, vaultCBORMajorSimple:
 		return nil
-	case vaultCBORMajorBytes, vaultCBORMajorText:
+	case vaultCBORMajorBytes:
 		remaining := len(d.data) - d.pos
 		if remaining < 0 || val > uint64(remaining) {
+			return errVaultCBORInvalid
+		}
+
+		d.pos += int(val) //nolint:gosec // Bounded by remaining slice length.
+
+		return nil
+	case vaultCBORMajorText:
+		remaining := len(d.data) - d.pos
+		if remaining < 0 || val > uint64(remaining) {
+			return errVaultCBORInvalid
+		}
+
+		if !utf8.Valid(d.data[d.pos : d.pos+int(val)]) { //nolint:gosec // Bounded by remaining slice length.
 			return errVaultCBORInvalid
 		}
 
@@ -2333,10 +2499,20 @@ func (d *strictCBORDecoder) skipItem(depth int) error {
 			return errVaultCBORInvalid
 		}
 
+		seenKeys := make(map[string]struct{}, val)
+
 		for range int(val) {
+			keyStart := d.pos
 			if err := d.skipItem(depth + 1); err != nil {
 				return err
 			}
+
+			rawKey := string(d.data[keyStart:d.pos])
+			if _, dup := seenKeys[rawKey]; dup {
+				return errVaultCBORInvalid
+			}
+
+			seenKeys[rawKey] = struct{}{}
 
 			if err := d.skipItem(depth + 1); err != nil {
 				return err

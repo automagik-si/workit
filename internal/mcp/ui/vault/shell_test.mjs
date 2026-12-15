@@ -364,3 +364,367 @@ test("buildVerifyPayload omits user_handle when absent or empty", () => {
   });
   assert.equal("user_handle" in out, false);
 });
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test("late session responses after lock, pagehide, hidden, idle, and bfcache do not undo wipe", async () => {
+  const triggers = [
+    {
+      name: "lock",
+      fire: ({ shell }) => shell.lock(),
+    },
+    {
+      name: "pagehide",
+      fire: ({ window }) => window.dispatch("pagehide", {}),
+    },
+    {
+      name: "hidden",
+      fire: ({ document }) => {
+        document.visibilityState = "hidden";
+        document.dispatch("visibilitychange", {});
+      },
+    },
+    {
+      name: "idle",
+      fire: ({ shell }) => shell.clearSensitiveState("idle"),
+    },
+    {
+      name: "bfcache-persisted",
+      fire: ({ window }) => window.dispatch("pageshow", { persisted: true }),
+    },
+  ];
+
+  for (const trig of triggers) {
+    const { document, window, elements } = makeMockDOM();
+    const pendingFetch = deferred();
+    let seenSignal = null;
+
+    const shell = createVaultShell({
+      document,
+      window,
+      fetch: async (_url, init) => {
+        seenSignal = init.signal;
+        return pendingFetch.promise;
+      },
+      navigator: {},
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+    });
+    shell.installLifecycleGuards();
+
+    const loadPromise = shell.loadSession();
+    assert.ok(seenSignal, trig.name + ": fetch must receive AbortSignal");
+    assert.equal(seenSignal.aborted, false);
+
+    trig.fire({ shell, document, window });
+    assert.equal(seenSignal.aborted, true, trig.name + ": clearSensitiveState must abort active fetch");
+
+    // Simulate a late synthetic response that ignores AbortSignal and still resolves.
+    pendingFetch.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        authenticated: true,
+        subject: "late-user",
+        csrf_token: "late-csrf-token",
+        rp_id: "automagik.si",
+        has_vault: true,
+        vault_epoch: 1,
+        vault_revision: 1,
+      }),
+    });
+
+    const result = await loadPromise;
+    assert.equal(result, null, trig.name + ": stale loadSession must return null");
+    assert.equal(shell.getState().locked, true, trig.name + ": must stay locked");
+    assert.equal(shell.getState().hasCsrfToken, false, trig.name + ": must not restore csrfToken");
+    assert.equal(elements.get("vault-subject").textContent, "", trig.name + ": DOM subject must stay empty");
+  }
+});
+
+test("late verify responses after lock, hidden, idle, and bfcache do not restore permit", async () => {
+  const triggers = [
+    { name: "lock", fire: ({ shell }) => shell.lock() },
+    {
+      name: "hidden",
+      fire: ({ document }) => {
+        document.visibilityState = "hidden";
+        document.dispatch("visibilitychange", {});
+      },
+    },
+    { name: "idle", fire: ({ fireIdle }) => fireIdle() },
+    { name: "bfcache-persisted", fire: ({ window }) => window.dispatch("pageshow", { persisted: true }) },
+  ];
+
+  for (const trig of triggers) {
+    const { document, window, elements } = makeMockDOM();
+    const pendingVerify = deferred();
+    let idleCb = null;
+    let verifySignal = null;
+
+    const shell = createVaultShell({
+      document,
+      window,
+      fetch: async (url, init) => {
+        if (url === "/vault/v1/session") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              authenticated: true,
+              subject: "user-late-verify",
+              csrf_token: "csrf-verify-test",
+              rp_id: "automagik.si",
+              has_vault: false,
+            }),
+          };
+        }
+        if (url === "/vault/v1/challenge") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              challenge_id: encodeBase64URL(new Uint8Array(32).fill(4)),
+              challenge: encodeBase64URL(new Uint8Array(32).fill(5)),
+              rp_id: "automagik.si",
+              action: "vault_unlock",
+            }),
+          };
+        }
+        if (url === "/vault/v1/verify") {
+          verifySignal = init.signal;
+          return pendingVerify.promise;
+        }
+        throw new Error("unexpected url " + url);
+      },
+      navigator: {
+        credentials: {
+          async get() {
+            return {
+              rawId: new Uint8Array([1, 2, 3]).buffer,
+              response: {
+                clientDataJSON: new Uint8Array([123, 125]).buffer,
+                authenticatorData: new Uint8Array(37).fill(1).buffer,
+                signature: new Uint8Array([9, 8, 7]).buffer,
+                userHandle: null,
+              },
+            };
+          },
+        },
+      },
+      setTimeout: (fn) => {
+        idleCb = fn;
+        return 7;
+      },
+      clearTimeout: () => {
+        idleCb = null;
+      },
+    });
+    shell.installLifecycleGuards();
+
+    await shell.loadSession();
+    const verifyPromise = shell.verifyAction("vault_unlock");
+
+    // Wait until /vault/v1/verify fetch has been initiated.
+    while (!verifySignal) {
+      await new Promise((r) => setImmediate(r));
+    }
+
+    trig.fire({ shell, document, window, fireIdle: () => idleCb && idleCb() });
+    assert.equal(verifySignal.aborted, true, trig.name + ": verify fetch must be aborted");
+
+    pendingVerify.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        permit_id: "late-permit",
+        action: "vault_unlock",
+        expires_at: "2026-12-15T15:00:00Z",
+      }),
+    });
+
+    await assert.rejects(() => verifyPromise, /cancelled after state clear/);
+    assert.equal(shell.getState().locked, true, trig.name + ": must remain locked");
+    assert.equal(shell.getState().hasActivePermit, false, trig.name + ": must not store late permit");
+    assert.equal(elements.get("vault-permit").textContent, "", trig.name + ": DOM permit must stay empty");
+  }
+});
+
+test("logout from locked state obtains CSRF without unlocking and confirms server logout", async () => {
+  const { document, window, elements } = makeMockDOM();
+  const calls = [];
+  const pendingLogout = deferred();
+
+  const shell = createVaultShell({
+    document,
+    window,
+    fetch: async (url, init) => {
+      calls.push({ url, method: init.method, csrf: init.headers["X-Workit-Vault-CSRF"] || null });
+      if (url === "/vault/v1/session") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            authenticated: true,
+            subject: "user-locked-logout",
+            csrf_token: "fresh-logout-csrf",
+            rp_id: "automagik.si",
+            has_vault: true,
+            vault_epoch: 1,
+            vault_revision: 1,
+          }),
+        };
+      }
+      if (url === "/vault/auth/logout") {
+        return pendingLogout.promise;
+      }
+      throw new Error("unexpected url " + url);
+    },
+    navigator: {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  });
+
+  await shell.loadSession();
+  const buf = shell.trackBuffer(new Uint8Array([9, 9, 9]));
+
+  // Lock first — clears local CSRF token and buffers.
+  shell.lock();
+  assert.deepEqual(Array.from(buf), [0, 0, 0]);
+  assert.equal(shell.getState().hasCsrfToken, false);
+  assert.equal(shell.getState().locked, true);
+
+  // Initiate logout while locked — must NOT claim "Signed out." before server confirms!
+  const logoutPromise = shell.logout();
+  assert.notEqual(elements.get("vault-status").textContent, "Signed out.");
+
+  while (!calls.some((c) => c.url === "/vault/auth/logout")) {
+    await new Promise((r) => setImmediate(r));
+  }
+
+  // Must remain locked with no stored CSRF token or subject even after fetching /vault/v1/session.
+  assert.equal(shell.getState().locked, true);
+  assert.equal(shell.getState().hasCsrfToken, false);
+  assert.equal(elements.get("vault-subject").textContent, "");
+  assert.notEqual(elements.get("vault-status").textContent, "Signed out.");
+
+  const logoutCall = calls.find((c) => c.url === "/vault/auth/logout");
+  assert.equal(logoutCall.method, "POST");
+  assert.equal(logoutCall.csrf, "fresh-logout-csrf");
+
+  pendingLogout.resolve({ ok: true, status: 204 });
+  const ok = await logoutPromise;
+  assert.equal(ok, true);
+  assert.equal(elements.get("vault-status").textContent, "Signed out.");
+});
+
+test("logout reports explicit failure with retry guidance when POST logout fails, and succeeds on 401 session absence", async () => {
+  // 1. Failed POST /vault/auth/logout (HTTP 500) must NOT report "Signed out."
+  {
+    const { document, window, elements } = makeMockDOM();
+    const shell = createVaultShell({
+      document,
+      window,
+      fetch: async (url) => {
+        if (url === "/vault/v1/session") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              authenticated: true,
+              subject: "user-fail-logout",
+              csrf_token: "csrf-fail-logout",
+              rp_id: "automagik.si",
+              has_vault: false,
+            }),
+          };
+        }
+        if (url === "/vault/auth/logout") {
+          return { ok: false, status: 500 };
+        }
+        throw new Error("unexpected url " + url);
+      },
+      navigator: {},
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+    });
+
+    await shell.loadSession();
+    const ok = await shell.logout();
+    assert.equal(ok, false);
+    assert.equal(shell.getState().locked, true);
+    assert.equal(shell.getState().hasCsrfToken, false);
+    assert.notEqual(elements.get("vault-status").textContent, "Signed out.");
+    assert.match(elements.get("vault-status").textContent, /failed.*retry/i);
+  }
+
+  // 2. Network error on POST /vault/auth/logout must NOT report "Signed out."
+  {
+    const { document, window, elements } = makeMockDOM();
+    const shell = createVaultShell({
+      document,
+      window,
+      fetch: async (url) => {
+        if (url === "/vault/v1/session") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              authenticated: true,
+              subject: "user-net-logout",
+              csrf_token: "csrf-net-logout",
+              rp_id: "automagik.si",
+              has_vault: false,
+            }),
+          };
+        }
+        if (url === "/vault/auth/logout") {
+          throw new Error("network down");
+        }
+        throw new Error("unexpected url " + url);
+      },
+      navigator: {},
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+    });
+
+    await shell.loadSession();
+    const ok = await shell.logout();
+    assert.equal(ok, false);
+    assert.notEqual(elements.get("vault-status").textContent, "Signed out.");
+    assert.match(elements.get("vault-status").textContent, /failed.*retry/i);
+  }
+
+  // 3. Locked -> logout when GET /vault/v1/session returns 401 confirms already signed out.
+  {
+    const { document, window, elements } = makeMockDOM();
+    let postCalls = 0;
+    const shell = createVaultShell({
+      document,
+      window,
+      fetch: async (url) => {
+        if (url === "/vault/v1/session") {
+          return { ok: false, status: 401 };
+        }
+        postCalls += 1;
+        return { ok: true, status: 204 };
+      },
+      navigator: {},
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+    });
+
+    const ok = await shell.logout();
+    assert.equal(ok, true);
+    assert.equal(postCalls, 0);
+    assert.equal(elements.get("vault-status").textContent, "Signed out.");
+  }
+});

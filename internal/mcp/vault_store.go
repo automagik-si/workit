@@ -216,10 +216,10 @@ type VaultStore interface {
 	AddVaultSlot(ctx context.Context, expected VaultExpected, slot VaultSlot) (VaultRecord, error)
 	RemoveVaultSlot(ctx context.Context, expected VaultExpected, kind VaultSlotKind, slotID []byte) (VaultRecord, error)
 	ResetVaultEpoch(ctx context.Context, input VaultResetInput) (VaultRecord, error)
-	PutVaultGrant(ctx context.Context, tenant TenantKey, expectedEpoch int64, body VaultGrantBody) error
-	UpdateVaultGrant(ctx context.Context, tenant TenantKey, expectedEpoch int64, expectedPrevGeneration int64, body VaultGrantBody) error
+	PutVaultGrant(ctx context.Context, expected GrantExpected, body VaultGrantBody) error
+	UpdateVaultGrant(ctx context.Context, expected GrantExpected, expectedPrevGeneration int64, body VaultGrantBody) error
 	GetVaultGrant(ctx context.Context, tenant TenantKey, grantID []byte) (VaultGrantBody, error)
-	DeleteVaultGrant(ctx context.Context, tenant TenantKey, grantID []byte) error
+	DeleteVaultGrant(ctx context.Context, expected GrantExpected) error
 }
 
 // Validate checks that k is a recognized vault slot kind.
@@ -1395,6 +1395,32 @@ func (s *SQLiteTokenStore) ResetVaultEpoch(ctx context.Context, input VaultReset
 	return updated, nil
 }
 
+func validateVaultGrantExpected(expected GrantExpected, allowLocked bool) error {
+	if err := validateGrantExpected(expected); err != nil {
+		return err
+	}
+
+	if expected.Mode != CustodyVault {
+		return errVaultGrantModeMismatch
+	}
+
+	if !allowLocked && expected.State == GrantStateLocked {
+		return errVaultGrantParentMismatch
+	}
+
+	return nil
+}
+
+func validateVaultGrantBodyMatchesExpected(expected GrantExpected, body VaultGrantBody) error {
+	if !bytes.Equal(body.GrantID, expected.GrantID) ||
+		!bytes.Equal(body.VaultID, expected.VaultID) ||
+		body.Generation != expected.Generation {
+		return errVaultGrantParentMismatch
+	}
+
+	return nil
+}
+
 func classifySQLiteVaultGrantFailureTx(
 	ctx context.Context,
 	conn *sql.Conn,
@@ -1413,19 +1439,52 @@ func classifySQLiteVaultGrantFailureTx(
 	return errVaultGrantParentMismatch
 }
 
-// PutVaultGrant inserts a sealed grant body only when a matching vault-mode grant head and active vault epoch exist.
+func sqliteVaultRecipientMatchesHashTx(
+	ctx context.Context,
+	conn *sql.Conn,
+	ownerTag []byte,
+	vaultID []byte,
+	epoch int64,
+	expectedRecipientHash []byte,
+) ([]byte, bool, error) {
+	var recipientPK []byte
+
+	err := conn.QueryRowContext(
+		ctx,
+		`SELECT recipient_pk FROM mcp_vaults WHERE vault_id = ? AND owner_tag = ? AND epoch = ?`,
+		vaultID,
+		ownerTag,
+		epoch,
+	).Scan(&recipientPK)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+
+	if err != nil {
+		return nil, false, fmt.Errorf("query vault recipient_pk: %w", err)
+	}
+
+	pkHash := sha256.Sum256(recipientPK)
+	if !bytes.Equal(pkHash[:], expectedRecipientHash) {
+		return nil, false, nil
+	}
+
+	return recipientPK, true, nil
+}
+
+// PutVaultGrant inserts a sealed grant body only when the parent vault-mode grant head,
+// state/version tuple, and enrolled vault recipient public key hash match atomically.
 func (s *SQLiteTokenStore) PutVaultGrant(
 	ctx context.Context,
-	tenant TenantKey,
-	expectedEpoch int64,
+	expected GrantExpected,
 	body VaultGrantBody,
 ) error {
 	if s == nil || s.db == nil {
 		return errNilDatabase
 	}
 
-	if expectedEpoch <= 0 {
-		return fmt.Errorf("%w: expected epoch must be positive", errInvalidVaultGrantBody)
+	if err := validateVaultGrantExpected(expected, false); err != nil {
+		return err
 	}
 
 	prepared := cloneVaultGrantBody(body)
@@ -1433,7 +1492,11 @@ func (s *SQLiteTokenStore) PutVaultGrant(
 		return err
 	}
 
-	ownerTag, err := computeGrantOwnerTag(s.grantOwnerTagKey, tenant)
+	if err := validateVaultGrantBodyMatchesExpected(expected, prepared); err != nil {
+		return err
+	}
+
+	ownerTag, err := computeGrantOwnerTag(s.grantOwnerTagKey, expected.Tenant)
 	if err != nil {
 		return err
 	}
@@ -1456,6 +1519,22 @@ func (s *SQLiteTokenStore) PutVaultGrant(
 			return fmt.Errorf("check existing vault grant body: %w", exErr)
 		}
 
+		recipientPK, pkMatched, pkErr := sqliteVaultRecipientMatchesHashTx(
+			txCtx,
+			conn,
+			ownerTag,
+			expected.VaultID,
+			expected.Epoch,
+			expected.RecipientHash,
+		)
+		if pkErr != nil {
+			return pkErr
+		}
+
+		if !pkMatched {
+			return classifySQLiteVaultGrantFailureTx(txCtx, conn, ownerTag, prepared.GrantID)
+		}
+
 		const insertSQL = `
 		INSERT INTO mcp_vault_grants (grant_id, vault_id, generation, blob, signer_id, receipt)
 		SELECT h.grant_id, h.vault_id, h.generation, ?, ?, ?
@@ -1463,12 +1542,19 @@ func (s *SQLiteTokenStore) PutVaultGrant(
 		JOIN mcp_vaults AS v ON v.vault_id = h.vault_id AND v.owner_tag = h.owner_tag
 		WHERE h.grant_id = ?
 		  AND h.owner_tag = ?
+		  AND h.provider = ?
 		  AND h.mode = 'vault'
 		  AND h.vault_id = ?
 		  AND h.epoch = ?
 		  AND v.epoch = ?
+		  AND h.recipient_hash = ?
+		  AND v.recipient_pk = ?
 		  AND h.generation = ?
-		  AND h.blob_hash = ?`
+		  AND h.state = ?
+		  AND h.state != 'locked'
+		  AND h.revision = ?
+		  AND h.blob_hash = ?
+		  AND length(h.binding_hash) = 32`
 
 		res, execErr := conn.ExecContext(
 			txCtx,
@@ -1476,12 +1562,17 @@ func (s *SQLiteTokenStore) PutVaultGrant(
 			prepared.Blob,
 			prepared.SignerID,
 			prepared.Receipt,
-			prepared.GrantID,
+			expected.GrantID,
 			ownerTag,
-			prepared.VaultID,
-			expectedEpoch,
-			expectedEpoch,
-			prepared.Generation,
+			string(expected.Provider),
+			expected.VaultID,
+			expected.Epoch,
+			expected.Epoch,
+			expected.RecipientHash,
+			recipientPK,
+			expected.Generation,
+			string(expected.State),
+			expected.Revision,
 			blobHash[:],
 		)
 		if execErr != nil {
@@ -1501,11 +1592,11 @@ func (s *SQLiteTokenStore) PutVaultGrant(
 	})
 }
 
-// UpdateVaultGrant replaces an existing vault-mode sealed grant body when it matches the updated grant head and epoch.
+// UpdateVaultGrant replaces an existing vault-mode sealed grant body when it atomically matches
+// the full expected parent head state/version tuple, previous body generation, and recipient key hash.
 func (s *SQLiteTokenStore) UpdateVaultGrant(
 	ctx context.Context,
-	tenant TenantKey,
-	expectedEpoch int64,
+	expected GrantExpected,
 	expectedPrevGeneration int64,
 	body VaultGrantBody,
 ) error {
@@ -1513,8 +1604,12 @@ func (s *SQLiteTokenStore) UpdateVaultGrant(
 		return errNilDatabase
 	}
 
-	if expectedEpoch <= 0 || expectedPrevGeneration <= 0 {
-		return fmt.Errorf("%w: expected epoch and previous generation must be positive", errInvalidVaultGrantBody)
+	if err := validateVaultGrantExpected(expected, false); err != nil {
+		return err
+	}
+
+	if expectedPrevGeneration <= 0 {
+		return fmt.Errorf("%w: expected previous generation must be positive", errInvalidVaultGrantBody)
 	}
 
 	prepared := cloneVaultGrantBody(body)
@@ -1522,11 +1617,15 @@ func (s *SQLiteTokenStore) UpdateVaultGrant(
 		return err
 	}
 
+	if err := validateVaultGrantBodyMatchesExpected(expected, prepared); err != nil {
+		return err
+	}
+
 	if prepared.Generation <= expectedPrevGeneration {
 		return fmt.Errorf("%w: new generation must exceed previous generation", errInvalidVaultGrantBody)
 	}
 
-	ownerTag, err := computeGrantOwnerTag(s.grantOwnerTagKey, tenant)
+	ownerTag, err := computeGrantOwnerTag(s.grantOwnerTagKey, expected.Tenant)
 	if err != nil {
 		return err
 	}
@@ -1534,6 +1633,42 @@ func (s *SQLiteTokenStore) UpdateVaultGrant(
 	blobHash := sha256.Sum256(prepared.Blob)
 
 	return s.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		recipientPK, pkMatched, pkErr := sqliteVaultRecipientMatchesHashTx(
+			txCtx,
+			conn,
+			ownerTag,
+			expected.VaultID,
+			expected.Epoch,
+			expected.RecipientHash,
+		)
+		if pkErr != nil {
+			return pkErr
+		}
+
+		if !pkMatched {
+			var existingGen int64
+			if exErr := conn.QueryRowContext(
+				txCtx,
+				`SELECT generation FROM mcp_vault_grants WHERE grant_id = ?`,
+				prepared.GrantID,
+			).Scan(&existingGen); errors.Is(exErr, sql.ErrNoRows) {
+				head, headErr := sqliteGrantByIDTx(txCtx, conn, ownerTag, prepared.GrantID)
+				if headErr == nil && head.Mode != CustodyVault {
+					return errVaultGrantModeMismatch
+				}
+
+				return errVaultGrantNotFound
+			} else if exErr != nil {
+				return fmt.Errorf("inspect existing vault grant body: %w", exErr)
+			}
+
+			if existingGen != expectedPrevGeneration {
+				return errVaultCASConflict
+			}
+
+			return classifySQLiteVaultGrantFailureTx(txCtx, conn, ownerTag, prepared.GrantID)
+		}
+
 		const updateSQL = `
 		UPDATE mcp_vault_grants
 		SET generation = ?, blob = ?, signer_id = ?, receipt = ?
@@ -1546,12 +1681,19 @@ func (s *SQLiteTokenStore) UpdateVaultGrant(
 			JOIN mcp_vaults AS v ON v.vault_id = h.vault_id AND v.owner_tag = h.owner_tag
 			WHERE h.grant_id = mcp_vault_grants.grant_id
 			  AND h.owner_tag = ?
+			  AND h.provider = ?
 			  AND h.mode = 'vault'
 			  AND h.vault_id = mcp_vault_grants.vault_id
 			  AND h.epoch = ?
 			  AND v.epoch = ?
+			  AND h.recipient_hash = ?
+			  AND v.recipient_pk = ?
 			  AND h.generation = ?
+			  AND h.state = ?
+			  AND h.state != 'locked'
+			  AND h.revision = ?
 			  AND h.blob_hash = ?
+			  AND length(h.binding_hash) = 32
 		  )`
 
 		res, execErr := conn.ExecContext(
@@ -1561,13 +1703,18 @@ func (s *SQLiteTokenStore) UpdateVaultGrant(
 			prepared.Blob,
 			prepared.SignerID,
 			prepared.Receipt,
-			prepared.GrantID,
-			prepared.VaultID,
+			expected.GrantID,
+			expected.VaultID,
 			expectedPrevGeneration,
 			ownerTag,
-			expectedEpoch,
-			expectedEpoch,
-			prepared.Generation,
+			string(expected.Provider),
+			expected.Epoch,
+			expected.Epoch,
+			expected.RecipientHash,
+			recipientPK,
+			expected.Generation,
+			string(expected.State),
+			expected.Revision,
 			blobHash[:],
 		)
 		if execErr != nil {
@@ -1611,7 +1758,8 @@ func (s *SQLiteTokenStore) UpdateVaultGrant(
 	})
 }
 
-// GetVaultGrant fetches and verifies a vault-mode grant body against its authoritative head and vault epoch.
+// GetVaultGrant fetches and verifies a vault-mode grant body against its authoritative head,
+// active vault epoch, and enrolled vault recipient public key digest.
 func (s *SQLiteTokenStore) GetVaultGrant(ctx context.Context, tenant TenantKey, grantID []byte) (VaultGrantBody, error) {
 	if s == nil || s.db == nil {
 		return VaultGrantBody{}, errNilDatabase
@@ -1630,7 +1778,8 @@ func (s *SQLiteTokenStore) GetVaultGrant(ctx context.Context, tenant TenantKey, 
 
 	err = s.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
 		const querySQL = `
-		SELECT g.grant_id, g.vault_id, g.generation, g.blob, g.signer_id, g.receipt, h.blob_hash
+		SELECT g.grant_id, g.vault_id, g.generation, g.blob, g.signer_id, g.receipt,
+		       h.blob_hash, h.recipient_hash, h.binding_hash, v.recipient_pk
 		FROM mcp_vault_grants AS g
 		JOIN mcp_grant_heads AS h ON h.grant_id = g.grant_id
 		JOIN mcp_vaults AS v ON v.vault_id = h.vault_id AND v.owner_tag = h.owner_tag
@@ -1642,8 +1791,11 @@ func (s *SQLiteTokenStore) GetVaultGrant(ctx context.Context, tenant TenantKey, 
 		  AND g.generation = h.generation`
 
 		var (
-			body         VaultGrantBody
-			expectedHash []byte
+			body                  VaultGrantBody
+			expectedBlobHash      []byte
+			expectedRecipientHash []byte
+			bindingHash           []byte
+			recipientPK           []byte
 		)
 
 		scanErr := conn.QueryRowContext(txCtx, querySQL, grantID, ownerTag).Scan(
@@ -1653,7 +1805,10 @@ func (s *SQLiteTokenStore) GetVaultGrant(ctx context.Context, tenant TenantKey, 
 			&body.Blob,
 			&body.SignerID,
 			&body.Receipt,
-			&expectedHash,
+			&expectedBlobHash,
+			&expectedRecipientHash,
+			&bindingHash,
+			&recipientPK,
 		)
 		if scanErr != nil {
 			if errors.Is(scanErr, sql.ErrNoRows) {
@@ -1667,8 +1822,12 @@ func (s *SQLiteTokenStore) GetVaultGrant(ctx context.Context, tenant TenantKey, 
 			return valErr
 		}
 
-		actualHash := sha256.Sum256(body.Blob)
-		if !bytes.Equal(actualHash[:], expectedHash) {
+		actualBlobHash := sha256.Sum256(body.Blob)
+		actualRecipientHash := sha256.Sum256(recipientPK)
+
+		if !bytes.Equal(actualBlobHash[:], expectedBlobHash) ||
+			!bytes.Equal(actualRecipientHash[:], expectedRecipientHash) ||
+			len(bindingHash) != grantHashLen {
 			return errVaultGrantParentMismatch
 		}
 
@@ -1683,17 +1842,18 @@ func (s *SQLiteTokenStore) GetVaultGrant(ctx context.Context, tenant TenantKey, 
 	return out, nil
 }
 
-// DeleteVaultGrant removes a vault-mode grant body belonging to tenant.
-func (s *SQLiteTokenStore) DeleteVaultGrant(ctx context.Context, tenant TenantKey, grantID []byte) error {
+// DeleteVaultGrant atomically removes a vault-mode grant body only when the parent grant head
+// and body generation match the exact expected version tuple.
+func (s *SQLiteTokenStore) DeleteVaultGrant(ctx context.Context, expected GrantExpected) error {
 	if s == nil || s.db == nil {
 		return errNilDatabase
 	}
 
-	if len(grantID) != grantIDLen {
-		return fmt.Errorf("%w: grant_id must be %d bytes", errInvalidVaultGrantBody, grantIDLen)
+	if err := validateVaultGrantExpected(expected, true); err != nil {
+		return err
 	}
 
-	ownerTag, err := computeGrantOwnerTag(s.grantOwnerTagKey, tenant)
+	ownerTag, err := computeGrantOwnerTag(s.grantOwnerTagKey, expected.Tenant)
 	if err != nil {
 		return err
 	}
@@ -1702,15 +1862,42 @@ func (s *SQLiteTokenStore) DeleteVaultGrant(ctx context.Context, tenant TenantKe
 		const deleteSQL = `
 		DELETE FROM mcp_vault_grants
 		WHERE grant_id = ?
+		  AND vault_id = ?
+		  AND generation = ?
 		  AND EXISTS (
 			SELECT 1
 			FROM mcp_grant_heads AS h
+			JOIN mcp_vaults AS v ON v.vault_id = h.vault_id AND v.owner_tag = h.owner_tag
 			WHERE h.grant_id = mcp_vault_grants.grant_id
 			  AND h.owner_tag = ?
+			  AND h.provider = ?
 			  AND h.mode = 'vault'
+			  AND h.vault_id = ?
+			  AND h.epoch = ?
+			  AND v.epoch = ?
+			  AND h.recipient_hash = ?
+			  AND h.generation = ?
+			  AND h.state = ?
+			  AND h.revision = ?
+			  AND length(h.binding_hash) = 32
 		  )`
 
-		res, execErr := conn.ExecContext(txCtx, deleteSQL, grantID, ownerTag)
+		res, execErr := conn.ExecContext(
+			txCtx,
+			deleteSQL,
+			expected.GrantID,
+			expected.VaultID,
+			expected.Generation,
+			ownerTag,
+			string(expected.Provider),
+			expected.VaultID,
+			expected.Epoch,
+			expected.Epoch,
+			expected.RecipientHash,
+			expected.Generation,
+			string(expected.State),
+			expected.Revision,
+		)
 		if execErr != nil {
 			return fmt.Errorf("delete mcp_vault_grants: %w", execErr)
 		}
@@ -1720,11 +1907,39 @@ func (s *SQLiteTokenStore) DeleteVaultGrant(ctx context.Context, tenant TenantKe
 			return fmt.Errorf("check deleted mcp_vault_grants rows: %w", affErr)
 		}
 
-		if affected != 1 {
+		if affected == 1 {
+			return nil
+		}
+
+		var exists int
+
+		exErr := conn.QueryRowContext(
+			txCtx,
+			`SELECT 1 FROM mcp_vault_grants WHERE grant_id = ? LIMIT 1`,
+			expected.GrantID,
+		).Scan(&exists)
+		if errors.Is(exErr, sql.ErrNoRows) {
 			return errVaultGrantNotFound
 		}
 
-		return nil
+		if exErr != nil {
+			return fmt.Errorf("inspect vault grant body after delete miss: %w", exErr)
+		}
+
+		head, headErr := sqliteGrantByIDTx(txCtx, conn, ownerTag, expected.GrantID)
+		if headErr != nil {
+			if errors.Is(headErr, errGrantNotFound) {
+				return errVaultGrantNotFound
+			}
+
+			return headErr
+		}
+
+		if head.Mode != CustodyVault {
+			return errVaultGrantModeMismatch
+		}
+
+		return errVaultCASConflict
 	})
 }
 
@@ -2056,7 +2271,7 @@ func (m *MemoryTokenStore) ResetVaultEpoch(ctx context.Context, input VaultReset
 
 func (m *MemoryTokenStore) verifyMemoryVaultGrantParentLocked(
 	ownerTag []byte,
-	expectedEpoch int64,
+	expected GrantExpected,
 	body VaultGrantBody,
 	blobHash [sha256.Size]byte,
 ) error {
@@ -2078,30 +2293,32 @@ func (m *MemoryTokenStore) verifyMemoryVaultGrantParentLocked(
 		return errVaultGrantParentMismatch
 	}
 
-	if !bytes.Equal(head.VaultID, body.VaultID) ||
-		head.Epoch != expectedEpoch ||
-		vault.Epoch != expectedEpoch ||
-		head.Generation != body.Generation ||
-		!bytes.Equal(head.BlobHash, blobHash[:]) {
+	pkHash := sha256.Sum256(vault.RecipientPK)
+
+	if !grantHeadMatchesExpected(head, ownerTag, expected) ||
+		head.State == GrantStateLocked ||
+		vault.Epoch != expected.Epoch ||
+		!bytes.Equal(pkHash[:], head.RecipientHash) ||
+		!bytes.Equal(head.BlobHash, blobHash[:]) ||
+		len(head.BindingHash) != grantHashLen {
 		return errVaultGrantParentMismatch
 	}
 
 	return nil
 }
 
-// PutVaultGrant inserts a vault-mode grant body in memory after verifying vault-mode parent head consistency.
+// PutVaultGrant inserts a vault-mode grant body in memory after verifying full parent head and recipient binding.
 func (m *MemoryTokenStore) PutVaultGrant(
 	ctx context.Context,
-	tenant TenantKey,
-	expectedEpoch int64,
+	expected GrantExpected,
 	body VaultGrantBody,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("put memory vault grant: %w", err)
 	}
 
-	if expectedEpoch <= 0 {
-		return fmt.Errorf("%w: expected epoch must be positive", errInvalidVaultGrantBody)
+	if err := validateVaultGrantExpected(expected, false); err != nil {
+		return err
 	}
 
 	prepared := cloneVaultGrantBody(body)
@@ -2109,7 +2326,11 @@ func (m *MemoryTokenStore) PutVaultGrant(
 		return err
 	}
 
-	ownerTag, err := computeGrantOwnerTag(m.grantOwnerTagKey, tenant)
+	if err := validateVaultGrantBodyMatchesExpected(expected, prepared); err != nil {
+		return err
+	}
+
+	ownerTag, err := computeGrantOwnerTag(m.grantOwnerTagKey, expected.Tenant)
 	if err != nil {
 		return err
 	}
@@ -2124,7 +2345,7 @@ func (m *MemoryTokenStore) PutVaultGrant(
 		return errVaultGrantAlreadyExists
 	}
 
-	if parentErr := m.verifyMemoryVaultGrantParentLocked(ownerTag, expectedEpoch, prepared, blobHash); parentErr != nil {
+	if parentErr := m.verifyMemoryVaultGrantParentLocked(ownerTag, expected, prepared, blobHash); parentErr != nil {
 		return parentErr
 	}
 
@@ -2133,11 +2354,10 @@ func (m *MemoryTokenStore) PutVaultGrant(
 	return nil
 }
 
-// UpdateVaultGrant updates an existing vault-mode grant body in memory after verifying parent head and generation CAS.
+// UpdateVaultGrant updates an existing vault-mode grant body in memory after verifying full parent head and generation CAS.
 func (m *MemoryTokenStore) UpdateVaultGrant(
 	ctx context.Context,
-	tenant TenantKey,
-	expectedEpoch int64,
+	expected GrantExpected,
 	expectedPrevGeneration int64,
 	body VaultGrantBody,
 ) error {
@@ -2145,8 +2365,12 @@ func (m *MemoryTokenStore) UpdateVaultGrant(
 		return fmt.Errorf("update memory vault grant: %w", err)
 	}
 
-	if expectedEpoch <= 0 || expectedPrevGeneration <= 0 {
-		return fmt.Errorf("%w: expected epoch and previous generation must be positive", errInvalidVaultGrantBody)
+	if err := validateVaultGrantExpected(expected, false); err != nil {
+		return err
+	}
+
+	if expectedPrevGeneration <= 0 {
+		return fmt.Errorf("%w: expected previous generation must be positive", errInvalidVaultGrantBody)
 	}
 
 	prepared := cloneVaultGrantBody(body)
@@ -2154,11 +2378,15 @@ func (m *MemoryTokenStore) UpdateVaultGrant(
 		return err
 	}
 
+	if err := validateVaultGrantBodyMatchesExpected(expected, prepared); err != nil {
+		return err
+	}
+
 	if prepared.Generation <= expectedPrevGeneration {
 		return fmt.Errorf("%w: new generation must exceed previous generation", errInvalidVaultGrantBody)
 	}
 
-	ownerTag, err := computeGrantOwnerTag(m.grantOwnerTagKey, tenant)
+	ownerTag, err := computeGrantOwnerTag(m.grantOwnerTagKey, expected.Tenant)
 	if err != nil {
 		return err
 	}
@@ -2186,7 +2414,7 @@ func (m *MemoryTokenStore) UpdateVaultGrant(
 		return errVaultCASConflict
 	}
 
-	if parentErr := m.verifyMemoryVaultGrantParentLocked(ownerTag, expectedEpoch, prepared, blobHash); parentErr != nil {
+	if parentErr := m.verifyMemoryVaultGrantParentLocked(ownerTag, expected, prepared, blobHash); parentErr != nil {
 		return parentErr
 	}
 
@@ -2234,41 +2462,61 @@ func (m *MemoryTokenStore) GetVaultGrant(ctx context.Context, tenant TenantKey, 
 		return VaultGrantBody{}, valErr
 	}
 
-	actualHash := sha256.Sum256(body.Blob)
-	if !bytes.Equal(actualHash[:], head.BlobHash) {
+	actualBlobHash := sha256.Sum256(body.Blob)
+	actualRecipientHash := sha256.Sum256(vault.RecipientPK)
+
+	if !bytes.Equal(actualBlobHash[:], head.BlobHash) ||
+		!bytes.Equal(actualRecipientHash[:], head.RecipientHash) ||
+		len(head.BindingHash) != grantHashLen {
 		return VaultGrantBody{}, errVaultGrantParentMismatch
 	}
 
 	return cloneVaultGrantBody(body), nil
 }
 
-// DeleteVaultGrant removes a vault-mode grant body owned by tenant from memory.
-func (m *MemoryTokenStore) DeleteVaultGrant(ctx context.Context, tenant TenantKey, grantID []byte) error {
+// DeleteVaultGrant atomically removes a vault-mode grant body matching the full expected version tuple from memory.
+func (m *MemoryTokenStore) DeleteVaultGrant(ctx context.Context, expected GrantExpected) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("delete memory vault grant: %w", err)
 	}
 
-	if len(grantID) != grantIDLen {
-		return fmt.Errorf("%w: grant_id must be %d bytes", errInvalidVaultGrantBody, grantIDLen)
+	if err := validateVaultGrantExpected(expected, true); err != nil {
+		return err
 	}
 
-	ownerTag, err := computeGrantOwnerTag(m.grantOwnerTagKey, tenant)
+	ownerTag, err := computeGrantOwnerTag(m.grantOwnerTagKey, expected.Tenant)
 	if err != nil {
 		return err
 	}
 
-	grantKey := hex.EncodeToString(grantID)
+	grantKey := hex.EncodeToString(expected.GrantID)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if _, ok := m.vaultGrants[grantKey]; !ok {
+	body, ok := m.vaultGrants[grantKey]
+	if !ok {
 		return errVaultGrantNotFound
 	}
 
 	head, headOK := m.grants[grantKey]
-	if !headOK || !bytes.Equal(head.OwnerTag, ownerTag) || head.Mode != CustodyVault {
+	if !headOK || !bytes.Equal(head.OwnerTag, ownerTag) {
 		return errVaultGrantNotFound
+	}
+
+	if head.Mode != CustodyVault {
+		return errVaultGrantModeMismatch
+	}
+
+	vault, vOK := m.vaults[hex.EncodeToString(expected.VaultID)]
+	if !bytes.Equal(body.VaultID, expected.VaultID) ||
+		body.Generation != expected.Generation ||
+		!grantHeadMatchesExpected(head, ownerTag, expected) ||
+		!vOK ||
+		!bytes.Equal(vault.OwnerTag, ownerTag) ||
+		vault.Epoch != expected.Epoch ||
+		len(head.BindingHash) != grantHashLen {
+		return errVaultCASConflict
 	}
 
 	delete(m.vaultGrants, grantKey)

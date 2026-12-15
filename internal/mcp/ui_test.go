@@ -1108,6 +1108,27 @@ func TestBrowserVaultIsolatedShellAndZeroJSBoundaries(t *testing.T) {
 		"style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; " +
 		"worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
+	// Non-GET/HEAD 405 on /assets/vault.<digest>.js MUST emit full vault isolation and no-store headers!
+	jsPostRec := tokenBrokerRequest(enabledSrv, http.MethodPost, vaultBundle.assetPath, "")
+	if jsPostRec.Code != http.StatusMethodNotAllowed || jsPostRec.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST %s = %d, Allow = %q, want 405 GET, HEAD", vaultBundle.assetPath, jsPostRec.Code, jsPostRec.Header().Get("Allow"))
+	}
+
+	assertBrowserHeaders(t, jsPostRec.Header(), map[string]string{
+		"Content-Security-Policy":    wantCSP,
+		"Cache-Control":              "no-store",
+		"Pragma":                     "no-cache",
+		"Referrer-Policy":            "no-referrer",
+		"X-Content-Type-Options":     "nosniff",
+		"X-Frame-Options":            "DENY",
+		"Cross-Origin-Opener-Policy": "same-origin",
+		"Permissions-Policy":         "publickey-credentials-get=(self)",
+	})
+
+	if jsPostRec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatal("405 on vault.js must never emit CORS headers")
+	}
+
 	// Wrong digest or raw /assets/vault.js MUST return 404.
 	for _, badAsset := range []string{"/assets/vault.js", "/assets/vault.0000000000000000.js", "/assets/../assets/vault.js"} {
 		rec := tokenBrokerRequest(enabledSrv, http.MethodGet, badAsset, "")

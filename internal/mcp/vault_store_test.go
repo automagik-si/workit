@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -226,6 +228,11 @@ func TestVaultStoreParityLifecycle(t *testing.T) {
 	}
 }
 
+func vaultRecipientHash(recipientPK []byte) []byte {
+	sum := sha256.Sum256(recipientPK)
+	return sum[:]
+}
+
 func TestVaultStoreParityGrantsAndEpochReset(t *testing.T) {
 	t.Parallel()
 
@@ -252,12 +259,14 @@ func TestVaultStoreParityGrantsAndEpochReset(t *testing.T) {
 				t.Fatalf("CreateVault: %v", err)
 			}
 
+			epoch1RecipientHash := vaultRecipientHash(created.RecipientPK)
+
 			// Create a client-mode grant head and prove PutVaultGrant REFUSES it!
 			clientBlob := bytes.Repeat([]byte{0xaa}, 128)
 			clientBlobHash := sha256.Sum256(clientBlob)
 			clientGrantID := bytes.Repeat([]byte{0xc1}, grantIDLen)
 
-			if _, cErr := fx.grants.CreatePendingGrant(ctx, alice, "client@example.test", GrantHead{
+			clientHead, cErr := fx.grants.CreatePendingGrant(ctx, alice, "client@example.test", GrantHead{
 				GrantID:       clientGrantID,
 				Provider:      ProviderGoogle,
 				Mode:          CustodyClient,
@@ -270,11 +279,35 @@ func TestVaultStoreParityGrantsAndEpochReset(t *testing.T) {
 				State:         GrantStatePending,
 				PendingUntil:  &pendingUntil,
 				Revision:      1,
-			}); cErr != nil {
+			})
+			if cErr != nil {
 				t.Fatalf("CreatePendingGrant client: %v", cErr)
 			}
 
-			if putClientErr := fx.vaults.PutVaultGrant(ctx, alice, 1, VaultGrantBody{
+			// Both client-mode GrantExpected and vault-mode GrantExpected targeting a client head MUST fail.
+			if putClientErr := fx.vaults.PutVaultGrant(ctx, expectedFromHead(alice, clientHead), VaultGrantBody{
+				GrantID:    clientGrantID,
+				VaultID:    created.VaultID,
+				Generation: 1,
+				Blob:       clientBlob,
+				SignerID:   []byte("signer-1"),
+				Receipt:    bytes.Repeat([]byte{0xee}, vaultReceiptLen),
+			}); !errors.Is(putClientErr, errVaultGrantModeMismatch) {
+				t.Fatalf("PutVaultGrant with client-mode expected err = %v, want errVaultGrantModeMismatch", putClientErr)
+			}
+
+			if putClientErr := fx.vaults.PutVaultGrant(ctx, GrantExpected{
+				GrantID:       clientGrantID,
+				Tenant:        alice,
+				Provider:      ProviderGoogle,
+				Mode:          CustodyVault,
+				VaultID:       created.VaultID,
+				Epoch:         1,
+				RecipientHash: epoch1RecipientHash,
+				Generation:    1,
+				State:         GrantStatePending,
+				Revision:      1,
+			}, VaultGrantBody{
 				GrantID:    clientGrantID,
 				VaultID:    created.VaultID,
 				Generation: 1,
@@ -285,7 +318,46 @@ func TestVaultStoreParityGrantsAndEpochReset(t *testing.T) {
 				t.Fatalf("PutVaultGrant on client-mode head err = %v, want errVaultGrantModeMismatch", putClientErr)
 			}
 
-			// Create a vault-mode grant head and insert body.
+			// Explicit recipient-hash mismatch rejection on PutVaultGrant.
+			wrongRecipBlob := bytes.Repeat([]byte{0xb1}, 128)
+			wrongRecipBlobHash := sha256.Sum256(wrongRecipBlob)
+			wrongRecipGrantID := bytes.Repeat([]byte{0xd9}, grantIDLen)
+
+			wrongRecipHead, err := fx.grants.CreatePendingGrant(ctx, alice, "wrong-recip@example.test", GrantHead{
+				GrantID:       wrongRecipGrantID,
+				Provider:      ProviderGoogle,
+				Mode:          CustodyVault,
+				VaultID:       created.VaultID,
+				Epoch:         1,
+				RecipientHash: bytes.Repeat([]byte{0x04}, grantHashLen), // deliberately != sha256(created.RecipientPK)
+				Generation:    1,
+				BlobHash:      wrongRecipBlobHash[:],
+				BindingHash:   bytes.Repeat([]byte{0x05}, grantHashLen),
+				ExpiresAt:     expiresAt,
+				State:         GrantStatePending,
+				PendingUntil:  &pendingUntil,
+				Revision:      1,
+			})
+			if err != nil {
+				t.Fatalf("CreatePendingGrant wrong recipient_hash: %v", err)
+			}
+
+			if badRecipErr := fx.vaults.PutVaultGrant(ctx, expectedFromHead(alice, wrongRecipHead), VaultGrantBody{
+				GrantID:    wrongRecipGrantID,
+				VaultID:    created.VaultID,
+				Generation: 1,
+				Blob:       wrongRecipBlob,
+				SignerID:   []byte("signer-1"),
+				Receipt:    bytes.Repeat([]byte{0xee}, vaultReceiptLen),
+			}); !errors.Is(badRecipErr, errVaultGrantParentMismatch) {
+				t.Fatalf("PutVaultGrant mismatched recipient_hash err = %v, want errVaultGrantParentMismatch", badRecipErr)
+			}
+
+			if delWrongErr := fx.grants.DeleteGrant(ctx, expectedFromHead(alice, wrongRecipHead)); delWrongErr != nil {
+				t.Fatalf("cleanup wrongRecipHead: %v", delWrongErr)
+			}
+
+			// Create a vault-mode grant head with real SHA-256(recipient_pk) and insert body.
 			vaultBlob1 := bytes.Repeat([]byte{0xbb}, 256)
 			vaultBlob1Hash := sha256.Sum256(vaultBlob1)
 			vaultGrantID := bytes.Repeat([]byte{0xd1}, grantIDLen)
@@ -296,7 +368,7 @@ func TestVaultStoreParityGrantsAndEpochReset(t *testing.T) {
 				Mode:          CustodyVault,
 				VaultID:       created.VaultID,
 				Epoch:         1,
-				RecipientHash: bytes.Repeat([]byte{0x04}, grantHashLen),
+				RecipientHash: epoch1RecipientHash,
 				Generation:    1,
 				BlobHash:      vaultBlob1Hash[:],
 				BindingHash:   bytes.Repeat([]byte{0x05}, grantHashLen),
@@ -310,7 +382,7 @@ func TestVaultStoreParityGrantsAndEpochReset(t *testing.T) {
 			}
 
 			// Mismatched blob hash must fail.
-			if misErr := fx.vaults.PutVaultGrant(ctx, alice, 1, VaultGrantBody{
+			if misErr := fx.vaults.PutVaultGrant(ctx, expectedFromHead(alice, head), VaultGrantBody{
 				GrantID:    vaultGrantID,
 				VaultID:    created.VaultID,
 				Generation: 1,
@@ -321,8 +393,23 @@ func TestVaultStoreParityGrantsAndEpochReset(t *testing.T) {
 				t.Fatalf("PutVaultGrant mismatched hash err = %v, want errVaultGrantParentMismatch", misErr)
 			}
 
+			// Stale revision or wrong state in GrantExpected must fail.
+			stalePutExpected := expectedFromHead(alice, head)
+
+			stalePutExpected.Revision = 99
+			if staleErr := fx.vaults.PutVaultGrant(ctx, stalePutExpected, VaultGrantBody{
+				GrantID:    vaultGrantID,
+				VaultID:    created.VaultID,
+				Generation: 1,
+				Blob:       vaultBlob1,
+				SignerID:   []byte("signer-1"),
+				Receipt:    bytes.Repeat([]byte{0xee}, vaultReceiptLen),
+			}); !errors.Is(staleErr, errVaultGrantParentMismatch) {
+				t.Fatalf("PutVaultGrant stale revision err = %v, want errVaultGrantParentMismatch", staleErr)
+			}
+
 			// Matching vault grant body succeeds.
-			if putErr := fx.vaults.PutVaultGrant(ctx, alice, 1, VaultGrantBody{
+			if putErr := fx.vaults.PutVaultGrant(ctx, expectedFromHead(alice, head), VaultGrantBody{
 				GrantID:    vaultGrantID,
 				VaultID:    created.VaultID,
 				Generation: 1,
@@ -339,34 +426,14 @@ func TestVaultStoreParityGrantsAndEpochReset(t *testing.T) {
 			}
 
 			// Commit head, begin exchange, replace head to generation 2, and update vault grant body.
-			head, err = fx.grants.CommitGrant(ctx, GrantExpected{
-				GrantID:       head.GrantID,
-				Tenant:        alice,
-				Provider:      ProviderGoogle,
-				Mode:          CustodyVault,
-				VaultID:       created.VaultID,
-				Epoch:         1,
-				RecipientHash: head.RecipientHash,
-				Generation:    1,
-				State:         GrantStatePending,
-				Revision:      1,
-			}, vaultBlob1Hash[:], head.BindingHash)
+			head, err = fx.grants.CommitGrant(ctx, expectedFromHead(alice, head), vaultBlob1Hash[:], head.BindingHash)
 			if err != nil {
 				t.Fatalf("CommitGrant: %v", err)
 			}
 
-			head, err = fx.grants.BeginGrantExchange(ctx, GrantExpected{
-				GrantID:       head.GrantID,
-				Tenant:        alice,
-				Provider:      ProviderGoogle,
-				Mode:          CustodyVault,
-				VaultID:       created.VaultID,
-				Epoch:         1,
-				RecipientHash: head.RecipientHash,
-				Generation:    1,
-				State:         GrantStateCurrent,
-				Revision:      head.Revision,
-			})
+			gen1CurrentExpected := expectedFromHead(alice, head)
+
+			head, err = fx.grants.BeginGrantExchange(ctx, gen1CurrentExpected)
 			if err != nil {
 				t.Fatalf("BeginGrantExchange: %v", err)
 			}
@@ -374,22 +441,12 @@ func TestVaultStoreParityGrantsAndEpochReset(t *testing.T) {
 			vaultBlob2 := bytes.Repeat([]byte{0xcc}, 300)
 			vaultBlob2Hash := sha256.Sum256(vaultBlob2)
 
-			if _, err = fx.grants.ReplaceGrantCurrent(ctx, GrantExpected{
-				GrantID:       head.GrantID,
-				Tenant:        alice,
-				Provider:      ProviderGoogle,
-				Mode:          CustodyVault,
-				VaultID:       created.VaultID,
-				Epoch:         1,
-				RecipientHash: head.RecipientHash,
-				Generation:    1,
-				State:         GrantStateExchanging,
-				Revision:      head.Revision,
-			}, 2, vaultBlob2Hash[:], head.BindingHash); err != nil {
+			head, err = fx.grants.ReplaceGrantCurrent(ctx, expectedFromHead(alice, head), 2, vaultBlob2Hash[:], head.BindingHash)
+			if err != nil {
 				t.Fatalf("ReplaceGrantCurrent: %v", err)
 			}
 
-			if updErr := fx.vaults.UpdateVaultGrant(ctx, alice, 1, 1, VaultGrantBody{
+			if updErr := fx.vaults.UpdateVaultGrant(ctx, expectedFromHead(alice, head), 1, VaultGrantBody{
 				GrantID:    vaultGrantID,
 				VaultID:    created.VaultID,
 				Generation: 2,
@@ -405,7 +462,19 @@ func TestVaultStoreParityGrantsAndEpochReset(t *testing.T) {
 				t.Fatalf("GetVaultGrant gen 2 = (%+v, %v)", gotBody2, err)
 			}
 
+			// Stale DeleteVaultGrant from gen 1 MUST fail and preserve the gen 2 body!
+			if staleDelErr := fx.vaults.DeleteVaultGrant(ctx, gen1CurrentExpected); !errors.Is(staleDelErr, errVaultCASConflict) {
+				t.Fatalf("stale DeleteVaultGrant err = %v, want errVaultCASConflict", staleDelErr)
+			}
+
+			stillGen2, err := fx.vaults.GetVaultGrant(ctx, alice, vaultGrantID)
+			if err != nil || stillGen2.Generation != 2 || !bytes.Equal(stillGen2.Blob, vaultBlob2) {
+				t.Fatalf("gen 2 body damaged by stale DeleteVaultGrant: (%+v, %v)", stillGen2, err)
+			}
+
 			// ResetVaultEpoch deletes vault heads/bodies, preserves client head, bumps epoch & revision, swaps slots!
+			epoch2PK := bytes.Repeat([]byte{0x91}, vaultRecipientPKLen)
+
 			resetRec, err := fx.vaults.ResetVaultEpoch(ctx, VaultResetInput{
 				Expected: VaultExpected{
 					VaultID:  created.VaultID,
@@ -413,7 +482,7 @@ func TestVaultStoreParityGrantsAndEpochReset(t *testing.T) {
 					Epoch:    1,
 					Revision: 1,
 				},
-				RecipientPK:  bytes.Repeat([]byte{0x91}, vaultRecipientPKLen),
+				RecipientPK:  epoch2PK,
 				SeedSalt:     bytes.Repeat([]byte{0x92}, vaultSaltLen),
 				WrappedSeed:  bytes.Repeat([]byte{0x93}, vaultWrappedKeyLen),
 				PasskeySlot:  samplePasskeySlot(created.VaultID, 2, 0x94),
@@ -444,6 +513,7 @@ func TestVaultStoreParityGrantsAndEpochReset(t *testing.T) {
 			vaultGrant2 := bytes.Repeat([]byte{0xd2}, grantIDLen)
 			vaultBlob3 := bytes.Repeat([]byte{0xdd}, 128)
 			vaultBlob3Hash := sha256.Sum256(vaultBlob3)
+			epoch2RecipientHash := vaultRecipientHash(epoch2PK)
 
 			head2, err := fx.grants.CreatePendingGrant(ctx, alice, "vault2@example.test", GrantHead{
 				GrantID:       vaultGrant2,
@@ -451,7 +521,7 @@ func TestVaultStoreParityGrantsAndEpochReset(t *testing.T) {
 				Mode:          CustodyVault,
 				VaultID:       created.VaultID,
 				Epoch:         2,
-				RecipientHash: bytes.Repeat([]byte{0x06}, grantHashLen),
+				RecipientHash: epoch2RecipientHash,
 				Generation:    1,
 				BlobHash:      vaultBlob3Hash[:],
 				BindingHash:   bytes.Repeat([]byte{0x07}, grantHashLen),
@@ -464,7 +534,7 @@ func TestVaultStoreParityGrantsAndEpochReset(t *testing.T) {
 				t.Fatalf("CreatePendingGrant epoch 2: %v", err)
 			}
 
-			if put2Err := fx.vaults.PutVaultGrant(ctx, alice, 2, VaultGrantBody{
+			if put2Err := fx.vaults.PutVaultGrant(ctx, expectedFromHead(alice, head2), VaultGrantBody{
 				GrantID:    vaultGrant2,
 				VaultID:    created.VaultID,
 				Generation: 1,
@@ -475,23 +545,484 @@ func TestVaultStoreParityGrantsAndEpochReset(t *testing.T) {
 				t.Fatalf("PutVaultGrant epoch 2: %v", put2Err)
 			}
 
-			if delErr := fx.grants.DeleteGrant(ctx, GrantExpected{
-				GrantID:       head2.GrantID,
-				Tenant:        alice,
-				Provider:      ProviderM365,
-				Mode:          CustodyVault,
-				VaultID:       created.VaultID,
-				Epoch:         2,
-				RecipientHash: head2.RecipientHash,
-				Generation:    1,
-				State:         GrantStatePending,
-				Revision:      1,
-			}); delErr != nil {
+			if delErr := fx.grants.DeleteGrant(ctx, expectedFromHead(alice, head2)); delErr != nil {
 				t.Fatalf("DeleteGrant cascade: %v", delErr)
 			}
 
 			if _, goneErr := fx.vaults.GetVaultGrant(ctx, alice, vaultGrant2); !errors.Is(goneErr, errVaultGrantNotFound) {
 				t.Fatalf("vault grant body must cascade-delete with grant head, got err = %v", goneErr)
+			}
+		})
+	}
+}
+
+func TestVaultStoreParityVersionedDeleteLockedStateConcurrentSlotsAndPurgeCascades(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	alice := TenantKey{Issuer: "https://id.example.test/api/auth", Subject: "user-alice-parity"}
+	now := time.Now().UTC()
+	pendingUntil := now.Add(3 * time.Minute).Unix()
+	expiresAt := now.Add(24 * time.Hour).Unix()
+
+	for _, fx := range openVaultStoreFixtures(ctx, t) {
+		t.Run(fx.name, func(t *testing.T) {
+			t.Parallel()
+
+			vRec := sampleVaultRecord(0x31)
+
+			created, err := fx.vaults.CreateVault(
+				ctx,
+				alice,
+				vRec,
+				samplePasskeySlot(vRec.VaultID, 1, 0x32),
+				sampleRecoverySlot(vRec.VaultID, 1, 0x33),
+			)
+			if err != nil {
+				t.Fatalf("CreateVault: %v", err)
+			}
+
+			recipHash := vaultRecipientHash(created.RecipientPK)
+
+			// 1. State transition to locked without a generation change invalidates an earlier pending body write.
+			lockGrantID := bytes.Repeat([]byte{0xe1}, grantIDLen)
+			lockBlob := bytes.Repeat([]byte{0x51}, 128)
+			lockBlobHash := sha256.Sum256(lockBlob)
+
+			pendingHead, err := fx.grants.CreatePendingGrant(ctx, alice, "locked@example.test", GrantHead{
+				GrantID:       lockGrantID,
+				Provider:      ProviderGoogle,
+				Mode:          CustodyVault,
+				VaultID:       created.VaultID,
+				Epoch:         1,
+				RecipientHash: recipHash,
+				Generation:    1,
+				BlobHash:      lockBlobHash[:],
+				BindingHash:   bytes.Repeat([]byte{0x15}, grantHashLen),
+				ExpiresAt:     expiresAt,
+				State:         GrantStatePending,
+				PendingUntil:  &pendingUntil,
+				Revision:      1,
+			})
+			if err != nil {
+				t.Fatalf("CreatePendingGrant for lock test: %v", err)
+			}
+
+			earlierPendingExpected := expectedFromHead(alice, pendingHead)
+
+			lockedHead, err := fx.grants.LockGrant(ctx, earlierPendingExpected)
+			if err != nil {
+				t.Fatalf("LockGrant: %v", err)
+			}
+
+			// Earlier pending PutVaultGrant MUST fail after state changed to locked.
+			if putErr := fx.vaults.PutVaultGrant(ctx, earlierPendingExpected, VaultGrantBody{
+				GrantID:    lockGrantID,
+				VaultID:    created.VaultID,
+				Generation: 1,
+				Blob:       lockBlob,
+				SignerID:   []byte("signer-lock"),
+				Receipt:    bytes.Repeat([]byte{0xee}, vaultReceiptLen),
+			}); !errors.Is(putErr, errVaultGrantParentMismatch) {
+				t.Fatalf("PutVaultGrant after head locked err = %v, want errVaultGrantParentMismatch", putErr)
+			}
+
+			// Even passing GrantStateLocked directly to PutVaultGrant MUST fail.
+			if putLockedErr := fx.vaults.PutVaultGrant(ctx, expectedFromHead(alice, lockedHead), VaultGrantBody{
+				GrantID:    lockGrantID,
+				VaultID:    created.VaultID,
+				Generation: 1,
+				Blob:       lockBlob,
+				SignerID:   []byte("signer-lock"),
+				Receipt:    bytes.Repeat([]byte{0xee}, vaultReceiptLen),
+			}); !errors.Is(putLockedErr, errVaultGrantParentMismatch) {
+				t.Fatalf("PutVaultGrant targeting locked head err = %v, want errVaultGrantParentMismatch", putLockedErr)
+			}
+
+			// Also verify locking an existing current grant invalidates a pending UpdateVaultGrant.
+			updLockGrantID := bytes.Repeat([]byte{0xe2}, grantIDLen)
+			updBlob1 := bytes.Repeat([]byte{0x52}, 128)
+			updBlob1Hash := sha256.Sum256(updBlob1)
+			updBlob2 := bytes.Repeat([]byte{0x53}, 128)
+			updBlob2Hash := sha256.Sum256(updBlob2)
+
+			updHead, err := fx.grants.CreatePendingGrant(ctx, alice, "upd-lock@example.test", GrantHead{
+				GrantID:       updLockGrantID,
+				Provider:      ProviderGoogle,
+				Mode:          CustodyVault,
+				VaultID:       created.VaultID,
+				Epoch:         1,
+				RecipientHash: recipHash,
+				Generation:    1,
+				BlobHash:      updBlob1Hash[:],
+				BindingHash:   bytes.Repeat([]byte{0x16}, grantHashLen),
+				ExpiresAt:     expiresAt,
+				State:         GrantStatePending,
+				PendingUntil:  &pendingUntil,
+				Revision:      1,
+			})
+			if err != nil {
+				t.Fatalf("CreatePendingGrant upd-lock: %v", err)
+			}
+
+			if putErr := fx.vaults.PutVaultGrant(ctx, expectedFromHead(alice, updHead), VaultGrantBody{
+				GrantID:    updLockGrantID,
+				VaultID:    created.VaultID,
+				Generation: 1,
+				Blob:       updBlob1,
+				SignerID:   []byte("signer-1"),
+				Receipt:    bytes.Repeat([]byte{0xe1}, vaultReceiptLen),
+			}); putErr != nil {
+				t.Fatalf("PutVaultGrant upd-lock: %v", putErr)
+			}
+
+			updHead, err = fx.grants.CommitGrant(ctx, expectedFromHead(alice, updHead), updBlob1Hash[:], updHead.BindingHash)
+			if err != nil {
+				t.Fatalf("CommitGrant upd-lock: %v", err)
+			}
+
+			updHead, err = fx.grants.BeginGrantExchange(ctx, expectedFromHead(alice, updHead))
+			if err != nil {
+				t.Fatalf("BeginGrantExchange upd-lock: %v", err)
+			}
+
+			stagedHead, err := fx.grants.StageGrantReplacement(ctx, expectedFromHead(alice, updHead), 2, updBlob2Hash[:], updHead.BindingHash, expiresAt, pendingUntil)
+			if err != nil {
+				t.Fatalf("StageGrantReplacement upd-lock: %v", err)
+			}
+
+			stagedExpected := expectedFromHead(alice, stagedHead)
+
+			lockedStagedHead, err := fx.grants.LockGrant(ctx, stagedExpected)
+			if err != nil {
+				t.Fatalf("LockGrant staged: %v", err)
+			}
+
+			if updErr := fx.vaults.UpdateVaultGrant(ctx, stagedExpected, 1, VaultGrantBody{
+				GrantID:    updLockGrantID,
+				VaultID:    created.VaultID,
+				Generation: 2,
+				Blob:       updBlob2,
+				SignerID:   []byte("signer-1"),
+				Receipt:    bytes.Repeat([]byte{0xe2}, vaultReceiptLen),
+			}); !errors.Is(updErr, errVaultGrantParentMismatch) {
+				t.Fatalf("UpdateVaultGrant after head locked err = %v, want errVaultGrantParentMismatch", updErr)
+			}
+
+			// Clean up locked grant head.
+			if delErr := fx.grants.DeleteGrant(ctx, expectedFromHead(alice, lockedStagedHead)); delErr != nil {
+				t.Fatalf("DeleteGrant lockedStagedHead: %v", delErr)
+			}
+
+			// 2. Standalone versioned DeleteVaultGrant: exact expected succeeds and leaves head; absent body returns not found.
+			standaloneID := bytes.Repeat([]byte{0xe3}, grantIDLen)
+			standaloneBlob := bytes.Repeat([]byte{0x54}, 128)
+			standaloneBlobHash := sha256.Sum256(standaloneBlob)
+
+			standaloneHead, err := fx.grants.CreatePendingGrant(ctx, alice, "standalone@example.test", GrantHead{
+				GrantID:       standaloneID,
+				Provider:      ProviderM365,
+				Mode:          CustodyVault,
+				VaultID:       created.VaultID,
+				Epoch:         1,
+				RecipientHash: recipHash,
+				Generation:    1,
+				BlobHash:      standaloneBlobHash[:],
+				BindingHash:   bytes.Repeat([]byte{0x17}, grantHashLen),
+				ExpiresAt:     expiresAt,
+				State:         GrantStatePending,
+				PendingUntil:  &pendingUntil,
+				Revision:      1,
+			})
+			if err != nil {
+				t.Fatalf("CreatePendingGrant standalone: %v", err)
+			}
+
+			if putErr := fx.vaults.PutVaultGrant(ctx, expectedFromHead(alice, standaloneHead), VaultGrantBody{
+				GrantID:    standaloneID,
+				VaultID:    created.VaultID,
+				Generation: 1,
+				Blob:       standaloneBlob,
+				SignerID:   []byte("signer-standalone"),
+				Receipt:    bytes.Repeat([]byte{0xe3}, vaultReceiptLen),
+			}); putErr != nil {
+				t.Fatalf("PutVaultGrant standalone: %v", putErr)
+			}
+
+			// Wrong revision fails with CAS conflict and preserves body.
+			wrongRev := expectedFromHead(alice, standaloneHead)
+
+			wrongRev.Revision = 2
+			if delErr := fx.vaults.DeleteVaultGrant(ctx, wrongRev); !errors.Is(delErr, errVaultCASConflict) {
+				t.Fatalf("DeleteVaultGrant wrong revision err = %v, want errVaultCASConflict", delErr)
+			}
+
+			if _, getErr := fx.vaults.GetVaultGrant(ctx, alice, standaloneID); getErr != nil {
+				t.Fatalf("GetVaultGrant after failed standalone delete: %v", getErr)
+			}
+
+			// Exact expected succeeds, removes body, preserves head, and second delete returns errVaultGrantNotFound.
+			if delErr := fx.vaults.DeleteVaultGrant(ctx, expectedFromHead(alice, standaloneHead)); delErr != nil {
+				t.Fatalf("standalone DeleteVaultGrant exact expected: %v", delErr)
+			}
+
+			if _, getErr := fx.vaults.GetVaultGrant(ctx, alice, standaloneID); !errors.Is(getErr, errVaultGrantNotFound) {
+				t.Fatalf("GetVaultGrant after standalone delete = %v, want errVaultGrantNotFound", getErr)
+			}
+
+			if _, headErr := fx.grants.GetGrant(ctx, alice, standaloneID); headErr != nil {
+				t.Fatalf("standalone DeleteVaultGrant should leave grant head intact: %v", headErr)
+			}
+
+			if delAgainErr := fx.vaults.DeleteVaultGrant(ctx, expectedFromHead(alice, standaloneHead)); !errors.Is(delAgainErr, errVaultGrantNotFound) {
+				t.Fatalf("second standalone DeleteVaultGrant err = %v, want errVaultGrantNotFound", delAgainErr)
+			}
+
+			// 3. Recipient hash mismatch on GetVaultGrant (tampered recipient_hash vs vault.recipient_pk).
+			tamperID := bytes.Repeat([]byte{0xe4}, grantIDLen)
+			tamperBlob := bytes.Repeat([]byte{0x55}, 128)
+			tamperBlobHash := sha256.Sum256(tamperBlob)
+
+			tamperHead, err := fx.grants.CreatePendingGrant(ctx, alice, "tamper-get@example.test", GrantHead{
+				GrantID:       tamperID,
+				Provider:      ProviderGoogle,
+				Mode:          CustodyVault,
+				VaultID:       created.VaultID,
+				Epoch:         1,
+				RecipientHash: recipHash,
+				Generation:    1,
+				BlobHash:      tamperBlobHash[:],
+				BindingHash:   bytes.Repeat([]byte{0x18}, grantHashLen),
+				ExpiresAt:     expiresAt,
+				State:         GrantStatePending,
+				PendingUntil:  &pendingUntil,
+				Revision:      1,
+			})
+			if err != nil {
+				t.Fatalf("CreatePendingGrant tamper: %v", err)
+			}
+
+			if putErr := fx.vaults.PutVaultGrant(ctx, expectedFromHead(alice, tamperHead), VaultGrantBody{
+				GrantID:    tamperID,
+				VaultID:    created.VaultID,
+				Generation: 1,
+				Blob:       tamperBlob,
+				SignerID:   []byte("signer-tamper"),
+				Receipt:    bytes.Repeat([]byte{0xe4}, vaultReceiptLen),
+			}); putErr != nil {
+				t.Fatalf("PutVaultGrant tamper: %v", putErr)
+			}
+
+			// Corrupt mcp_grant_heads.recipient_hash directly in the backing store and prove GetVaultGrant rejects it!
+			badHash := bytes.Repeat([]byte{0xfe}, grantHashLen)
+			if fx.sqlite != nil {
+				if _, execErr := fx.sqlite.db.ExecContext(ctx, `UPDATE mcp_grant_heads SET recipient_hash = ? WHERE grant_id = ?`, badHash, tamperID); execErr != nil {
+					t.Fatalf("tamper sqlite recipient_hash: %v", execErr)
+				}
+			} else if mem, ok := fx.vaults.(*MemoryTokenStore); ok {
+				mem.mu.Lock()
+				for k, h := range mem.grants {
+					if bytes.Equal(h.GrantID, tamperID) {
+						h.RecipientHash = cloneBytes(badHash)
+						mem.grants[k] = h
+					}
+				}
+				mem.mu.Unlock()
+			}
+
+			if _, getErr := fx.vaults.GetVaultGrant(ctx, alice, tamperID); !errors.Is(getErr, errVaultGrantParentMismatch) {
+				t.Fatalf("GetVaultGrant with tampered recipient_hash err = %v, want errVaultGrantParentMismatch", getErr)
+			}
+
+			// 4. PurgeExpiredPendingGrants & PurgeExpiredGrants cascades remove vault grant bodies!
+			expPendingID := bytes.Repeat([]byte{0xe5}, grantIDLen)
+			expPendingBlob := bytes.Repeat([]byte{0x56}, 128)
+			expPendingBlobHash := sha256.Sum256(expPendingBlob)
+			shortPending := now.Add(1 * time.Minute).Unix()
+
+			expPendingHead, err := fx.grants.CreatePendingGrant(ctx, alice, "exp-pending@example.test", GrantHead{
+				GrantID:       expPendingID,
+				Provider:      ProviderM365,
+				Mode:          CustodyVault,
+				VaultID:       created.VaultID,
+				Epoch:         1,
+				RecipientHash: recipHash,
+				Generation:    1,
+				BlobHash:      expPendingBlobHash[:],
+				BindingHash:   bytes.Repeat([]byte{0x19}, grantHashLen),
+				ExpiresAt:     expiresAt,
+				State:         GrantStatePending,
+				PendingUntil:  &shortPending,
+				Revision:      1,
+			})
+			if err != nil {
+				t.Fatalf("CreatePendingGrant exp-pending: %v", err)
+			}
+
+			if putErr := fx.vaults.PutVaultGrant(ctx, expectedFromHead(alice, expPendingHead), VaultGrantBody{
+				GrantID:    expPendingID,
+				VaultID:    created.VaultID,
+				Generation: 1,
+				Blob:       expPendingBlob,
+				SignerID:   []byte("signer-p"),
+				Receipt:    bytes.Repeat([]byte{0xe5}, vaultReceiptLen),
+			}); putErr != nil {
+				t.Fatalf("PutVaultGrant exp-pending: %v", putErr)
+			}
+
+			expCurrentID := bytes.Repeat([]byte{0xe6}, grantIDLen)
+			expCurrentBlob := bytes.Repeat([]byte{0x57}, 128)
+			expCurrentBlobHash := sha256.Sum256(expCurrentBlob)
+			shortExp := now.Add(2 * time.Minute).Unix()
+
+			expCurrentHead, err := fx.grants.CreatePendingGrant(ctx, alice, "exp-current@example.test", GrantHead{
+				GrantID:       expCurrentID,
+				Provider:      ProviderGoogle,
+				Mode:          CustodyVault,
+				VaultID:       created.VaultID,
+				Epoch:         1,
+				RecipientHash: recipHash,
+				Generation:    1,
+				BlobHash:      expCurrentBlobHash[:],
+				BindingHash:   bytes.Repeat([]byte{0x1a}, grantHashLen),
+				ExpiresAt:     shortExp,
+				State:         GrantStatePending,
+				PendingUntil:  &pendingUntil,
+				Revision:      1,
+			})
+			if err != nil {
+				t.Fatalf("CreatePendingGrant exp-current: %v", err)
+			}
+
+			if putErr := fx.vaults.PutVaultGrant(ctx, expectedFromHead(alice, expCurrentHead), VaultGrantBody{
+				GrantID:    expCurrentID,
+				VaultID:    created.VaultID,
+				Generation: 1,
+				Blob:       expCurrentBlob,
+				SignerID:   []byte("signer-c"),
+				Receipt:    bytes.Repeat([]byte{0xe6}, vaultReceiptLen),
+			}); putErr != nil {
+				t.Fatalf("PutVaultGrant exp-current: %v", putErr)
+			}
+
+			if _, commitErr := fx.grants.CommitGrant(ctx, expectedFromHead(alice, expCurrentHead), expCurrentBlobHash[:], expCurrentHead.BindingHash); commitErr != nil {
+				t.Fatalf("CommitGrant exp-current: %v", commitErr)
+			}
+
+			// PurgeExpiredPendingGrants at now+90s deletes gen-1 expPendingHead AND cascades its body, while leaving expCurrentID intact.
+			if purged, purgeErr := fx.grants.PurgeExpiredPendingGrants(ctx, now.Add(90*time.Second)); purgeErr != nil || purged < 1 {
+				t.Fatalf("PurgeExpiredPendingGrants = (%d, %v), want >= 1", purged, purgeErr)
+			}
+
+			if _, getErr := fx.vaults.GetVaultGrant(ctx, alice, expPendingID); !errors.Is(getErr, errVaultGrantNotFound) {
+				t.Fatalf("expPending body must cascade-delete on PurgeExpiredPendingGrants, got %v", getErr)
+			}
+
+			if _, getErr := fx.vaults.GetVaultGrant(ctx, alice, expCurrentID); getErr != nil {
+				t.Fatalf("unexpired current grant must survive PurgeExpiredPendingGrants: %v", getErr)
+			}
+
+			// PurgeExpiredGrants at now+5m deletes expCurrentHead AND cascades its body.
+			if purged, purgeErr := fx.grants.PurgeExpiredGrants(ctx, now.Add(5*time.Minute)); purgeErr != nil || purged < 1 {
+				t.Fatalf("PurgeExpiredGrants = (%d, %v), want >= 1", purged, purgeErr)
+			}
+
+			if _, getErr := fx.vaults.GetVaultGrant(ctx, alice, expCurrentID); !errors.Is(getErr, errVaultGrantNotFound) {
+				t.Fatalf("expCurrent body must cascade-delete on PurgeExpiredGrants, got %v", getErr)
+			}
+
+			// 5. Concurrent AddVaultSlot and RemoveVaultSlot writers under -race: exactly 1 winner per revision!
+			const writers = 8
+
+			var (
+				addWins      atomic.Int32
+				addConflicts atomic.Int32
+				addWinnerID  atomic.Value
+				wg           sync.WaitGroup
+			)
+
+			startCh := make(chan struct{})
+
+			for i := range writers {
+				slot := samplePasskeySlot(created.VaultID, 1, byte(0x70+i))
+
+				wg.Add(1)
+
+				go func(s VaultSlot) {
+					defer wg.Done()
+
+					<-startCh
+
+					_, addErr := fx.vaults.AddVaultSlot(ctx, VaultExpected{
+						VaultID:  created.VaultID,
+						Tenant:   alice,
+						Epoch:    1,
+						Revision: 1,
+					}, s)
+					switch {
+					case addErr == nil:
+						addWins.Add(1)
+						addWinnerID.Store(cloneBytes(s.SlotID))
+					case errors.Is(addErr, errVaultCASConflict):
+						addConflicts.Add(1)
+					default:
+						t.Errorf("unexpected concurrent AddVaultSlot err: %v", addErr)
+					}
+				}(slot)
+			}
+
+			close(startCh)
+			wg.Wait()
+
+			if addWins.Load() != 1 || addConflicts.Load() != writers-1 {
+				t.Fatalf("concurrent AddVaultSlot wins=%d conflicts=%d, want (1, %d)", addWins.Load(), addConflicts.Load(), writers-1)
+			}
+
+			winnerSlotID, _ := addWinnerID.Load().([]byte)
+
+			// Concurrent RemoveVaultSlot against revision 2: exactly 1 winner, all others fail with CAS conflict or not-found.
+			var (
+				remWins      atomic.Int32
+				remConflicts atomic.Int32
+			)
+
+			startRem := make(chan struct{})
+
+			for range writers {
+				wg.Add(1)
+
+				go func() {
+					defer wg.Done()
+
+					<-startRem
+
+					_, remErr := fx.vaults.RemoveVaultSlot(ctx, VaultExpected{
+						VaultID:  created.VaultID,
+						Tenant:   alice,
+						Epoch:    1,
+						Revision: 2,
+					}, VaultSlotPasskey, winnerSlotID)
+					switch {
+					case remErr == nil:
+						remWins.Add(1)
+					case errors.Is(remErr, errVaultCASConflict):
+						remConflicts.Add(1)
+					default:
+						t.Errorf("unexpected concurrent RemoveVaultSlot err: %v", remErr)
+					}
+				}()
+			}
+
+			close(startRem)
+			wg.Wait()
+
+			if remWins.Load() != 1 || remConflicts.Load() != writers-1 {
+				t.Fatalf("concurrent RemoveVaultSlot wins=%d conflicts=%d, want (1, %d)", remWins.Load(), remConflicts.Load(), writers-1)
+			}
+
+			finalVault, err := fx.vaults.GetVaultByOwner(ctx, alice)
+			if err != nil || finalVault.Revision != 3 || finalVault.Epoch != 1 {
+				t.Fatalf("final vault after concurrent slot mutations = (%+v, %v), want epoch=1 rev=3", finalVault, err)
 			}
 		})
 	}

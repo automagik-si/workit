@@ -112,7 +112,34 @@ export function createVaultShell(env) {
   let locked = false;
   let restoredFromBFCache = false;
   let idleTimerId = null;
+  let opGeneration = 0;
+  const activeControllers = new Set();
   const trackedBuffers = [];
+
+  function beginAbortableOp() {
+    if (typeof AbortController !== "function") {
+      return { signal: undefined, finish() {} };
+    }
+    const controller = new AbortController();
+    activeControllers.add(controller);
+    return {
+      signal: controller.signal,
+      finish() {
+        activeControllers.delete(controller);
+      },
+    };
+  }
+
+  function abortActiveOps() {
+    for (const controller of activeControllers) {
+      try {
+        controller.abort();
+      } catch {
+        // Ignore abort errors from custom host environments.
+      }
+    }
+    activeControllers.clear();
+  }
 
   function setText(id, text) {
     if (!doc || typeof doc.getElementById !== "function") {
@@ -158,6 +185,8 @@ export function createVaultShell(env) {
   }
 
   function clearSensitiveState(reason) {
+    opGeneration += 1;
+    abortActiveOps();
     stopIdleTimer();
     wipeBuffers();
     csrfToken = null;
@@ -174,14 +203,14 @@ export function createVaultShell(env) {
       setText("vault-status", "Vault locked after inactivity.");
     } else if (reason === "pagehide" || reason === "hidden") {
       setText("vault-status", "Vault state cleared.");
-    } else if (reason === "logout") {
-      setText("vault-status", "Signed out.");
+    } else if (reason === "logout-pending") {
+      setText("vault-status", "Signing out...");
     } else {
       setText("vault-status", "Vault locked.");
     }
   }
 
-  function sameOriginFetchOptions(method, extraHeaders, body) {
+  function sameOriginFetchOptions(method, extraHeaders, body, signal) {
     const headers = Object.assign({ Accept: "application/json" }, extraHeaders || {});
     const opts = {
       method,
@@ -194,6 +223,9 @@ export function createVaultShell(env) {
     if (body !== undefined) {
       opts.body = body;
     }
+    if (signal !== undefined) {
+      opts.signal = signal;
+    }
     return opts;
   }
 
@@ -202,13 +234,39 @@ export function createVaultShell(env) {
       clearSensitiveState("bfcache-restored");
       return null;
     }
-    const resp = await fetchFn("/vault/v1/session", sameOriginFetchOptions("GET"));
+    const gen = opGeneration;
+    const op = beginAbortableOp();
+    let resp;
+    try {
+      resp = await fetchFn("/vault/v1/session", sameOriginFetchOptions("GET", null, undefined, op.signal));
+    } catch (err) {
+      op.finish();
+      if (gen !== opGeneration || restoredFromBFCache) {
+        return null;
+      }
+      throw err;
+    }
+    op.finish();
+    if (gen !== opGeneration || restoredFromBFCache) {
+      return null;
+    }
     if (!resp.ok) {
       clearSensitiveState("unauthenticated");
       setText("vault-status", "Sign in with Automagik ID to access your browser vault.");
       return null;
     }
-    const data = await resp.json();
+    let data;
+    try {
+      data = await resp.json();
+    } catch (err) {
+      if (gen !== opGeneration || restoredFromBFCache) {
+        return null;
+      }
+      throw err;
+    }
+    if (gen !== opGeneration || restoredFromBFCache) {
+      return null;
+    }
     if (!data || data.authenticated !== true || typeof data.csrf_token !== "string" || !data.csrf_token) {
       clearSensitiveState("invalid-session");
       return null;
@@ -239,6 +297,14 @@ export function createVaultShell(env) {
     }
     resetIdleTimer();
 
+    const gen = opGeneration;
+    const tokenForOp = csrfToken;
+    const ensureCurrent = () => {
+      if (gen !== opGeneration || restoredFromBFCache || locked) {
+        throw new Error("vault operation cancelled after state clear");
+      }
+    };
+
     const opts = options || {};
     const chReq = { action };
     if (typeof opts.epoch === "number") {
@@ -254,21 +320,31 @@ export function createVaultShell(env) {
       chReq.credential_id = opts.credentialId;
     }
 
-    const chResp = await fetchFn(
-      "/vault/v1/challenge",
-      sameOriginFetchOptions(
-        "POST",
-        {
-          "Content-Type": "application/json",
-          "X-Workit-Vault-CSRF": csrfToken,
-        },
-        JSON.stringify(chReq),
-      ),
-    );
+    const chOp = beginAbortableOp();
+    let chResp;
+    try {
+      chResp = await fetchFn(
+        "/vault/v1/challenge",
+        sameOriginFetchOptions(
+          "POST",
+          {
+            "Content-Type": "application/json",
+            "X-Workit-Vault-CSRF": tokenForOp,
+          },
+          JSON.stringify(chReq),
+          chOp.signal,
+        ),
+      );
+    } finally {
+      chOp.finish();
+    }
+    ensureCurrent();
     if (!chResp.ok) {
       throw new Error("challenge request failed: " + String(chResp.status));
     }
     const chData = await chResp.json();
+    ensureCurrent();
+
     const challengeBytes = trackBuffer(decodeBase64URL(chData.challenge));
 
     const publicKey = {
@@ -283,24 +359,46 @@ export function createVaultShell(env) {
       publicKey.extensions = { prf: { eval: { first: opts.prfFirstInput } } };
     }
 
-    const assertion = await nav.credentials.get({ publicKey });
+    const credOp = beginAbortableOp();
+    let assertion;
+    try {
+      const credReq = { publicKey };
+      if (credOp.signal !== undefined) {
+        credReq.signal = credOp.signal;
+      }
+      assertion = await nav.credentials.get(credReq);
+    } finally {
+      credOp.finish();
+    }
+    ensureCurrent();
+
     const verifyBody = buildVerifyPayload(chData.challenge_id, assertion);
 
-    const verResp = await fetchFn(
-      "/vault/v1/verify",
-      sameOriginFetchOptions(
-        "POST",
-        {
-          "Content-Type": "application/json",
-          "X-Workit-Vault-CSRF": csrfToken,
-        },
-        JSON.stringify(verifyBody),
-      ),
-    );
+    const verOp = beginAbortableOp();
+    let verResp;
+    try {
+      verResp = await fetchFn(
+        "/vault/v1/verify",
+        sameOriginFetchOptions(
+          "POST",
+          {
+            "Content-Type": "application/json",
+            "X-Workit-Vault-CSRF": tokenForOp,
+          },
+          JSON.stringify(verifyBody),
+          verOp.signal,
+        ),
+      );
+    } finally {
+      verOp.finish();
+    }
+    ensureCurrent();
     if (!verResp.ok) {
       throw new Error("verify request failed: " + String(verResp.status));
     }
     const permit = await verResp.json();
+    ensureCurrent();
+
     activePermit = permit;
     setText("vault-permit", "Verified action: " + String(permit.action || action));
     resetIdleTimer();
@@ -308,15 +406,83 @@ export function createVaultShell(env) {
   }
 
   async function logout() {
-    const token = csrfToken;
-    clearSensitiveState("logout");
+    let token = csrfToken;
+    clearSensitiveState("logout-pending");
+    const gen = opGeneration;
+
     if (!token) {
-      return;
+      const sessOp = beginAbortableOp();
+      let sessResp;
+      try {
+        sessResp = await fetchFn("/vault/v1/session", sameOriginFetchOptions("GET", null, undefined, sessOp.signal));
+      } catch {
+        sessOp.finish();
+        if (gen !== opGeneration) {
+          return false;
+        }
+        setText("vault-status", "Local vault cleared, but sign out failed. Check connection and retry.");
+        return false;
+      }
+      sessOp.finish();
+      if (gen !== opGeneration) {
+        return false;
+      }
+      if (sessResp.status === 401) {
+        setText("vault-status", "Signed out.");
+        return true;
+      }
+      if (!sessResp.ok) {
+        setText("vault-status", "Local vault cleared, but sign out failed (HTTP " + String(sessResp.status) + "). Please retry.");
+        return false;
+      }
+      let sessData;
+      try {
+        sessData = await sessResp.json();
+      } catch {
+        if (gen !== opGeneration) {
+          return false;
+        }
+        setText("vault-status", "Local vault cleared, but sign out failed. Please retry.");
+        return false;
+      }
+      if (gen !== opGeneration) {
+        return false;
+      }
+      if (!sessData || sessData.authenticated !== true || typeof sessData.csrf_token !== "string" || !sessData.csrf_token) {
+        setText("vault-status", "Local vault cleared, but sign out could not be confirmed. Please retry.");
+        return false;
+      }
+      // Keep vault locked and local state wiped; use token solely to authorize server logout.
+      token = sessData.csrf_token;
     }
-    await fetchFn(
-      "/vault/auth/logout",
-      sameOriginFetchOptions("POST", { "X-Workit-Vault-CSRF": token }),
-    );
+
+    const outOp = beginAbortableOp();
+    let outResp;
+    try {
+      outResp = await fetchFn(
+        "/vault/auth/logout",
+        sameOriginFetchOptions("POST", { "X-Workit-Vault-CSRF": token }, undefined, outOp.signal),
+      );
+    } catch {
+      outOp.finish();
+      if (gen !== opGeneration) {
+        return false;
+      }
+      setText("vault-status", "Local vault cleared, but server sign out failed. Check connection and retry.");
+      return false;
+    } finally {
+      token = null;
+    }
+    outOp.finish();
+    if (gen !== opGeneration) {
+      return false;
+    }
+    if (outResp.status === 200 || outResp.status === 204 || outResp.status === 401) {
+      setText("vault-status", "Signed out.");
+      return true;
+    }
+    setText("vault-status", "Local vault cleared, but server sign out failed (HTTP " + String(outResp.status) + "). Please retry.");
+    return false;
   }
 
   function installLifecycleGuards() {

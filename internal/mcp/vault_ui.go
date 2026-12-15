@@ -73,6 +73,8 @@ func (s *Server) serveVaultAsset(w http.ResponseWriter, r *http.Request) bool {
 	}
 
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		setVaultSecurityHeaders(w)
+		w.Header().Set("Content-Security-Policy", vaultBundle.cspHeader)
 		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 

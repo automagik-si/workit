@@ -10541,14 +10541,14 @@ func TestSecurityMutation_25_VaultStoreAuthCSPandWebAuthnVerify(t *testing.T) {
 		sub := "user-case25-webauthn"
 		sessCookie, csrfToken := loginTestVaultBrowserSession(ctx, t, srv, planeA, sub, "/unlock")
 
-		// Register ES256 (P-256) counter-based passkey (counter=42) and EdDSA synced passkey (counter=0).
+		// Register ES256 (P-256) singleDevice counter-based passkey (counter=42) and EdDSA multiDevice synced passkey (counter=0).
 		p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			t.Fatal(err)
 		}
 
 		esCredRaw := bytes.Repeat([]byte{0x61}, 20)
-		esCredID := planeA.registerPasskey(sub, esCredRaw, encodeTestCOSEEC2(t, &p256Key.PublicKey, vaultCOSEAlgES256, vaultCOSECrvP256, 32), 42, true)
+		esCredID := planeA.registerPasskeyWithDeviceType(sub, esCredRaw, encodeTestCOSEEC2(t, &p256Key.PublicKey, vaultCOSEAlgES256, vaultCOSECrvP256, 32), 42, true, "singleDevice", false)
 
 		edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
@@ -10556,10 +10556,16 @@ func TestSecurityMutation_25_VaultStoreAuthCSPandWebAuthnVerify(t *testing.T) {
 		}
 
 		edCredRaw := bytes.Repeat([]byte{0x62}, 20)
-		edCredID := planeA.registerPasskey(sub, edCredRaw, encodeTestCOSEEd25519(edPub), 0, true)
+		edCredID := planeA.registerPasskeyWithDeviceType(sub, edCredRaw, encodeTestCOSEEd25519(edPub), 0, true, "multiDevice", true)
 
 		revokedRaw := bytes.Repeat([]byte{0x63}, 20)
-		revokedID := planeA.registerPasskey(sub, revokedRaw, encodeTestCOSEEd25519(edPub), 0, false)
+		revokedID := planeA.registerPasskeyWithDeviceType(sub, revokedRaw, encodeTestCOSEEd25519(edPub), 0, false, "multiDevice", true)
+
+		const (
+			singleDeviceFlags  = byte(vaultWebAuthnFlagUP | vaultWebAuthnFlagUV)
+			syncedFlags        = byte(vaultWebAuthnFlagUP | vaultWebAuthnFlagUV | vaultWebAuthnFlagBE | vaultWebAuthnFlagBS)
+			multiUnbackedFlags = byte(vaultWebAuthnFlagUP | vaultWebAuthnFlagUV | vaultWebAuthnFlagBE)
+		)
 
 		issueChallengeWithMeta := func(action string, epoch, revision int64, proposalDigest []byte) vaultChallengeHTTPResponse {
 			t.Helper()
@@ -10633,11 +10639,11 @@ func TestSecurityMutation_25_VaultStoreAuthCSPandWebAuthnVerify(t *testing.T) {
 			return string(raw)
 		}
 
-		// 5a. ES256 passkey with counter 42 -> 43 + random Better Auth userHandle while userHandleB64Url == null PASSES!
+		// 5a. ES256 singleDevice passkey with counter 42 -> 43 + random Better Auth userHandle while userHandleB64Url == null PASSES!
 		randomBetterAuthHandle := encodeCanonicalBase64URL(bytes.Repeat([]byte{0x77}, 24))
 		chES := issueChallenge("vault_create")
 
-		recES := postVerifyRaw(buildVerifyJSON(chES, esCredID, p256Key, vaultCOSEAlgES256, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 43, resourceURL, defaultVaultRPID, nil, &randomBetterAuthHandle))
+		recES := postVerifyRaw(buildVerifyJSON(chES, esCredID, p256Key, vaultCOSEAlgES256, singleDeviceFlags, 43, resourceURL, defaultVaultRPID, nil, &randomBetterAuthHandle))
 		if recES.Code != http.StatusOK {
 			t.Fatalf("ES256 verify = %d, body = %s", recES.Code, recES.Body.String())
 		}
@@ -10658,7 +10664,7 @@ func TestSecurityMutation_25_VaultStoreAuthCSPandWebAuthnVerify(t *testing.T) {
 		}
 
 		// Challenge replay MUST fail closed (410).
-		if replayRec := postVerifyRaw(buildVerifyJSON(chES, esCredID, p256Key, vaultCOSEAlgES256, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 44, resourceURL, defaultVaultRPID, nil, nil)); replayRec.Code != http.StatusGone {
+		if replayRec := postVerifyRaw(buildVerifyJSON(chES, esCredID, p256Key, vaultCOSEAlgES256, singleDeviceFlags, 44, resourceURL, defaultVaultRPID, nil, nil)); replayRec.Code != http.StatusGone {
 			t.Fatalf("challenge replay = %d, want 410", replayRec.Code)
 		}
 
@@ -10668,13 +10674,35 @@ func TestSecurityMutation_25_VaultStoreAuthCSPandWebAuthnVerify(t *testing.T) {
 			t.Fatalf("wrong-action consumePermit err = %v, want errVaultPermitMismatch", misErr)
 		}
 
-		// 5b. Synced EdDSA zero-counter passkey (counter=0, signCount=0) PASSES WITHOUT calling /counter!
+		// 5b. Synced EdDSA multiDevice zero-counter passkey (counter=0, signCount=0, UP|UV|BE|BS) PASSES WITHOUT calling /counter!
 		propDigest := bytes.Repeat([]byte{0xab}, grantHashLen)
 		chEd := issueChallengeWithMeta("vault_unlock", 2, 3, propDigest)
 
-		recEd := postVerifyRaw(buildVerifyJSON(chEd, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, resourceURL, defaultVaultRPID, nil, nil))
+		recEd := postVerifyRaw(buildVerifyJSON(chEd, edCredID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0, resourceURL, defaultVaultRPID, nil, nil))
 		if recEd.Code != http.StatusOK {
 			t.Fatalf("EdDSA synced verify = %d, body = %s", recEd.Code, recEd.Body.String())
+		}
+
+		// Legitimate multiDevice backup state transition (UP|UV|BE with BS=0) also PASSES!
+		chEdBS0 := issueChallenge("vault_unlock")
+		if recBS0 := postVerifyRaw(buildVerifyJSON(chEdBS0, edCredID, edPriv, vaultCOSEAlgEdDSA, multiUnbackedFlags, 0, resourceURL, defaultVaultRPID, nil, nil)); recBS0.Code != http.StatusOK {
+			t.Fatalf("EdDSA multiDevice BS=0 transition = %d, body = %s", recBS0.Code, recBS0.Body.String())
+		}
+
+		// BE/BS negative checks: multiDevice with BE=0, singleDevice with BE=1, and invalid BS=1/BE=0 ALL FAIL CLOSED!
+		chMultiNoBE := issueChallenge("vault_unlock")
+		if rec := postVerifyRaw(buildVerifyJSON(chMultiNoBE, edCredID, edPriv, vaultCOSEAlgEdDSA, singleDeviceFlags, 0, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
+			t.Fatalf("multiDevice with BE=0 = %d, want 403", rec.Code)
+		}
+
+		chSingleWithBE := issueChallenge("vault_unlock")
+		if rec := postVerifyRaw(buildVerifyJSON(chSingleWithBE, esCredID, p256Key, vaultCOSEAlgES256, multiUnbackedFlags, 44, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
+			t.Fatalf("singleDevice with BE=1 = %d, want 403", rec.Code)
+		}
+
+		chBSNoBE := issueChallenge("vault_unlock")
+		if rec := postVerifyRaw(buildVerifyJSON(chBSNoBE, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV|vaultWebAuthnFlagBS, 0, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
+			t.Fatalf("BS=1 with BE=0 = %d, want 403", rec.Code)
 		}
 
 		planeA.mu.Lock()
@@ -10701,7 +10729,7 @@ func TestSecurityMutation_25_VaultStoreAuthCSPandWebAuthnVerify(t *testing.T) {
 
 		// 5c. Regressed counter (43 <= 43) FAILS CLOSED!
 		chReg := issueChallenge("vault_unlock")
-		if rec := postVerifyRaw(buildVerifyJSON(chReg, esCredID, p256Key, vaultCOSEAlgES256, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 43, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
+		if rec := postVerifyRaw(buildVerifyJSON(chReg, esCredID, p256Key, vaultCOSEAlgES256, singleDeviceFlags, 43, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
 			t.Fatalf("counter regression = %d, want 403", rec.Code)
 		}
 
@@ -10711,7 +10739,7 @@ func TestSecurityMutation_25_VaultStoreAuthCSPandWebAuthnVerify(t *testing.T) {
 		planeA.mu.Unlock()
 
 		chConf := issueChallenge("vault_unlock")
-		if rec := postVerifyRaw(buildVerifyJSON(chConf, esCredID, p256Key, vaultCOSEAlgES256, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 44, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusConflict {
+		if rec := postVerifyRaw(buildVerifyJSON(chConf, esCredID, p256Key, vaultCOSEAlgES256, singleDeviceFlags, 44, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusConflict {
 			t.Fatalf("counter 409 conflict = %d, want 409", rec.Code)
 		}
 
@@ -10728,12 +10756,12 @@ func TestSecurityMutation_25_VaultStoreAuthCSPandWebAuthnVerify(t *testing.T) {
 		planeA.mu.Unlock()
 
 		chUHBad := issueChallenge("vault_unlock")
-		if rec := postVerifyRaw(buildVerifyJSON(chUHBad, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, resourceURL, defaultVaultRPID, nil, &wrongHandle)); rec.Code != http.StatusForbidden {
+		if rec := postVerifyRaw(buildVerifyJSON(chUHBad, edCredID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0, resourceURL, defaultVaultRPID, nil, &wrongHandle)); rec.Code != http.StatusForbidden {
 			t.Fatalf("non-null userHandle mismatch = %d, want 403", rec.Code)
 		}
 
 		chUHOK := issueChallenge("vault_unlock")
-		if rec := postVerifyRaw(buildVerifyJSON(chUHOK, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, resourceURL, defaultVaultRPID, nil, &expectedHandle)); rec.Code != http.StatusOK {
+		if rec := postVerifyRaw(buildVerifyJSON(chUHOK, edCredID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0, resourceURL, defaultVaultRPID, nil, &expectedHandle)); rec.Code != http.StatusOK {
 			t.Fatalf("non-null userHandle exact match = %d, want 200", rec.Code)
 		}
 
@@ -10743,7 +10771,7 @@ func TestSecurityMutation_25_VaultStoreAuthCSPandWebAuthnVerify(t *testing.T) {
 
 		// 5f. PRF / clientExtensionResults / extra fields in /vault/v1/verify MUST FAIL CLOSED (400)!
 		chPRF := issueChallenge("vault_unlock")
-		validJSON := buildVerifyJSON(chPRF, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, resourceURL, defaultVaultRPID, nil, nil)
+		validJSON := buildVerifyJSON(chPRF, edCredID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0, resourceURL, defaultVaultRPID, nil, nil)
 
 		for _, badField := range []string{
 			`,"prf":{"results":{"first":"AAAA"}}`,
@@ -10758,39 +10786,39 @@ func TestSecurityMutation_25_VaultStoreAuthCSPandWebAuthnVerify(t *testing.T) {
 
 		// 5g. Revoked credential, unknown credential, missing UV, missing UP, wrong rpId, wrong origin, crossOrigin=true ALL FAIL CLOSED!
 		chRev := issueChallenge("vault_unlock")
-		if rec := postVerifyRaw(buildVerifyJSON(chRev, revokedID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
+		if rec := postVerifyRaw(buildVerifyJSON(chRev, revokedID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
 			t.Fatalf("revoked credential = %d, want 403", rec.Code)
 		}
 
 		chMiss := issueChallenge("vault_unlock")
-		if rec := postVerifyRaw(buildVerifyJSON(chMiss, encodeCanonicalBase64URL(bytes.Repeat([]byte{0xfe}, 16)), edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
+		if rec := postVerifyRaw(buildVerifyJSON(chMiss, encodeCanonicalBase64URL(bytes.Repeat([]byte{0xfe}, 16)), edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
 			t.Fatalf("unknown/404 credential = %d, want 403", rec.Code)
 		}
 
 		chNoUV := issueChallenge("vault_unlock")
-		if rec := postVerifyRaw(buildVerifyJSON(chNoUV, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP, 0, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
+		if rec := postVerifyRaw(buildVerifyJSON(chNoUV, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagBE|vaultWebAuthnFlagBS, 0, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
 			t.Fatalf("missing UV = %d, want 403", rec.Code)
 		}
 
 		chNoUP := issueChallenge("vault_unlock")
-		if rec := postVerifyRaw(buildVerifyJSON(chNoUP, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUV, 0, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
+		if rec := postVerifyRaw(buildVerifyJSON(chNoUP, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUV|vaultWebAuthnFlagBE|vaultWebAuthnFlagBS, 0, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
 			t.Fatalf("missing UP = %d, want 403", rec.Code)
 		}
 
 		chBadRP := issueChallenge("vault_unlock")
-		if rec := postVerifyRaw(buildVerifyJSON(chBadRP, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, resourceURL, "evil.example", nil, nil)); rec.Code != http.StatusForbidden {
+		if rec := postVerifyRaw(buildVerifyJSON(chBadRP, edCredID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0, resourceURL, "evil.example", nil, nil)); rec.Code != http.StatusForbidden {
 			t.Fatalf("wrong rpIdHash = %d, want 403", rec.Code)
 		}
 
 		chBadOrig := issueChallenge("vault_unlock")
-		if rec := postVerifyRaw(buildVerifyJSON(chBadOrig, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, "https://other.automagik.si", defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
+		if rec := postVerifyRaw(buildVerifyJSON(chBadOrig, edCredID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0, "https://other.automagik.si", defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
 			t.Fatalf("wrong clientData origin = %d, want 403", rec.Code)
 		}
 
 		crossTrue := true
 
 		chCross := issueChallenge("vault_unlock")
-		if rec := postVerifyRaw(buildVerifyJSON(chCross, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, resourceURL, defaultVaultRPID, &crossTrue, nil)); rec.Code != http.StatusForbidden {
+		if rec := postVerifyRaw(buildVerifyJSON(chCross, edCredID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0, resourceURL, defaultVaultRPID, &crossTrue, nil)); rec.Code != http.StatusForbidden {
 			t.Fatalf("crossOrigin=true = %d, want 403", rec.Code)
 		}
 
@@ -10829,7 +10857,7 @@ func TestSecurityMutation_25_VaultStoreAuthCSPandWebAuthnVerify(t *testing.T) {
 			planeA.mu.Unlock()
 
 			chMut := issueChallenge("vault_unlock")
-			if rec := postVerifyRaw(buildVerifyJSON(chMut, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
+			if rec := postVerifyRaw(buildVerifyJSON(chMut, edCredID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0, resourceURL, defaultVaultRPID, nil, nil)); rec.Code != http.StatusForbidden {
 				t.Fatalf("proof mutation %s = %d, want 403", pc.name, rec.Code)
 			}
 		}
@@ -10841,7 +10869,7 @@ func TestSecurityMutation_25_VaultStoreAuthCSPandWebAuthnVerify(t *testing.T) {
 		// 5i. Expired permit (> 60s) FAILS CLOSED!
 		chExpPermit := issueChallenge("vault_unlock")
 
-		recExpPermit := postVerifyRaw(buildVerifyJSON(chExpPermit, edCredID, edPriv, vaultCOSEAlgEdDSA, vaultWebAuthnFlagUP|vaultWebAuthnFlagUV, 0, resourceURL, defaultVaultRPID, nil, nil))
+		recExpPermit := postVerifyRaw(buildVerifyJSON(chExpPermit, edCredID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0, resourceURL, defaultVaultRPID, nil, nil))
 		if recExpPermit.Code != http.StatusOK {
 			t.Fatalf("verify before permit expiry = %d", recExpPermit.Code)
 		}
@@ -10967,7 +10995,7 @@ func TestSecurityMutation_25_VaultStoreAuthCSPandWebAuthnVerify(t *testing.T) {
 			cHash := sha256.Sum256(cBlob)
 			cGrantID := bytes.Repeat([]byte{0xc5}, grantIDLen)
 
-			if _, cliHeadErr := fx.grants.CreatePendingGrant(ctx, alice, "c@example.test", GrantHead{
+			cHead, cliHeadErr := fx.grants.CreatePendingGrant(ctx, alice, "c@example.test", GrantHead{
 				GrantID:       cGrantID,
 				Provider:      ProviderGoogle,
 				Mode:          CustodyClient,
@@ -10980,11 +11008,12 @@ func TestSecurityMutation_25_VaultStoreAuthCSPandWebAuthnVerify(t *testing.T) {
 				State:         GrantStatePending,
 				PendingUntil:  &pendingUntil,
 				Revision:      1,
-			}); cliHeadErr != nil {
+			})
+			if cliHeadErr != nil {
 				t.Fatalf("%s client head: %v", fx.name, cliHeadErr)
 			}
 
-			if putCliErr := fx.vaults.PutVaultGrant(ctx, alice, 1, VaultGrantBody{
+			if putCliErr := fx.vaults.PutVaultGrant(ctx, expectedFromHead(alice, cHead), VaultGrantBody{
 				GrantID:    cGrantID,
 				VaultID:    created.VaultID,
 				Generation: 1,
@@ -10999,14 +11028,15 @@ func TestSecurityMutation_25_VaultStoreAuthCSPandWebAuthnVerify(t *testing.T) {
 			vBlob := bytes.Repeat([]byte{0x34}, 96)
 			vHash := sha256.Sum256(vBlob)
 			vGrantID := bytes.Repeat([]byte{0xd5}, grantIDLen)
+			vRecipHash := vaultRecipientHash(created.RecipientPK)
 
-			if _, vHeadErr := fx.grants.CreatePendingGrant(ctx, alice, "v@example.test", GrantHead{
+			vHead, vHeadErr := fx.grants.CreatePendingGrant(ctx, alice, "v@example.test", GrantHead{
 				GrantID:       vGrantID,
 				Provider:      ProviderGoogle,
 				Mode:          CustodyVault,
 				VaultID:       created.VaultID,
 				Epoch:         1,
-				RecipientHash: bytes.Repeat([]byte{0x24}, grantHashLen),
+				RecipientHash: vRecipHash,
 				Generation:    1,
 				BlobHash:      vHash[:],
 				BindingHash:   bytes.Repeat([]byte{0x25}, grantHashLen),
@@ -11014,11 +11044,12 @@ func TestSecurityMutation_25_VaultStoreAuthCSPandWebAuthnVerify(t *testing.T) {
 				State:         GrantStatePending,
 				PendingUntil:  &pendingUntil,
 				Revision:      1,
-			}); vHeadErr != nil {
+			})
+			if vHeadErr != nil {
 				t.Fatalf("%s vault head: %v", fx.name, vHeadErr)
 			}
 
-			if putVErr := fx.vaults.PutVaultGrant(ctx, alice, 1, VaultGrantBody{
+			if putVErr := fx.vaults.PutVaultGrant(ctx, expectedFromHead(alice, vHead), VaultGrantBody{
 				GrantID:    vGrantID,
 				VaultID:    created.VaultID,
 				Generation: 1,
