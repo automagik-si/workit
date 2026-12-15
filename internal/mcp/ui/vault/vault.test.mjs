@@ -57,10 +57,14 @@ function makeMockElement(tagName = "div") {
   const attrs = new Map();
   const children = [];
   let textVal = "";
+  let textUpdateCount = 0;
   let inputVal = "";
   let checkedVal = false;
   const el = {
     tagName: tagName.toUpperCase(),
+    get textUpdateCount() {
+      return textUpdateCount;
+    },
     get firstChild() {
       return children.length > 0 ? children[0] : null;
     },
@@ -96,6 +100,7 @@ function makeMockElement(tagName = "div") {
     },
     set textContent(v) {
       textVal = String(v);
+      textUpdateCount += 1;
     },
     get value() {
       return inputVal;
@@ -129,6 +134,11 @@ function makeMockElement(tagName = "div") {
     click() {
       for (const fn of listeners.get("click") || []) {
         fn();
+      }
+    },
+    dispatch(name, evt) {
+      for (const fn of listeners.get(name) || []) {
+        fn(evt);
       }
     },
   };
@@ -185,9 +195,26 @@ function makeTemplateDOM(extraIds = []) {
   return { document, window, elements };
 }
 
-async function flushMicrotasks(rounds = 30) {
-  for (let i = 0; i < rounds; i += 1) {
-    await new Promise((r) => setTimeout(r, 0));
+async function waitForCondition(predicate, description, elements, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  let attempts = 0;
+  while (true) {
+    if (predicate()) {
+      return;
+    }
+    if (Date.now() >= deadline) {
+      const statusText = elements && elements.get("vault-status") ? elements.get("vault-status").textContent : "";
+      const errorText = elements && elements.get("vault-error") ? elements.get("vault-error").textContent : "";
+      throw new Error(
+        `Timed out after ${timeoutMs}ms waiting for: ${description} (status=${JSON.stringify(statusText)}, error=${JSON.stringify(errorText)})`,
+      );
+    }
+    attempts += 1;
+    if (attempts <= 5) {
+      await Promise.resolve();
+    } else {
+      await new Promise((r) => setTimeout(r, attempts <= 20 ? 0 : 5));
+    }
   }
 }
 
@@ -913,7 +940,14 @@ test("real entry.mjs IIFE (zero CommonJS bypass) wires ALL ceremonies, built-in 
     clearTimeout,
   };
   vm.runInNewContext(code, browserSandbox);
-  await flushMicrotasks();
+  await waitForCondition(
+    () =>
+      elements.get("vault-meta").textContent === "No vault enrolled yet" &&
+      elements.get("vault-create-cred-select").value === cred1Id &&
+      elements.get("vault-grants-list").textContent === "No vault grants enrolled",
+    "initial session and manifest bootstrap",
+    elements,
+  );
 
   // Verify initial session + manifest bootstrap populated credential selector and registered handlers!
   assert.equal(elements.get("vault-meta").textContent, "No vault enrolled yet");
@@ -928,10 +962,18 @@ test("real entry.mjs IIFE (zero CommonJS bypass) wires ALL ceremonies, built-in 
   assert.equal(elements.get("vault-ack-grant-btn").hasListener("click"), true);
   assert.equal(elements.get("vault-exec-btn").hasListener("click"), true);
   assert.equal(elements.get("vault-delete-grant-btn").hasListener("click"), true);
+  assert.equal(elements.get("vault-remove-slot-select").hasListener("change"), true);
+  assert.equal(elements.get("vault-grant-select").hasListener("change"), true);
+  assert.equal(elements.get("vault-exec-op-select").hasListener("change"), true);
+  assert.equal(elements.get("vault-exec-args-input").hasListener("input"), true);
 
   // 1. Setup / Create Vault through DOM: verify print view spooler warning + mismatched re-entry blocks commit!
   elements.get("vault-create-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () => elements.get("vault-recovery-display").textContent.split("-").length === 13,
+    "initial recovery code generation display",
+    elements,
+  );
   const generatedCode1 = elements.get("vault-recovery-display").textContent;
   assert.equal(generatedCode1.split("-").length, 13);
   assert.equal(elements.get("vault-recovery-print-view").textContent.includes("spooler"), true);
@@ -941,22 +983,46 @@ test("real entry.mjs IIFE (zero CommonJS bypass) wires ALL ceremonies, built-in 
   // Enter WRONG recovery code -> MUST block commit (no POST /vault/v1/create)!
   elements.get("vault-recovery-confirm").value = "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA";
   elements.get("vault-recovery-confirm-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () => elements.get("vault-error").textContent.includes("does not match"),
+    "mismatched recovery code error",
+    elements,
+  );
   assert.equal(elements.get("vault-error").textContent.includes("does not match"), true);
   assert.equal(capturedNetwork.some((r) => r.url === "/vault/v1/create"), false);
 
   // Enter VALID recovery code -> commit succeeds!
+  const grantsUpdatesBeforeCreate = elements.get("vault-grants-list").textUpdateCount;
   elements.get("vault-recovery-confirm").value = generatedCode1;
   elements.get("vault-recovery-confirm-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () =>
+      Boolean(storedVault && storedVault.epoch === 1) &&
+      elements.get("vault-recovery-display").textContent === "" &&
+      elements.get("vault-slots-list").textContent === "1 passkey slot(s), 1 recovery slot(s)" &&
+      elements.get("vault-grants-list").textUpdateCount > grantsUpdatesBeforeCreate,
+    "vault creation commit and post-create manifest render",
+    elements,
+  );
   assert.equal(storedVault.epoch, 1);
   assert.equal(elements.get("vault-recovery-display").textContent, "");
 
   // 2. Lock -> Unlock DIRECTLY via served button WITHOUT manual session reload!
   elements.get("vault-lock-btn").click();
   assert.equal(elements.get("vault-status").textContent, "Vault locked.");
+  const unlocksBeforeFirstUnlock = capturedNetwork.filter((r) => r.url === "/vault/v1/unlock").length;
+  const statusUpdatesBeforeFirstUnlock = elements.get("vault-status").textUpdateCount;
+  const grantsUpdatesBeforeFirstUnlock = elements.get("vault-grants-list").textUpdateCount;
   elements.get("vault-unlock-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () =>
+      capturedNetwork.filter((r) => r.url === "/vault/v1/unlock").length > unlocksBeforeFirstUnlock &&
+      elements.get("vault-status").textUpdateCount > statusUpdatesBeforeFirstUnlock &&
+      elements.get("vault-grants-list").textUpdateCount >= grantsUpdatesBeforeFirstUnlock + 2 &&
+      elements.get("vault-status").textContent.includes("Vault unlocked"),
+    "direct unlock after lock",
+    elements,
+  );
   assert.equal(elements.get("vault-error").textContent, "");
   assert.equal(elements.get("vault-status").textContent.includes("Vault unlocked"), true);
   assert.equal(capturedNetwork.some((r) => r.url === "/vault/v1/unlock"), true);
@@ -965,21 +1031,43 @@ test("real entry.mjs IIFE (zero CommonJS bypass) wires ALL ceremonies, built-in 
   elements.get("vault-add-slot-select").value = cred2Id;
   forceSelectedCred = cred2Id;
   const assertionsBeforeAdd = assertionCount;
+  const grantsUpdatesBeforeAdd = elements.get("vault-grants-list").textUpdateCount;
   elements.get("vault-add-slot-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () =>
+      storedSlots.filter((s) => s.kind === "passkey").length === 2 &&
+      elements.get("vault-slots-list").textContent === "2 passkey slot(s), 1 recovery slot(s)" &&
+      elements.get("vault-grants-list").textUpdateCount >= grantsUpdatesBeforeAdd + 2,
+    "add second passkey slot and post-add manifest render",
+    elements,
+  );
   assert.equal(assertionCount - assertionsBeforeAdd, 2, "addPasskeySlot must execute 2 fresh assertions");
   assert.equal(storedSlots.filter((s) => s.kind === "passkey").length, 2);
 
-  // 4. Remove passkey slot: blocked without checkbox, blocked on concurrent slot replacement, succeeds with fresh confirmation!
+  // 4. Remove passkey slot: blocked without checkbox, cleared on change event, cleared & blanked on intervening render,
+  //    blocked on direct click-time slot replacement, succeeds with explicit re-selection and fresh confirmation!
+  elements.get("vault-remove-slot-select").value = cred2Id;
+  elements.get("vault-remove-slot-confirm").checked = true;
+  elements.get("vault-remove-slot-select").dispatch("change");
+  assert.equal(
+    elements.get("vault-remove-slot-confirm").checked,
+    false,
+    "changing slot selection must immediately clear removal confirmation",
+  );
+
   elements.get("vault-remove-slot-select").value = cred2Id;
   elements.get("vault-remove-slot-confirm").checked = false;
   elements.get("vault-remove-slot-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () => elements.get("vault-error").textContent.includes("confirmation box"),
+    "remove slot blocked without confirmation checkbox",
+    elements,
+  );
   assert.equal(elements.get("vault-error").textContent.includes("confirmation box"), true);
   assert.equal(storedSlots.filter((s) => s.kind === "passkey").length, 2);
 
-  // Concurrent tab replaces selected slot 2 with slot 3 BEFORE user clicks Remove:
-  // MUST NOT fall back to slot 1, MUST clear confirmation checkbox, and MUST NOT send DELETE!
+  // Intervening render case: slot 2 selected & confirmed -> replaced by slot 3 -> intervening Unlock render ->
+  // MUST clear confirmation, MUST leave selector blank (NOT silently confirm slot 1), and clicking Remove issues 0 DELETEs!
   elements.get("vault-remove-slot-select").value = cred2Id;
   elements.get("vault-remove-slot-confirm").checked = true;
   const savedSlot2 = storedSlots.find((s) => s.kind === "passkey" && s.slot_id === cred2Id);
@@ -990,56 +1078,210 @@ test("real entry.mjs IIFE (zero CommonJS bypass) wires ALL ceremonies, built-in 
       : s,
   );
   storedVault.revision += 1;
+  forceSelectedCred = cred1Id;
+  const unlocksBeforeInterveningSlot = capturedNetwork.filter((r) => r.url === "/vault/v1/unlock").length;
+  const statusUpdatesBeforeInterveningSlot = elements.get("vault-status").textUpdateCount;
+  const grantsUpdatesBeforeInterveningSlot = elements.get("vault-grants-list").textUpdateCount;
+  elements.get("vault-unlock-btn").click();
+  await waitForCondition(
+    () =>
+      capturedNetwork.filter((r) => r.url === "/vault/v1/unlock").length > unlocksBeforeInterveningSlot &&
+      elements.get("vault-status").textUpdateCount > statusUpdatesBeforeInterveningSlot &&
+      elements.get("vault-grants-list").textUpdateCount >= grantsUpdatesBeforeInterveningSlot + 2 &&
+      elements.get("vault-status").textContent === "Vault unlocked (epoch 1)" &&
+      elements.get("vault-error").textContent === "" &&
+      elements.get("vault-remove-slot-select").value === "" &&
+      elements.get("vault-remove-slot-confirm").checked === false,
+    "intervening unlock render after slot 2 replaced by slot 3",
+    elements,
+  );
+  assert.equal(
+    elements.get("vault-remove-slot-confirm").checked,
+    false,
+    "intervening unlock render must clear slot removal confirmation",
+  );
+  assert.equal(
+    elements.get("vault-remove-slot-select").value,
+    "",
+    "intervening unlock render must leave disappeared slot selection blank instead of switching to slot 1",
+  );
+  const deletesBeforeInterveningRemove = capturedNetwork.filter(
+    (r) => r.method === "DELETE" && r.url.startsWith("/vault/v1/slots/"),
+  ).length;
+  elements.get("vault-remove-slot-btn").click();
+  await waitForCondition(
+    () => elements.get("vault-error").textContent.includes("confirmation box"),
+    "remove click after intervening unlock blocked without reconfirmation",
+    elements,
+  );
+  assert.equal(
+    capturedNetwork.filter((r) => r.method === "DELETE" && r.url.startsWith("/vault/v1/slots/")).length,
+    deletesBeforeInterveningRemove,
+    "remove click after intervening unlock must issue 0 DELETE requests",
+  );
+  // Even checking the box without explicitly choosing a target must issue 0 DELETEs and clear the checkbox:
+  elements.get("vault-remove-slot-confirm").checked = true;
+  elements.get("vault-remove-slot-btn").click();
+  await waitForCondition(
+    () =>
+      elements.get("vault-remove-slot-confirm").checked === false &&
+      elements.get("vault-error").textContent.includes("select an enrolled passkey slot"),
+    "remove click with blank selection rejected",
+    elements,
+  );
+  assert.equal(
+    capturedNetwork.filter((r) => r.method === "DELETE" && r.url.startsWith("/vault/v1/slots/")).length,
+    deletesBeforeInterveningRemove,
+    "remove click with blank selection must issue 0 DELETE requests",
+  );
+  assert.equal(
+    storedSlots.some((s) => s.kind === "passkey" && s.slot_id === cred1Id),
+    true,
+    "slot 1 must remain intact after intervening unlock render",
+  );
+
+  // Direct click-time concurrent replacement (no intervening render):
+  // select slot 3 & confirm -> slot 3 replaced back by slot 2 -> click Remove -> 0 DELETEs, checkbox cleared, selector blank!
+  elements.get("vault-remove-slot-select").value = cred3Id;
+  elements.get("vault-remove-slot-select").dispatch("change");
+  elements.get("vault-remove-slot-confirm").checked = true;
+  storedSlots = storedSlots.map((s) =>
+    s.kind === "passkey" && s.slot_id === cred3Id
+      ? Object.assign({}, s, { slot_id: cred2Id })
+      : s,
+  );
+  storedVault.revision += 1;
   const deletesBeforeRace = capturedNetwork.filter((r) => r.method === "DELETE" && r.url.startsWith("/vault/v1/slots/")).length;
   elements.get("vault-remove-slot-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () => elements.get("vault-error").textContent.includes("changed"),
+    "direct click-time concurrent slot replacement error",
+    elements,
+  );
   const deletesAfterRace = capturedNetwork.filter((r) => r.method === "DELETE" && r.url.startsWith("/vault/v1/slots/")).length;
   assert.equal(deletesAfterRace, deletesBeforeRace, "concurrent slot replacement must not send DELETE for slot 1");
   assert.equal(elements.get("vault-remove-slot-confirm").checked, false, "confirmation checkbox must be cleared on target change");
+  assert.equal(elements.get("vault-remove-slot-select").value, "", "disappeared slot selection must stay blank");
   assert.equal(elements.get("vault-error").textContent.includes("changed"), true);
   assert.equal(
     storedSlots.some((s) => s.kind === "passkey" && s.slot_id === cred1Id),
     true,
-    "slot 1 must remain intact when slot 2 was replaced concurrently",
+    "slot 1 must remain intact when selected slot was replaced concurrently",
   );
 
-  // Now explicitly confirm removal of the newly displayed slot 3 -> succeeds cleanly!
-  elements.get("vault-remove-slot-select").value = cred3Id;
+  // Now explicitly select and confirm removal of the newly displayed slot 2 -> succeeds cleanly!
+  elements.get("vault-remove-slot-select").value = cred2Id;
+  elements.get("vault-remove-slot-select").dispatch("change");
   elements.get("vault-remove-slot-confirm").checked = true;
+  const grantsUpdatesBeforeRemove = elements.get("vault-grants-list").textUpdateCount;
   elements.get("vault-remove-slot-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () =>
+      storedSlots.filter((s) => s.kind === "passkey").length === 1 &&
+      elements.get("vault-slots-list").textContent === "1 passkey slot(s), 1 recovery slot(s)" &&
+      elements.get("vault-grants-list").textUpdateCount >= grantsUpdatesBeforeRemove + 2,
+    "explicit slot removal completion and manifest refresh",
+    elements,
+  );
   assert.equal(elements.get("vault-error").textContent, "");
   assert.equal(storedSlots.filter((s) => s.kind === "passkey").length, 1);
   assert.equal(storedSlots.some((s) => s.kind === "passkey" && s.slot_id === cred1Id), true);
+  assert.equal(elements.get("vault-remove-slot-select").value, "", "removed slot must not silently select remaining slot 1");
 
   // 5. Connect Google -> Returning-Tab ACK (uses built-in pinned trust set!) -> Interactive Compiled Read -> Delete!
   forceSelectedCred = cred1Id;
   elements.get("vault-connect-google-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () =>
+      elements.get("vault-authorize-link").getAttribute("href") === "/connections/google/begin?ticket=t1" &&
+      elements.get("vault-status").textContent.includes("Provider authorization started"),
+    "Google connect authorization link render",
+    elements,
+  );
   assert.equal(elements.get("vault-authorize-link").getAttribute("href"), "/connections/google/begin?ticket=t1");
 
   // Lock (simulate returning tab) and click ACK directly -> triggers session reload + unlock + verified ACK!
   elements.get("vault-lock-btn").click();
   elements.get("vault-ack-grant-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () =>
+      storedGrants.length === 1 &&
+      storedGrants[0].grantRow.state === "current" &&
+      elements.get("vault-grants-list").textContent.includes("current, gen 1, rev 2"),
+    "returning-tab grant ACK and manifest refresh",
+    elements,
+  );
   assert.equal(elements.get("vault-error").textContent, "");
   assert.equal(storedGrants[0].grantRow.state, "current");
 
-  // Execute approved read: blocked without approval checkbox, succeeds with checkbox and renders text-only output!
+  // User changes on grant select, read op select, or read args input must immediately clear corresponding approvals!
+  elements.get("vault-delete-grant-confirm").checked = true;
+  elements.get("vault-exec-approve-check").checked = true;
+  elements.get("vault-exec-op-select").value = "gmail_get";
+  elements.get("vault-exec-op-select").dispatch("change");
+  assert.equal(elements.get("vault-exec-approve-check").checked, false, "changing read tool must clear read approval");
+  elements.get("vault-exec-approve-check").checked = true;
+  elements.get("vault-exec-args-input").value = '{"query":"Quarterly"}';
+  elements.get("vault-exec-args-input").dispatch("input");
+  assert.equal(elements.get("vault-exec-approve-check").checked, false, "editing read arguments must clear read approval");
+  elements.get("vault-exec-approve-check").checked = true;
+  elements.get("vault-grant-select").dispatch("change");
+  assert.equal(elements.get("vault-delete-grant-confirm").checked, false, "changing grant selection must clear delete confirmation");
+  assert.equal(elements.get("vault-exec-approve-check").checked, false, "changing grant selection must clear read approval");
+
+  // Execute approved read: blocked without approval checkbox!
   elements.get("vault-exec-op-select").value = "gmail_search";
   elements.get("vault-exec-args-input").value = '{"query":"Quarterly"}';
   elements.get("vault-exec-approve-check").checked = false;
   elements.get("vault-exec-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () => elements.get("vault-error").textContent.includes("approval box"),
+    "execute read blocked without approval checkbox",
+    elements,
+  );
   assert.equal(elements.get("vault-error").textContent.includes("approval box"), true);
 
+  // Intervening render case (grant rotation): check grant deletion at gen 1 / rev 2 BEFORE approving read #1 ->
+  // read #1 rotates grant to gen 2 / rev 4 -> MUST clear BOTH delete confirmation and read approval, and Delete issues 0 requests!
+  elements.get("vault-delete-grant-confirm").checked = true;
   elements.get("vault-exec-approve-check").checked = true;
   elements.get("vault-exec-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () =>
+      elements.get("vault-exec-output").textContent === "Inbox subject: Quarterly Report gen 2" &&
+      elements.get("vault-grants-list").textContent.includes("gen 2, rev 4"),
+    "first interactive read and gen 1 -> gen 2 rotation manifest refresh",
+    elements,
+  );
   assert.equal(elements.get("vault-error").textContent, "");
   assert.equal(elements.get("vault-exec-output").textContent, "Inbox subject: Quarterly Report gen 2");
   assert.equal(storedGrants[0].grantRow.generation, 2);
   assert.equal(storedGrants[0].grantRow.revision, 4);
+  assert.equal(
+    elements.get("vault-delete-grant-confirm").checked,
+    false,
+    "grant deletion confirmation checked at gen 1 / rev 2 must clear after read #1 rotates to gen 2 / rev 4",
+  );
+  assert.equal(
+    elements.get("vault-exec-approve-check").checked,
+    false,
+    "read approval must be cleared after read #1",
+  );
+  const grantDeletesBeforePostRotDelete = capturedNetwork.filter(
+    (r) => r.method === "DELETE" && r.url.startsWith("/vault/v1/grants/"),
+  ).length;
+  elements.get("vault-delete-grant-btn").click();
+  await waitForCondition(
+    () => elements.get("vault-error").textContent.includes("confirmation box"),
+    "post-rotation grant delete blocked until reconfirmed",
+    elements,
+  );
+  assert.equal(
+    capturedNetwork.filter((r) => r.method === "DELETE" && r.url.startsWith("/vault/v1/grants/")).length,
+    grantDeletesBeforePostRotDelete,
+    "stale grant deletion confirmation must issue 0 DELETE requests after rotation",
+  );
+  assert.equal(storedGrants.length, 1);
 
   // Second read after Tier 1B rotation (gen 1 -> gen 2): first simulate concurrent grant revision drift ->
   // approval checkbox MUST clear and zero /execute sent; then re-approve -> triggers fresh verified unlock and succeeds on gen 2!
@@ -1047,7 +1289,14 @@ test("real entry.mjs IIFE (zero CommonJS bypass) wires ALL ceremonies, built-in 
   storedGrants[0].grantRow.revision += 1;
   elements.get("vault-exec-approve-check").checked = true;
   elements.get("vault-exec-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () =>
+      elements.get("vault-exec-approve-check").checked === false &&
+      elements.get("vault-error").textContent.includes("changed") &&
+      elements.get("vault-grants-list").textContent.includes("gen 2, rev 5"),
+    "read execution rejected on concurrent revision drift",
+    elements,
+  );
   assert.equal(elements.get("vault-exec-approve-check").checked, false, "exec approval checkbox must clear on version drift");
   assert.equal(elements.get("vault-error").textContent.includes("changed"), true);
   assert.equal(capturedNetwork.filter((r) => r.url === "/vault/v1/execute").length, execCountBeforeDrift);
@@ -1055,25 +1304,90 @@ test("real entry.mjs IIFE (zero CommonJS bypass) wires ALL ceremonies, built-in 
   const unlocksBeforeGen2Read = capturedNetwork.filter((r) => r.url === "/vault/v1/unlock").length;
   elements.get("vault-exec-approve-check").checked = true;
   elements.get("vault-exec-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () =>
+      elements.get("vault-grants-list").textContent.includes("gen 2, rev 7") &&
+      elements.get("vault-exec-output").textContent === "Inbox subject: Quarterly Report gen 2",
+    "second interactive read on rotated gen 2 grant",
+    elements,
+  );
   assert.equal(elements.get("vault-error").textContent, "");
   assert.equal(elements.get("vault-exec-output").textContent, "Inbox subject: Quarterly Report gen 2");
   const unlocksAfterGen2Read = capturedNetwork.filter((r) => r.url === "/vault/v1/unlock").length;
   assert.equal(unlocksAfterGen2Read, unlocksBeforeGen2Read + 1, "rotated grant must trigger fresh verified unlock");
   assert.equal(storedGrants[0].grantRow.revision, 7);
 
-  // Delete grant: blocked without checkbox, blocked on concurrent revision drift, succeeds with fresh confirmation using reconciled revision!
-  elements.get("vault-delete-grant-confirm").checked = false;
+  // Intervening Unlock render on grant revision drift: check BOTH deletion and read approval -> bump rev 7 -> 8 ->
+  // click Unlock -> BOTH checkboxes MUST clear and clicking Execute or Delete issues 0 requests!
+  elements.get("vault-delete-grant-confirm").checked = true;
+  elements.get("vault-exec-approve-check").checked = true;
+  storedGrants[0].grantRow.revision += 1;
+  const unlocksBeforeInterveningGrant = capturedNetwork.filter((r) => r.url === "/vault/v1/unlock").length;
+  const statusUpdatesBeforeInterveningGrant = elements.get("vault-status").textUpdateCount;
+  const grantsUpdatesBeforeInterveningGrant = elements.get("vault-grants-list").textUpdateCount;
+  elements.get("vault-unlock-btn").click();
+  await waitForCondition(
+    () =>
+      capturedNetwork.filter((r) => r.url === "/vault/v1/unlock").length > unlocksBeforeInterveningGrant &&
+      elements.get("vault-status").textUpdateCount > statusUpdatesBeforeInterveningGrant &&
+      elements.get("vault-grants-list").textUpdateCount >= grantsUpdatesBeforeInterveningGrant + 2 &&
+      elements.get("vault-status").textContent === "Vault unlocked (epoch 1)" &&
+      elements.get("vault-error").textContent === "" &&
+      elements.get("vault-grants-list").textContent.includes("gen 2, rev 8"),
+    "intervening unlock render after grant revision drift",
+    elements,
+  );
+  assert.equal(
+    elements.get("vault-delete-grant-confirm").checked,
+    false,
+    "intervening unlock render must clear grant delete confirmation on revision change",
+  );
+  assert.equal(
+    elements.get("vault-exec-approve-check").checked,
+    false,
+    "intervening unlock render must clear read approval on revision change",
+  );
+  const execCountBeforeInterveningClick = capturedNetwork.filter((r) => r.url === "/vault/v1/execute").length;
+  elements.get("vault-exec-btn").click();
+  await waitForCondition(
+    () => elements.get("vault-error").textContent.includes("approval box"),
+    "execute after intervening unlock blocked without re-approval",
+    elements,
+  );
+  assert.equal(
+    capturedNetwork.filter((r) => r.url === "/vault/v1/execute").length,
+    execCountBeforeInterveningClick,
+    "execute after intervening unlock must issue 0 requests",
+  );
+  const grantDeletesBeforeInterveningClick = capturedNetwork.filter(
+    (r) => r.method === "DELETE" && r.url.startsWith("/vault/v1/grants/"),
+  ).length;
   elements.get("vault-delete-grant-btn").click();
-  await flushMicrotasks();
-  assert.equal(elements.get("vault-error").textContent.includes("confirmation box"), true);
+  await waitForCondition(
+    () => elements.get("vault-error").textContent.includes("confirmation box"),
+    "delete grant after intervening unlock blocked without reconfirmation",
+    elements,
+  );
+  assert.equal(
+    capturedNetwork.filter((r) => r.method === "DELETE" && r.url.startsWith("/vault/v1/grants/")).length,
+    grantDeletesBeforeInterveningClick,
+    "delete grant after intervening unlock must issue 0 requests",
+  );
   assert.equal(storedGrants.length, 1);
 
+  // Direct click-time grant revision drift (no intervening render), then fresh confirmation using reconciled revision!
   const grantDeletesBeforeDrift = capturedNetwork.filter((r) => r.method === "DELETE" && r.url.startsWith("/vault/v1/grants/")).length;
   storedGrants[0].grantRow.revision += 1;
   elements.get("vault-delete-grant-confirm").checked = true;
   elements.get("vault-delete-grant-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () =>
+      elements.get("vault-delete-grant-confirm").checked === false &&
+      elements.get("vault-error").textContent.includes("changed") &&
+      elements.get("vault-grants-list").textContent.includes("gen 2, rev 9"),
+    "delete grant rejected on concurrent revision drift",
+    elements,
+  );
   assert.equal(elements.get("vault-delete-grant-confirm").checked, false, "delete grant checkbox must clear on version drift");
   assert.equal(elements.get("vault-error").textContent.includes("changed"), true);
   assert.equal(capturedNetwork.filter((r) => r.method === "DELETE" && r.url.startsWith("/vault/v1/grants/")).length, grantDeletesBeforeDrift);
@@ -1081,7 +1395,11 @@ test("real entry.mjs IIFE (zero CommonJS bypass) wires ALL ceremonies, built-in 
 
   elements.get("vault-delete-grant-confirm").checked = true;
   elements.get("vault-delete-grant-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () => storedGrants.length === 0 && elements.get("vault-grants-list").textContent === "No vault grants enrolled",
+    "confirmed grant deletion and manifest refresh",
+    elements,
+  );
   assert.equal(elements.get("vault-error").textContent, "");
   assert.equal(storedGrants.length, 0);
 
@@ -1090,13 +1408,30 @@ test("real entry.mjs IIFE (zero CommonJS bypass) wires ALL ceremonies, built-in 
   elements.get("vault-recovery-cred-select").value = cred3Id;
   forceSelectedCred = cred3Id;
   elements.get("vault-recovery-unlock-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () => {
+      const code2 = elements.get("vault-recovery-display").textContent;
+      return code2.split("-").length === 13 && code2 !== generatedCode1;
+    },
+    "recovery epoch renewal new recovery code display",
+    elements,
+  );
   const generatedCode2 = elements.get("vault-recovery-display").textContent;
   assert.equal(generatedCode2.split("-").length, 13);
   assert.notEqual(generatedCode2, generatedCode1);
+  const grantsUpdatesBeforeRecover = elements.get("vault-grants-list").textUpdateCount;
   elements.get("vault-recovery-confirm").value = generatedCode2;
   elements.get("vault-recovery-confirm-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () =>
+      storedVault.epoch === 2 &&
+      elements.get("vault-recovery-display").textContent === "" &&
+      elements.get("vault-guidance").textContent.includes("reconnect") &&
+      elements.get("vault-remove-slot-select").children.some((opt) => opt.value === cred3Id) &&
+      elements.get("vault-grants-list").textUpdateCount > grantsUpdatesBeforeRecover,
+    "recovery epoch renewal commit and manifest refresh",
+    elements,
+  );
   assert.equal(storedVault.epoch, 2);
   assert.equal(elements.get("vault-guidance").textContent.includes("reconnect"), true);
 
@@ -1105,19 +1440,40 @@ test("real entry.mjs IIFE (zero CommonJS bypass) wires ALL ceremonies, built-in 
   elements.get("vault-reset-confirm-check").checked = true;
   elements.get("vault-reset-confirm-text").value = "NOPE";
   elements.get("vault-reset-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () => elements.get("vault-error").textContent.includes("RESET"),
+    "destructive reset blocked on mismatched RESET phrase",
+    elements,
+  );
   assert.equal(elements.get("vault-error").textContent.includes("RESET"), true);
   assert.equal(storedVault.epoch, 2);
 
   elements.get("vault-reset-confirm-text").value = "RESET";
   forceSelectedCred = cred1Id;
   elements.get("vault-reset-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () => {
+      const code3 = elements.get("vault-recovery-display").textContent;
+      return code3.split("-").length === 13 && code3 !== generatedCode2;
+    },
+    "destructive reset new recovery code display",
+    elements,
+  );
   const generatedCode3 = elements.get("vault-recovery-display").textContent;
   assert.equal(generatedCode3.split("-").length, 13);
+  const grantsUpdatesBeforeReset = elements.get("vault-grants-list").textUpdateCount;
   elements.get("vault-recovery-confirm").value = generatedCode3;
   elements.get("vault-recovery-confirm-btn").click();
-  await flushMicrotasks();
+  await waitForCondition(
+    () =>
+      storedVault.epoch === 3 &&
+      elements.get("vault-recovery-display").textContent === "" &&
+      elements.get("vault-guidance").textContent.includes("reconnect") &&
+      elements.get("vault-remove-slot-select").children.some((opt) => opt.value === cred1Id) &&
+      elements.get("vault-grants-list").textUpdateCount > grantsUpdatesBeforeReset,
+    "destructive reset commit and manifest refresh",
+    elements,
+  );
   assert.equal(storedVault.epoch, 3);
   assert.equal(elements.get("vault-guidance").textContent.includes("reconnect"), true);
 

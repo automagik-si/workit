@@ -19,47 +19,75 @@ if (typeof module !== "undefined" && module && typeof module.exports === "object
   module.exports = vaultExports;
 }
 
-function setSelectOptions(doc, id, items) {
+function setSelectOptions(doc, id, items, options) {
+  const opts = options && typeof options === "object" ? options : {};
+  const preserveMissingAsBlank = Boolean(opts.preserveMissingAsBlank);
+  const keepBlank = Boolean(opts.keepBlank);
+  const blankLabel = typeof opts.blankLabel === "string" && opts.blankLabel ? opts.blankLabel : "-- Select --";
   if (!doc || typeof doc.getElementById !== "function") {
-    return;
+    return { hasPrev: false, missingPrev: false, stayedBlank: false };
   }
   const el = doc.getElementById(id);
   if (!el) {
-    return;
+    return { hasPrev: false, missingPrev: false, stayedBlank: false };
   }
   const prevValue = typeof el.value === "string" ? el.value : "";
+  const hasPrev = prevValue !== "" && items.some((item) => String(item.value) === prevValue);
+  const missingPrev = preserveMissingAsBlank && prevValue !== "" && !hasPrev;
+  const shouldStayBlank = preserveMissingAsBlank && items.length > 0 && (missingPrev || (keepBlank && prevValue === ""));
   if (typeof el.removeChild === "function") {
     while (el.firstChild) {
       el.removeChild(el.firstChild);
     }
   }
   if (typeof doc.createElement !== "function" || typeof el.appendChild !== "function") {
-    if (items.length > 0 && "value" in el) {
-      el.value = items[0].value;
+    if ("value" in el) {
+      if (items.length === 0 || shouldStayBlank) {
+        el.value = "";
+      } else {
+        el.value = hasPrev ? prevValue : String(items[0].value);
+      }
     }
-    return;
+    return { hasPrev, missingPrev, stayedBlank: shouldStayBlank };
   }
-  let hasPrev = false;
+  if (shouldStayBlank) {
+    const blankOpt = doc.createElement("option");
+    blankOpt.value = "";
+    blankOpt.textContent = blankLabel;
+    el.appendChild(blankOpt);
+  }
   for (const item of items) {
     const opt = doc.createElement("option");
     opt.value = String(item.value);
     opt.textContent = String(item.label);
     el.appendChild(opt);
-    if (String(item.value) === prevValue) {
-      hasPrev = true;
-    }
   }
   if (items.length > 0 && "value" in el) {
-    el.value = hasPrev ? prevValue : String(items[0].value);
+    el.value = shouldStayBlank ? "" : hasPrev ? prevValue : String(items[0].value);
   } else if ("value" in el) {
     el.value = "";
   }
+  return { hasPrev, missingPrev, stayedBlank: shouldStayBlank };
 }
 
 const DEFAULT_READ_OP_BY_PROVIDER = Object.freeze({
   google: "gmail_search",
   m365: "m365_outlook_search",
 });
+
+function sameVaultVersion(a, b) {
+  if (!a || !b) {
+    return false;
+  }
+  return a.vaultId === b.vaultId && a.epoch === b.epoch && a.revision === b.revision;
+}
+
+function sameSlotTarget(a, b) {
+  if (!a || !b) {
+    return false;
+  }
+  return a.slot_id === b.slot_id && a.kind === b.kind && a.epoch === b.epoch;
+}
 
 function sameGrantTarget(a, b) {
   if (!a || !b) {
@@ -156,14 +184,18 @@ function setSafeAuthorizeLink(doc, rawURL) {
   link.textContent = "Continue to provider authorization";
 }
 
-function bindClick(doc, id, handler) {
+function bindEvent(doc, id, eventName, handler) {
   if (!doc || typeof doc.getElementById !== "function") {
     return;
   }
   const el = doc.getElementById(id);
   if (el && typeof el.addEventListener === "function") {
-    el.addEventListener("click", handler);
+    el.addEventListener(eventName, handler);
   }
+}
+
+function bindClick(doc, id, handler) {
+  bindEvent(doc, id, "click", handler);
 }
 
 export function bootstrapVaultBrowserUI(win, doc) {
@@ -185,6 +217,7 @@ export function bootstrapVaultBrowserUI(win, doc) {
   let displayedVaultVersion = null;
   let displayedSlotsById = new Map();
   let displayedGrantsById = new Map();
+  const blankedSelects = new Set();
 
   function cancelPendingRecoveryConfirm(reason) {
     if (pendingRecoveryConfirm) {
@@ -198,6 +231,9 @@ export function bootstrapVaultBrowserUI(win, doc) {
     displayedVaultVersion = null;
     displayedSlotsById = new Map();
     displayedGrantsById = new Map();
+    setCheckboxChecked(doc, "vault-remove-slot-confirm", false);
+    setCheckboxChecked(doc, "vault-delete-grant-confirm", false);
+    setCheckboxChecked(doc, "vault-exec-approve-check", false);
     cancelPendingRecoveryConfirm("vault cleared during recovery confirmation");
   });
 
@@ -255,6 +291,14 @@ export function bootstrapVaultBrowserUI(win, doc) {
     if (!manifest) {
       return;
     }
+    const prevVaultVersion = displayedVaultVersion;
+    const prevSlotsById = displayedSlotsById;
+    const prevGrantsById = displayedGrantsById;
+    const prevSelectedSlotId = readInputValue(doc, "vault-remove-slot-select");
+    const prevSelectedGrantId = readInputValue(doc, "vault-grant-select");
+    const prevSelectedSlot = prevSelectedSlotId ? prevSlotsById.get(prevSelectedSlotId) || null : null;
+    const prevSelectedGrant = prevSelectedGrantId ? prevGrantsById.get(prevSelectedGrantId) || null : null;
+
     const activeCreds = (manifest.credentials || []).filter((c) => c && c.active && c.credential_id);
     const credOptions = activeCreds.map((c, idx) => ({
       value: c.credential_id,
@@ -274,7 +318,7 @@ export function bootstrapVaultBrowserUI(win, doc) {
       manifest.has_vault && manifest.vault && Array.isArray(manifest.vault.slots)
         ? manifest.vault.slots
         : [];
-    displayedVaultVersion =
+    const nextVaultVersion =
       manifest.has_vault && manifest.vault
         ? {
             vaultId: manifest.vault.vault_id,
@@ -282,16 +326,26 @@ export function bootstrapVaultBrowserUI(win, doc) {
             revision: manifest.vault.revision,
           }
         : null;
-    displayedSlotsById = new Map();
+    const nextSlotsById = new Map();
     for (const s of enrolledSlots) {
       if (s && s.kind === "passkey" && s.slot_id) {
-        displayedSlotsById.set(s.slot_id, {
+        nextSlotsById.set(s.slot_id, {
           slot_id: s.slot_id,
           kind: s.kind,
           epoch: s.epoch,
         });
       }
     }
+    const nextSelectedSlot = prevSelectedSlotId ? nextSlotsById.get(prevSelectedSlotId) || null : null;
+    if (
+      !prevSelectedSlotId ||
+      !sameVaultVersion(prevVaultVersion, nextVaultVersion) ||
+      !sameSlotTarget(prevSelectedSlot, nextSelectedSlot)
+    ) {
+      setCheckboxChecked(doc, "vault-remove-slot-confirm", false);
+    }
+    displayedVaultVersion = nextVaultVersion;
+    displayedSlotsById = nextSlotsById;
 
     const enrolledPasskeyIds = new Set(
       enrolledSlots.filter((s) => s.kind === "passkey").map((s) => s.slot_id),
@@ -305,7 +359,16 @@ export function bootstrapVaultBrowserUI(win, doc) {
         value: s.slot_id,
         label: "Enrolled passkey " + String(idx + 1) + " (" + String(s.slot_id).slice(0, 12) + ")",
       }));
-    setSelectOptions(doc, "vault-remove-slot-select", removableSlots);
+    const slotSelectResult = setSelectOptions(doc, "vault-remove-slot-select", removableSlots, {
+      preserveMissingAsBlank: true,
+      keepBlank: blankedSelects.has("vault-remove-slot-select"),
+      blankLabel: "-- Select passkey slot --",
+    });
+    if (slotSelectResult && slotSelectResult.stayedBlank) {
+      blankedSelects.add("vault-remove-slot-select");
+    } else {
+      blankedSelects.delete("vault-remove-slot-select");
+    }
 
     if (manifest.has_vault && manifest.vault) {
       const pkCount = removableSlots.length;
@@ -319,15 +382,26 @@ export function bootstrapVaultBrowserUI(win, doc) {
     }
 
     const displayGrants = reconcileManifestGrants(manifest);
-    displayedGrantsById = new Map();
+    const nextGrantsById = new Map();
     for (const g of displayGrants) {
       if (g && g.grant_id) {
-        displayedGrantsById.set(g.grant_id, g);
+        nextGrantsById.set(g.grant_id, g);
       }
     }
+    const nextSelectedGrant = prevSelectedGrantId ? nextGrantsById.get(prevSelectedGrantId) || null : null;
+    const grantUnchanged = Boolean(prevSelectedGrantId) && sameGrantTarget(prevSelectedGrant, nextSelectedGrant);
+    if (!grantUnchanged) {
+      setCheckboxChecked(doc, "vault-delete-grant-confirm", false);
+      setCheckboxChecked(doc, "vault-exec-approve-check", false);
+    } else if (!sameVaultVersion(prevVaultVersion, nextVaultVersion)) {
+      setCheckboxChecked(doc, "vault-exec-approve-check", false);
+    }
+    displayedGrantsById = nextGrantsById;
+
     if (displayGrants.length === 0) {
       shell.setText("vault-grants-list", "No vault grants enrolled");
       setSelectOptions(doc, "vault-grant-select", []);
+      blankedSelects.delete("vault-grant-select");
     } else {
       const summaryLines = displayGrants.map(
         (g) =>
@@ -343,7 +417,7 @@ export function bootstrapVaultBrowserUI(win, doc) {
           "]",
       );
       shell.setText("vault-grants-list", summaryLines.join(" | "));
-      setSelectOptions(
+      const grantSelectResult = setSelectOptions(
         doc,
         "vault-grant-select",
         displayGrants.map((g) => ({
@@ -360,7 +434,17 @@ export function bootstrapVaultBrowserUI(win, doc) {
             String(g.revision) +
             ")",
         })),
+        {
+          preserveMissingAsBlank: true,
+          keepBlank: blankedSelects.has("vault-grant-select"),
+          blankLabel: "-- Select vault grant --",
+        },
       );
+      if (grantSelectResult && grantSelectResult.stayedBlank) {
+        blankedSelects.add("vault-grant-select");
+      } else {
+        blankedSelects.delete("vault-grant-select");
+      }
     }
   }
 
@@ -398,6 +482,33 @@ export function bootstrapVaultBrowserUI(win, doc) {
   }
 
   const wireUI = () => {
+    const clearSlotRemovalConfirm = () => {
+      setCheckboxChecked(doc, "vault-remove-slot-confirm", false);
+      if (readInputValue(doc, "vault-remove-slot-select") !== "") {
+        blankedSelects.delete("vault-remove-slot-select");
+      }
+    };
+    bindEvent(doc, "vault-remove-slot-select", "change", clearSlotRemovalConfirm);
+    bindEvent(doc, "vault-remove-slot-select", "input", clearSlotRemovalConfirm);
+
+    const clearGrantApprovals = () => {
+      setCheckboxChecked(doc, "vault-delete-grant-confirm", false);
+      setCheckboxChecked(doc, "vault-exec-approve-check", false);
+      if (readInputValue(doc, "vault-grant-select") !== "") {
+        blankedSelects.delete("vault-grant-select");
+      }
+    };
+    bindEvent(doc, "vault-grant-select", "change", clearGrantApprovals);
+    bindEvent(doc, "vault-grant-select", "input", clearGrantApprovals);
+
+    const clearReadApproval = () => {
+      setCheckboxChecked(doc, "vault-exec-approve-check", false);
+    };
+    bindEvent(doc, "vault-exec-op-select", "change", clearReadApproval);
+    bindEvent(doc, "vault-exec-op-select", "input", clearReadApproval);
+    bindEvent(doc, "vault-exec-args-input", "input", clearReadApproval);
+    bindEvent(doc, "vault-exec-args-input", "change", clearReadApproval);
+
     bindClick(doc, "vault-recovery-print-btn", () => {
       const printText = readInputValue(doc, "vault-recovery-print-view");
       const el = doc.getElementById("vault-recovery-print-view");
@@ -613,6 +724,8 @@ export function bootstrapVaultBrowserUI(win, doc) {
         }
         const acked = await client.ackPendingGrant({ manifest, grant });
         if (acked && grant && grant.grant_id) {
+          setCheckboxChecked(doc, "vault-delete-grant-confirm", false);
+          setCheckboxChecked(doc, "vault-exec-approve-check", false);
           displayedGrantsById.set(
             grant.grant_id,
             Object.assign({}, grant, {
