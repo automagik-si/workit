@@ -18,6 +18,7 @@ import (
 	"math"
 	"net/url"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -234,13 +235,15 @@ func decryptWithAAD(key, aad, ciphertext []byte) ([]byte, error) {
 
 // SQLiteTokenStore implements ProviderTokenStore backed by SQLite with AES-256-GCM encryption.
 type SQLiteTokenStore struct {
-	db                 *sql.DB
-	masterKey          []byte
-	oauthClientsKey    []byte
-	oauthAuthCodesKey  []byte
-	oauthRefreshKey    []byte
-	oauthOwnerIndexKey []byte
-	maxOAuthClients    int
+	db                  *sql.DB
+	persistent          bool
+	masterKey           []byte
+	oauthClientsKey     []byte
+	oauthAuthCodesKey   []byte
+	oauthRefreshKey     []byte
+	oauthOwnerIndexKey  []byte
+	maxOAuthClients     int
+	familyLookupTimeout time.Duration
 }
 
 // NewSQLiteTokenStore opens or initializes a SQLite multi-tenant encrypted token store.
@@ -304,6 +307,7 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 
 	store := &SQLiteTokenStore{
 		db:                 db,
+		persistent:         onDisk,
 		masterKey:          subkey,
 		oauthClientsKey:    oauthClientsKey,
 		oauthAuthCodesKey:  oauthAuthCodesKey,
@@ -327,6 +331,10 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 	}
 
 	return store, nil
+}
+
+func (s *SQLiteTokenStore) isPersistentOAuthStateStore() bool {
+	return s != nil && s.persistent && s.db != nil
 }
 
 var (
@@ -639,6 +647,68 @@ func ensureOAuthRefreshOneCurrentIndex(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
+var (
+	reOAuthOneCurrentIndexDDL = regexp.MustCompile(
+		`(?i)^create unique index ` +
+			`(?:"idx_mcp_oauth_one_current"|` + "`idx_mcp_oauth_one_current`" + `|\[idx_mcp_oauth_one_current\]|idx_mcp_oauth_one_current) ` +
+			`on ` +
+			`(?:"mcp_oauth_refresh_tokens"|` + "`mcp_oauth_refresh_tokens`" + `|\[mcp_oauth_refresh_tokens\]|mcp_oauth_refresh_tokens)` +
+			`\s*\(\s*` +
+			`(?:"family_id"|` + "`family_id`" + `|\[family_id\]|family_id)` +
+			`\s*\)\s+where\s+(.+)$`,
+	)
+	reOAuthOneCurrentPredicate = regexp.MustCompile(
+		`(?i)^(?:"used"|` + "`used`" + `|\[used\]|used)\s*=\s*0$`,
+	)
+)
+
+func stripOuterBalancedParens(s string) string {
+	s = strings.TrimSpace(s)
+
+	for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
+		depth := 0
+		wrapsEntire := true
+
+		for i := range len(s) {
+			switch s[i] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth == 0 && i < len(s)-1 {
+					wrapsEntire = false
+				}
+			}
+
+			if !wrapsEntire || depth < 0 {
+				break
+			}
+		}
+
+		if !wrapsEntire || depth != 0 {
+			break
+		}
+
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+
+	return s
+}
+
+func isCanonicalOAuthRefreshOneCurrentIndexSQL(rawSQL string) bool {
+	normalized := strings.Join(strings.Fields(rawSQL), " ")
+	normalized = strings.TrimSpace(strings.TrimSuffix(normalized, ";"))
+
+	matches := reOAuthOneCurrentIndexDDL.FindStringSubmatch(normalized)
+	if len(matches) != 2 {
+		return false
+	}
+
+	predicate := stripOuterBalancedParens(matches[1])
+
+	return reOAuthOneCurrentPredicate.MatchString(predicate)
+}
+
 func verifyOAuthRefreshOneCurrentIndex(ctx context.Context, conn *sql.Conn) error {
 	var (
 		tableName string
@@ -657,12 +727,7 @@ func verifyOAuthRefreshOneCurrentIndex(ctx context.Context, conn *sql.Conn) erro
 		return fmt.Errorf("inspect idx_mcp_oauth_one_current definition: %w", err)
 	}
 
-	if tableName != "mcp_oauth_refresh_tokens" || !rawSQL.Valid {
-		return errInvalidCurrentRefreshIndex
-	}
-
-	normalizedSQL := strings.ToLower(strings.Join(strings.Fields(rawSQL.String), " "))
-	if !strings.Contains(normalizedSQL, "unique index") || !strings.Contains(normalizedSQL, "where used = 0") {
+	if tableName != "mcp_oauth_refresh_tokens" || !rawSQL.Valid || !isCanonicalOAuthRefreshOneCurrentIndexSQL(rawSQL.String) {
 		return errInvalidCurrentRefreshIndex
 	}
 
@@ -700,35 +765,55 @@ func verifyOAuthRefreshOneCurrentIndex(ctx context.Context, conn *sql.Conn) erro
 		return errInvalidCurrentRefreshIndex
 	}
 
-	infoRows, err := conn.QueryContext(ctx, `PRAGMA index_info('idx_mcp_oauth_one_current')`)
+	infoRows, err := conn.QueryContext(ctx, `PRAGMA index_xinfo('idx_mcp_oauth_one_current')`)
 	if err != nil {
-		return fmt.Errorf("inspect sqlite index_info: %w", err)
+		return fmt.Errorf("inspect sqlite index_xinfo: %w", err)
 	}
 
 	defer func() { _ = infoRows.Close() }()
 
-	var cols []string
+	type indexKeyCol struct {
+		cid  int
+		name sql.NullString
+		desc int
+		coll string
+	}
+
+	var keyCols []indexKeyCol
 
 	for infoRows.Next() {
 		var (
 			seqno int
 			cid   int
 			name  sql.NullString
+			desc  int
+			coll  string
+			key   int
 		)
-		if scanErr := infoRows.Scan(&seqno, &cid, &name); scanErr != nil {
-			return fmt.Errorf("scan sqlite index_info: %w", scanErr)
+		if scanErr := infoRows.Scan(&seqno, &cid, &name, &desc, &coll, &key); scanErr != nil {
+			return fmt.Errorf("scan sqlite index_xinfo: %w", scanErr)
 		}
 
-		if name.Valid {
-			cols = append(cols, name.String)
+		if key != 0 {
+			keyCols = append(keyCols, indexKeyCol{
+				cid:  cid,
+				name: name,
+				desc: desc,
+				coll: coll,
+			})
 		}
 	}
 
 	if infoIterErr := infoRows.Err(); infoIterErr != nil {
-		return fmt.Errorf("iterate sqlite index_info: %w", infoIterErr)
+		return fmt.Errorf("iterate sqlite index_xinfo: %w", infoIterErr)
 	}
 
-	if len(cols) != 1 || cols[0] != "family_id" {
+	if len(keyCols) != 1 ||
+		keyCols[0].cid < 0 ||
+		!keyCols[0].name.Valid ||
+		keyCols[0].name.String != "family_id" ||
+		keyCols[0].desc != 0 ||
+		!strings.EqualFold(keyCols[0].coll, "BINARY") {
 		return errInvalidCurrentRefreshIndex
 	}
 
@@ -2407,8 +2492,25 @@ func (s *SQLiteTokenStore) liveOAuthFamilyNow(
 
 	preNowNano := nowFn().UTC().UnixNano()
 
-	lookupCtx, cancel := context.WithTimeout(ctx, brokerFamilyLookupTimeout)
+	lookupTimeout := s.familyLookupTimeout
+	if lookupTimeout <= 0 {
+		lookupTimeout = brokerFamilyLookupTimeout
+	}
+
+	lookupCtx, cancel := context.WithTimeout(ctx, lookupTimeout)
 	defer cancel()
+
+	checkLookupBudget := func() error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("%w: %w", errBrokerSessionUnavailable, ctxErr)
+		}
+
+		if lookupErr := lookupCtx.Err(); lookupErr != nil {
+			return fmt.Errorf("%w: %w", errBrokerSessionUnavailable, lookupErr)
+		}
+
+		return nil
+	}
 
 	const query = `
 	SELECT t.token_hash, t.ciphertext, t.expires_at
@@ -2427,12 +2529,8 @@ func (s *SQLiteTokenStore) liveOAuthFamilyNow(
 		Scan(&tokenHash, &ct, &outerExpiresAt)
 	if queryErr != nil {
 		if errors.Is(queryErr, sql.ErrNoRows) {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, ctxErr)
-			}
-
-			if lookupErr := lookupCtx.Err(); lookupErr != nil {
-				return false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, lookupErr)
+			if budgetErr := checkLookupBudget(); budgetErr != nil {
+				return false, budgetErr
 			}
 
 			return false, nil
@@ -2441,12 +2539,8 @@ func (s *SQLiteTokenStore) liveOAuthFamilyNow(
 		return false, fmt.Errorf("%w: query live oauth family: %w", errBrokerSessionUnavailable, queryErr)
 	}
 
-	if lookupErr := lookupCtx.Err(); lookupErr != nil {
-		return false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, lookupErr)
-	}
-
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, ctxErr)
+	if budgetErr := checkLookupBudget(); budgetErr != nil {
+		return false, budgetErr
 	}
 
 	plain, decErr := decryptWithAAD(s.oauthRefreshKey, oauthRefreshTokenAAD(tokenHash, familyID), ct)
@@ -2472,16 +2566,21 @@ func (s *SQLiteTokenStore) liveOAuthFamilyNow(
 	}
 
 	if rec.ClientID != clientID || !equalScopeSets(rec.Scopes, scopes) {
+		if budgetErr := checkLookupBudget(); budgetErr != nil {
+			return false, budgetErr
+		}
+
 		return false, nil
 	}
 
 	postNow := nowFn().UTC()
-	if outerExpiresAt < postNow.UnixNano() || postNow.After(rec.ExpiresAt.UTC()) {
-		return false, nil
+
+	if budgetErr := checkLookupBudget(); budgetErr != nil {
+		return false, budgetErr
 	}
 
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, ctxErr)
+	if outerExpiresAt < postNow.UnixNano() || postNow.After(rec.ExpiresAt.UTC()) {
+		return false, nil
 	}
 
 	return true, nil
@@ -2944,16 +3043,21 @@ func (m *memoryOAuthStateStore) liveOAuthFamilyNow(
 	}
 
 	if rec.ClientID != clientID || !equalScopeSets(rec.Scopes, scopes) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, ctxErr)
+		}
+
 		return false, nil
 	}
 
 	nowUTC := nowFn().UTC()
-	if nowUTC.After(rec.ExpiresAt.UTC()) {
-		return false, nil
-	}
 
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return false, fmt.Errorf("%w: %w", errBrokerSessionUnavailable, ctxErr)
+	}
+
+	if nowUTC.After(rec.ExpiresAt.UTC()) {
+		return false, nil
 	}
 
 	return true, nil

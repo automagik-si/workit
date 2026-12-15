@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -639,10 +640,14 @@ func TestBrowserLandingHeroLoginURL(t *testing.T) {
 	t.Run("rendered home page uses custom issuer without leaking secrets", func(t *testing.T) {
 		t.Parallel()
 
-		store, err := NewMemoryTokenStore(nil)
+		masterKey := testMasterKey(t)
+
+		store, err := NewSQLiteTokenStore(context.Background(), filepath.Join(t.TempDir(), "ui_tokens.db"), masterKey)
 		if err != nil {
 			t.Fatal(err)
 		}
+
+		t.Cleanup(func() { _ = store.Close() })
 
 		srv, err := NewServer(Config{
 			BaseURL:              "https://workit.selfhost.example",
@@ -650,12 +655,14 @@ func TestBrowserLandingHeroLoginURL(t *testing.T) {
 			UpstreamIssuer:       "https://id.selfhost.example/api/auth",
 			UpstreamClientID:     "workit-mcp",
 			UpstreamClientSecret: testSentinelUpstreamSecret,
-			MasterKey:            testMasterKey(t),
+			MasterKey:            masterKey,
 			TokenStore:           store,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
+
+		t.Cleanup(func() { _ = srv.Close() })
 
 		rec := tokenBrokerRequest(srv, http.MethodGet, "/", "")
 		assertBrowserPage(t, rec, http.StatusOK, false)

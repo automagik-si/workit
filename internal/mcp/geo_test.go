@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/json"
 	"encoding/xml"
@@ -37,10 +38,14 @@ const (
 func newGEOTestServer(t *testing.T, baseURL, resourceURL string) *Server {
 	t.Helper()
 
-	store, err := NewMemoryTokenStore(nil)
+	masterKey := testMasterKey(t)
+
+	store, err := NewSQLiteTokenStore(context.Background(), filepath.Join(t.TempDir(), "geo_tokens.db"), masterKey)
 	if err != nil {
-		t.Fatalf("NewMemoryTokenStore: %v", err)
+		t.Fatalf("NewSQLiteTokenStore: %v", err)
 	}
+
+	t.Cleanup(func() { _ = store.Close() })
 
 	srv, err := NewServer(Config{
 		BaseURL:              baseURL,
@@ -53,12 +58,14 @@ func newGEOTestServer(t *testing.T, baseURL, resourceURL string) *Server {
 		GoogleAPIEndpoint:    "https://" + testSentinelInternalHost,
 		M365ClientID:         "m365-client-id-sentinel",
 		M365TenantID:         testSentinelM365Tenant,
-		MasterKey:            testMasterKey(t),
+		MasterKey:            masterKey,
 		TokenStore:           store,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
+
+	t.Cleanup(func() { _ = srv.Close() })
 
 	return srv
 }

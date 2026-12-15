@@ -1167,28 +1167,130 @@ func TestSQLiteTokenStore_MigrationRefusesDuplicateCurrentAndInvalidIndex(t *tes
 		t.Fatalf("expected idx_mcp_oauth_one_current not to exist after rollback, got %d", idxCount)
 	}
 
-	// 2. Pre-existing non-unique / non-partial index with the same name MUST fail verification!
-	badIdxPath := filepath.Join(t.TempDir(), "bad_idx.db")
-	badDB := seedLegacySQLiteDBWithoutOwnerDigest(t, badIdxPath)
-
-	if _, execErr := badDB.ExecContext(
-		ctx,
-		`CREATE INDEX idx_mcp_oauth_one_current ON mcp_oauth_refresh_tokens(family_id)`,
-	); execErr != nil {
-		t.Fatalf("create bogus index: %v", execErr)
+	// 2. Pre-existing drifted indexes with the canonical name MUST fail verification,
+	// roll back without altering existing data, and continue failing on reopen!
+	invalidIndexCases := []struct {
+		name string
+		ddl  string
+	}{
+		{
+			name: "non_unique_non_partial",
+			ddl:  `CREATE INDEX idx_mcp_oauth_one_current ON mcp_oauth_refresh_tokens(family_id)`,
+		},
+		{
+			name: "narrower_where_predicate",
+			ddl:  `CREATE UNIQUE INDEX idx_mcp_oauth_one_current ON mcp_oauth_refresh_tokens(family_id) WHERE used = 0 AND expires_at > 0`,
+		},
+		{
+			name: "composite_expression_key",
+			ddl:  `CREATE UNIQUE INDEX idx_mcp_oauth_one_current ON mcp_oauth_refresh_tokens(family_id, lower(token_hash)) WHERE used = 0`,
+		},
+		{
+			name: "parenthesized_conjunction_predicate",
+			ddl:  `CREATE UNIQUE INDEX idx_mcp_oauth_one_current ON mcp_oauth_refresh_tokens(family_id) WHERE (used = 0) AND (expires_at > 0)`,
+		},
 	}
 
-	if closeErr := badDB.Close(); closeErr != nil {
-		t.Fatalf("close badDB: %v", closeErr)
-	}
+	for i, tc := range invalidIndexCases {
+		badIdxPath := filepath.Join(t.TempDir(), "bad_idx_"+tc.name+".db")
+		badDB := seedLegacySQLiteDBWithoutOwnerDigest(t, badIdxPath)
+		seedFam := mustCanonicalTestFamilyID(t, 820+i)
 
-	if s, openErr := NewSQLiteTokenStore(ctx, badIdxPath, key); !errors.Is(openErr, errInvalidCurrentRefreshIndex) {
-		if s != nil {
-			_ = s.Close()
+		if _, execErr := badDB.ExecContext(
+			ctx,
+			`INSERT INTO mcp_oauth_refresh_families (family_id, revoked, updated_at) VALUES (?, 0, ?)`,
+			seedFam, now.UnixNano(),
+		); execErr != nil {
+			t.Fatalf("%s: insert seed family: %v", tc.name, execErr)
 		}
 
-		t.Fatalf("NewSQLiteTokenStore with bogus index = %v, want errInvalidCurrentRefreshIndex", openErr)
+		insertLegacyRefreshRow(t, badDB, refreshKey, seedFam, "rt-seed-"+tc.name, refreshTokenRecord{
+			ClientID:       "c1",
+			Subject:        "alice",
+			UpstreamIssuer: DefaultUpstreamIssuer,
+			Scopes:         []string{scopeRead},
+			ExpiresAt:      now.Add(24 * time.Hour),
+		}, 0)
+
+		if _, execErr := badDB.ExecContext(ctx, tc.ddl); execErr != nil {
+			t.Fatalf("%s: create drifted index: %v", tc.name, execErr)
+		}
+
+		if closeErr := badDB.Close(); closeErr != nil {
+			t.Fatalf("%s: close badDB: %v", tc.name, closeErr)
+		}
+
+		// First open and reopen MUST both refuse the drifted index.
+		for attempt := range 2 {
+			if s, openErr := NewSQLiteTokenStore(ctx, badIdxPath, key); !errors.Is(openErr, errInvalidCurrentRefreshIndex) {
+				if s != nil {
+					_ = s.Close()
+				}
+
+				t.Fatalf("%s attempt %d: NewSQLiteTokenStore = %v, want errInvalidCurrentRefreshIndex", tc.name, attempt+1, openErr)
+			}
+		}
+
+		// Verify rollback preserved existing rows and left the drifted index intact.
+		verifyDB, openRawErr := sql.Open("sqlite", badIdxPath)
+		if openRawErr != nil {
+			t.Fatalf("%s: reopen raw db: %v", tc.name, openRawErr)
+		}
+
+		var rowCount int
+		if scanErr := verifyDB.QueryRowContext(
+			ctx, `SELECT COUNT(*) FROM mcp_oauth_refresh_tokens WHERE family_id = ? AND used = 0`, seedFam,
+		).Scan(&rowCount); scanErr != nil {
+			_ = verifyDB.Close()
+
+			t.Fatalf("%s: count seed rows: %v", tc.name, scanErr)
+		}
+
+		if rowCount != 1 {
+			_ = verifyDB.Close()
+
+			t.Fatalf("%s: expected 1 untouched row after rollback, got %d", tc.name, rowCount)
+		}
+
+		var gotIndexSQL string
+		if scanErr := verifyDB.QueryRowContext(
+			ctx, `SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_mcp_oauth_one_current'`,
+		).Scan(&gotIndexSQL); scanErr != nil {
+			_ = verifyDB.Close()
+
+			t.Fatalf("%s: inspect preserved index sql: %v", tc.name, scanErr)
+		}
+
+		if gotIndexSQL != tc.ddl {
+			_ = verifyDB.Close()
+
+			t.Fatalf("%s: drifted index sql mutated to %q, want %q", tc.name, gotIndexSQL, tc.ddl)
+		}
+
+		_ = verifyDB.Close()
 	}
+
+	// 3. Canonical quoted/parenthesized equivalent DDL MUST still pass verification.
+	quotedPath := filepath.Join(t.TempDir(), "canonical_quoted_idx.db")
+	quotedDB := seedLegacySQLiteDBWithoutOwnerDigest(t, quotedPath)
+
+	if _, execErr := quotedDB.ExecContext(
+		ctx,
+		`CREATE UNIQUE INDEX "idx_mcp_oauth_one_current" ON "mcp_oauth_refresh_tokens" ("family_id") WHERE ("used" = 0)`,
+	); execErr != nil {
+		t.Fatalf("create canonical quoted index: %v", execErr)
+	}
+
+	if closeErr := quotedDB.Close(); closeErr != nil {
+		t.Fatalf("close quotedDB: %v", closeErr)
+	}
+
+	quotedStore, openErr := NewSQLiteTokenStore(ctx, quotedPath, key)
+	if openErr != nil {
+		t.Fatalf("NewSQLiteTokenStore with canonical quoted index = %v, want nil", openErr)
+	}
+
+	_ = quotedStore.Close()
 }
 
 func TestMemoryOAuthStateStore_LiveFamilyParity(t *testing.T) {
@@ -1246,5 +1348,84 @@ func TestMemoryOAuthStateStore_LiveFamilyParity(t *testing.T) {
 
 	if live, err := mem.liveOAuthFamily(ctx, tenant, famID, "mem-client", []string{scopeRead, scopeWrite}, t0.Add(3*time.Minute)); err != nil || live {
 		t.Fatalf("live after reuse = (%t, %v), want (false, nil)", live, err)
+	}
+}
+
+func TestSQLiteTokenStore_LiveFamilyLookupBudgetEnforcedAfterPostScanWork(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	key := make([]byte, masterKeyLen)
+	for i := range key {
+		key[i] = byte(i + 41)
+	}
+
+	store, err := NewSQLiteTokenStore(ctx, filepath.Join(t.TempDir(), "lookup_budget.db"), key)
+	if err != nil {
+		t.Fatalf("NewSQLiteTokenStore: %v", err)
+	}
+
+	defer func() { _ = store.Close() }()
+
+	// Use a short per-store lookup timeout so the test deterministically exercises
+	// lookupCtx expiry (while the parent context has no deadline) without waiting 1s+.
+	store.familyLookupTimeout = 40 * time.Millisecond
+
+	tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "budget-user"}
+	famID := mustCanonicalTestFamilyID(t, 951)
+	t0 := time.Now().UTC().Truncate(time.Second)
+	exp := t0.Add(time.Hour)
+
+	if err := store.createOAuthRefreshToken(ctx, famID, "rt-budget-1", refreshTokenRecord{
+		ClientID:       "budget-client",
+		Subject:        tenant.Subject,
+		UpstreamIssuer: tenant.Issuer,
+		Scopes:         []string{scopeRead},
+		ExpiresAt:      exp,
+	}, t0); err != nil {
+		t.Fatalf("createOAuthRefreshToken: %v", err)
+	}
+
+	// 1. Live record where the second (post-scan) clock call outlives lookupCtx MUST
+	// return typed unavailability — NEVER (true, nil).
+	var calls int
+
+	live, lookupErr := store.liveOAuthFamilyNow(ctx, tenant, famID, "budget-client", []string{scopeRead}, func() time.Time {
+		calls++
+		if calls == 2 {
+			time.Sleep(80 * time.Millisecond)
+		}
+
+		return t0
+	})
+	if live || !errors.Is(lookupErr, errBrokerSessionUnavailable) || !errors.Is(lookupErr, context.DeadlineExceeded) {
+		t.Fatalf("post-scan budget expiry on live record = (%t, %v), want (false, errBrokerSessionUnavailable/DeadlineExceeded)", live, lookupErr)
+	}
+
+	// 2. Post-scan clock call that both outlives lookupCtx AND returns a timestamp past
+	// expiry MUST STILL return typed unavailability — NOT ordinary (false, nil) denial.
+	calls = 0
+
+	live, lookupErr = store.liveOAuthFamilyNow(ctx, tenant, famID, "budget-client", []string{scopeRead}, func() time.Time {
+		calls++
+		if calls == 2 {
+			time.Sleep(80 * time.Millisecond)
+
+			return exp.Add(time.Minute)
+		}
+
+		return t0
+	})
+	if live || !errors.Is(lookupErr, errBrokerSessionUnavailable) || !errors.Is(lookupErr, context.DeadlineExceeded) {
+		t.Fatalf("post-scan budget expiry past record expiry = (%t, %v), want (false, errBrokerSessionUnavailable/DeadlineExceeded)", live, lookupErr)
+	}
+
+	// 3. Within budget, the same live family still returns (true, nil).
+	live, lookupErr = store.liveOAuthFamilyNow(ctx, tenant, famID, "budget-client", []string{scopeRead}, func() time.Time {
+		return t0
+	})
+	if !live || lookupErr != nil {
+		t.Fatalf("within-budget live lookup = (%t, %v), want (true, nil)", live, lookupErr)
 	}
 }

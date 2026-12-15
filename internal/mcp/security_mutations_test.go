@@ -992,10 +992,14 @@ func TestSecurityMutation07_LoopbackCrossHostPathPrefixAndHTTPSPortBypassRejecte
 func TestSecurityMutation08_TokenEndpointRFC6749RedirectPortMismatchRejected(t *testing.T) {
 	t.Parallel()
 
-	memStore, err := NewMemoryTokenStore(nil)
+	masterKey := testMasterKey(t)
+
+	store, err := NewSQLiteTokenStore(context.Background(), filepath.Join(t.TempDir(), "inv08.db"), masterKey)
 	if err != nil {
-		t.Fatalf("NewMemoryTokenStore: %v", err)
+		t.Fatalf("NewSQLiteTokenStore: %v", err)
 	}
+
+	t.Cleanup(func() { _ = store.Close() })
 
 	upstreamSrv, setAuthQuery := newTestUpstreamIDP(t, "port-mismatch-user")
 
@@ -1008,12 +1012,14 @@ func TestSecurityMutation08_TokenEndpointRFC6749RedirectPortMismatchRejected(t *
 		UpstreamJWKSURL:      upstreamSrv.URL + "/jwks",
 		UpstreamClientID:     "workit-mcp",
 		UpstreamClientSecret: "workit-mcp-secret",
-		MasterKey:            testMasterKey(t),
-		TokenStore:           memStore,
+		MasterKey:            masterKey,
+		TokenStore:           store,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
+
+	t.Cleanup(func() { _ = srv.Close() })
 
 	clientID, _ := registerTestDCRClient(t, srv, []string{"http://127.0.0.1/callback"}, authMethodNone)
 
@@ -2509,6 +2515,21 @@ func TestSecurityMutation18_ImmediateBrokerRevocationAcrossRoutesAndBackends(t *
 					if rec := tokenBrokerRequest(srv, http.MethodDelete, "/connections/google/alice@example.test", tok); rec.Code != http.StatusUnauthorized {
 						t.Fatalf("%s DELETE /connections/google/alice after revoke = %d (%s), want 401", tokName, rec.Code, rec.Body.String())
 					}
+
+					// 7. Provider token export routes (Google & M365, default & account-specific).
+					for _, exportPath := range []string{
+						"/connections/google/token",
+						"/connections/google/alice@example.test/token",
+						"/connections/m365/token",
+						"/connections/m365/alice@example.test/token",
+					} {
+						rec := tokenBrokerRequest(srv, http.MethodGet, exportPath, tok)
+						if rec.Code != http.StatusUnauthorized {
+							t.Fatalf("%s GET %s after revoke = %d (%s), want 401", tokName, exportPath, rec.Code, rec.Body.String())
+						}
+
+						assertNoSIDLeak(t, rec, aliceFam)
+					}
 				}
 
 				if delta := providerCalls.Load() - callsBefore; delta != 0 {
@@ -2661,13 +2682,24 @@ func TestSecurityMutation19_BrokerLiveFamilyRestartExpiryBoundariesAndFailClosed
 		t.Fatalf("BEGIN IMMEDIATE: %v", beginErr)
 	}
 
+	waitBefore := store2.DB().Stats().WaitCount
 	queuedDone := make(chan *httptest.ResponseRecorder, 1)
 
 	go func() {
 		queuedDone <- tokenBrokerRequest(srv2, http.MethodGet, "/connections", tokQueued)
 	}()
 
-	time.Sleep(40 * time.Millisecond)
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for store2.DB().Stats().WaitCount == waitBefore {
+		if time.Now().After(waitDeadline) {
+			_ = conn.Close()
+
+			t.Fatal("timed out waiting for queued reader to enter sqlite pool wait queue")
+		}
+
+		time.Sleep(2 * time.Millisecond)
+	}
+
 	setNow(expBoundary.Add(time.Second))
 
 	if _, commitErr := conn.ExecContext(ctx, `COMMIT`); commitErr != nil {
@@ -2729,11 +2761,27 @@ func TestSecurityMutation19_BrokerLiveFamilyRestartExpiryBoundariesAndFailClosed
 
 	assertNoSIDLeak(t, inconsistentRec, famInconsistent)
 
-	// 4. Canceled caller context -> 503 temporarily_unavailable without dispatch.
+	// 4. Canceled caller context & closed SQLite DB MUST fail closed with 503 on a known-good live record.
+	famHealthy := mustCanonicalTestFamilyID(t, 1906)
+	if createErr := store2.createOAuthRefreshToken(ctx, famHealthy, "rt-19-healthy", refreshTokenRecord{
+		ClientID:       "c-19",
+		Subject:        "alice",
+		UpstreamIssuer: DefaultUpstreamIssuer,
+		Scopes:         []string{scopeRead},
+		ExpiresAt:      expBoundary.Add(time.Hour),
+	}, expBoundary.Add(-time.Minute)); createErr != nil {
+		t.Fatalf("create famHealthy: %v", createErr)
+	}
+
+	tokHealthy, _ := srv2.oauthAS.signAccessToken("c-19", "alice", DefaultUpstreamIssuer, famHealthy, []string{scopeRead})
+	if okRec := tokenBrokerRequest(srv2, http.MethodGet, "/connections", tokHealthy); okRec.Code != http.StatusOK {
+		t.Fatalf("known-good live record baseline = %d (%s), want 200", okRec.Code, okRec.Body.String())
+	}
+
 	cancelCtx, cancel := context.WithCancel(ctx)
 	cancel()
 	cancelReq := httptest.NewRequest(http.MethodGet, "/connections", nil).WithContext(cancelCtx)
-	cancelReq.Header.Set("Authorization", "Bearer "+tokInconsistent)
+	cancelReq.Header.Set("Authorization", "Bearer "+tokHealthy)
 	cancelRec := httptest.NewRecorder()
 	srv2.Handler().ServeHTTP(cancelRec, cancelReq)
 
@@ -2741,13 +2789,22 @@ func TestSecurityMutation19_BrokerLiveFamilyRestartExpiryBoundariesAndFailClosed
 		t.Fatalf("canceled caller context = %d (%s), want 503 temporarily_unavailable", cancelRec.Code, cancelRec.Body.String())
 	}
 
+	assertNoSIDLeak(t, cancelRec, famHealthy)
+
+	// Confirm the healthy record still succeeds before closing the DB.
+	if okRec := tokenBrokerRequest(srv2, http.MethodGet, "/connections", tokHealthy); okRec.Code != http.StatusOK {
+		t.Fatalf("known-good live record before DB close = %d (%s), want 200", okRec.Code, okRec.Body.String())
+	}
+
 	// 5. Closed SQLite DB -> HTTP 503 temporarily_unavailable!
 	_ = store2.Close()
 
-	closedRec := tokenBrokerRequest(srv2, http.MethodGet, "/connections", tokInconsistent)
+	closedRec := tokenBrokerRequest(srv2, http.MethodGet, "/connections", tokHealthy)
 	if closedRec.Code != http.StatusServiceUnavailable || !strings.Contains(closedRec.Body.String(), "temporarily_unavailable") {
 		t.Fatalf("closed DB = %d (%s), want 503 temporarily_unavailable", closedRec.Code, closedRec.Body.String())
 	}
+
+	assertNoSIDLeak(t, closedRec, famHealthy)
 
 	_ = srv2.Close()
 
@@ -2872,7 +2929,10 @@ func TestSecurityMutation20_ValidatorWiringSSEAndConcurrentRotateDeleteBarriers(
 	sseReq := httptest.NewRequest(http.MethodGet, "/mcp", nil).WithContext(sseCtx)
 	sseReq.Header.Set("Authorization", "Bearer "+sseBrokerTok)
 	sseReq.Header.Set(headerMCPSessionID, sseSessionID)
-	sseRec := httptest.NewRecorder()
+	sseRec := &flushingSignalRecorder{
+		ResponseRecorder: httptest.NewRecorder(),
+		flushed:          make(chan struct{}),
+	}
 	sseDone := make(chan struct{})
 
 	go func() {
@@ -2880,7 +2940,14 @@ func TestSecurityMutation20_ValidatorWiringSSEAndConcurrentRotateDeleteBarriers(
 		close(sseDone)
 	}()
 
-	time.Sleep(25 * time.Millisecond)
+	select {
+	case <-sseRec.flushed:
+	case <-time.After(2 * time.Second):
+		sseCancel()
+		<-sseDone
+		t.Fatal("timed out waiting for SSE : connected flush")
+	}
+
 	sseCancel()
 	<-sseDone
 
@@ -3030,8 +3097,24 @@ func TestSecurityMutation20_ValidatorWiringSSEAndConcurrentRotateDeleteBarriers(
 					if postRot := tokenBrokerRequest(srv, http.MethodGet, "/connections", rotBody.AccessToken); postRot.Code != http.StatusUnauthorized {
 						t.Fatalf("iter %d rotated access survived DELETE: %d (%s)", i, postRot.Code, postRot.Body.String())
 					}
+				} else if rotRec.Code != http.StatusBadRequest || !strings.Contains(rotRec.Body.String(), errCodeInvalidGrant) {
+					t.Fatalf("iter %d non-200 concurrent rotate = %d (%s), want 400 invalid_grant", i, rotRec.Code, rotRec.Body.String())
 				}
 			}
 		})
 	}
+}
+
+type flushingSignalRecorder struct {
+	*httptest.ResponseRecorder
+
+	flushOnce sync.Once
+	flushed   chan struct{}
+}
+
+func (r *flushingSignalRecorder) Flush() {
+	r.ResponseRecorder.Flush()
+	r.flushOnce.Do(func() {
+		close(r.flushed)
+	})
 }

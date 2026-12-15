@@ -145,18 +145,16 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, errMissingOAuthStateStore
 	}
 
-	if cfg.RequireEphemeralArtifacts {
-		if _, persistent := cfg.TokenStore.(*SQLiteTokenStore); !persistent {
+	hostedOAuthMode := strings.TrimSpace(cfg.UpstreamClientID) != "" || cfg.RequireEphemeralArtifacts
+	if hostedOAuthMode {
+		sqliteStore, persistent := cfg.TokenStore.(*SQLiteTokenStore)
+		if !persistent || !sqliteStore.isPersistentOAuthStateStore() {
 			return nil, errPersistentTokenStoreRequired
 		}
 
 		if cfg.BearerValidator != nil {
 			return nil, errCustomValidatorDisallowed
 		}
-	}
-
-	if strings.TrimSpace(cfg.UpstreamClientID) != "" && cfg.BearerValidator != nil {
-		return nil, errCustomValidatorDisallowed
 	}
 
 	upstreamJWKS := cfg.UpstreamJWKS
