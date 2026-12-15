@@ -41,6 +41,10 @@ var readOnlyClassification = map[string]readOnlyClass{
 	"auth connect":                          roLocal,
 	"auth connections disconnect":           roWrite,
 	"auth connections list":                 roRead,
+	"auth grants delete":                    roWrite,
+	"auth grants list":                      roRead,
+	"auth grants read":                      roRead,
+	"auth grants recover":                   roWrite,
 	"auth alias list":                       roRead,
 	"auth alias set":                        roWrite, // local credential state; blocked by the nested-verb rule
 	"auth alias unset":                      roWrite, // local credential state; blocked by the nested-verb rule

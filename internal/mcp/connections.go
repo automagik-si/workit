@@ -1370,7 +1370,7 @@ func (m *connectionManager) handleSealedCallback(
 		SameSite: http.SameSiteLaxMode,
 	})
 
-	accountEmail, refreshToken, confirmedScopes, err := m.exchangeProviderCode(
+	accountEmail, refreshToken, confirmedScopes, err := m.exchangeSealedProviderCode(
 		r.Context(),
 		provider,
 		code,
@@ -1959,10 +1959,46 @@ func intersectConfirmedScopes(requested, returned []string) []string {
 	return normalizeConfirmedScopes(confirmed)
 }
 
+func (m *connectionManager) exchangeSealedProviderCode(
+	ctx context.Context,
+	provider Provider,
+	code string,
+	pkceVerifier string,
+	requestedScopes []string,
+) (string, string, []string, error) {
+	switch provider {
+	case ProviderGoogle:
+		res, err := m.exchangeGoogleCodeWithUserinfo(ctx, code, pkceVerifier, true)
+		if err != nil {
+			return "", "", nil, err
+		}
+
+		return res.Email, res.RefreshToken, intersectConfirmedScopes(requestedScopes, res.Scopes), nil
+	case ProviderM365:
+		accountEmail, refreshToken, confirmedScopes, err := m.exchangeM365CodeWithScopes(ctx, code, pkceVerifier)
+		if err != nil {
+			return "", "", nil, err
+		}
+
+		return accountEmail, refreshToken, confirmedScopes, nil
+	default:
+		return "", "", nil, fmt.Errorf("%w: %q", ErrInvalidProvider, string(provider))
+	}
+}
+
 func (m *connectionManager) exchangeGoogleCode(
 	ctx context.Context,
 	code string,
 	verifier string,
+) (googleCodeExchangeResult, error) {
+	return m.exchangeGoogleCodeWithUserinfo(ctx, code, verifier, false)
+}
+
+func (m *connectionManager) exchangeGoogleCodeWithUserinfo(
+	ctx context.Context,
+	code string,
+	verifier string,
+	requireAuthenticatedUserinfo bool,
 ) (googleCodeExchangeResult, error) {
 	if !m.providerConfigured(ProviderGoogle) {
 		return googleCodeExchangeResult{}, providerNotConfiguredErr(ProviderGoogle)
@@ -2017,7 +2053,7 @@ func (m *connectionManager) exchangeGoogleCode(
 
 	returnedScopes := strings.Fields(tokResp.Scope)
 
-	if strings.TrimSpace(tokResp.IDToken) != "" {
+	if !requireAuthenticatedUserinfo && strings.TrimSpace(tokResp.IDToken) != "" {
 		if idEmail, idErr := unverifiedEmailFromIDToken(tokResp.IDToken); idErr == nil && idEmail != "" {
 			return googleCodeExchangeResult{
 				Email:        idEmail,
@@ -2083,8 +2119,17 @@ func (m *connectionManager) exchangeM365Code(
 	code string,
 	verifier string,
 ) (email string, refreshToken string, err error) {
+	email, refreshToken, _, err = m.exchangeM365CodeWithScopes(ctx, code, verifier)
+	return email, refreshToken, err
+}
+
+func (m *connectionManager) exchangeM365CodeWithScopes(
+	ctx context.Context,
+	code string,
+	verifier string,
+) (email string, refreshToken string, confirmedScopes []string, err error) {
 	if !m.providerConfigured(ProviderM365) {
-		return "", "", providerNotConfiguredErr(ProviderM365)
+		return "", "", nil, providerNotConfiguredErr(ProviderM365)
 	}
 
 	tokenURL := m.m365AuthBaseURL + "/" + url.PathEscape(m.m365TenantID) + "/oauth2/v2.0/token"
@@ -2098,7 +2143,7 @@ func (m *connectionManager) exchangeM365Code(
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", "", fmt.Errorf("%w: %w", errConnExchangeFailed, err)
+		return "", "", nil, fmt.Errorf("%w: %w", errConnExchangeFailed, err)
 	}
 
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -2106,39 +2151,49 @@ func (m *connectionManager) exchangeM365Code(
 
 	resp, err := m.httpClient.Do(req)
 	if err != nil {
-		return "", "", fmt.Errorf("%w: %w", errConnExchangeFailed, err)
+		return "", "", nil, fmt.Errorf("%w: %w", errConnExchangeFailed, err)
 	}
 
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := readLimitedBody(resp.Body)
 	if err != nil {
-		return "", "", fmt.Errorf("%w: %w", errConnExchangeFailed, err)
+		return "", "", nil, fmt.Errorf("%w: %w", errConnExchangeFailed, err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return "", "", fmt.Errorf("%w: status %d", errConnExchangeFailed, resp.StatusCode)
+		return "", "", nil, fmt.Errorf("%w: status %d", errConnExchangeFailed, resp.StatusCode)
 	}
 
 	var tokResp struct {
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
+		Scope        string `json:"scope"`
 	}
 
 	if unmarshalErr := json.Unmarshal(body, &tokResp); unmarshalErr != nil {
-		return "", "", fmt.Errorf("%w: decode response: %w", errConnExchangeFailed, unmarshalErr)
+		return "", "", nil, fmt.Errorf("%w: decode response: %w", errConnExchangeFailed, unmarshalErr)
 	}
 
 	if strings.TrimSpace(tokResp.RefreshToken) == "" {
-		return "", "", errConnMissingRefreshToken
+		return "", "", nil, errConnMissingRefreshToken
+	}
+
+	if rawScope := strings.TrimSpace(tokResp.Scope); rawScope != "" {
+		guarded, guardErr := m365GrantScopes(strings.Fields(rawScope))
+		if guardErr != nil {
+			return "", "", nil, guardErr
+		}
+
+		confirmedScopes = canonicalSortedUniqueScopes(guarded)
 	}
 
 	email, err = m.fetchM365ProfileEmail(ctx, tokResp.AccessToken)
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 
-	return email, tokResp.RefreshToken, nil
+	return email, tokResp.RefreshToken, confirmedScopes, nil
 }
 
 func (m *connectionManager) fetchM365ProfileEmail(ctx context.Context, accessToken string) (string, error) {

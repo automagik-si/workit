@@ -1,12 +1,16 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +20,8 @@ import (
 	"github.com/automagik-si/workit/internal/automagikid"
 	"github.com/automagik-si/workit/internal/cloudconn"
 	"github.com/automagik-si/workit/internal/googleauth"
+	"github.com/automagik-si/workit/internal/grantclient"
+	"github.com/automagik-si/workit/internal/grantseal"
 	"github.com/automagik-si/workit/internal/secrets"
 )
 
@@ -248,5 +254,316 @@ func TestKeepUsesCloudConnection(t *testing.T) {
 	req, err := cmd.startRequest(false)
 	if err != nil || strings.Join(req.Services, ",") != "drive,keep" || req.Readonly == nil || !*req.Readonly {
 		t.Fatalf("Keep OAuth request was not accepted: %+v, %v", req, err)
+	}
+}
+
+type testOSSeedStore struct {
+	mu    sync.Mutex
+	items map[string][]byte
+}
+
+func (s *testOSSeedStore) IsOSBacked() bool    { return true }
+func (s *testOSSeedStore) BackendName() string { return "test-os-keychain" }
+
+func (s *testOSSeedStore) PutSeed(key string, seed32 []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.items[key] = bytes.Clone(seed32)
+	return nil
+}
+
+func (s *testOSSeedStore) GetSeed(key string) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.items[key]
+	if !ok {
+		return nil, grantclient.ErrRecordNotFound
+	}
+	return bytes.Clone(v), nil
+}
+
+func (s *testOSSeedStore) DeleteSeed(key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.items, key)
+	return nil
+}
+
+func TestAuthConnectClientCustodyGuardsAndEndToEndCLI(t *testing.T) {
+	var httpCalls atomic.Int32
+	var claimPolls atomic.Int32
+	var acked atomic.Bool
+	var deleted atomic.Bool
+	var ownerPub grantseal.PublicKey
+	var lastOfferPriv grantseal.PrivateKey
+	var lastOfferT []byte
+
+	signerSeed := bytes.Repeat([]byte{0x44}, ed25519.SeedSize)
+	signerPriv := ed25519.NewKeyFromSeed(signerSeed)
+	signerPub := signerPriv.Public().(ed25519.PublicKey)
+	signerID := []byte("guest-cli-1")
+	grantID := bytes.Repeat([]byte{0x12}, grantseal.IDSize)
+	claimTok := bytes.Repeat([]byte{0x23}, 32)
+	claimTokB64 := base64.RawURLEncoding.EncodeToString(claimTok)
+	grantIDB64 := base64.RawURLEncoding.EncodeToString(grantID)
+	bootID := bytes.Repeat([]byte{0x34}, grantseal.IDSize)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpCalls.Add(1)
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/custody/v1/start":
+			var req struct {
+				OwnerPublicKey string `json:"owner_public_key"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			rawPub, _ := base64.RawURLEncoding.DecodeString(req.OwnerPublicKey)
+			ownerPub, _ = grantseal.ParsePublicKey(rawPub)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"grant_id":      grantIDB64,
+				"authorize_url": srv.URL + "/connections/google/begin?ticket=stx1.aaa",
+				"expires_at":    time.Now().Add(5 * time.Minute).UTC(),
+				"claim_secret":  claimTokB64,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/custody/v1/claim":
+			if claimPolls.Add(1) == 1 {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "pending", "grant_id": grantIDB64, "expires_at": time.Now().Add(5 * time.Minute).UTC()})
+				return
+			}
+			now := time.Now().UTC()
+			binding := grantseal.GrantBinding{
+				Environment:        "production",
+				ResourceURL:        srv.URL,
+				Issuer:             automagikid.DefaultIssuer,
+				Subject:            "subject-1",
+				Mode:               grantseal.ModeClient,
+				GrantID:            grantID,
+				Generation:         1,
+				Provider:           "google",
+				Account:            "alice@example.test",
+				RequestedScopes:    []string{"https://www.googleapis.com/auth/gmail.readonly"},
+				ConfirmedScopes:    []string{"https://www.googleapis.com/auth/gmail.readonly"},
+				OwnerPublicKeyHash: ownerPub.Digest(),
+				IssuedAt:           uint64(now.Unix()),
+				ExpiresAt:          uint64(now.Add(24 * time.Hour).Unix()),
+			}
+			blob, dek, err := grantseal.SealGrant(ownerPub, binding, []byte("tok-aaa-1"))
+			if err != nil {
+				t.Errorf("SealGrant: %v", err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			clear(dek)
+			receipt, _ := grantseal.SignReceipt(signerPriv, signerID, blob)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"grant_id":   grantIDB64,
+				"generation": 1,
+				"blob":       base64.RawURLEncoding.EncodeToString(blob),
+				"signer_id":  base64.RawURLEncoding.EncodeToString(receipt.SignerID),
+				"receipt":    base64.RawURLEncoding.EncodeToString(receipt.Signature),
+				"expires_at": now.Add(5 * time.Minute),
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/custody/v1/ack":
+			acked.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"grant_id":   grantIDB64,
+				"generation": 1,
+				"state":      "current",
+				"revision":   2,
+				"expires_at": time.Now().Add(24 * time.Hour).UTC(),
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/custody/v1/offer":
+			var req struct {
+				Blob     string `json:"blob"`
+				Proposal struct {
+					Action              string            `json:"action"`
+					ClientID            string            `json:"client_id"`
+					SID                 string            `json:"sid"`
+					AllowedOps          []string          `json:"allowed_ops"`
+					ResourceConstraints map[string]string `json:"resource_constraints"`
+					MaxCalls            uint64            `json:"max_calls"`
+					Deadline            uint64            `json:"deadline"`
+					RequestHash         string            `json:"request_hash"`
+				} `json:"proposal"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			blobBytes, _ := base64.RawURLEncoding.DecodeString(req.Blob)
+			reqHashBytes, _ := base64.RawURLEncoding.DecodeString(req.Proposal.RequestHash)
+			var reqHash [32]byte
+			copy(reqHash[:], reqHashBytes)
+			binding, blobDigest, _ := grantseal.InspectGrant(blobBytes)
+			guestPriv, guestPub, _ := grantseal.GenerateKeyPair()
+			challenge := bytes.Repeat([]byte{0x55}, grantseal.ChallengeSize)
+			offerExp := uint64(time.Now().UTC().Add(30 * time.Second).Unix())
+			tr := grantseal.GuestOfferTranscript{
+				Binding:    binding,
+				BlobDigest: blobDigest,
+				Proposal: grantseal.OperationProposal{
+					Action:              req.Proposal.Action,
+					ClientID:            req.Proposal.ClientID,
+					SID:                 req.Proposal.SID,
+					AllowedOps:          req.Proposal.AllowedOps,
+					ResourceConstraints: req.Proposal.ResourceConstraints,
+					MaxCalls:            req.Proposal.MaxCalls,
+					Deadline:            req.Proposal.Deadline,
+					RequestHash:         reqHash,
+				},
+				BootID:         bootID,
+				Challenge:      challenge,
+				GuestPublicKey: guestPub,
+				OfferExpiry:    offerExp,
+			}
+			tBytes, _ := tr.MarshalBinary()
+			sig, _ := grantseal.SignOffer(signerPriv, signerID, tBytes)
+			lastOfferPriv = guestPriv
+			lastOfferT = tBytes
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"offer_id":                 base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x66}, 32)),
+				"boot_id":                  base64.RawURLEncoding.EncodeToString(bootID),
+				"challenge":                base64.RawURLEncoding.EncodeToString(challenge),
+				"guest_public_key":         base64.RawURLEncoding.EncodeToString(guestPub.Bytes()),
+				"offer_expiry":             offerExp,
+				"signer_id":                base64.RawURLEncoding.EncodeToString(sig.SignerID),
+				"offer_signature":          base64.RawURLEncoding.EncodeToString(sig.Signature),
+				"replacement_claim_secret": base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x77}, 32)),
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/custody/v1/use":
+			var req struct {
+				GuestFrame string `json:"guest_frame"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			frameBytes, _ := base64.RawURLEncoding.DecodeString(req.GuestFrame)
+			dek, err := grantseal.OpenGuestUse(lastOfferPriv, frameBytes, lastOfferT)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			clear(dek)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"replacement_required": false,
+				"workit_grant":         "wg-cli-aaa",
+				"expires_at":           time.Now().Add(30 * time.Second).UTC(),
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/mcp":
+			var rpc struct {
+				Method string `json:"method"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&rpc)
+			if rpc.Method == "initialize" {
+				w.Header().Set("Mcp-Session-Id", "sess-cli-1")
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 0, "result": map[string]any{}})
+				return
+			}
+			if r.Header.Get("Workit-Grant") != "wg-cli-aaa" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"messages": []string{"m-1"}}})
+		case r.Method == http.MethodDelete && r.URL.Path == "/custody/v1/grants/"+grantIDB64:
+			deleted.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	setupConnectedCLI(t, srv.URL)
+	trustSpec := base64.RawURLEncoding.EncodeToString(signerID) + "=" + base64.RawURLEncoding.EncodeToString(signerPub)
+	t.Setenv("WK_CUSTODY_TRUST_KEYS", trustSpec)
+
+	// 1. --custody=client MUST refuse --no-wait BEFORE consent (0 HTTP requests).
+	if err := Execute([]string{"auth", "connect", "google", "--custody=client", "--readonly", "--no-browser", "--no-wait"}); err == nil ||
+		!strings.Contains(err.Error(), "--no-wait is not supported") {
+		t.Fatalf("expected --no-wait refusal, got %v", err)
+	}
+	if httpCalls.Load() != 0 {
+		t.Fatalf("expected 0 HTTP calls on --no-wait refusal, got %d", httpCalls.Load())
+	}
+
+	// 2. --custody=client MUST refuse plaintext/file keyring BEFORE consent (0 HTTP requests).
+	if err := Execute([]string{"auth", "connect", "google", "--custody=client", "--readonly", "--no-browser"}); err == nil ||
+		!strings.Contains(err.Error(), "OS-backed") {
+		t.Fatalf("expected file keyring refusal before consent, got %v", err)
+	}
+	if httpCalls.Load() != 0 {
+		t.Fatalf("expected 0 HTTP calls on file keyring refusal, got %d", httpCalls.Load())
+	}
+
+	// 3. --custody=client --dry-run prints non-secret metadata only.
+	dryOut := captureStdout(t, func() {
+		if err := Execute([]string{"--dry-run", "--json", "auth", "connect", "google", "--custody=client", "--readonly"}); err != nil {
+			t.Fatalf("dry-run client custody: %v", err)
+		}
+	})
+	if strings.Contains(dryOut, claimTokB64) || strings.Contains(dryOut, "tok-aaa") {
+		t.Fatalf("dry-run leaked secret material: %s", dryOut)
+	}
+
+	// 4. Inject mock OS-backed grant store + approval callback and run full CLI lifecycle.
+	grantStore, err := grantclient.NewStore(t.TempDir(), &testOSSeedStore{items: make(map[string][]byte)})
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	origOpen := openGrantClientStore
+	origApprove := clientCustodyApproveFn
+	openGrantClientStore = func() (*grantclient.Store, error) { return grantStore, nil }
+	clientCustodyApproveFn = func(context.Context, grantclient.ApprovalPrompt) error { return nil }
+	t.Cleanup(func() {
+		openGrantClientStore = origOpen
+		clientCustodyApproveFn = origApprove
+	})
+
+	stderr := captureStderr(t, func() {
+		stdout := captureStdout(t, func() {
+			if err := Execute([]string{"--json", "auth", "connect", "google", "--custody=client", "--services", "gmail", "--readonly", "--no-browser"}); err != nil {
+				t.Fatalf("client custody connect: %v", err)
+			}
+		})
+		if !strings.Contains(stdout, "alice@example.test") || !strings.Contains(stdout, `"custody": "client"`) {
+			t.Fatalf("unexpected client custody connect output: %s", stdout)
+		}
+		// Zero secret material in stdout/JSON!
+		if strings.Contains(stdout, claimTokB64) || strings.Contains(stdout, "tok-aaa-1") || strings.Contains(stdout, "blob") {
+			t.Fatalf("secret material leaked in connect stdout: %s", stdout)
+		}
+	})
+	if !strings.Contains(stderr, "/connections/google/begin?ticket=stx1.aaa") || !acked.Load() {
+		t.Fatalf("expected consent link and ACK; stderr=%s acked=%v", stderr, acked.Load())
+	}
+
+	// 5. List local grants, run read via MCP with Workit-Grant, and delete grant.
+	listOut := captureStdout(t, func() {
+		if err := Execute([]string{"--json", "auth", "grants", "list"}); err != nil {
+			t.Fatalf("grants list: %v", err)
+		}
+	})
+	if !strings.Contains(listOut, grantIDB64) || !strings.Contains(listOut, "alice@example.test") {
+		t.Fatalf("unexpected grants list output: %s", listOut)
+	}
+
+	readOut := captureStdout(t, func() {
+		if err := Execute([]string{
+			"--json", "auth", "grants", "read", grantIDB64,
+			"--tool", "workit_read",
+			"--ops", "gmail.users.messages.list",
+			"--args-json", `{"calls":[{"id":"c1","op":"gmail.users.messages.list"}]}`,
+		}); err != nil {
+			t.Fatalf("grants read: %v", err)
+		}
+	})
+	if !strings.Contains(readOut, "m-1") || strings.Contains(readOut, "wg-cli-aaa") {
+		t.Fatalf("unexpected grants read output: %s", readOut)
+	}
+
+	delOut := captureStdout(t, func() {
+		if err := Execute([]string{"--json", "auth", "grants", "delete", grantIDB64}); err != nil {
+			t.Fatalf("grants delete: %v", err)
+		}
+	})
+	if !deleted.Load() || !strings.Contains(delOut, `"deleted": true`) {
+		t.Fatalf("grants delete failed: deleted=%v out=%s", deleted.Load(), delOut)
 	}
 }

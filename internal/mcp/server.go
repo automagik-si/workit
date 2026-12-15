@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -70,6 +71,12 @@ type Config struct {
 	TokenStore                ProviderTokenStore
 	GrantUseResolver          GrantUseResolver
 	CustodyPolicy             CustodyPolicy
+	EnableClientCustody       bool
+	Environment               string
+	GuestSignerKey            ed25519.PrivateKey
+	GuestSignerID             []byte
+	GuestTrustSet             map[string]ed25519.PublicKey
+	BootID                    []byte
 	BearerValidator           BearerValidator
 	UpstreamJWKS              *EdDSAJWKSValidator
 	BrokerSigningKey          ed25519.PrivateKey
@@ -115,6 +122,7 @@ type Server struct {
 	validator     BearerValidator
 	oauthAS       *oauthAS
 	connections   *connectionManager
+	custody       *guestCustodyEngine
 	artifacts     *artifactStore
 	tools         *toolRegistry
 	mux           *http.ServeMux
@@ -157,8 +165,14 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	grantStore, _ := cfg.TokenStore.(GrantStore)
-	if cfg.CustodyPolicy.SealedOnly && grantStore == nil {
+	if (cfg.CustodyPolicy.SealedOnly || cfg.EnableClientCustody) && grantStore == nil {
 		return nil, errMissingGrantStore
+	}
+
+	if grantStore != nil {
+		if lockErr := lockStartupExchangingGrants(grantStore); lockErr != nil {
+			return nil, fmt.Errorf("lock unresolved exchanging grants on startup: %w", lockErr)
+		}
 	}
 
 	providerStore := cfg.TokenStore
@@ -263,6 +277,7 @@ func NewServer(cfg Config) (*Server, error) {
 		M365TenantID:       cfg.M365TenantID,
 		M365AuthBaseURL:    cfg.M365AuthBaseURL,
 		M365GraphBaseURL:   cfg.M365GraphBaseURL,
+		Now:                cfg.Now,
 	})
 
 	conns.providers = providers
@@ -285,6 +300,34 @@ func NewServer(cfg Config) (*Server, error) {
 
 	tools.registerArtifactTools(artifacts)
 
+	var custodyEngine *guestCustodyEngine
+	if cfg.EnableClientCustody {
+		custodyEngine, err = newGuestCustodyEngine(guestCustodyConfig{
+			Environment:      cfg.Environment,
+			ResourceURL:      cfg.ResourceURL,
+			SignerKey:        cfg.GuestSignerKey,
+			SignerID:         cfg.GuestSignerID,
+			TrustSet:         cfg.GuestTrustSet,
+			BrokerSigningKey: as.signingKey,
+			BootID:           cfg.BootID,
+			Grants:           grantStore,
+			Connections:      conns,
+			Providers:        providers,
+			Artifacts:        artifacts,
+			Catalog:          tools.catalog,
+			HTTPClient:       cfg.HTTPClient,
+			Now:              cfg.Now,
+		})
+		if err != nil {
+			_ = artifacts.Close()
+			return nil, err
+		}
+
+		if providers.grantUse == nil {
+			providers.grantUse = custodyEngine
+		}
+	}
+
 	allowedOrigin := make(map[string]struct{}, len(cfg.AllowedOrigins))
 	for _, orig := range cfg.AllowedOrigins {
 		if norm := normalizeOrigin(orig); norm != "" {
@@ -299,6 +342,7 @@ func NewServer(cfg Config) (*Server, error) {
 		validator:     validator,
 		oauthAS:       as,
 		connections:   conns,
+		custody:       custodyEngine,
 		artifacts:     artifacts,
 		tools:         tools,
 		mux:           http.NewServeMux(),
@@ -307,6 +351,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	srv.registerRoutes()
+	srv.registerCustodyRoutes()
 
 	if grantStore != nil {
 		srv.grantPurgeStop = make(chan struct{})
@@ -496,6 +541,10 @@ func (s *Server) Shutdown(ctx context.Context) error {
 // Close releases background workers and ephemeral artifact storage.
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
+		if s.custody != nil {
+			s.custody.Close()
+		}
+
 		if s.grantPurgeStop != nil {
 			close(s.grantPurgeStop)
 		}
@@ -516,6 +565,14 @@ func (s *Server) Close() error {
 // It is stopped deterministically by Server.Close rather than bound to a caller context.
 var startGrantPurgeWorker = func(s *Server, grants GrantStore, interval time.Duration) {
 	go s.runGrantPurgeLoop(grants, interval)
+}
+
+var lockStartupExchangingGrants = func(grants GrantStore) error {
+	if _, err := grants.LockUnresolvedExchangingGrants(grantPurgeContext{}); err != nil {
+		return fmt.Errorf("lock startup exchanging grants: %w", err)
+	}
+
+	return nil
 }
 
 func (s *Server) runGrantPurgeLoop(grants GrantStore, interval time.Duration) {
@@ -827,6 +884,10 @@ func (s *Server) handleOAuthSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
+	// Capture and strip Workit-Grant immediately so it never leaks to logs or downstream handlers.
+	rawGrantHandle := strings.TrimSpace(r.Header.Get(headerWorkitGrant))
+	r.Header.Del(headerWorkitGrant)
+
 	if !s.validateOrigin(w, r) {
 		return
 	}
@@ -838,10 +899,20 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodPost:
-		s.handleMCPPost(w, r, claims)
+		s.handleMCPPost(w, r, claims, rawGrantHandle)
 	case http.MethodGet:
+		if rawGrantHandle != "" {
+			writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "Workit-Grant header is only permitted on POST /mcp tools/call")
+			return
+		}
+
 		s.handleMCPGet(w, r, claims)
 	case http.MethodDelete:
+		if rawGrantHandle != "" {
+			writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "Workit-Grant header is only permitted on POST /mcp tools/call")
+			return
+		}
+
 		s.handleMCPDelete(w, r, claims)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -993,7 +1064,7 @@ type jsonRPCResponse struct {
 	Error   *jsonRPCError   `json:"error,omitempty"`
 }
 
-func (s *Server) handleMCPPost(w http.ResponseWriter, r *http.Request, claims TokenClaims) {
+func (s *Server) handleMCPPost(w http.ResponseWriter, r *http.Request, claims TokenClaims, rawGrantHandle string) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxMCPRequestBodySize)
 
 	body, err := io.ReadAll(r.Body)
@@ -1037,6 +1108,15 @@ func (s *Server) handleMCPPost(w http.ResponseWriter, r *http.Request, claims To
 	tenant := claims.TenantKey()
 
 	if req.Method == "initialize" {
+		if rawGrantHandle != "" {
+			writeJSONResponse(w, http.StatusForbidden, jsonRPCResponse{
+				JSONRPC: "2.0",
+				ID:      nonEmptyID(req.ID),
+				Error:   &jsonRPCError{Code: -32003, Message: "Workit-Grant header is only permitted on tools/call"},
+			})
+
+			return
+		}
 		if !hasJSONRPCID(req.ID) {
 			writeJSONResponse(w, http.StatusBadRequest, jsonRPCResponse{
 				JSONRPC: "2.0",
@@ -1093,11 +1173,55 @@ func (s *Server) handleMCPPost(w http.ResponseWriter, r *http.Request, claims To
 
 	// JSON-RPC notification or client response: return 202 Accepted with empty body.
 	if !hasJSONRPCID(req.ID) || strings.TrimSpace(req.Method) == "" {
+		if rawGrantHandle != "" {
+			writeJSONResponse(w, http.StatusForbidden, jsonRPCResponse{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &jsonRPCError{Code: -32003, Message: "Workit-Grant header is only permitted on tools/call"},
+			})
+
+			return
+		}
+
 		w.WriteHeader(http.StatusAccepted)
+
 		return
 	}
 
-	resp := s.dispatchJSONRPC(r.Context(), claims, sess.Profile, req)
+	dispatchCtx := r.Context()
+
+	if rawGrantHandle != "" {
+		if req.Method != "tools/call" || s.custody == nil {
+			writeJSONResponse(w, http.StatusForbidden, jsonRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &jsonRPCError{Code: -32003, Message: errCustodyHandleInvalid.Error()},
+			})
+
+			return
+		}
+
+		bodyHash := sha256.Sum256(body)
+
+		exec, handleErr := s.custody.consumeExecutionHandle(claims, rawGrantHandle, bodyHash)
+		if handleErr != nil {
+			writeJSONResponse(w, http.StatusForbidden, jsonRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &jsonRPCError{Code: -32003, Message: handleErr.Error()},
+			})
+
+			return
+		}
+
+		defer func() {
+			exec.accessToken = ""
+		}()
+
+		dispatchCtx = withResolvedGrantExecution(dispatchCtx, exec)
+	}
+
+	resp := s.dispatchJSONRPC(dispatchCtx, claims, sess.Profile, req)
 	s.writeMCPResponse(w, r, resp)
 }
 

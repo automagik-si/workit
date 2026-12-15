@@ -45,6 +45,7 @@ type providerFactoryConfig struct {
 	M365TenantID       string
 	M365AuthBaseURL    string
 	M365GraphBaseURL   string
+	Now                func() time.Time
 }
 
 type providerFactory struct {
@@ -52,6 +53,7 @@ type providerFactory struct {
 	grants                   GrantStore
 	grantUse                 GrantUseResolver
 	policy                   CustodyPolicy
+	nowFn                    func() time.Time
 	googleClientID           string
 	googleClientSecret       string
 	googleTokenURL           string
@@ -77,11 +79,17 @@ func newProviderFactory(cfg providerFactoryConfig) *providerFactory {
 		m365AuthBase = defaultM365AuthBaseURL
 	}
 
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
 	return &providerFactory{
 		store:               cfg.TokenStore,
 		grants:              cfg.GrantStore,
 		grantUse:            cfg.GrantUseResolver,
 		policy:              cfg.CustodyPolicy,
+		nowFn:               nowFn,
 		lockSeed:            maphash.MakeSeed(),
 		googleClientID:      strings.TrimSpace(cfg.GoogleClientID),
 		googleClientSecret:  strings.TrimSpace(cfg.GoogleClientSecret),
@@ -667,9 +675,62 @@ func (f *providerFactory) driveServiceFromCredential(ctx context.Context, cred S
 	return svc, nil
 }
 
+func (f *providerFactory) resolveSealedGoogleClient(
+	ctx context.Context,
+	tenant TenantKey,
+	account string,
+) (*http.Client, StoredCredential, bool, error) {
+	exec, ok := resolvedGrantFromContext(ctx)
+	if !ok {
+		return nil, StoredCredential{}, false, nil
+	}
+
+	opID := ""
+	if len(exec.allowedOps) > 0 {
+		opID = exec.allowedOps[0]
+	}
+
+	useRes, err := f.useGrant(ctx, GrantUseRequest{
+		Tenant:      tenant,
+		Provider:    ProviderGoogle,
+		Account:     account,
+		OperationID: opID,
+		ReadOnly:    true,
+	})
+	if err != nil {
+		return nil, StoredCredential{}, true, err
+	}
+
+	return useRes.HTTPClient, StoredCredential{
+		Tenant:          tenant.normalized(),
+		Provider:        ProviderGoogle,
+		Account:         useRes.Account,
+		Scopes:          cloneStringSlice(useRes.Scopes),
+		ConfirmedScopes: cloneStringSlice(exec.confirmedScopes),
+	}, true, nil
+}
+
 func (f *providerFactory) driveService(ctx context.Context, tenant TenantKey, account string) (*drive.Service, StoredCredential, error) {
 	if !f.providerConfigured(ProviderGoogle) {
 		return nil, StoredCredential{}, providerNotConfiguredErr(ProviderGoogle)
+	}
+
+	if hc, cred, isSealed, err := f.resolveSealedGoogleClient(ctx, tenant, account); isSealed {
+		if err != nil {
+			return nil, StoredCredential{}, err
+		}
+
+		opts := []option.ClientOption{option.WithHTTPClient(hc)}
+		if f.googleAPIEndpoint != "" {
+			opts = append(opts, option.WithEndpoint(f.googleAPIEndpoint))
+		}
+
+		svc, svcErr := drive.NewService(ctx, opts...)
+		if svcErr != nil {
+			return nil, StoredCredential{}, fmt.Errorf("create drive service: %w", svcErr)
+		}
+
+		return svc, cred, nil
 	}
 
 	cred, err := f.resolveCredential(ctx, tenant, ProviderGoogle, account)
@@ -732,6 +793,36 @@ func (f *providerFactory) gmailServiceWithLimit(
 ) (*gmail.Service, StoredCredential, error) {
 	if !f.providerConfigured(ProviderGoogle) {
 		return nil, StoredCredential{}, providerNotConfiguredErr(ProviderGoogle)
+	}
+
+	if hc, cred, isSealed, err := f.resolveSealedGoogleClient(ctx, tenant, account); isSealed {
+		if err != nil {
+			return nil, StoredCredential{}, err
+		}
+
+		if maxResponseBytes > 0 {
+			base := hc.Transport
+			if base == nil {
+				base = http.DefaultTransport
+			}
+
+			hc.Transport = &boundedResponseTransport{
+				base:     base,
+				maxBytes: maxResponseBytes,
+			}
+		}
+
+		opts := []option.ClientOption{option.WithHTTPClient(hc)}
+		if f.googleAPIEndpoint != "" {
+			opts = append(opts, option.WithEndpoint(f.googleAPIEndpoint))
+		}
+
+		svc, svcErr := gmail.NewService(ctx, opts...)
+		if svcErr != nil {
+			return nil, StoredCredential{}, fmt.Errorf("create gmail service: %w", svcErr)
+		}
+
+		return svc, cred, nil
 	}
 
 	cred, err := f.resolveCredential(ctx, tenant, ProviderGoogle, account)
@@ -799,6 +890,28 @@ func (t *boundedResponseTransport) RoundTrip(req *http.Request) (*http.Response,
 }
 
 func (f *providerFactory) calendarService(ctx context.Context, tenant TenantKey, account string) (*calendar.Service, StoredCredential, error) {
+	if !f.providerConfigured(ProviderGoogle) {
+		return nil, StoredCredential{}, providerNotConfiguredErr(ProviderGoogle)
+	}
+
+	if hc, cred, isSealed, err := f.resolveSealedGoogleClient(ctx, tenant, account); isSealed {
+		if err != nil {
+			return nil, StoredCredential{}, err
+		}
+
+		opts := []option.ClientOption{option.WithHTTPClient(hc)}
+		if f.googleAPIEndpoint != "" {
+			opts = append(opts, option.WithEndpoint(f.googleAPIEndpoint))
+		}
+
+		svc, svcErr := calendar.NewService(ctx, opts...)
+		if svcErr != nil {
+			return nil, StoredCredential{}, fmt.Errorf("create calendar service: %w", svcErr)
+		}
+
+		return svc, cred, nil
+	}
+
 	hc, cred, err := f.googleHTTPClient(ctx, tenant, account)
 	if err != nil {
 		return nil, StoredCredential{}, err
@@ -971,6 +1084,37 @@ func (f *providerFactory) m365Client(ctx context.Context, tenant TenantKey, acco
 		return nil, StoredCredential{}, providerNotConfiguredErr(ProviderM365)
 	}
 
+	if exec, ok := resolvedGrantFromContext(ctx); ok {
+		opID := ""
+		if len(exec.allowedOps) > 0 {
+			opID = exec.allowedOps[0]
+		}
+
+		useRes, err := f.useGrant(ctx, GrantUseRequest{
+			Tenant:      tenant,
+			Provider:    ProviderM365,
+			Account:     account,
+			OperationID: opID,
+			ReadOnly:    true,
+		})
+		if err != nil {
+			return nil, StoredCredential{}, err
+		}
+
+		client, err := f.m365AccessTokenClient(ctx, exec.accessToken)
+		if err != nil {
+			return nil, StoredCredential{}, err
+		}
+
+		return client, StoredCredential{
+			Tenant:          tenant.normalized(),
+			Provider:        ProviderM365,
+			Account:         useRes.Account,
+			Scopes:          cloneStringSlice(useRes.Scopes),
+			ConfirmedScopes: cloneStringSlice(exec.confirmedScopes),
+		}, nil
+	}
+
 	cred, err := f.resolveCredential(ctx, tenant, ProviderM365, account)
 	if err != nil {
 		return nil, StoredCredential{}, err
@@ -1122,7 +1266,12 @@ func (f *providerFactory) requestM365Refresh(ctx context.Context, refreshToken s
 
 	tok := &oauth2.Token{AccessToken: raw.AccessToken, RefreshToken: raw.RefreshToken, TokenType: raw.TokenType}
 	if raw.ExpiresIn > 0 {
-		tok.Expiry = time.Now().Add(time.Duration(raw.ExpiresIn) * time.Second)
+		nowFn := f.nowFn
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+
+		tok.Expiry = nowFn().UTC().Add(time.Duration(raw.ExpiresIn) * time.Second)
 	}
 
 	return tok.WithExtra(map[string]any{"scope": raw.Scope}), nil
