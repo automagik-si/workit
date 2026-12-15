@@ -853,10 +853,12 @@ func (s *Server) handleVaultReset(w http.ResponseWriter, r *http.Request) {
 	unlockTenant := s.vaultGrants.lockTenantVault(sess.Tenant)
 	defer unlockTenant()
 
-	// Step 1: Acquire reversible freeze and validate expected (vault_id, epoch, revision) FIRST
-	// before canceling pending work, invoking hooks, or recording disconnects.
-	unfreezeTenant := s.vaultGrants.freezeTenant(sess.Tenant)
-	defer unfreezeTenant()
+	// Step 1: Acquire provisional admission pause and validate expected (vault_id, epoch, revision) FIRST
+	// before transitioning to confirmed retirement, canceling work, invoking hooks, or recording disconnects.
+	unpauseTenant := s.vaultGrants.pauseTenant(sess.Tenant)
+	defer unpauseTenant()
+
+	s.vaultGrants.runProvisionalPauseHook(r.Context())
 
 	currentVault, curErr := s.vaultAuth.vaultStore.GetVaultByOwner(r.Context(), sess.Tenant)
 	if curErr != nil {
@@ -871,7 +873,7 @@ func (s *Server) handleVaultReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Step 2: Reliably enumerate ALL affected grants & accounts BEFORE canceling or retiring.
+	// Step 2: Reliably enumerate ALL affected grants & accounts BEFORE confirming retirement or canceling.
 	var (
 		retiredAccounts []grantAccountMeta
 		retiredGrantIDs [][]byte
@@ -883,7 +885,10 @@ func (s *Server) handleVaultReset(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Step 3: Cancel and drain in-flight vault executions & callbacks before committing epoch retirement.
+		// Step 3: Transition to confirmed retirement, then cancel and drain in-flight vault executions & callbacks.
+		unretireTenant := s.vaultGrants.retireTenant(sess.Tenant)
+		defer unretireTenant()
+
 		s.vaultGrants.cancelAndDrainTenant(sess.Tenant, vaultID)
 
 		// Re-enumerate after draining in case an in-flight callback committed just before cancellation.

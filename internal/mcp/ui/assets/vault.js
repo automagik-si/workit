@@ -6573,8 +6573,14 @@
     if (!grant.blob_hash || !grant.binding_hash) {
       throw new Error("selected grant record must include blob_hash and binding_hash");
     }
-    if (typeof grant.generation !== "number" || grant.generation <= 0) {
-      throw new Error("selected grant record must include positive generation");
+    if (!Number.isSafeInteger(grant.generation) || grant.generation <= 0) {
+      throw new Error("selected grant record must include positive safe integer generation");
+    }
+    if (!Number.isSafeInteger(grant.epoch) || grant.epoch <= 0) {
+      throw new Error("selected grant record must include positive safe integer epoch");
+    }
+    if (!Number.isSafeInteger(epoch) || epoch <= 0) {
+      throw new Error("active vault epoch must be a positive safe integer");
     }
     if (typeof nowSec !== "number" || !Number.isFinite(nowSec) || nowSec <= 0) {
       throw new Error("valid current clock timestamp is required");
@@ -6594,7 +6600,7 @@
     const blobHashB64 = encodeBase64URL(parsed.blobDigest);
     const bindingHashB64 = encodeBase64URL(parsed.bindingDigest);
     const parsedGrantIdB64 = encodeBase64URL(b.grantId);
-    if (parsedGrantIdB64 !== grant.grant_id || b.generation !== BigInt(grant.generation) || blobHashB64 !== grant.blob_hash || bindingHashB64 !== grant.binding_hash || b.provider !== grant.provider || b.account !== grant.account || typeof grant.epoch === "number" && b.epoch !== BigInt(grant.epoch)) {
+    if (parsedGrantIdB64 !== grant.grant_id || b.generation !== BigInt(grant.generation) || blobHashB64 !== grant.blob_hash || bindingHashB64 !== grant.binding_hash || b.provider !== grant.provider || b.account !== grant.account || b.epoch !== BigInt(grant.epoch) || grant.epoch !== epoch) {
       throw new Error("selected grant record does not match verified sealed blob binding or digests");
     }
     const expectedPubHash = sha256Digest(recipientPk);
@@ -6703,11 +6709,46 @@
       }
       throw new Error("pinned guest verification trust set is required");
     }
+    function reconcileUnlockedGrantsWithManifest(manifest) {
+      if (!manifest || !manifest.has_vault || !manifest.vault) {
+        cachedUnlockedGrants = [];
+        return;
+      }
+      if (unlockedEpoch > 0 && manifest.vault.epoch !== unlockedEpoch) {
+        cachedUnlockedGrants = [];
+        return;
+      }
+      const manifestGrants = Array.isArray(manifest.grants) ? manifest.grants : [];
+      const existingById = /* @__PURE__ */ new Map();
+      for (const cached of cachedUnlockedGrants) {
+        if (cached && cached.grant_id) {
+          existingById.set(cached.grant_id, cached);
+        }
+      }
+      const nextUnlocked = [];
+      for (const summary of manifestGrants) {
+        if (!summary || !summary.grant_id) {
+          continue;
+        }
+        const cached = existingById.get(summary.grant_id);
+        if (cached && cached.blob && cached.signer_id && cached.receipt && cached.epoch === summary.epoch && cached.generation === summary.generation && cached.provider === summary.provider && cached.account === summary.account && cached.blob_hash === summary.blob_hash && cached.binding_hash === summary.binding_hash) {
+          nextUnlocked.push(
+            Object.assign({}, summary, {
+              blob: cached.blob,
+              signer_id: cached.signer_id,
+              receipt: cached.receipt
+            })
+          );
+        }
+      }
+      cachedUnlockedGrants = nextUnlocked;
+    }
     async function loadManifest() {
       const gen = currentGen();
       const res = await shell.fetchVaultAPI("/vault/v1/manifest", "GET", void 0, gen);
       assertOpCurrent(gen);
       cachedManifest = res.data;
+      reconcileUnlockedGrantsWithManifest(cachedManifest);
       if (cachedManifest && cachedManifest.has_vault && cachedManifest.vault) {
         shell.setText(
           "vault-meta",
@@ -7728,6 +7769,9 @@
       const execPayloadText = '{"permit_id":' + JSON.stringify(execCeremony.permit.permit_id) + ',"expected_epoch":' + String(manifest.vault.epoch) + ',"expected_revision":' + String(manifest.vault.revision) + ',"offer_id":' + JSON.stringify(offer.offer_id) + ',"guest_frame":' + JSON.stringify(encodeBase64URL(guestFrame)) + ',"request":' + requestJson + "}";
       const execRes = await shell.fetchVaultAPI("/vault/v1/execute", "POST", execPayloadText, gen);
       assertOpCurrent(gen);
+      if (execRes.data && (execRes.data.rotated === true || Number.isSafeInteger(execRes.data.generation) && execRes.data.generation !== grant.generation)) {
+        cachedUnlockedGrants = cachedUnlockedGrants.filter((g) => !g || g.grant_id !== grant.grant_id);
+      }
       const rendered = execRes.data && Array.isArray(execRes.data.content) ? execRes.data.content.map((c) => String(c && c.text || "")).join("\n") : JSON.stringify(execRes.data);
       shell.setText("vault-error", "");
       shell.setText("vault-exec-output", rendered);
@@ -7841,7 +7885,19 @@
     }
     if (items.length > 0 && "value" in el) {
       el.value = hasPrev ? prevValue : String(items[0].value);
+    } else if ("value" in el) {
+      el.value = "";
     }
+  }
+  var DEFAULT_READ_OP_BY_PROVIDER = Object.freeze({
+    google: "gmail_search",
+    m365: "m365_outlook_search"
+  });
+  function sameGrantTarget(a, b) {
+    if (!a || !b) {
+      return false;
+    }
+    return a.grant_id === b.grant_id && a.provider === b.provider && a.account === b.account && a.epoch === b.epoch && a.generation === b.generation && a.revision === b.revision && a.state === b.state && a.blob_hash === b.blob_hash && a.binding_hash === b.binding_hash;
   }
   function readInputValue(doc, id) {
     if (!doc || typeof doc.getElementById !== "function") {
@@ -7936,6 +7992,9 @@
     });
     shell.installLifecycleGuards();
     let pendingRecoveryConfirm = null;
+    let displayedVaultVersion = null;
+    let displayedSlotsById = /* @__PURE__ */ new Map();
+    let displayedGrantsById = /* @__PURE__ */ new Map();
     function cancelPendingRecoveryConfirm(reason) {
       if (pendingRecoveryConfirm) {
         const reject = pendingRecoveryConfirm.reject;
@@ -7944,6 +8003,9 @@
       }
     }
     shell.onClear(() => {
+      displayedVaultVersion = null;
+      displayedSlotsById = /* @__PURE__ */ new Map();
+      displayedGrantsById = /* @__PURE__ */ new Map();
       cancelPendingRecoveryConfirm("vault cleared during recovery confirmation");
     });
     function requestRecoveryConfirmation({ grouped, canonical, printText }) {
@@ -7962,6 +8024,26 @@
         };
       });
     }
+    function reconcileManifestGrants(manifest) {
+      const manifestGrants = manifest && Array.isArray(manifest.grants) ? manifest.grants : [];
+      const unlockedById = /* @__PURE__ */ new Map();
+      for (const g of client.getUnlockedGrants()) {
+        if (g && g.grant_id) {
+          unlockedById.set(g.grant_id, g);
+        }
+      }
+      return manifestGrants.map((summary) => {
+        const cached = unlockedById.get(summary.grant_id);
+        if (cached && cached.blob && cached.signer_id && cached.receipt && cached.epoch === summary.epoch && cached.generation === summary.generation && cached.provider === summary.provider && cached.account === summary.account && cached.blob_hash === summary.blob_hash && cached.binding_hash === summary.binding_hash) {
+          return Object.assign({}, summary, {
+            blob: cached.blob,
+            signer_id: cached.signer_id,
+            receipt: cached.receipt
+          });
+        }
+        return Object.assign({}, summary);
+      });
+    }
     function renderManifestState(manifest) {
       if (!manifest) {
         return;
@@ -7975,6 +8057,21 @@
       setSelectOptions(doc, "vault-recovery-cred-select", credOptions);
       setSelectOptions(doc, "vault-reset-cred-select", credOptions);
       const enrolledSlots = manifest.has_vault && manifest.vault && Array.isArray(manifest.vault.slots) ? manifest.vault.slots : [];
+      displayedVaultVersion = manifest.has_vault && manifest.vault ? {
+        vaultId: manifest.vault.vault_id,
+        epoch: manifest.vault.epoch,
+        revision: manifest.vault.revision
+      } : null;
+      displayedSlotsById = /* @__PURE__ */ new Map();
+      for (const s of enrolledSlots) {
+        if (s && s.kind === "passkey" && s.slot_id) {
+          displayedSlotsById.set(s.slot_id, {
+            slot_id: s.slot_id,
+            kind: s.kind,
+            epoch: s.epoch
+          });
+        }
+      }
       const enrolledPasskeyIds = new Set(
         enrolledSlots.filter((s) => s.kind === "passkey").map((s) => s.slot_id)
       );
@@ -7995,15 +8092,19 @@
       } else {
         shell.setText("vault-slots-list", "No vault slots enrolled");
       }
-      const unlockedGrants = client.getUnlockedGrants();
-      const manifestGrants = Array.isArray(manifest.grants) ? manifest.grants : [];
-      const displayGrants = unlockedGrants.length > 0 ? unlockedGrants : manifestGrants;
+      const displayGrants = reconcileManifestGrants(manifest);
+      displayedGrantsById = /* @__PURE__ */ new Map();
+      for (const g of displayGrants) {
+        if (g && g.grant_id) {
+          displayedGrantsById.set(g.grant_id, g);
+        }
+      }
       if (displayGrants.length === 0) {
         shell.setText("vault-grants-list", "No vault grants enrolled");
         setSelectOptions(doc, "vault-grant-select", []);
       } else {
         const summaryLines = displayGrants.map(
-          (g) => String(g.provider) + " / " + String(g.account || "(pending)") + " [" + String(g.state) + ", gen " + String(g.generation) + "]"
+          (g) => String(g.provider) + " / " + String(g.account || "(pending)") + " [" + String(g.state) + ", gen " + String(g.generation) + ", rev " + String(g.revision) + "]"
         );
         shell.setText("vault-grants-list", summaryLines.join(" | "));
         setSelectOptions(
@@ -8011,7 +8112,7 @@
           "vault-grant-select",
           displayGrants.map((g) => ({
             value: g.grant_id,
-            label: String(g.provider) + ": " + String(g.account || g.grant_id.slice(0, 10)) + " (" + String(g.state) + ", gen " + String(g.generation) + ")"
+            label: String(g.provider) + ": " + String(g.account || g.grant_id.slice(0, 10)) + " (" + String(g.state) + ", gen " + String(g.generation) + ", rev " + String(g.revision) + ")"
           }))
         );
       }
@@ -8031,20 +8132,16 @@
       renderManifestState(manifest);
       return manifest;
     }
-    function findSelectedGrant(preferUnlocked) {
-      const grantId = readInputValue(doc, "vault-grant-select");
+    function findGrantById(manifest, grantId) {
       if (!grantId) {
         return null;
       }
-      if (preferUnlocked) {
-        const unlocked = client.getUnlockedGrants().find((g) => g && g.grant_id === grantId);
-        if (unlocked) {
-          return unlocked;
-        }
-      }
-      const manifest = client.getManifest();
-      const grants = manifest && Array.isArray(manifest.grants) ? manifest.grants : [];
-      return grants.find((g) => g && g.grant_id === grantId) || null;
+      const reconciled = reconcileManifestGrants(manifest || client.getManifest());
+      return reconciled.find((g) => g && g.grant_id === grantId) || null;
+    }
+    function findSelectedGrant(manifest) {
+      const grantId = readInputValue(doc, "vault-grant-select");
+      return findGrantById(manifest, grantId);
     }
     function reportError(err, fallback) {
       shell.setText("vault-error", err && err.message ? err.message : fallback);
@@ -8152,9 +8249,24 @@
           if (!isCheckboxChecked(doc, "vault-remove-slot-confirm")) {
             throw new Error("check the confirmation box before removing a passkey slot");
           }
+          const capturedSlotId = readInputValue(doc, "vault-remove-slot-select");
+          const capturedVaultVersion = displayedVaultVersion ? Object.assign({}, displayedVaultVersion) : null;
+          const capturedSlot = capturedSlotId ? displayedSlotsById.get(capturedSlotId) || null : null;
+          if (!capturedSlotId || !capturedVaultVersion || !capturedSlot) {
+            setCheckboxChecked(doc, "vault-remove-slot-confirm", false);
+            await ensureSessionAndManifest();
+            throw new Error("select an enrolled passkey slot and confirm removal again");
+          }
           const manifest = await ensureSessionAndManifest();
-          const slotId = readInputValue(doc, "vault-remove-slot-select");
-          await client.removePasskeySlot({ manifest, slotId, kind: "passkey" });
+          const freshVault = manifest && manifest.has_vault && manifest.vault ? manifest.vault : null;
+          const freshSlot = freshVault && Array.isArray(freshVault.slots) ? freshVault.slots.find((s) => s && s.kind === "passkey" && s.slot_id === capturedSlotId) || null : null;
+          if (!freshVault || !freshSlot || freshVault.vault_id !== capturedVaultVersion.vaultId || freshVault.epoch !== capturedVaultVersion.epoch || freshVault.revision !== capturedVaultVersion.revision || freshSlot.epoch !== capturedSlot.epoch) {
+            setCheckboxChecked(doc, "vault-remove-slot-confirm", false);
+            throw new Error(
+              "selected passkey slot or vault version changed before removal; review the updated selection and confirm again"
+            );
+          }
+          await client.removePasskeySlot({ manifest, slotId: capturedSlotId, kind: "passkey" });
           setCheckboxChecked(doc, "vault-remove-slot-confirm", false);
           const updated = await client.loadManifest();
           renderManifestState(updated);
@@ -8209,17 +8321,32 @@
       bindClick(doc, "vault-connect-m365-btn", () => handleConnect("m365"));
       bindClick(doc, "vault-ack-grant-btn", () => {
         void (async () => {
+          const capturedGrantId = readInputValue(doc, "vault-grant-select");
           const manifest = await ensureSessionAndManifest();
-          let grant = findSelectedGrant(true);
-          if (!grant || !grant.blob) {
+          let grant = capturedGrantId ? findGrantById(manifest, capturedGrantId) : findSelectedGrant(manifest);
+          if (!grant) {
+            throw new Error("select a pending vault grant to acknowledge");
+          }
+          const targetGrantId = grant.grant_id;
+          if (!grant.blob || !client.getUnlockedState().unlocked) {
             await client.unlockWithPasskey({ manifest });
             renderManifestState(manifest);
-            grant = findSelectedGrant(true);
+            grant = findGrantById(manifest, targetGrantId);
           }
           if (!grant) {
             throw new Error("select a pending vault grant to acknowledge");
           }
-          await client.ackPendingGrant({ manifest, grant });
+          const acked = await client.ackPendingGrant({ manifest, grant });
+          if (acked && grant && grant.grant_id) {
+            displayedGrantsById.set(
+              grant.grant_id,
+              Object.assign({}, grant, {
+                state: acked.state,
+                revision: acked.revision,
+                pending_until: void 0
+              })
+            );
+          }
           const updated = await client.loadManifest();
           renderManifestState(updated);
         })().catch((err) => reportError(err, "Pending grant ACK failed"));
@@ -8229,12 +8356,22 @@
           if (!isCheckboxChecked(doc, "vault-delete-grant-confirm")) {
             throw new Error("check the confirmation box before deleting a provider grant");
           }
-          const manifest = await ensureSessionAndManifest();
-          const grant = findSelectedGrant(true);
-          if (!grant) {
-            throw new Error("select a vault grant to delete");
+          const capturedGrantId = readInputValue(doc, "vault-grant-select");
+          const capturedGrant = capturedGrantId ? displayedGrantsById.get(capturedGrantId) || null : null;
+          if (!capturedGrantId || !capturedGrant) {
+            setCheckboxChecked(doc, "vault-delete-grant-confirm", false);
+            await ensureSessionAndManifest();
+            throw new Error("select a vault grant and confirm deletion again");
           }
-          await client.deleteVaultGrant({ manifest, grant, action: "vault_connect" });
+          const manifest = await ensureSessionAndManifest();
+          const freshGrant = findGrantById(manifest, capturedGrantId);
+          if (!freshGrant || !sameGrantTarget(capturedGrant, freshGrant)) {
+            setCheckboxChecked(doc, "vault-delete-grant-confirm", false);
+            throw new Error(
+              "selected vault grant changed or disappeared before deletion; review the updated grant and confirm again"
+            );
+          }
+          await client.deleteVaultGrant({ manifest, grant: freshGrant, action: "vault_connect" });
           setCheckboxChecked(doc, "vault-delete-grant-confirm", false);
           const updated = await client.loadManifest();
           renderManifestState(updated);
@@ -8245,37 +8382,53 @@
           if (!isCheckboxChecked(doc, "vault-exec-approve-check")) {
             throw new Error("check the approval box to authorize this exact compiled read");
           }
-          const manifest = await ensureSessionAndManifest();
-          let grant = findSelectedGrant(true);
-          if (!grant || !grant.blob || !client.getUnlockedState().unlocked) {
-            await client.unlockWithPasskey({ manifest });
-            renderManifestState(manifest);
-            grant = findSelectedGrant(true);
-          }
-          if (!grant) {
-            throw new Error("select an active vault grant to execute");
-          }
-          const toolName = readInputValue(doc, "vault-exec-op-select") || "gmail_search";
-          const rawArgsInput = readInputValue(doc, "vault-exec-args-input").trim();
+          const capturedGrantId = readInputValue(doc, "vault-grant-select");
+          const capturedGrant = capturedGrantId ? displayedGrantsById.get(capturedGrantId) || null : null;
+          const capturedVaultVersion = displayedVaultVersion ? Object.assign({}, displayedVaultVersion) : null;
+          const capturedToolName = readInputValue(doc, "vault-exec-op-select") || capturedGrant && DEFAULT_READ_OP_BY_PROVIDER[capturedGrant.provider] || DEFAULT_READ_OP_BY_PROVIDER.google;
+          const capturedRawArgsInput = readInputValue(doc, "vault-exec-args-input").trim();
           let parsedArgs = {};
-          if (rawArgsInput.length > 0) {
-            parsedArgs = JSON.parse(rawArgsInput);
+          if (capturedRawArgsInput.length > 0) {
+            parsedArgs = JSON.parse(capturedRawArgsInput);
             if (!parsedArgs || typeof parsedArgs !== "object" || Array.isArray(parsedArgs)) {
               throw new Error("read arguments must be a JSON object");
+            }
+          }
+          if (!capturedGrantId || !capturedGrant || !capturedVaultVersion) {
+            setCheckboxChecked(doc, "vault-exec-approve-check", false);
+            await ensureSessionAndManifest();
+            throw new Error("select an active vault grant and approve the read operation again");
+          }
+          const manifest = await ensureSessionAndManifest();
+          const freshVault = manifest && manifest.has_vault && manifest.vault ? manifest.vault : null;
+          let grant = findGrantById(manifest, capturedGrantId);
+          if (!freshVault || freshVault.vault_id !== capturedVaultVersion.vaultId || freshVault.epoch !== capturedVaultVersion.epoch || freshVault.revision !== capturedVaultVersion.revision || !grant || !sameGrantTarget(capturedGrant, grant)) {
+            setCheckboxChecked(doc, "vault-exec-approve-check", false);
+            throw new Error(
+              "selected vault grant or vault version changed before execution; review and approve again"
+            );
+          }
+          if (!grant.blob || !client.getUnlockedState().unlocked) {
+            await client.unlockWithPasskey({ manifest });
+            renderManifestState(manifest);
+            grant = findGrantById(manifest, capturedGrantId);
+            if (!grant || !grant.blob || !sameGrantTarget(capturedGrant, grant)) {
+              setCheckboxChecked(doc, "vault-exec-approve-check", false);
+              throw new Error("selected vault grant changed during unlock; review and approve again");
             }
           }
           if (!parsedArgs.account && grant.account) {
             parsedArgs.account = grant.account;
           }
-          const requestRaw = JSON.stringify({ tool: toolName, arguments: parsedArgs });
+          const requestRaw = JSON.stringify({ tool: capturedToolName, arguments: parsedArgs });
           await client.executeInteractiveRead({
             manifest,
             grant,
-            allowedOps: [toolName],
+            allowedOps: [capturedToolName],
             resourceConstraints: {
               provider: grant.provider,
               account: grant.account,
-              tool: toolName
+              tool: capturedToolName
             },
             requestRaw
           });

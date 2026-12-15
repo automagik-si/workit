@@ -13322,6 +13322,91 @@ func TestSecurityMutation_27b_VaultLifecycleDrainAndReversibleFreeze(t *testing.
 		}
 	})
 
+	// 2b. Pending-delete callback publication barrier proves DELETE /vault/v1/grants/{id}
+	// discovers, validates, cancels, and drains an in-flight callback after pendingStarts was popped
+	// and before CreatePendingVaultGrant writes, returning 204 with zero committed heads!
+	t.Run("delete_drains_in_flight_pending_callback", func(t *testing.T) {
+		t.Parallel()
+
+		srv, store, planeA, cookie, csrf, credID, edPriv, _, _, _ := setupFixture(t, "user-drain-del-cb")
+		syncedFlags := byte(vaultWebAuthnFlagUP | vaultWebAuthnFlagUV | vaultWebAuthnFlagBE | vaultWebAuthnFlagBS)
+		roTrue := true
+		pStart := issueTestVaultPermit(ctx, t, srv, srv.cfg.ResourceURL, cookie, csrf, vaultActionConnect, 1, 1, nil, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		sRaw, _ := json.Marshal(vaultGrantStartHTTPRequest{
+			PermitID:         pStart,
+			Provider:         "google",
+			Services:         []string{"gmail"},
+			Readonly:         &roTrue,
+			ExpectedEpoch:    1,
+			ExpectedRevision: 1,
+		})
+		sReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/grants/start", bytes.NewReader(sRaw))
+		sReq.Header.Set("Origin", srv.cfg.ResourceURL)
+		sReq.Header.Set(vaultCSRFHeader, csrf)
+		sReq.AddCookie(cookie)
+		sRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(sRec, sReq)
+
+		if sRec.Code != http.StatusOK {
+			t.Fatalf("start pending grant = %d, body = %s", sRec.Code, sRec.Body.String())
+		}
+
+		var stResp vaultGrantStartHTTPResponse
+		_ = json.Unmarshal(sRec.Body.Bytes(), &stResp)
+
+		cbBarrier := make(chan struct{})
+
+		srv.vaultGrants.mu.Lock()
+		srv.vaultGrants.testHookBeforeCallbackCommit = func(opCtx context.Context) {
+			close(cbBarrier)
+			<-opCtx.Done()
+		}
+		srv.vaultGrants.mu.Unlock()
+
+		cbDone := make(chan int, 1)
+
+		go func() {
+			cbRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderGoogle, stResp.AuthorizeURL, "code-drain-del-cb")
+			cbDone <- cbRec.Code
+		}()
+
+		<-cbBarrier
+
+		// Matching pending DELETE (epoch 1, generation 0, revision 0) MUST find the in-flight callback,
+		// cancel & drain it, and return 204 with zero committed heads!
+		pDel := issueTestVaultPermit(ctx, t, srv, srv.cfg.ResourceURL, cookie, csrf, vaultActionConnect, 1, 0, nil, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		delRaw, _ := json.Marshal(vaultGrantDeleteHTTPRequest{
+			PermitID:           pDel,
+			Action:             vaultActionConnect,
+			ExpectedEpoch:      1,
+			ExpectedGeneration: 0,
+			ExpectedRevision:   0,
+		})
+		dReq := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/vault/v1/grants/"+stResp.GrantID, bytes.NewReader(delRaw))
+		dReq.Header.Set("Origin", srv.cfg.ResourceURL)
+		dReq.Header.Set(vaultCSRFHeader, csrf)
+		dReq.AddCookie(cookie)
+		dRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(dRec, dReq)
+
+		if dRec.Code != http.StatusNoContent {
+			t.Fatalf("pending delete during in-flight callback = %d, want 204, body = %s", dRec.Code, dRec.Body.String())
+		}
+
+		if code := <-cbDone; code == http.StatusOK {
+			t.Fatalf("canceled callback returned 200 after pending delete")
+		}
+
+		heads, err := store.ListGrantsByOwner(ctx, TenantKey{Issuer: planeA.issuer, Subject: "user-drain-del-cb"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if len(heads) != 0 {
+			t.Fatalf("expected 0 committed grant heads after pending delete drained callback, got %d", len(heads))
+		}
+	})
+
 	// 3. Finding 8c: Server.Close() cancels and drains in-flight vault execute cleanly before returning!
 	t.Run("server_close_drains_in_flight_vault_work", func(t *testing.T) {
 		t.Parallel()
@@ -13561,6 +13646,281 @@ func TestSecurityMutation_27b_VaultLifecycleDrainAndReversibleFreeze(t *testing.
 		stillVault, vErr := store.GetVaultByOwner(ctx, tenant)
 		if vErr != nil || stillVault.Epoch != 1 || stillVault.Revision != 1 {
 			t.Fatalf("vault partially mutated on failed enumeration: err=%v vault=%+v", vErr, stillVault)
+		}
+	})
+
+	// 5. Provisional pause vs confirmed retirement: stale 409 Reset and stale 409 Delete MUST NOT abort
+	// already-admitted live reads OR already-admitted live callbacks while holding their provisional pause!
+	t.Run("stale_409_reset_and_delete_allow_admitted_live_reads_to_succeed", func(t *testing.T) {
+		t.Parallel()
+
+		for _, staleKind := range []string{"reset", "delete"} {
+			t.Run(staleKind, func(t *testing.T) {
+				t.Parallel()
+
+				srv, _, _, cookie, csrf, credID, edPriv, xPriv, vaultID, gmailCalls := setupFixture(t, "user-stale-read-"+staleKind)
+				grant := enrollAndAckGrant(t, srv, cookie, csrf, credID, edPriv)
+				offerID, frameB64, reqRaw, reqHash := makeOfferAndFrame(t, srv, cookie, csrf, credID, edPriv, xPriv, grant)
+
+				readEntered := make(chan struct{})
+				releaseRead := make(chan struct{})
+				staleEntered := make(chan struct{})
+				releaseStale := make(chan struct{})
+
+				srv.vaultGrants.mu.Lock()
+				srv.vaultGrants.testHookAfterRefreshBeforeDispatch = func(_ context.Context) {
+					close(readEntered)
+					<-releaseRead
+				}
+				srv.vaultGrants.testHookAfterProvisionalPause = func(_ context.Context) {
+					close(staleEntered)
+					<-releaseStale
+				}
+				srv.vaultGrants.mu.Unlock()
+
+				syncedFlags := byte(vaultWebAuthnFlagUP | vaultWebAuthnFlagUV | vaultWebAuthnFlagBE | vaultWebAuthnFlagBS)
+				pExec := issueTestVaultPermit(ctx, t, srv, srv.cfg.ResourceURL, cookie, csrf, vaultActionExecute, 1, 1, reqHash[:], credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+				execBody := `{"permit_id":"` + pExec + `","expected_epoch":1,"expected_revision":1,"offer_id":"` + offerID + `","guest_frame":"` + frameB64 + `","request":` + reqRaw + `}`
+
+				execCodeCh := make(chan int, 1)
+
+				go func() {
+					req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/execute", strings.NewReader(execBody))
+					req.Header.Set("Origin", srv.cfg.ResourceURL)
+					req.Header.Set(vaultCSRFHeader, csrf)
+					req.AddCookie(cookie)
+					rec := httptest.NewRecorder()
+					srv.Handler().ServeHTTP(rec, req)
+
+					execCodeCh <- rec.Code
+				}()
+
+				<-readEntered
+
+				staleCodeCh := make(chan int, 1)
+
+				go func() {
+					if staleKind == "reset" {
+						_, xPub2, _ := grantseal.GenerateKeyPair()
+						pReset := issueTestVaultPermit(ctx, t, srv, srv.cfg.ResourceURL, cookie, csrf, vaultActionReset, 1, 99, nil, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+						resetRaw, _ := json.Marshal(vaultResetHTTPRequest{
+							PermitID:           pReset,
+							Action:             vaultActionReset,
+							ConfirmDestructive: true,
+							VaultID:            encodeCanonicalBase64URL(vaultID),
+							ExpectedEpoch:      1,
+							ExpectedRevision:   99,
+							RecipientPK:        encodeCanonicalBase64URL(xPub2.Bytes()),
+							SeedSalt:           encodeCanonicalBase64URL(bytes.Repeat([]byte{0x71}, vaultSaltLen)),
+							WrappedSeed:        encodeCanonicalBase64URL(bytes.Repeat([]byte{0x72}, vaultWrappedKeyLen)),
+							PasskeySlot: vaultCreateSlotInput{
+								SlotID:     credID,
+								PRFInput:   encodeCanonicalBase64URL(bytes.Repeat([]byte{0x73}, vaultPRFInputLen)),
+								Salt:       encodeCanonicalBase64URL(bytes.Repeat([]byte{0x74}, vaultSaltLen)),
+								WrappedVMK: encodeCanonicalBase64URL(bytes.Repeat([]byte{0x75}, vaultWrappedKeyLen)),
+							},
+							RecoverySlot: vaultCreateSlotInput{
+								SlotID:     encodeCanonicalBase64URL(bytes.Repeat([]byte{0x76}, vaultIDLen)),
+								Salt:       encodeCanonicalBase64URL(bytes.Repeat([]byte{0x77}, vaultSaltLen)),
+								WrappedVMK: encodeCanonicalBase64URL(bytes.Repeat([]byte{0x78}, vaultWrappedKeyLen)),
+							},
+						})
+						req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/reset", bytes.NewReader(resetRaw))
+						req.Header.Set("Origin", srv.cfg.ResourceURL)
+						req.Header.Set(vaultCSRFHeader, csrf)
+						req.AddCookie(cookie)
+						rec := httptest.NewRecorder()
+						srv.Handler().ServeHTTP(rec, req)
+
+						staleCodeCh <- rec.Code
+
+						return
+					}
+
+					pDel := issueTestVaultPermit(ctx, t, srv, srv.cfg.ResourceURL, cookie, csrf, vaultActionConnect, 1, 99, nil, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+					delRaw, _ := json.Marshal(vaultGrantDeleteHTTPRequest{
+						PermitID:           pDel,
+						Action:             vaultActionConnect,
+						ExpectedEpoch:      1,
+						ExpectedGeneration: 1,
+						ExpectedRevision:   99,
+					})
+					req := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/vault/v1/grants/"+grant.GrantID, bytes.NewReader(delRaw))
+					req.Header.Set("Origin", srv.cfg.ResourceURL)
+					req.Header.Set(vaultCSRFHeader, csrf)
+					req.AddCookie(cookie)
+					rec := httptest.NewRecorder()
+					srv.Handler().ServeHTTP(rec, req)
+
+					staleCodeCh <- rec.Code
+				}()
+
+				<-staleEntered
+
+				// Release the already-admitted live read WHILE the stale request is holding its provisional pause!
+				close(releaseRead)
+
+				if code := <-execCodeCh; code != http.StatusOK {
+					close(releaseStale)
+					t.Fatalf("already-admitted live read returned %d during stale %s provisional pause, want 200", code, staleKind)
+				}
+
+				close(releaseStale)
+
+				if code := <-staleCodeCh; code != http.StatusConflict {
+					t.Fatalf("stale %s returned %d, want 409", staleKind, code)
+				}
+
+				if gmailCalls.Load() < 1 {
+					t.Fatalf("live read tool calls = %d during stale %s, want >= 1", gmailCalls.Load(), staleKind)
+				}
+			})
+		}
+	})
+
+	t.Run("stale_409_reset_and_delete_allow_admitted_live_callbacks_to_succeed", func(t *testing.T) {
+		t.Parallel()
+
+		for _, staleKind := range []string{"reset", "delete"} {
+			t.Run(staleKind, func(t *testing.T) {
+				t.Parallel()
+
+				sub := "user-stale-cb-" + staleKind
+				srv, store, planeA, cookie, csrf, credID, edPriv, _, vaultID, _ := setupFixture(t, sub)
+				syncedFlags := byte(vaultWebAuthnFlagUP | vaultWebAuthnFlagUV | vaultWebAuthnFlagBE | vaultWebAuthnFlagBS)
+				roTrue := true
+				pStart := issueTestVaultPermit(ctx, t, srv, srv.cfg.ResourceURL, cookie, csrf, vaultActionConnect, 1, 1, nil, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+				sRaw, _ := json.Marshal(vaultGrantStartHTTPRequest{
+					PermitID:         pStart,
+					Provider:         "google",
+					Services:         []string{"gmail"},
+					Readonly:         &roTrue,
+					ExpectedEpoch:    1,
+					ExpectedRevision: 1,
+				})
+				sReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/grants/start", bytes.NewReader(sRaw))
+				sReq.Header.Set("Origin", srv.cfg.ResourceURL)
+				sReq.Header.Set(vaultCSRFHeader, csrf)
+				sReq.AddCookie(cookie)
+				sRec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(sRec, sReq)
+
+				if sRec.Code != http.StatusOK {
+					t.Fatalf("start pending grant = %d, body = %s", sRec.Code, sRec.Body.String())
+				}
+
+				var stResp vaultGrantStartHTTPResponse
+				_ = json.Unmarshal(sRec.Body.Bytes(), &stResp)
+
+				cbEntered := make(chan struct{})
+				releaseCB := make(chan struct{})
+				staleEntered := make(chan struct{})
+				releaseStale := make(chan struct{})
+
+				srv.vaultGrants.mu.Lock()
+				srv.vaultGrants.testHookBeforeCallbackCommit = func(_ context.Context) {
+					close(cbEntered)
+					<-releaseCB
+				}
+				srv.vaultGrants.testHookAfterProvisionalPause = func(_ context.Context) {
+					close(staleEntered)
+					<-releaseStale
+				}
+				srv.vaultGrants.mu.Unlock()
+
+				cbCodeCh := make(chan int, 1)
+
+				go func() {
+					cbRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderGoogle, stResp.AuthorizeURL, "code-stale-cb-"+staleKind)
+					cbCodeCh <- cbRec.Code
+				}()
+
+				<-cbEntered
+
+				staleCodeCh := make(chan int, 1)
+
+				go func() {
+					if staleKind == "reset" {
+						_, xPub2, _ := grantseal.GenerateKeyPair()
+						pReset := issueTestVaultPermit(ctx, t, srv, srv.cfg.ResourceURL, cookie, csrf, vaultActionReset, 1, 99, nil, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+						resetRaw, _ := json.Marshal(vaultResetHTTPRequest{
+							PermitID:           pReset,
+							Action:             vaultActionReset,
+							ConfirmDestructive: true,
+							VaultID:            encodeCanonicalBase64URL(vaultID),
+							ExpectedEpoch:      1,
+							ExpectedRevision:   99,
+							RecipientPK:        encodeCanonicalBase64URL(xPub2.Bytes()),
+							SeedSalt:           encodeCanonicalBase64URL(bytes.Repeat([]byte{0x81}, vaultSaltLen)),
+							WrappedSeed:        encodeCanonicalBase64URL(bytes.Repeat([]byte{0x82}, vaultWrappedKeyLen)),
+							PasskeySlot: vaultCreateSlotInput{
+								SlotID:     credID,
+								PRFInput:   encodeCanonicalBase64URL(bytes.Repeat([]byte{0x83}, vaultPRFInputLen)),
+								Salt:       encodeCanonicalBase64URL(bytes.Repeat([]byte{0x84}, vaultSaltLen)),
+								WrappedVMK: encodeCanonicalBase64URL(bytes.Repeat([]byte{0x85}, vaultWrappedKeyLen)),
+							},
+							RecoverySlot: vaultCreateSlotInput{
+								SlotID:     encodeCanonicalBase64URL(bytes.Repeat([]byte{0x86}, vaultIDLen)),
+								Salt:       encodeCanonicalBase64URL(bytes.Repeat([]byte{0x87}, vaultSaltLen)),
+								WrappedVMK: encodeCanonicalBase64URL(bytes.Repeat([]byte{0x88}, vaultWrappedKeyLen)),
+							},
+						})
+						req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/reset", bytes.NewReader(resetRaw))
+						req.Header.Set("Origin", srv.cfg.ResourceURL)
+						req.Header.Set(vaultCSRFHeader, csrf)
+						req.AddCookie(cookie)
+						rec := httptest.NewRecorder()
+						srv.Handler().ServeHTTP(rec, req)
+
+						staleCodeCh <- rec.Code
+
+						return
+					}
+
+					// Stale pending delete with mismatched expected_epoch=99 (or non-zero expected_revision=99).
+					pDel := issueTestVaultPermit(ctx, t, srv, srv.cfg.ResourceURL, cookie, csrf, vaultActionConnect, 99, 0, nil, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+					delRaw, _ := json.Marshal(vaultGrantDeleteHTTPRequest{
+						PermitID:           pDel,
+						Action:             vaultActionConnect,
+						ExpectedEpoch:      99,
+						ExpectedGeneration: 0,
+						ExpectedRevision:   0,
+					})
+					req := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/vault/v1/grants/"+stResp.GrantID, bytes.NewReader(delRaw))
+					req.Header.Set("Origin", srv.cfg.ResourceURL)
+					req.Header.Set(vaultCSRFHeader, csrf)
+					req.AddCookie(cookie)
+					rec := httptest.NewRecorder()
+					srv.Handler().ServeHTTP(rec, req)
+
+					staleCodeCh <- rec.Code
+				}()
+
+				<-staleEntered
+
+				// Release the already-admitted live callback WHILE the stale request is holding its provisional pause!
+				close(releaseCB)
+
+				if code := <-cbCodeCh; code != http.StatusOK {
+					close(releaseStale)
+					t.Fatalf("already-admitted live callback returned %d during stale %s provisional pause, want 200", code, staleKind)
+				}
+
+				close(releaseStale)
+
+				if code := <-staleCodeCh; code != http.StatusConflict {
+					t.Fatalf("stale %s returned %d, want 409", staleKind, code)
+				}
+
+				heads, err := store.ListGrantsByOwner(ctx, TenantKey{Issuer: planeA.issuer, Subject: sub})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if len(heads) != 1 || heads[0].State != GrantStatePending {
+					t.Fatalf("expected 1 committed pending grant head after live callback during stale %s, got %+v", staleKind, heads)
+				}
+			})
 		}
 	})
 }

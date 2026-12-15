@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -41,9 +42,20 @@ var (
 type capturedBrowserHTTP struct {
 	Method  string
 	Path    string
+	Status  int
 	Origins []string
 	Referer string
 	Body    string
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
 }
 
 // minimalLoopbackWS is a zero-dependency RFC 6455 loopback client for talking to Chrome DevTools Protocol in tests.
@@ -377,6 +389,8 @@ func TestVaultBrowserE2E_RealHeadlessChromeLoopback(t *testing.T) {
 	guestPub := guestPriv.Public().(ed25519.PublicKey)
 	guestID := []byte("guest-v1-signer-01")
 
+	var refreshCalls atomic.Int64
+
 	mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 
@@ -394,8 +408,28 @@ func TestVaultBrowserE2E_RealHeadlessChromeLoopback(t *testing.T) {
 
 				return
 			}
+
+			callNum := refreshCalls.Add(1)
+			if callNum == 1 && r.FormValue("refresh_token") == "chrome-google-rt-1" {
+				// Trigger Tier 1B rotation on read #1 (generation 1 -> generation 2)!
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "chrome-google-at-2",
+					"refresh_token": "chrome-google-rt-2",
+					"expires_in":    3600,
+					"scope":         "https://www.googleapis.com/auth/gmail.readonly",
+					"token_type":    "Bearer",
+				})
+
+				return
+			}
+
+			if r.FormValue("refresh_token") != "chrome-google-rt-2" {
+				http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+				return
+			}
+
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"access_token": "chrome-google-at-2",
+				"access_token": "chrome-google-at-3",
 				"expires_in":   3600,
 				"scope":        "https://www.googleapis.com/auth/gmail.readonly",
 				"token_type":   "Bearer",
@@ -403,7 +437,12 @@ func TestVaultBrowserE2E_RealHeadlessChromeLoopback(t *testing.T) {
 		case r.URL.Path == "/google/userinfo":
 			_ = json.NewEncoder(w).Encode(map[string]any{"email": "chrome-e2e@example.test"})
 		case strings.Contains(r.URL.Path, "/gmail/v1/users/me/messages"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"messages": []map[string]any{{"id": "chrome-msg-1"}}})
+			msgID := "chrome-msg-1"
+			if strings.Contains(r.Header.Get("Authorization"), "chrome-google-at-3") {
+				msgID = "chrome-msg-2"
+			}
+
+			_ = json.NewEncoder(w).Encode(map[string]any{"messages": []map[string]any{{"id": msgID}}})
 		default:
 			http.NotFound(w, r)
 		}
@@ -480,18 +519,20 @@ func TestVaultBrowserE2E_RealHeadlessChromeLoopback(t *testing.T) {
 			r.Body = io.NopCloser(bytes.NewReader(bodyCopy))
 		}
 
+		cw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+		srv.Handler().ServeHTTP(cw, r)
+
 		capMu.Lock()
 
 		capturedReqs = append(capturedReqs, capturedBrowserHTTP{
 			Method:  r.Method,
 			Path:    r.URL.Path,
+			Status:  cw.status,
 			Origins: append([]string(nil), r.Header.Values("Origin")...),
 			Referer: r.Header.Get("Referer"),
 			Body:    string(bodyCopy),
 		})
 		capMu.Unlock()
-
-		srv.Handler().ServeHTTP(w, r)
 	})
 
 	httpSrv := &http.Server{Handler: recordingHandler, ReadHeaderTimeout: 10 * time.Second}
@@ -837,8 +878,9 @@ func TestVaultBrowserE2E_RealHeadlessChromeLoopback(t *testing.T) {
 	waitForText("vault-status", "Vault locked.")
 	cdp.evalJSON(t, `(() => { document.getElementById("vault-ack-grant-btn").click(); return true; })()`, nil)
 	waitForText("vault-status", "Grant acknowledged (gen 1)")
+	waitForText("vault-grants-list", "current, gen 1, rev 2")
 
-	// Interactive compiled read via real Chrome UI (with built-in pinned trust set & browser X-Wing/HPKE sealing)!
+	// Interactive compiled read #1 via real Chrome UI (triggers Tier 1B rotation gen 1 -> gen 2, rev 2 -> rev 4)!
 	cdp.evalJSON(t, `(() => {
 		document.getElementById("vault-exec-op-select").value = "gmail_search";
 		document.getElementById("vault-exec-args-input").value = '{"query":"in:inbox"}';
@@ -847,6 +889,36 @@ func TestVaultBrowserE2E_RealHeadlessChromeLoopback(t *testing.T) {
 		return true;
 	})()`, nil)
 	waitForText("vault-exec-output", "chrome-msg-1")
+	waitForText("vault-grants-list", "gen 2, rev 4")
+
+	// Interactive compiled read #2 after rotation (stale gen 1 body invalidated -> auto fresh unlock -> succeeds on gen 2)!
+	cdp.evalJSON(t, `(() => {
+		document.getElementById("vault-exec-op-select").value = "gmail_search";
+		document.getElementById("vault-exec-args-input").value = '{"query":"in:inbox"}';
+		document.getElementById("vault-exec-approve-check").checked = true;
+		document.getElementById("vault-exec-btn").click();
+		return true;
+	})()`, nil)
+	waitForText("vault-exec-output", "chrome-msg-2")
+	waitForText("vault-grants-list", "gen 2, rev 6")
+
+	// Confirmed grant delete right after read (uses reconciled gen 2 / rev 6 -> succeeds with 204)!
+	cdp.evalJSON(t, `(() => {
+		document.getElementById("vault-delete-grant-confirm").checked = true;
+		document.getElementById("vault-delete-grant-btn").click();
+		return true;
+	})()`, nil)
+	waitForText("vault-status", "Vault grant deleted")
+	waitForText("vault-grants-list", "No vault grants enrolled")
+
+	remainingHeads, err := store.ListGrantsByOwner(ctx, TenantKey{Issuer: planeA.issuer, Subject: sub})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(remainingHeads) != 0 {
+		t.Fatalf("expected 0 remaining grant heads after Chrome delete, got %d", len(remainingHeads))
+	}
 
 	// Verify ZERO web storage, ZERO service workers, ZERO CSP errors, ZERO console errors!
 	var storageState struct {
@@ -871,8 +943,8 @@ func TestVaultBrowserE2E_RealHeadlessChromeLoopback(t *testing.T) {
 	capMu.Lock()
 	defer capMu.Unlock()
 
-	var postCount int
-	var sawUnlock, sawCreate, sawAddSlot, sawAck, sawExecute bool
+	var postCount, unlockCount, executeCount int
+	var sawCreate, sawAddSlot, sawAck, sawDeleteGrant bool
 
 	for _, req := range capturedReqs {
 		if req.Method == http.MethodPost || req.Method == http.MethodDelete {
@@ -897,22 +969,28 @@ func TestVaultBrowserE2E_RealHeadlessChromeLoopback(t *testing.T) {
 			t.Fatalf("network request %s %s leaked WebAuthn PRF/extension data", req.Method, req.Path)
 		}
 
-		switch req.Path {
-		case "/vault/v1/create":
+		switch {
+		case req.Path == "/vault/v1/create":
 			sawCreate = true
-		case "/vault/v1/unlock":
-			sawUnlock = true
-		case "/vault/v1/slots/add":
+		case req.Path == "/vault/v1/unlock":
+			unlockCount++
+		case req.Path == "/vault/v1/slots/add":
 			sawAddSlot = true
-		case "/vault/v1/grants/ack":
+		case req.Path == "/vault/v1/grants/ack":
 			sawAck = true
-		case "/vault/v1/execute":
-			sawExecute = true
+		case req.Path == "/vault/v1/execute":
+			executeCount++
+		case req.Method == http.MethodDelete && strings.HasPrefix(req.Path, "/vault/v1/grants/"):
+			if req.Status != http.StatusNoContent {
+				t.Fatalf("DELETE %s returned status %d, want 204", req.Path, req.Status)
+			}
+
+			sawDeleteGrant = true
 		}
 	}
 
-	if postCount == 0 || !sawCreate || !sawUnlock || !sawAddSlot || !sawAck || !sawExecute {
-		t.Fatalf("missing expected real Chrome mutations: postCount=%d create=%v unlock=%v addSlot=%v ack=%v execute=%v",
-			postCount, sawCreate, sawUnlock, sawAddSlot, sawAck, sawExecute)
+	if postCount == 0 || !sawCreate || unlockCount < 3 || !sawAddSlot || !sawAck || executeCount < 2 || !sawDeleteGrant {
+		t.Fatalf("missing expected real Chrome mutations: postCount=%d create=%v unlockCount=%d addSlot=%v ack=%v executeCount=%d deleteGrant=%v",
+			postCount, sawCreate, unlockCount, sawAddSlot, sawAck, executeCount, sawDeleteGrant)
 	}
 }

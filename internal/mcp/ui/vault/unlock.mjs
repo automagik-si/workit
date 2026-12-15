@@ -147,8 +147,14 @@ export function verifySelectedGrantPreOpen({
   if (!grant.blob_hash || !grant.binding_hash) {
     throw new Error("selected grant record must include blob_hash and binding_hash");
   }
-  if (typeof grant.generation !== "number" || grant.generation <= 0) {
-    throw new Error("selected grant record must include positive generation");
+  if (!Number.isSafeInteger(grant.generation) || grant.generation <= 0) {
+    throw new Error("selected grant record must include positive safe integer generation");
+  }
+  if (!Number.isSafeInteger(grant.epoch) || grant.epoch <= 0) {
+    throw new Error("selected grant record must include positive safe integer epoch");
+  }
+  if (!Number.isSafeInteger(epoch) || epoch <= 0) {
+    throw new Error("active vault epoch must be a positive safe integer");
   }
   if (typeof nowSec !== "number" || !Number.isFinite(nowSec) || nowSec <= 0) {
     throw new Error("valid current clock timestamp is required");
@@ -180,7 +186,8 @@ export function verifySelectedGrantPreOpen({
     bindingHashB64 !== grant.binding_hash ||
     b.provider !== grant.provider ||
     b.account !== grant.account ||
-    (typeof grant.epoch === "number" && b.epoch !== BigInt(grant.epoch))
+    b.epoch !== BigInt(grant.epoch) ||
+    grant.epoch !== epoch
   ) {
     throw new Error("selected grant record does not match verified sealed blob binding or digests");
   }
@@ -319,11 +326,58 @@ export function createVaultClient(shell, config) {
     throw new Error("pinned guest verification trust set is required");
   }
 
+  function reconcileUnlockedGrantsWithManifest(manifest) {
+    if (!manifest || !manifest.has_vault || !manifest.vault) {
+      cachedUnlockedGrants = [];
+      return;
+    }
+    if (unlockedEpoch > 0 && manifest.vault.epoch !== unlockedEpoch) {
+      cachedUnlockedGrants = [];
+      return;
+    }
+    const manifestGrants = Array.isArray(manifest.grants) ? manifest.grants : [];
+    const existingById = new Map();
+    for (const cached of cachedUnlockedGrants) {
+      if (cached && cached.grant_id) {
+        existingById.set(cached.grant_id, cached);
+      }
+    }
+    const nextUnlocked = [];
+    for (const summary of manifestGrants) {
+      if (!summary || !summary.grant_id) {
+        continue;
+      }
+      const cached = existingById.get(summary.grant_id);
+      if (
+        cached &&
+        cached.blob &&
+        cached.signer_id &&
+        cached.receipt &&
+        cached.epoch === summary.epoch &&
+        cached.generation === summary.generation &&
+        cached.provider === summary.provider &&
+        cached.account === summary.account &&
+        cached.blob_hash === summary.blob_hash &&
+        cached.binding_hash === summary.binding_hash
+      ) {
+        nextUnlocked.push(
+          Object.assign({}, summary, {
+            blob: cached.blob,
+            signer_id: cached.signer_id,
+            receipt: cached.receipt,
+          }),
+        );
+      }
+    }
+    cachedUnlockedGrants = nextUnlocked;
+  }
+
   async function loadManifest() {
     const gen = currentGen();
     const res = await shell.fetchVaultAPI("/vault/v1/manifest", "GET", undefined, gen);
     assertOpCurrent(gen);
     cachedManifest = res.data;
+    reconcileUnlockedGrantsWithManifest(cachedManifest);
     if (cachedManifest && cachedManifest.has_vault && cachedManifest.vault) {
       shell.setText(
         "vault-meta",
@@ -1494,6 +1548,14 @@ export function createVaultClient(shell, config) {
 
     const execRes = await shell.fetchVaultAPI("/vault/v1/execute", "POST", execPayloadText, gen);
     assertOpCurrent(gen);
+
+    if (
+      execRes.data &&
+      (execRes.data.rotated === true ||
+        (Number.isSafeInteger(execRes.data.generation) && execRes.data.generation !== grant.generation))
+    ) {
+      cachedUnlockedGrants = cachedUnlockedGrants.filter((g) => !g || g.grant_id !== grant.grant_id);
+    }
 
     const rendered =
       execRes.data && Array.isArray(execRes.data.content)

@@ -767,21 +767,70 @@ test("real entry.mjs IIFE (zero CommonJS bypass) wires ALL ceremonies, built-in 
       );
       assert.equal(toHex(openedDek), toHex(activeOffer.expectedDek));
       activeOffer = null;
+      const g = storedGrants[0];
+      let rotated = false;
+      if (g.grantRow.generation === 1) {
+        const nextSigned = await makePinnedSignedVaultGrant({
+          environment: "staging",
+          resourceURL: "https://workit.automagik.si",
+          issuer: "https://id.automagik.si/api/auth",
+          subject: "user-iife-01",
+          vaultIdBytes: vault.decodeBase64URL(storedVault.vault_id),
+          epoch: storedVault.epoch,
+          grantIdBytes: vault.decodeBase64URL(g.grantRow.grant_id),
+          generation: 2,
+          provider: g.grantRow.provider,
+          account: g.grantRow.account,
+          recipientPk: vault.decodeBase64URL(storedVault.recipient_pk),
+          issuedAt: nowSec - 5,
+          expiresAt: nowSec + 86400,
+          state: "current",
+          revision: g.grantRow.revision + 2,
+        });
+        storedGrants[0] = nextSigned;
+        rotated = true;
+      } else {
+        g.grantRow.revision += 2;
+      }
+      const curGrant = storedGrants[0].grantRow;
       return {
         ok: true,
         status: 200,
         json: async () => ({
-          grant_id: storedGrants[0].grantRow.grant_id,
-          generation: 1,
-          rotated: false,
+          grant_id: curGrant.grant_id,
+          generation: curGrant.generation,
+          rotated,
           tool: req.request.tool,
           is_error: false,
-          content: [{ type: "text", text: "Inbox subject: Quarterly Report" }],
+          content: [{ type: "text", text: "Inbox subject: Quarterly Report gen " + String(curGrant.generation) }],
         }),
       };
     }
     if (url.startsWith("/vault/v1/grants/") && init.method === "DELETE") {
-      storedGrants = [];
+      const req = JSON.parse(bodyText);
+      const targetId = url.slice("/vault/v1/grants/".length);
+      const g = storedGrants.find((item) => item.grantRow.grant_id === targetId);
+      if (!g) {
+        return { ok: false, status: 404, json: async () => ({ error_description: "vault grant not found" }) };
+      }
+      if (
+        req.expected_epoch !== g.grantRow.epoch ||
+        req.expected_generation !== g.grantRow.generation ||
+        req.expected_revision !== g.grantRow.revision
+      ) {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({
+            error_description:
+              "grant head compare-and-swap conflict: got rev " +
+              String(req.expected_revision) +
+              " want " +
+              String(g.grantRow.revision),
+          }),
+        };
+      }
+      storedGrants = storedGrants.filter((item) => item.grantRow.grant_id !== targetId);
       return { ok: true, status: 204 };
     }
     if (url === "/vault/v1/reset") {
@@ -921,7 +970,7 @@ test("real entry.mjs IIFE (zero CommonJS bypass) wires ALL ceremonies, built-in 
   assert.equal(assertionCount - assertionsBeforeAdd, 2, "addPasskeySlot must execute 2 fresh assertions");
   assert.equal(storedSlots.filter((s) => s.kind === "passkey").length, 2);
 
-  // 4. Remove passkey slot: blocked without checkbox, succeeds with checkbox!
+  // 4. Remove passkey slot: blocked without checkbox, blocked on concurrent slot replacement, succeeds with fresh confirmation!
   elements.get("vault-remove-slot-select").value = cred2Id;
   elements.get("vault-remove-slot-confirm").checked = false;
   elements.get("vault-remove-slot-btn").click();
@@ -929,10 +978,39 @@ test("real entry.mjs IIFE (zero CommonJS bypass) wires ALL ceremonies, built-in 
   assert.equal(elements.get("vault-error").textContent.includes("confirmation box"), true);
   assert.equal(storedSlots.filter((s) => s.kind === "passkey").length, 2);
 
+  // Concurrent tab replaces selected slot 2 with slot 3 BEFORE user clicks Remove:
+  // MUST NOT fall back to slot 1, MUST clear confirmation checkbox, and MUST NOT send DELETE!
+  elements.get("vault-remove-slot-select").value = cred2Id;
+  elements.get("vault-remove-slot-confirm").checked = true;
+  const savedSlot2 = storedSlots.find((s) => s.kind === "passkey" && s.slot_id === cred2Id);
+  assert.ok(savedSlot2);
+  storedSlots = storedSlots.map((s) =>
+    s.kind === "passkey" && s.slot_id === cred2Id
+      ? Object.assign({}, s, { slot_id: cred3Id })
+      : s,
+  );
+  storedVault.revision += 1;
+  const deletesBeforeRace = capturedNetwork.filter((r) => r.method === "DELETE" && r.url.startsWith("/vault/v1/slots/")).length;
+  elements.get("vault-remove-slot-btn").click();
+  await flushMicrotasks();
+  const deletesAfterRace = capturedNetwork.filter((r) => r.method === "DELETE" && r.url.startsWith("/vault/v1/slots/")).length;
+  assert.equal(deletesAfterRace, deletesBeforeRace, "concurrent slot replacement must not send DELETE for slot 1");
+  assert.equal(elements.get("vault-remove-slot-confirm").checked, false, "confirmation checkbox must be cleared on target change");
+  assert.equal(elements.get("vault-error").textContent.includes("changed"), true);
+  assert.equal(
+    storedSlots.some((s) => s.kind === "passkey" && s.slot_id === cred1Id),
+    true,
+    "slot 1 must remain intact when slot 2 was replaced concurrently",
+  );
+
+  // Now explicitly confirm removal of the newly displayed slot 3 -> succeeds cleanly!
+  elements.get("vault-remove-slot-select").value = cred3Id;
   elements.get("vault-remove-slot-confirm").checked = true;
   elements.get("vault-remove-slot-btn").click();
   await flushMicrotasks();
+  assert.equal(elements.get("vault-error").textContent, "");
   assert.equal(storedSlots.filter((s) => s.kind === "passkey").length, 1);
+  assert.equal(storedSlots.some((s) => s.kind === "passkey" && s.slot_id === cred1Id), true);
 
   // 5. Connect Google -> Returning-Tab ACK (uses built-in pinned trust set!) -> Interactive Compiled Read -> Delete!
   forceSelectedCred = cred1Id;
@@ -959,18 +1037,52 @@ test("real entry.mjs IIFE (zero CommonJS bypass) wires ALL ceremonies, built-in 
   elements.get("vault-exec-btn").click();
   await flushMicrotasks();
   assert.equal(elements.get("vault-error").textContent, "");
-  assert.equal(elements.get("vault-exec-output").textContent, "Inbox subject: Quarterly Report");
+  assert.equal(elements.get("vault-exec-output").textContent, "Inbox subject: Quarterly Report gen 2");
+  assert.equal(storedGrants[0].grantRow.generation, 2);
+  assert.equal(storedGrants[0].grantRow.revision, 4);
 
-  // Delete grant: blocked without checkbox, succeeds with checkbox!
+  // Second read after Tier 1B rotation (gen 1 -> gen 2): first simulate concurrent grant revision drift ->
+  // approval checkbox MUST clear and zero /execute sent; then re-approve -> triggers fresh verified unlock and succeeds on gen 2!
+  const execCountBeforeDrift = capturedNetwork.filter((r) => r.url === "/vault/v1/execute").length;
+  storedGrants[0].grantRow.revision += 1;
+  elements.get("vault-exec-approve-check").checked = true;
+  elements.get("vault-exec-btn").click();
+  await flushMicrotasks();
+  assert.equal(elements.get("vault-exec-approve-check").checked, false, "exec approval checkbox must clear on version drift");
+  assert.equal(elements.get("vault-error").textContent.includes("changed"), true);
+  assert.equal(capturedNetwork.filter((r) => r.url === "/vault/v1/execute").length, execCountBeforeDrift);
+
+  const unlocksBeforeGen2Read = capturedNetwork.filter((r) => r.url === "/vault/v1/unlock").length;
+  elements.get("vault-exec-approve-check").checked = true;
+  elements.get("vault-exec-btn").click();
+  await flushMicrotasks();
+  assert.equal(elements.get("vault-error").textContent, "");
+  assert.equal(elements.get("vault-exec-output").textContent, "Inbox subject: Quarterly Report gen 2");
+  const unlocksAfterGen2Read = capturedNetwork.filter((r) => r.url === "/vault/v1/unlock").length;
+  assert.equal(unlocksAfterGen2Read, unlocksBeforeGen2Read + 1, "rotated grant must trigger fresh verified unlock");
+  assert.equal(storedGrants[0].grantRow.revision, 7);
+
+  // Delete grant: blocked without checkbox, blocked on concurrent revision drift, succeeds with fresh confirmation using reconciled revision!
   elements.get("vault-delete-grant-confirm").checked = false;
   elements.get("vault-delete-grant-btn").click();
   await flushMicrotasks();
   assert.equal(elements.get("vault-error").textContent.includes("confirmation box"), true);
   assert.equal(storedGrants.length, 1);
 
+  const grantDeletesBeforeDrift = capturedNetwork.filter((r) => r.method === "DELETE" && r.url.startsWith("/vault/v1/grants/")).length;
+  storedGrants[0].grantRow.revision += 1;
   elements.get("vault-delete-grant-confirm").checked = true;
   elements.get("vault-delete-grant-btn").click();
   await flushMicrotasks();
+  assert.equal(elements.get("vault-delete-grant-confirm").checked, false, "delete grant checkbox must clear on version drift");
+  assert.equal(elements.get("vault-error").textContent.includes("changed"), true);
+  assert.equal(capturedNetwork.filter((r) => r.method === "DELETE" && r.url.startsWith("/vault/v1/grants/")).length, grantDeletesBeforeDrift);
+  assert.equal(storedGrants.length, 1);
+
+  elements.get("vault-delete-grant-confirm").checked = true;
+  elements.get("vault-delete-grant-btn").click();
+  await flushMicrotasks();
+  assert.equal(elements.get("vault-error").textContent, "");
   assert.equal(storedGrants.length, 0);
 
   // 6. Recovery Unlock + Epoch Renewal (advances epoch 1 -> 2 + shows provider reauthorization guidance)!
@@ -1081,6 +1193,7 @@ test("Finding 4: shared pre-open verifier rejects mismatched grant row, expired 
   for (const [field, badVal] of [
     ["grant_id", vault.encodeBase64URL(new Uint8Array(16).fill(0x99))],
     ["generation", 2],
+    ["epoch", 2],
     ["blob_hash", vault.encodeBase64URL(new Uint8Array(32).fill(0x99))],
     ["binding_hash", vault.encodeBase64URL(new Uint8Array(32).fill(0x99))],
     ["provider", "m365"],
@@ -1102,6 +1215,35 @@ test("Finding 4: shared pre-open verifier rejects mismatched grant row, expired 
         }),
       /does not match/,
       "expected rejection for mismatched " + field,
+    );
+  }
+
+  // Row epoch must be a positive safe integer unconditionally (absent, string, zero, or negative MUST fail)!
+  for (const [label, badEpoch] of [
+    ["absent", undefined],
+    ["string", "2"],
+    ["zero", 0],
+    ["negative", -1],
+  ]) {
+    const tampered = Object.assign({}, signedPending.grantRow, { epoch: badEpoch });
+    if (badEpoch === undefined) {
+      delete tampered.epoch;
+    }
+    assert.throws(
+      () =>
+        vault.verifySelectedGrantPreOpen({
+          manifest,
+          grant: tampered,
+          trustSet: pinned,
+          vaultId: vaultIdBytes,
+          epoch: 1,
+          recipientPk: kp.publicKey,
+          requirePending: true,
+          requireCurrent: false,
+          nowSec: clockSec,
+        }),
+      /positive safe integer epoch/,
+      "expected rejection for invalid row.epoch: " + label,
     );
   }
 

@@ -1185,3 +1185,116 @@ func TestBrowserVaultIsolatedShellAndZeroJSBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestBrowserVaultReadOptionsAcceptedByCompiledPolicy(t *testing.T) {
+	t.Parallel()
+
+	masterKey := bytes.Repeat([]byte{0x44}, masterKeyLen)
+
+	store, err := NewMemoryTokenStore(masterKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(Config{
+		BaseURL:            "https://workit.automagik.si",
+		ResourceURL:        "https://workit.automagik.si",
+		MasterKey:          masterKey,
+		TokenStore:         store,
+		EnableBrowserVault: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	rec := tokenBrokerRequest(srv, http.MethodGet, "/vault", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /vault = %d, want 200", rec.Code)
+	}
+
+	body := rec.Body.String()
+
+	_, afterSelect, ok := strings.Cut(body, `<select id="vault-exec-op-select">`)
+	if !ok {
+		t.Fatal("rendered /vault HTML missing #vault-exec-op-select")
+	}
+
+	selectBody, _, ok := strings.Cut(afterSelect, `</select>`)
+	if !ok {
+		t.Fatal("rendered /vault HTML missing closing </select> for #vault-exec-op-select")
+	}
+
+	var ops []string
+
+	rest := selectBody
+	for {
+		_, afterVal, found := strings.Cut(rest, `<option value="`)
+		if !found {
+			break
+		}
+
+		val, tail, foundEnd := strings.Cut(afterVal, `"`)
+		if !foundEnd {
+			t.Fatal("malformed <option> tag in #vault-exec-op-select")
+		}
+
+		if val == "" {
+			t.Fatal("empty <option> value in #vault-exec-op-select")
+		}
+
+		ops = append(ops, val)
+		rest = tail
+	}
+
+	if len(ops) < 5 {
+		t.Fatalf("expected at least 5 rendered read options in vault.html, got %v", ops)
+	}
+
+	catalog, err := loadGoogleReadCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	policyEngine := &guestCustodyEngine{catalog: catalog}
+	seen := make(map[string]bool, len(ops))
+
+	for _, op := range ops {
+		seen[op] = true
+
+		provider := ProviderGoogle
+		if strings.HasPrefix(op, "m365_") {
+			provider = ProviderM365
+		}
+
+		constraints := map[string]string{
+			custodyConstraintProvider: string(provider),
+			custodyConstraintAccount:  "user@example.test",
+			custodyConstraintTool:     op,
+		}
+		if err := policyEngine.validateReadOpsAndConstraints(provider, "user@example.test", []string{op}, constraints); err != nil {
+			t.Errorf("rendered vault.html option %q (provider %s) rejected by compiled read policy: %v", op, provider, err)
+		}
+	}
+
+	if !seen[toolCalendarListEvents] || !seen[toolM365CalendarEvents] {
+		t.Fatalf("expected %q and %q in vault.html options, got %v", toolCalendarListEvents, toolM365CalendarEvents, ops)
+	}
+
+	// Prove unsupported calendar names remain rejected by compiled policy.
+	if err := policyEngine.validateReadOpsAndConstraints(ProviderGoogle, "user@example.test", []string{"calendar_list"}, map[string]string{
+		custodyConstraintProvider: string(ProviderGoogle),
+		custodyConstraintAccount:  "user@example.test",
+		custodyConstraintTool:     "calendar_list",
+	}); err == nil {
+		t.Fatal("expected unsupported Google op calendar_list to be rejected by compiled policy")
+	}
+
+	if err := policyEngine.validateReadOpsAndConstraints(ProviderM365, "user@example.test", []string{"m365_calendar_list"}, map[string]string{
+		custodyConstraintProvider: string(ProviderM365),
+		custodyConstraintAccount:  "user@example.test",
+		custodyConstraintTool:     "m365_calendar_list",
+	}); err == nil {
+		t.Fatal("expected unsupported M365 op m365_calendar_list to be rejected by compiled policy")
+	}
+}
