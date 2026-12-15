@@ -2107,7 +2107,8 @@ function DocxDiffCard({ omni: omni2, cardProps }) {
   if (Number.isFinite(Number(obj.comments_count)) && Number(obj.comments_count) > 0) {
     metaParts.push(`${Number(obj.comments_count)} comments`);
   }
-  const hasContent = metaParts.length > 0 || diffs.length > 0 || Boolean(relPath) || Boolean(googleDocsLink) || !isError && (validationWarningsCount > 0 || warningsCount > 0);
+  const showWarnings = done && !isError && (validationWarningsCount > 0 || warningsCount > 0);
+  const hasContent = metaParts.length > 0 || diffs.length > 0 || Boolean(relPath) || Boolean(googleDocsLink) || showWarnings;
   return h(
     Card,
     {
@@ -2139,7 +2140,7 @@ function DocxDiffCard({ omni: omni2, cardProps }) {
         )
       )
     ) : !isError && !hasContent ? h("div", { style: styles.muted }, done ? "No document details returned." : "Working on document…") : null,
-    !isError && (validationWarningsCount > 0 || warningsCount > 0) ? h(
+    showWarnings ? h(
       "div",
       { style: styles.actionsRow },
       validationWarningsCount > 0 ? h(Badge, {
@@ -2762,8 +2763,8 @@ function createMailCard() {
               )
             )
           ) : !isError ? h("div", { style: styles.muted }, done ? "No messages found." : "Loading messages…") : null,
-          !isError && truncated && !hasMore ? h("div", { style: styles.muted }, "More results available") : null,
-          !isError && hasMore ? h("div", { style: styles.muted }, "More results available (paginated)") : null
+          done && !isError && truncated && !hasMore ? h("div", { style: styles.muted }, "More results available") : null,
+          done && !isError && hasMore ? h("div", { style: styles.muted }, "More results available (paginated)") : null
         );
       } catch {
         return null;
@@ -2912,23 +2913,29 @@ var NEGATIVE_WRITE_OUTCOMES = /* @__PURE__ */ new Set([
   "denied",
   "aborted"
 ]);
-var TERMINAL_APPROVAL_STATUSES = /* @__PURE__ */ new Set([
-  "expired",
-  "resolved",
-  "allowed",
-  "rejected",
-  "canceled",
-  "cancelled",
-  "denied",
-  "completed",
-  "closed"
+var ACTIVE_APPROVAL_STATUSES = /* @__PURE__ */ new Set([
+  "pending",
+  "waiting",
+  "open"
 ]);
+function isAllowedApprovalStatus(raw) {
+  if (raw === void 0 || raw === null || raw === "") {
+    return true;
+  }
+  if (typeof raw !== "string") {
+    return false;
+  }
+  const normalized = raw.trim().toLowerCase();
+  return normalized === "" || ACTIVE_APPROVAL_STATUSES.has(normalized);
+}
 function resolveWriteOutcome(toolName, data, args, done, isError) {
-  const outcome = firstString(data.outcome).toLowerCase();
-  const hasRawOutcome = data.outcome !== void 0 && data.outcome !== null && data.outcome !== "";
+  const rawOutcome = data.outcome;
+  const outcome = firstString(rawOutcome).toLowerCase();
+  const hasRawOutcome = rawOutcome !== void 0 && rawOutcome !== null && rawOutcome !== "";
   const hasStructuredError = Boolean(data.error);
-  const requestDryRun = args.dry_run === true || args.dry_run === "true";
-  if (outcome === "applied") {
+  const requestDryRun = args.dry_run;
+  const isRequestPreview = requestDryRun === true || requestDryRun === "true";
+  if (rawOutcome === "applied") {
     if (isError || hasStructuredError) {
       return {
         key: "applied_verify",
@@ -2947,7 +2954,7 @@ function resolveWriteOutcome(toolName, data, args, done, isError) {
         needsReconcile: false
       };
     }
-    if (toolName === "workit_apply" && data.dry_run === false && !requestDryRun) {
+    if (toolName === "workit_apply" && data.dry_run === false && requestDryRun === false) {
       return {
         key: "executed",
         label: "Executed",
@@ -2982,7 +2989,7 @@ function resolveWriteOutcome(toolName, data, args, done, isError) {
       needsReconcile: false
     };
   }
-  if (toolName === "workit_apply" && (data.dry_run === true || !done && requestDryRun)) {
+  if (toolName === "workit_apply" && (data.dry_run === true || !done && isRequestPreview)) {
     return {
       key: "dry_run",
       label: "Dry Run",
@@ -3099,12 +3106,10 @@ function resolveAnswerableApproval(safeProps, sessionId, callId) {
     if (!id) {
       continue;
     }
-    if (candidate.answerable !== true || candidate.resolved === true || candidate.answered === true || candidate.expired === true) {
+    if (candidate.answerable !== true || Boolean(candidate.resolved) || Boolean(candidate.answered) || Boolean(candidate.expired)) {
       continue;
     }
-    const status = firstString(candidate.status).toLowerCase();
-    const state = firstString(candidate.state).toLowerCase();
-    if (status && TERMINAL_APPROVAL_STATUSES.has(status) || state && TERMINAL_APPROVAL_STATUSES.has(state)) {
+    if (!isAllowedApprovalStatus(candidate.status) || !isAllowedApprovalStatus(candidate.state)) {
       continue;
     }
     const apprCallId = firstString(

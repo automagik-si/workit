@@ -658,6 +658,23 @@ test('all 6 card families never leak sensitive JSON fields or free-form error te
   assert.ok(!okMailHintText.includes('SYNTHETIC_R3'), `gmail_search must never render free-form hint: ${okMailHintText}`)
   assert.ok(okMailHintText.includes('More results available'), 'truncated gmail_search must render fixed safe summary')
 
+  // R4-3: Running (done: false) mail and DOCX cards must suppress post-completion summaries.
+  const runningMailTruncEl = mailSearchCard.render({
+    tool: 'mcp__workit__gmail_search',
+    call: { name: 'mcp__workit__gmail_search', callId: 'r4-mail-run-trunc', isError: false },
+    sessionId: 'sess-r4',
+    done: false,
+    content: JSON.stringify({
+      truncated: true,
+      has_more: true,
+      hint: syntheticR3Diagnostic,
+    }),
+  })
+  const runningMailTruncText = host.flattenText(runningMailTruncEl)
+  assert.ok(runningMailTruncText.includes('Running'), 'in-flight mail search must show Running')
+  assert.ok(!runningMailTruncText.includes('More results available'), 'running mail search must suppress truncation/pagination summaries')
+  assert.ok(!runningMailTruncText.includes('SYNTHETIC_R3'))
+
   const failedInspectWarnEl = docxInspectCard.render({
     tool: 'mcp__workit__workit_docx_inspect',
     call: { name: 'mcp__workit__workit_docx_inspect', callId: 'r3-inspect-err', isError: true },
@@ -717,6 +734,35 @@ test('all 6 card families never leak sensitive JSON fields or free-form error te
   const okReplaceWarnText = host.flattenText(okReplaceWarnEl)
   assert.ok(!okReplaceWarnText.includes('SYNTHETIC_R3'), `workit_docx_track_replace must never render free-form validation_warnings: ${okReplaceWarnText}`)
   assert.ok(okReplaceWarnText.includes('2 validation warnings'), `workit_docx_track_replace must render safe validation warning count badge: ${okReplaceWarnText}`)
+
+  const runningInspectWarnEl = docxInspectCard.render({
+    tool: 'mcp__workit__workit_docx_inspect',
+    call: { name: 'mcp__workit__workit_docx_inspect', callId: 'r4-inspect-run', isError: false },
+    sessionId: 'sess-r4',
+    done: false,
+    content: JSON.stringify({
+      warnings: [syntheticR3Diagnostic],
+    }),
+  })
+  const runningInspectWarnText = host.flattenText(runningInspectWarnEl)
+  assert.ok(runningInspectWarnText.includes('Running'), 'running workit_docx_inspect must show Running')
+  assert.ok(runningInspectWarnText.includes('Working on document…'), 'running workit_docx_inspect without non-warning content must keep loading state')
+  assert.ok(!runningInspectWarnText.includes('warning'), 'running workit_docx_inspect must suppress warning count badge')
+  assert.ok(!runningInspectWarnText.includes('SYNTHETIC_R3'))
+
+  const runningReplaceWarnEl = docxReplaceCard.render({
+    tool: 'mcp__workit__workit_docx_track_replace',
+    call: { name: 'mcp__workit__workit_docx_track_replace', callId: 'r4-replace-run', isError: false },
+    sessionId: 'sess-r4',
+    done: false,
+    content: JSON.stringify({
+      validation_warnings: [syntheticR3Diagnostic, 'second warning'],
+    }),
+  })
+  const runningReplaceWarnText = host.flattenText(runningReplaceWarnEl)
+  assert.ok(runningReplaceWarnText.includes('Running'), 'running workit_docx_track_replace must show Running')
+  assert.ok(!runningReplaceWarnText.includes('warning'), 'running workit_docx_track_replace must suppress validation warning badge')
+  assert.ok(!runningReplaceWarnText.includes('SYNTHETIC_R3'))
 })
 
 test('write card honors 2-arg actions.send, reject on answerApproval, affirmative success evidence, and real DSH getters', async () => {
@@ -913,6 +959,13 @@ test('write card honors 2-arg actions.send, reject on answerApproval, affirmativ
     { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', status: 'denied', answerable: true },
     { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', status: 'completed', answerable: true },
     { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', status: 'closed', answerable: true },
+    // R4-2: explicit active allowlist rejects answered/approved/unknown in both status and state
+    { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', status: 'answered', answerable: true },
+    { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', status: 'approved', answerable: true },
+    { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', state: 'answered', answerable: true },
+    { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', state: 'approved', answerable: true },
+    { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', status: 'pending', state: 'answered', answerable: true },
+    { id: 'appr-77', callId: 'call-appr-1', sessionId: 'sess-A', status: 'archived', answerable: true },
   ]
   for (const approval of nonAnswerableApprovals) {
     const blockedApprovalEl = card.render({
@@ -974,6 +1027,26 @@ test('write card honors 2-arg actions.send, reject on answerApproval, affirmativ
     { id: 'appr-77', choice: 'reject' },
   ])
 
+  for (const activeApproval of [
+    { id: 'appr-78', callId: 'call-appr-1', sessionId: 'sess-A', answerable: true },
+    { id: 'appr-79', callId: 'call-appr-1', sessionId: 'sess-A', status: 'waiting', answerable: true },
+    { id: 'appr-80', callId: 'call-appr-1', sessionId: 'sess-A', state: 'open', answerable: true },
+  ]) {
+    const activeEl = card.render({
+      tool: 'mcp__workit__gmail_send',
+      call: { name: 'mcp__workit__gmail_send', callId: 'call-appr-1' },
+      sessionId: 'sess-A',
+      approval: activeApproval,
+      done: false,
+      actions: { answerApproval() {} },
+    })
+    assert.equal(
+      host.collectElements(activeEl, (el) => el.type === 'button').length,
+      2,
+      `active approval ${JSON.stringify(activeApproval)} must render Allow and Reject buttons`,
+    )
+  }
+
   // Finding 3: Affirmative success evidence required — empty, malformed, {}, unknown outcome,
   // dry_run: true with missing response, or done: false with outcome: 'applied' must NEVER show Executed!
   const nonExecutedCases = [
@@ -981,7 +1054,13 @@ test('write card honors 2-arg actions.send, reject on answerApproval, affirmativ
     { tool: 'mcp__workit__workit_apply', done: true, content: '', argValue: { op: 'docs.documents.batchUpdate', dry_run: true }, expectNot: 'Executed', expectHas: 'Unverified' },
     { tool: 'mcp__workit__workit_apply', done: true, content: '{}', argValue: { op: 'docs.documents.batchUpdate', dry_run: false }, expectNot: 'Executed', expectHas: 'Unverified' },
     { tool: 'mcp__workit__workit_apply', done: true, content: '{malformed', argValue: { op: 'docs.documents.batchUpdate', dry_run: false }, expectNot: 'Executed', expectHas: 'Unverified' },
-    // R3-2: strict affirmative live-write evidence (reject missing/non-boolean dry_run, conflicting request dry_run, negative/unrecognized outcomes, and weak boolean/event_id markers)
+    // R3-2 + R4-1: strict affirmative live-write evidence (exact raw outcome === 'applied', boolean data.dry_run === false,
+    // explicit boolean request dry_run === false; reject casing/whitespace, non-boolean/missing dry_run, negative/unrecognized outcomes)
+    { tool: 'mcp__workit__workit_apply', done: true, content: JSON.stringify({ dry_run: false, outcome: 'APPLIED' }), argValue: { op: 'docs.documents.batchUpdate', dry_run: false }, expectNot: 'Executed', expectHas: 'Unverified' },
+    { tool: 'mcp__workit__workit_apply', done: true, content: JSON.stringify({ dry_run: false, outcome: ' applied ' }), argValue: { op: 'docs.documents.batchUpdate', dry_run: false }, expectNot: 'Executed', expectHas: 'Unverified' },
+    { tool: 'mcp__workit__workit_apply', done: true, content: JSON.stringify({ dry_run: false, outcome: 'applied' }), argValue: { op: 'docs.documents.batchUpdate', dry_run: 'TRUE' }, expectNot: 'Executed', expectHas: 'Unverified' },
+    { tool: 'mcp__workit__workit_apply', done: true, content: JSON.stringify({ dry_run: false, outcome: 'applied' }), argValue: { op: 'docs.documents.batchUpdate', dry_run: 1 }, expectNot: 'Executed', expectHas: 'Unverified' },
+    { tool: 'mcp__workit__workit_apply', done: true, content: JSON.stringify({ dry_run: false, outcome: 'applied' }), argValue: { op: 'docs.documents.batchUpdate' }, expectNot: 'Executed', expectHas: 'Unverified' },
     { tool: 'mcp__workit__workit_apply', done: true, content: JSON.stringify({ outcome: 'applied', dry_run: 'true' }), argValue: { op: 'docs.documents.batchUpdate' }, expectNot: 'Executed', expectHas: 'Unverified' },
     { tool: 'mcp__workit__workit_apply', done: true, content: JSON.stringify({ outcome: 'applied' }), argValue: { op: 'docs.documents.batchUpdate' }, expectNot: 'Executed', expectHas: 'Unverified' },
     { tool: 'mcp__workit__workit_apply', done: true, content: JSON.stringify({ outcome: 'applied', dry_run: false }), argValue: { op: 'docs.documents.batchUpdate', dry_run: true }, expectNot: 'Executed', expectHas: 'Unverified' },

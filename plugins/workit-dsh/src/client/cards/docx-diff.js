@@ -424,12 +424,13 @@ function DocxDiffCard({ omni, cardProps }) {
     metaParts.push(`${Number(obj.comments_count)} comments`)
   }
 
+  const showWarnings = done && !isError && (validationWarningsCount > 0 || warningsCount > 0)
   const hasContent =
     metaParts.length > 0 ||
     diffs.length > 0 ||
     Boolean(relPath) ||
     Boolean(googleDocsLink) ||
-    (!isError && (validationWarningsCount > 0 || warningsCount > 0))
+    showWarnings
 
   return h(
     Card,
@@ -476,7 +477,7 @@ function DocxDiffCard({ omni, cardProps }) {
       : !isError && !hasContent
         ? h('div', { style: styles.muted }, done ? 'No document details returned.' : 'Working on document…')
         : null,
-    !isError && (validationWarningsCount > 0 || warningsCount > 0)
+    showWarnings
       ? h(
           'div',
           { style: styles.actionsRow },

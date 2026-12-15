@@ -181,26 +181,33 @@ const NEGATIVE_WRITE_OUTCOMES = new Set([
   'aborted',
 ])
 
-const TERMINAL_APPROVAL_STATUSES = new Set([
-  'expired',
-  'resolved',
-  'allowed',
-  'rejected',
-  'canceled',
-  'cancelled',
-  'denied',
-  'completed',
-  'closed',
+const ACTIVE_APPROVAL_STATUSES = new Set([
+  'pending',
+  'waiting',
+  'open',
 ])
 
+function isAllowedApprovalStatus(raw) {
+  if (raw === undefined || raw === null || raw === '') {
+    return true
+  }
+  if (typeof raw !== 'string') {
+    return false
+  }
+  const normalized = raw.trim().toLowerCase()
+  return normalized === '' || ACTIVE_APPROVAL_STATUSES.has(normalized)
+}
+
 function resolveWriteOutcome(toolName, data, args, done, isError) {
-  const outcome = firstString(data.outcome).toLowerCase()
-  const hasRawOutcome = data.outcome !== undefined && data.outcome !== null && data.outcome !== ''
+  const rawOutcome = data.outcome
+  const outcome = firstString(rawOutcome).toLowerCase()
+  const hasRawOutcome = rawOutcome !== undefined && rawOutcome !== null && rawOutcome !== ''
   const hasStructuredError = Boolean(data.error)
-  const requestDryRun = args.dry_run === true || args.dry_run === 'true'
+  const requestDryRun = args.dry_run
+  const isRequestPreview = requestDryRun === true || requestDryRun === 'true'
 
   // Precedence 1: definitive `applied` outcome (never invert to Failed even if response read failed).
-  if (outcome === 'applied') {
+  if (rawOutcome === 'applied') {
     if (isError || hasStructuredError) {
       return {
         key: 'applied_verify',
@@ -219,7 +226,7 @@ function resolveWriteOutcome(toolName, data, args, done, isError) {
         needsReconcile: false,
       }
     }
-    if (toolName === 'workit_apply' && data.dry_run === false && !requestDryRun) {
+    if (toolName === 'workit_apply' && data.dry_run === false && requestDryRun === false) {
       return {
         key: 'executed',
         label: 'Executed',
@@ -260,7 +267,7 @@ function resolveWriteOutcome(toolName, data, args, done, isError) {
   }
 
   // Precedence 4: workit_apply dry-run preview (only workit_apply supports dry_run).
-  if (toolName === 'workit_apply' && (data.dry_run === true || (!done && requestDryRun))) {
+  if (toolName === 'workit_apply' && (data.dry_run === true || (!done && isRequestPreview))) {
     return {
       key: 'dry_run',
       label: 'Dry Run',
@@ -397,18 +404,13 @@ function resolveAnswerableApproval(safeProps, sessionId, callId) {
     }
     if (
       candidate.answerable !== true ||
-      candidate.resolved === true ||
-      candidate.answered === true ||
-      candidate.expired === true
+      Boolean(candidate.resolved) ||
+      Boolean(candidate.answered) ||
+      Boolean(candidate.expired)
     ) {
       continue
     }
-    const status = firstString(candidate.status).toLowerCase()
-    const state = firstString(candidate.state).toLowerCase()
-    if (
-      (status && TERMINAL_APPROVAL_STATUSES.has(status)) ||
-      (state && TERMINAL_APPROVAL_STATUSES.has(state))
-    ) {
+    if (!isAllowedApprovalStatus(candidate.status) || !isAllowedApprovalStatus(candidate.state)) {
       continue
     }
     const apprCallId = firstString(

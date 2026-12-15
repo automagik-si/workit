@@ -201,10 +201,10 @@ export function createMailCard() {
             : !isError
               ? h('div', { style: styles.muted }, done ? 'No messages found.' : 'Loading messages…')
               : null,
-          !isError && truncated && !hasMore
+          done && !isError && truncated && !hasMore
             ? h('div', { style: styles.muted }, 'More results available')
             : null,
-          !isError && hasMore
+          done && !isError && hasMore
             ? h('div', { style: styles.muted }, 'More results available (paginated)')
             : null,
         )
