@@ -42,6 +42,83 @@ func TestResolveGoogleConnectionScopesGmailAndContacts(t *testing.T) {
 	}
 }
 
+func TestWorkitConnectProvider_SchemaMatchesDefaultAndReadonlySemantics(t *testing.T) {
+	t.Parallel()
+
+	// 1. Runtime distinction:
+	//    - omitted services + omitted readonly -> defaults to drive_file (write-capable drive.file scope)
+	//    - omitted services + explicit readonly=true -> conflicts with default drive_file
+	//    - services=["drive"] + explicit readonly=true -> read-only drive.readonly scope
+	defaultScopes, err := resolveGoogleConnectionScopes(nil, nil)
+	if err != nil {
+		t.Fatalf("resolveGoogleConnectionScopes(nil, nil) unexpected error: %v", err)
+	}
+
+	if !slices.Contains(defaultScopes, googleDriveFileScope) {
+		t.Fatalf("expected omitted services/readonly to include %q, got %v", googleDriveFileScope, defaultScopes)
+	}
+
+	readOnly := true
+	if _, conflictErr := resolveGoogleConnectionScopes(nil, &readOnly); !errors.Is(conflictErr, errDriveFileReadonlyConflict) {
+		t.Fatalf("resolveGoogleConnectionScopes(nil, true) err = %v, want %v", conflictErr, errDriveFileReadonlyConflict)
+	}
+
+	driveReadOnlyScopes, err := resolveGoogleConnectionScopes([]string{"drive"}, &readOnly)
+	if err != nil {
+		t.Fatalf("resolveGoogleConnectionScopes([drive], true) unexpected error: %v", err)
+	}
+
+	if !slices.Contains(driveReadOnlyScopes, "https://www.googleapis.com/auth/drive.readonly") ||
+		slices.Contains(driveReadOnlyScopes, googleDriveFileScope) {
+		t.Fatalf("unexpected read-only drive scopes: %v", driveReadOnlyScopes)
+	}
+
+	// 2. Tool schema descriptions must accurately reflect this runtime distinction.
+	reg, err := newToolRegistry(false, testMasterKey(t), time.Now, nil, nil)
+	if err != nil {
+		t.Fatalf("newToolRegistry: %v", err)
+	}
+
+	var connectDef *mcpToolDefinition
+
+	for i := range reg.defs {
+		if reg.defs[i].Name == "workit_connect_provider" {
+			connectDef = &reg.defs[i]
+			break
+		}
+	}
+
+	if connectDef == nil {
+		t.Fatal("workit_connect_provider definition not found")
+	}
+
+	props, ok := connectDef.InputSchema["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("workit_connect_provider properties = %T, want map[string]any", connectDef.InputSchema["properties"])
+	}
+
+	servicesDesc, _ := props["services"].(map[string]any)["description"].(string)
+	readonlyDesc, _ := props["readonly"].(map[string]any)["description"].(string)
+
+	const wantReadOnlyExample = `{"provider":"google","services":["drive"],"readonly":true}`
+
+	if strings.Contains(strings.ToLower(readonlyDesc), "defaults to true when omitted") {
+		t.Fatalf("readonly description must not claim omitted readonly defaults to true: %q", readonlyDesc)
+	}
+
+	for _, wantSubstr := range []string{"drive_file", "drive.file", "omitted", "true", wantReadOnlyExample} {
+		if !strings.Contains(readonlyDesc, wantSubstr) {
+			t.Errorf("readonly description missing %q: %q", wantSubstr, readonlyDesc)
+		}
+	}
+
+	for _, wantSubstr := range []string{"drive_file", "drive.file", "readonly=true", wantReadOnlyExample} {
+		if !strings.Contains(servicesDesc, wantSubstr) {
+			t.Errorf("services description missing %q: %q", wantSubstr, servicesDesc)
+		}
+	}
+}
+
 func completeBeginFlow(
 	t *testing.T,
 	srv *Server,

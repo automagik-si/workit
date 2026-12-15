@@ -670,6 +670,12 @@ func TestWorkitRead_SealedCursorRoundTripAndSecurityRejections(t *testing.T) {
 		t.Fatalf("expected auto-preserved nextPageToken in fields, got %q", gotFields)
 	}
 
+	if p1Data, ok := env1.Results[0].Data.(map[string]any); ok {
+		if _, dup := p1Data["nextPageToken"]; dup {
+			t.Fatalf("expected raw nextPageToken stripped from data when not explicitly requested, got %+v", p1Data)
+		}
+	}
+
 	cursor := env1.Results[0].NextCursor
 
 	// Page 2 succeeds with matching args/fields/tenant/op.
@@ -1278,5 +1284,258 @@ func TestWorkitRead_PeopleMasksAndRuntimeRequiredParams(t *testing.T) {
 
 	if hits := upstreamHits.Load(); hits != 12 {
 		t.Fatalf("expected 12 upstream hits across satisfied batches, got %d", hits)
+	}
+}
+
+func TestWorkitRead_DeduplicatesNextPageTokenWhenNotExplicitlyRequested(t *testing.T) {
+	t.Parallel()
+
+	var (
+		fieldsMu       sync.Mutex
+		capturedFields []string
+	)
+
+	h := newCatalogTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.URL.Path == "/token" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "at",
+				"token_type":   "Bearer",
+				"expires_in":   3600,
+			})
+
+			return
+		}
+
+		if r.URL.Path == "/gmail/v1/users/me/messages" {
+			fieldsMu.Lock()
+
+			capturedFields = append(capturedFields, r.URL.Query().Get("fields"))
+
+			fieldsMu.Unlock()
+
+			switch r.URL.Query().Get("pageToken") {
+			case "":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"messages":        []map[string]any{{"id": "m1", "threadId": "t1"}},
+					"items":           []map[string]any{{"nextPageToken": "nested-keep"}},
+					"myNextPageToken": "unrelated-keep",
+					"nextPageToken":   "tok-page-2",
+				})
+			case "tok-page-2":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"messages":      []map[string]any{{"id": "m2", "threadId": "t2"}},
+					"nextPageToken": "tok-page-3",
+				})
+			case "tok-page-3":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"messages": []map[string]any{{"id": "m3", "threadId": "t3"}},
+				})
+			default:
+				http.Error(w, "unexpected pageToken", http.StatusBadRequest)
+			}
+
+			return
+		}
+
+		http.NotFound(w, r)
+	})
+
+	h.seedGoogle(t, "alice", "alice@example.com", []string{"https://www.googleapis.com/auth/gmail.readonly"})
+	tok := mintTestDirectToken(t, h.priv, "alice", DefaultResourceURL, "workit:read")
+	sess := initializeTestSession(t, h.srv, tok)
+
+	// 1. Omitted fields -> next_cursor returned AND data has NO nextPageToken.
+	omittedEnv := decodeReadEnvelope(t, callMCPTool(t, h.srv, tok, sess, "workit_read", map[string]any{
+		"calls": []map[string]any{
+			{"id": "omitted", "op": "gmail.users.messages.list", "args": map[string]any{"maxResults": 1}},
+		},
+	}))
+
+	omittedRes := omittedEnv.Results[0]
+	if omittedRes.Error != nil || omittedRes.Complete || omittedRes.NextCursor == "" {
+		t.Fatalf("omitted fields: expected incomplete result with next_cursor, got %+v", omittedRes)
+	}
+
+	omittedData := omittedRes.Data.(map[string]any)
+	if _, hasRaw := omittedData["nextPageToken"]; hasRaw {
+		t.Fatalf("omitted fields: expected raw nextPageToken stripped from data, got %+v", omittedData)
+	}
+
+	// 2. Projected fields without nextPageToken -> upstream receives auto-injected nextPageToken,
+	//    next_cursor is returned, AND raw nextPageToken is stripped from data.
+	fieldsMu.Lock()
+	capturedFields = nil
+
+	fieldsMu.Unlock()
+
+	projEnv := decodeReadEnvelope(t, callMCPTool(t, h.srv, tok, sess, "workit_read", map[string]any{
+		"calls": []map[string]any{
+			{
+				"id":     "proj",
+				"op":     "gmail.users.messages.list",
+				"args":   map[string]any{"q": "label:inbox", "maxResults": 1},
+				"fields": "messages(id,threadId)",
+			},
+		},
+	}))
+
+	projRes := projEnv.Results[0]
+	if projRes.Error != nil || projRes.Complete || projRes.NextCursor == "" {
+		t.Fatalf("projected fields: expected incomplete result with next_cursor, got %+v", projRes)
+	}
+
+	projData := projRes.Data.(map[string]any)
+	if _, hasRaw := projData["nextPageToken"]; hasRaw {
+		t.Fatalf("projected fields: expected raw nextPageToken stripped from data, got %+v", projData)
+	}
+
+	fieldsMu.Lock()
+
+	gotProjFields := append([]string(nil), capturedFields...)
+
+	fieldsMu.Unlock()
+
+	if len(gotProjFields) != 1 || gotProjFields[0] != "nextPageToken,messages(id,threadId)" {
+		t.Fatalf("projected fields: expected upstream fields nextPageToken,messages(id,threadId), got %v", gotProjFields)
+	}
+
+	// 5. Verify next_cursor round-trips cleanly onto page 2 (still strips raw nextPageToken) and page 3 (complete).
+	page2Env := decodeReadEnvelope(t, callMCPTool(t, h.srv, tok, sess, "workit_read", map[string]any{
+		"calls": []map[string]any{
+			{
+				"id":     "proj-p2",
+				"op":     "gmail.users.messages.list",
+				"args":   map[string]any{"q": "label:inbox", "maxResults": 1},
+				"fields": "messages(id,threadId)",
+				"cursor": projRes.NextCursor,
+			},
+		},
+	}))
+
+	page2Res := page2Env.Results[0]
+	if page2Res.Error != nil || page2Res.Complete || page2Res.NextCursor == "" {
+		t.Fatalf("page 2: expected incomplete result with next_cursor, got %+v", page2Res)
+	}
+
+	page2Data := page2Res.Data.(map[string]any)
+	if _, hasRaw := page2Data["nextPageToken"]; hasRaw {
+		t.Fatalf("page 2: expected raw nextPageToken stripped from data, got %+v", page2Data)
+	}
+
+	page3Env := decodeReadEnvelope(t, callMCPTool(t, h.srv, tok, sess, "workit_read", map[string]any{
+		"calls": []map[string]any{
+			{
+				"id":     "proj-p3",
+				"op":     "gmail.users.messages.list",
+				"args":   map[string]any{"q": "label:inbox", "maxResults": 1},
+				"fields": "messages(id,threadId)",
+				"cursor": page2Res.NextCursor,
+			},
+		},
+	}))
+
+	page3Res := page3Env.Results[0]
+	if page3Res.Error != nil || !page3Res.Complete || page3Res.NextCursor != "" {
+		t.Fatalf("page 3: expected complete final page, got %+v", page3Res)
+	}
+
+	// 3. Explicit nextPageToken in fields -> BOTH next_cursor AND data["nextPageToken"] preserved.
+	for _, explicitSpec := range []string{"nextPageToken,messages(id)", "messages(id), nextPageToken", "nextPageToken"} {
+		explicitEnv := decodeReadEnvelope(t, callMCPTool(t, h.srv, tok, sess, "workit_read", map[string]any{
+			"calls": []map[string]any{
+				{
+					"id":     "explicit",
+					"op":     "gmail.users.messages.list",
+					"args":   map[string]any{"maxResults": 1},
+					"fields": explicitSpec,
+				},
+			},
+		}))
+
+		res := explicitEnv.Results[0]
+		if res.Error != nil || res.Complete || res.NextCursor == "" {
+			t.Fatalf("explicit %q: expected next_cursor, got %+v", explicitSpec, res)
+		}
+
+		data := res.Data.(map[string]any)
+		if data["nextPageToken"] != "tok-page-2" {
+			t.Fatalf("explicit %q: expected raw nextPageToken preserved in data, got %+v", explicitSpec, data)
+		}
+	}
+
+	// 4. False substring, nested field, slash sub-selector, and wildcard "*" still strip top-level nextPageToken
+	//    while leaving unrelated/nested fields intact.
+	for _, tc := range []struct {
+		name         string
+		fields       string
+		wantUpstream string
+	}{
+		{
+			name:         "substring",
+			fields:       "myNextPageToken,messages(id)",
+			wantUpstream: "nextPageToken,myNextPageToken,messages(id)",
+		},
+		{
+			name:         "nested_parens",
+			fields:       "items(nextPageToken),messages(id)",
+			wantUpstream: "nextPageToken,items(nextPageToken),messages(id)",
+		},
+		{
+			name:         "nested_slash",
+			fields:       "items/nextPageToken,messages(id)",
+			wantUpstream: "nextPageToken,items/nextPageToken,messages(id)",
+		},
+		{
+			name:         "wildcard",
+			fields:       "*",
+			wantUpstream: "*",
+		},
+	} {
+		fieldsMu.Lock()
+		capturedFields = nil
+
+		fieldsMu.Unlock()
+
+		env := decodeReadEnvelope(t, callMCPTool(t, h.srv, tok, sess, "workit_read", map[string]any{
+			"calls": []map[string]any{
+				{
+					"id":     tc.name,
+					"op":     "gmail.users.messages.list",
+					"args":   map[string]any{"maxResults": 1},
+					"fields": tc.fields,
+				},
+			},
+		}))
+
+		res := env.Results[0]
+		if res.Error != nil || res.Complete || res.NextCursor == "" {
+			t.Fatalf("%s: expected next_cursor, got %+v", tc.name, res)
+		}
+
+		data := res.Data.(map[string]any)
+		if _, hasRaw := data["nextPageToken"]; hasRaw {
+			t.Fatalf("%s: expected top-level nextPageToken stripped, got %+v", tc.name, data)
+		}
+
+		if data["myNextPageToken"] != "unrelated-keep" {
+			t.Fatalf("%s: expected unrelated myNextPageToken untouched, got %+v", tc.name, data)
+		}
+
+		nestedItems := data["items"].([]any)
+		if nestedItems[0].(map[string]any)["nextPageToken"] != "nested-keep" {
+			t.Fatalf("%s: expected nested items[0].nextPageToken untouched, got %+v", tc.name, data)
+		}
+
+		fieldsMu.Lock()
+
+		gotUp := append([]string(nil), capturedFields...)
+
+		fieldsMu.Unlock()
+
+		if len(gotUp) != 1 || gotUp[0] != tc.wantUpstream {
+			t.Fatalf("%s: upstream fields = %v, want [%q]", tc.name, gotUp, tc.wantUpstream)
+		}
 	}
 }

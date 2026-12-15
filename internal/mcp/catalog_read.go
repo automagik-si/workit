@@ -67,8 +67,8 @@ Canonical read ops across all 8 services:
 - Tasks: tasks.tasklists.list, tasks.tasks.list
 - People: people.people.connections.list, people.people.searchContacts, people.people.get
 
-Options per call: fields (Google partial response projection), cursor (sealed next_cursor for paging), decode (default true on Gmail get ops for decoded headers/body/attachments).
-Example: {"calls":[{"id":"m1","op":"gmail.users.messages.list","args":{"q":"newer_than:7d","maxResults":10},"fields":"nextPageToken,messages(id,threadId)"}]}`
+Options per call: fields (Google partial response projection; pagination cursors are returned automatically in next_cursor without requesting nextPageToken), cursor (sealed next_cursor for paging), decode (default true on Gmail get ops for decoded headers/body/attachments).
+Example: {"calls":[{"id":"m1","op":"gmail.users.messages.list","args":{"q":"newer_than:7d","maxResults":10},"fields":"messages(id,threadId)"}]}`
 
 type artifactRef struct {
 	Schema            string `json:"schema"`
@@ -413,17 +413,18 @@ func (r *toolRegistry) toolWorkitDescribe(ctx context.Context, claims TokenClaim
 }
 
 type preparedReadCall struct {
-	index        int
-	req          readCallRequest
-	op           *catalogOp
-	finalURL     string
-	argsHash     string
-	normFields   string
-	argsSummary  string
-	cursorToken  string
-	decodeGmail  bool
-	allowedHost  string
-	allowedProto string
+	index             int
+	req               readCallRequest
+	op                *catalogOp
+	finalURL          string
+	argsHash          string
+	normFields        string
+	explicitPageToken bool
+	argsSummary       string
+	cursorToken       string
+	decodeGmail       bool
+	allowedHost       string
+	allowedProto      string
 }
 
 func (r *toolRegistry) toolWorkitRead(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
@@ -563,6 +564,7 @@ func (r *toolRegistry) prepareReadCall(
 
 	normFields := strings.TrimSpace(call.Fields)
 	effectiveFields := normFields
+	explicitPageToken := false
 
 	if normFields == "" && op.RequiresFields {
 		return preparedReadCall{}, &readCallError{
@@ -590,6 +592,7 @@ func (r *toolRegistry) prepareReadCall(
 		}
 
 		if op.isPaginated() && op.NextPageTokenField != "" {
+			explicitPageToken = hasTopLevelField(normFields, op.NextPageTokenField)
 			effectiveFields = ensureNextPageTokenField(normFields, op.NextPageTokenField)
 		}
 	}
@@ -679,17 +682,18 @@ func (r *toolRegistry) prepareReadCall(
 	decodeGmail := call.Decode == nil || *call.Decode
 
 	return preparedReadCall{
-		index:        idx,
-		req:          call,
-		op:           op,
-		finalURL:     finalURL,
-		argsHash:     argsHash,
-		normFields:   normFields,
-		argsSummary:  summarizeArgs(canonicalArgs),
-		cursorToken:  cursorToken,
-		decodeGmail:  decodeGmail,
-		allowedHost:  parsedHost,
-		allowedProto: parsedScheme,
+		index:             idx,
+		req:               call,
+		op:                op,
+		finalURL:          finalURL,
+		argsHash:          argsHash,
+		normFields:        normFields,
+		explicitPageToken: explicitPageToken,
+		argsSummary:       summarizeArgs(canonicalArgs),
+		cursorToken:       cursorToken,
+		decodeGmail:       decodeGmail,
+		allowedHost:       parsedHost,
+		allowedProto:      parsedScheme,
 	}, nil
 }
 
@@ -890,6 +894,10 @@ func (r *toolRegistry) executeReadCall(
 			if sealErr == nil {
 				res.NextCursor = sealed
 				res.Complete = false
+
+				if !p.explicitPageToken {
+					delete(dataMap, p.op.NextPageTokenField)
+				}
 			}
 		}
 	}
@@ -1353,14 +1361,13 @@ func isValidFieldsSpec(spec string) bool {
 	return depth == 0
 }
 
-func ensureNextPageTokenField(fields, tokenField string) string {
+func hasTopLevelField(fields, target string) bool {
+	if fields == "" || target == "" {
+		return false
+	}
+
 	depth := 0
 	start := 0
-
-	checkPart := func(part string) bool {
-		trimmed := strings.TrimSpace(part)
-		return trimmed == tokenField || trimmed == "*"
-	}
 
 	for i := 0; i < len(fields); i++ {
 		switch fields[i] {
@@ -1370,8 +1377,8 @@ func ensureNextPageTokenField(fields, tokenField string) string {
 			depth--
 		case ',':
 			if depth == 0 {
-				if checkPart(fields[start:i]) {
-					return fields
+				if strings.TrimSpace(fields[start:i]) == target {
+					return true
 				}
 
 				start = i + 1
@@ -1379,7 +1386,11 @@ func ensureNextPageTokenField(fields, tokenField string) string {
 		}
 	}
 
-	if checkPart(fields[start:]) {
+	return strings.TrimSpace(fields[start:]) == target
+}
+
+func ensureNextPageTokenField(fields, tokenField string) string {
+	if hasTopLevelField(fields, tokenField) || hasTopLevelField(fields, "*") {
 		return fields
 	}
 

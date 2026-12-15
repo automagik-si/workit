@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/mail"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/api/calendar/v3"
@@ -22,12 +24,16 @@ import (
 )
 
 const (
-	maxDriveReadBytes      = 1 << 20
-	maxGmailGetHTTPBytes   = 1 << 20
-	defaultToolListLimit   = 10
-	maxToolListLimit       = 100
-	defaultGoogleExportDoc = "text/plain"
-	defaultGoogleExportCSV = "text/csv"
+	maxDriveReadBytes          = 1 << 20
+	maxGmailGetHTTPBytes       = 1 << 20
+	defaultToolListLimit       = 10
+	maxToolListLimit           = 100
+	maxGmailSearchResults      = 25
+	gmailSearchMetadataWorkers = 4
+	defaultGoogleExportDoc     = "text/plain"
+	defaultGoogleExportCSV     = "text/csv"
+	descGoogleAccount          = "Optional connected Google account email (for example \"user@example.com\"). Required only when more than one Google account is connected; defaults to the sole connected Google account."
+	descM365Account            = "Optional connected Microsoft 365 account email (for example \"user@contoso.com\"). Required only when more than one Microsoft 365 account is connected; defaults to the sole connected Microsoft 365 account."
 )
 
 var (
@@ -37,14 +43,31 @@ var (
 	errInvalidToolArgs   = errors.New("mcp: invalid tool arguments")
 )
 
+type mcpToolAnnotations struct {
+	ReadOnlyHint    *bool `json:"readOnlyHint,omitempty"`    //nolint:tagliatelle // MCP 2025-03-26 schema.
+	DestructiveHint *bool `json:"destructiveHint,omitempty"` //nolint:tagliatelle // MCP 2025-03-26 schema.
+	IdempotentHint  *bool `json:"idempotentHint,omitempty"`  //nolint:tagliatelle // MCP 2025-03-26 schema.
+	OpenWorldHint   *bool `json:"openWorldHint,omitempty"`   //nolint:tagliatelle // MCP 2025-03-26 schema.
+}
+
+func toolAnnotations(readOnly, destructive, idempotent, openWorld bool) *mcpToolAnnotations {
+	return &mcpToolAnnotations{
+		ReadOnlyHint:    &readOnly,
+		DestructiveHint: &destructive,
+		IdempotentHint:  &idempotent,
+		OpenWorldHint:   &openWorld,
+	}
+}
+
 type mcpToolDefinition struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"` //nolint:tagliatelle // MCP 2025-03-26 schema.
-	Requires    string         `json:"-"`
-	IsWrite     bool           `json:"-"`
-	Core        bool           `json:"-"`
-	Provider    Provider       `json:"-"`
+	Name        string              `json:"name"`
+	Description string              `json:"description"`
+	InputSchema map[string]any      `json:"inputSchema"` //nolint:tagliatelle // MCP 2025-03-26 schema.
+	Annotations *mcpToolAnnotations `json:"annotations,omitempty"`
+	Requires    string              `json:"-"`
+	IsWrite     bool                `json:"-"`
+	Core        bool                `json:"-"`
+	Provider    Provider            `json:"-"`
 }
 
 type mcpToolContent struct {
@@ -103,7 +126,10 @@ func newToolRegistry(
 	googleEnabled := reg.providerConfigured(ProviderGoogle)
 	m365Enabled := reg.providerConfigured(ProviderM365)
 
-	connectProviderSchema := map[string]any{"type": "string"}
+	connectProviderSchema := map[string]any{
+		"type":        paramTypeString,
+		"description": "Workspace provider to connect (accepted values depend on server configuration, for example \"google\" or \"m365\").",
+	}
 	configuredProviders := make([]string, 0, 2)
 
 	if googleEnabled {
@@ -123,6 +149,7 @@ func newToolRegistry(
 			Name:        "workit_connection_status",
 			Description: connectionStatusToolDescription(googleEnabled, m365Enabled),
 			InputSchema: emptyObjectSchema(),
+			Annotations: toolAnnotations(true, false, true, false),
 			Requires:    scopeRead,
 			Core:        true,
 		},
@@ -131,9 +158,17 @@ func newToolRegistry(
 			Description: connectProviderToolDescription(googleEnabled, m365Enabled),
 			InputSchema: objectSchema(map[string]any{
 				"provider": connectProviderSchema,
-				"services": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"readonly": map[string]any{"type": "boolean"},
+				"services": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": paramTypeString},
+					"description": "Optional list of Google service names to authorize (for example [\"gmail\", \"drive\", \"calendar\"] or [\"drive_file\"]). Defaults to [\"drive_file\"] (write-capable drive.file scope) for Google when omitted, which conflicts with explicit readonly=true; for read-only Google access pass read-only services such as {\"provider\":\"google\",\"services\":[\"drive\"],\"readonly\":true}. Ignored for read-only Microsoft 365.",
+				},
+				"readonly": map[string]any{
+					"type":        paramTypeBoolean,
+					"description": "Controls Google OAuth scope mode. When omitted, standard Google services (such as \"drive\", \"gmail\", \"calendar\") use read-only scopes, while omitted services or \"drive_file\" request the write-capable drive.file scope. When explicitly true, enforces strictly read-only scopes and rejects \"drive_file\" (including omitted services); for example {\"provider\":\"google\",\"services\":[\"drive\"],\"readonly\":true}. Set false for Google read-write scopes (rejected for m365).",
+				},
 			}, "provider"),
+			Annotations: toolAnnotations(false, false, false, true),
 			// Same scope as POST /connections/{provider}/start, which this tool mirrors.
 			Requires: scopeWrite,
 			Core:     true,
@@ -142,196 +177,415 @@ func newToolRegistry(
 			Name:        "workit_describe",
 			Description: "Search or inspect compiled read-only Google Workspace API operations with parameter schemas and live per-caller grant status.",
 			InputSchema: objectSchema(map[string]any{
-				"account": map[string]any{"type": paramTypeString},
-				"query":   map[string]any{"type": paramTypeString},
-				"op":      map[string]any{"type": paramTypeString},
-				"service": map[string]any{"type": paramTypeString},
-				"limit":   map[string]any{"type": paramTypeInteger, "minimum": 1, "maximum": maxDescribeLimit},
+				"account": map[string]any{
+					"type":        paramTypeString,
+					"description": descGoogleAccount,
+				},
+				"query": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional keyword search across compiled operation IDs, descriptions, and aliases (for example \"messages\" or \"spreadsheet\"). Ignored when op is set.",
+				},
+				"op": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional exact canonical Google Workspace operation ID to inspect in full (for example \"gmail.users.messages.list\" or \"drive.files.get\").",
+				},
+				"service": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional Google Workspace service filter (accepted values: \"gmail\", \"drive\", \"calendar\", \"docs\", \"sheets\", \"slides\", \"tasks\", \"people\").",
+				},
+				"limit": map[string]any{
+					"type":        paramTypeInteger,
+					"minimum":     1,
+					"maximum":     maxDescribeLimit,
+					"description": "Optional maximum number of matching operations to return when searching (1 to 10; defaults to 5).",
+				},
 			}),
-			Requires: scopeRead,
-			Core:     true,
-			Provider: ProviderGoogle,
+			Annotations: toolAnnotations(true, false, true, false),
+			Requires:    scopeRead,
+			Core:        true,
+			Provider:    ProviderGoogle,
 		},
 		{
 			Name:        "workit_read",
 			Description: workitReadDescription,
 			InputSchema: objectSchema(map[string]any{
-				"account": map[string]any{"type": paramTypeString},
+				"account": map[string]any{
+					"type":        paramTypeString,
+					"description": descGoogleAccount,
+				},
 				"calls": map[string]any{
-					"type":     "array",
-					"minItems": 1,
-					"maxItems": maxWorkitReadCalls,
+					"type":        "array",
+					"minItems":    1,
+					"maxItems":    maxWorkitReadCalls,
+					"description": "Ordered list of 1 to 8 read-only Google Workspace API calls to execute in parallel.",
 					"items": objectSchema(map[string]any{
-						"id":     map[string]any{"type": paramTypeString},
-						"op":     map[string]any{"type": paramTypeString},
-						"args":   map[string]any{"type": "object"},
-						"fields": map[string]any{"type": paramTypeString},
-						"cursor": map[string]any{"type": paramTypeString},
-						"decode": map[string]any{"type": paramTypeBoolean},
+						"id": map[string]any{
+							"type":        paramTypeString,
+							"description": "Caller-chosen unique identifier for this call within the batch (for example \"m1\"), echoed on the matching result.",
+						},
+						"op": map[string]any{
+							"type":        paramTypeString,
+							"description": "Canonical read-only Google Workspace operation ID (for example \"gmail.users.messages.list\" or \"drive.files.get\"). Use workit_describe to discover valid ops.",
+						},
+						"args": map[string]any{
+							"type":        "object",
+							"description": "Operation-specific path and query parameters as key-value pairs (for example {\"q\": \"newer_than:7d\", \"maxResults\": 10}). Optional when the operation has no required parameters.",
+						},
+						"fields": map[string]any{
+							"type":        paramTypeString,
+							"description": "Google API partial-response field selector (for example \"messages(id,threadId)\"). Optional for most ops, but required for some ops (check workit_describe.requires_fields). Pagination cursors are injected and returned automatically in next_cursor without requesting nextPageToken; follow-up calls using cursor must reuse the same args and fields projection.",
+						},
+						"cursor": map[string]any{
+							"type":        paramTypeString,
+							"description": "Optional opaque next_cursor returned by a previous page of the same call; do not supply both cursor and raw pageToken.",
+						},
+						"decode": map[string]any{
+							"type":        paramTypeBoolean,
+							"description": "When true (default), decodes Gmail message/thread MIME payloads into structured headers, body text/HTML, and attachments on gmail.users.messages.get and gmail.users.threads.get. Set false to return raw API data only.",
+						},
 					}, "id", "op"),
 				},
 			}, "calls"),
-			Requires: scopeRead,
-			Core:     true,
-			Provider: ProviderGoogle,
+			Annotations: toolAnnotations(true, false, true, true),
+			Requires:    scopeRead,
+			Core:        true,
+			Provider:    ProviderGoogle,
 		},
 		{
 			Name:        "drive_list",
 			Description: "List files from the caller's connected Google Drive.",
 			InputSchema: objectSchema(map[string]any{
-				"account":    map[string]any{"type": "string"},
-				"query":      map[string]any{"type": "string"},
-				"page_size":  map[string]any{"type": "integer"},
-				"page_token": map[string]any{"type": "string"},
+				"account": map[string]any{
+					"type":        paramTypeString,
+					"description": descGoogleAccount,
+				},
+				"query": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional Google Drive search query syntax (for example \"mimeType = 'application/pdf' and trashed = false\"). Defaults to \"trashed = false\".",
+				},
+				"page_size": map[string]any{
+					"type":        paramTypeInteger,
+					"description": "Optional maximum number of files to return per page (1 to 100; defaults to 10).",
+				},
+				"page_token": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional next_page_token returned by a prior drive_list call to fetch the next page.",
+				},
 			}),
-			Requires: scopeRead,
-			Provider: ProviderGoogle,
+			Annotations: toolAnnotations(true, false, true, true),
+			Requires:    scopeRead,
+			Provider:    ProviderGoogle,
 		},
 		{
 			Name:        "drive_search",
 			Description: "Search files in the caller's connected Google Drive.",
 			InputSchema: objectSchema(map[string]any{
-				"account":   map[string]any{"type": "string"},
-				"query":     map[string]any{"type": "string"},
-				"page_size": map[string]any{"type": "integer"},
+				"account": map[string]any{
+					"type":        paramTypeString,
+					"description": descGoogleAccount,
+				},
+				"query": map[string]any{
+					"type":        paramTypeString,
+					"description": "Search text matched against file names (for example \"Q4 Roadmap\"), or raw Drive query syntax containing fullText, name, or trashed clauses (for example \"fullText contains 'budget'\").",
+				},
+				"page_size": map[string]any{
+					"type":        paramTypeInteger,
+					"description": "Optional maximum number of matching files to return (1 to 100; defaults to 10).",
+				},
 			}, "query"),
-			Requires: scopeRead,
-			Provider: ProviderGoogle,
+			Annotations: toolAnnotations(true, false, true, true),
+			Requires:    scopeRead,
+			Provider:    ProviderGoogle,
 		},
 		{
 			Name:        "drive_get",
 			Description: "Fetch Google Drive file metadata by file_id.",
 			InputSchema: objectSchema(map[string]any{
-				"account": map[string]any{"type": "string"},
-				"file_id": map[string]any{"type": "string"},
+				"account": map[string]any{
+					"type":        paramTypeString,
+					"description": descGoogleAccount,
+				},
+				"file_id": map[string]any{
+					"type":        paramTypeString,
+					"description": "Google Drive file ID (for example \"1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms\").",
+				},
 			}, "file_id"),
-			Requires: scopeRead,
-			Provider: ProviderGoogle,
+			Annotations: toolAnnotations(true, false, true, true),
+			Requires:    scopeRead,
+			Provider:    ProviderGoogle,
 		},
 		{
 			Name:        "drive_read",
 			Description: "Read or export file content from Google Drive (bounded to 1 MiB).",
 			InputSchema: objectSchema(map[string]any{
-				"account":   map[string]any{"type": "string"},
-				"file_id":   map[string]any{"type": "string"},
-				"mime_type": map[string]any{"type": "string"},
+				"account": map[string]any{
+					"type":        paramTypeString,
+					"description": descGoogleAccount,
+				},
+				"file_id": map[string]any{
+					"type":        paramTypeString,
+					"description": "Google Drive file ID to read or export (for example \"1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms\").",
+				},
+				"mime_type": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional export MIME type for Google Workspace files (for example \"text/plain\", \"text/csv\", or \"application/pdf\"). Defaults to \"text/csv\" for Spreadsheets and \"text/plain\" for other Workspace files; ignored for binary files.",
+				},
 			}, "file_id"),
-			Requires: scopeRead,
-			Provider: ProviderGoogle,
+			Annotations: toolAnnotations(true, false, true, true),
+			Requires:    scopeRead,
+			Provider:    ProviderGoogle,
 		},
 		{
 			Name:        "gmail_search",
-			Description: "Search Gmail messages in the caller's connected Google account.",
+			Description: "Search Gmail messages in the caller's connected Google account, returning message IDs enriched with From, Subject, Date, and snippet (when returned by Gmail) metadata by default.",
 			InputSchema: objectSchema(map[string]any{
-				"account":     map[string]any{"type": "string"},
-				"query":       map[string]any{"type": "string"},
-				"max_results": map[string]any{"type": "integer"},
+				"account": map[string]any{
+					"type":        paramTypeString,
+					"description": descGoogleAccount,
+				},
+				"query": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional Gmail search query using standard Gmail operators (for example \"from:billing@example.com is:unread newer_than:7d\"). Lists recent messages when omitted.",
+				},
+				"max_results": map[string]any{
+					"type":        paramTypeInteger,
+					"minimum":     1,
+					"maximum":     maxToolListLimit,
+					"description": "Optional maximum number of messages to return (defaults to 10). Capped at 25 when include_metadata is true and 100 when include_metadata is false; use workit_read for larger paginated searches.",
+				},
+				"include_metadata": map[string]any{
+					"type":        paramTypeBoolean,
+					"description": "When true (default), fetches From, Subject, and Date headers (plus snippet when returned by Gmail) for each matched message and caps max_results at 25. Set false to return only id and thread_id with max_results up to 100.",
+				},
 			}),
-			Requires: scopeRead,
-			Provider: ProviderGoogle,
+			Annotations: toolAnnotations(true, false, true, true),
+			Requires:    scopeRead,
+			Provider:    ProviderGoogle,
 		},
 		{
 			Name:        "gmail_get",
 			Description: "Get a Gmail message by message_id.",
 			InputSchema: objectSchema(map[string]any{
-				"account":    map[string]any{"type": "string"},
-				"message_id": map[string]any{"type": "string"},
-				"format":     map[string]any{"type": "string"},
+				"account": map[string]any{
+					"type":        paramTypeString,
+					"description": descGoogleAccount,
+				},
+				"message_id": map[string]any{
+					"type":        paramTypeString,
+					"description": "Gmail message ID returned by gmail_search or workit_read (for example \"18f4a2b3c4d5e6f7\").",
+				},
+				"format": map[string]any{
+					"type":        paramTypeString,
+					"enum":        []string{"minimal", "metadata", "full", "raw"},
+					"description": "Optional Gmail message format: \"minimal\", \"metadata\", \"full\", or \"raw\". Defaults to \"metadata\"; use \"full\" or \"raw\" to include decoded body_text, body_html, and attachments.",
+				},
 			}, "message_id"),
-			Requires: scopeRead,
-			Provider: ProviderGoogle,
+			Annotations: toolAnnotations(true, false, true, true),
+			Requires:    scopeRead,
+			Provider:    ProviderGoogle,
 		},
 		{
 			Name:        "calendar_list_events",
 			Description: "List Google Calendar events.",
 			InputSchema: objectSchema(map[string]any{
-				"account":     map[string]any{"type": "string"},
-				"calendar_id": map[string]any{"type": "string"},
-				"time_min":    map[string]any{"type": "string"},
-				"time_max":    map[string]any{"type": "string"},
-				"max_results": map[string]any{"type": "integer"},
+				"account": map[string]any{
+					"type":        paramTypeString,
+					"description": descGoogleAccount,
+				},
+				"calendar_id": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional Google Calendar ID (for example \"primary\" or a calendar email address). Defaults to \"primary\".",
+				},
+				"time_min": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional exclusive lower bound for event end time in RFC 3339 format with timezone offset (for example \"2026-12-09T00:00:00Z\"); events ending at or before time_min are excluded.",
+				},
+				"time_max": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional exclusive upper bound for event start time in RFC 3339 format with timezone offset (for example \"2026-12-16T00:00:00Z\").",
+				},
+				"max_results": map[string]any{
+					"type":        paramTypeInteger,
+					"description": "Optional maximum number of events to return (1 to 100; defaults to 10).",
+				},
 			}),
-			Requires: scopeRead,
-			Provider: ProviderGoogle,
+			Annotations: toolAnnotations(true, false, true, true),
+			Requires:    scopeRead,
+			Provider:    ProviderGoogle,
 		},
 		{
 			Name:        "m365_outlook_search",
 			Description: "Search Outlook messages via Microsoft Graph (read-only).",
 			InputSchema: objectSchema(map[string]any{
-				"account": map[string]any{"type": "string"},
-				"query":   map[string]any{"type": "string"},
-				"top":     map[string]any{"type": "integer"},
+				"account": map[string]any{
+					"type":        paramTypeString,
+					"description": descM365Account,
+				},
+				"query": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional Outlook search string (for example \"quarterly report\" or \"from:finance@contoso.com\"). Returns recent messages when omitted.",
+				},
+				"top": map[string]any{
+					"type":        paramTypeInteger,
+					"description": "Optional maximum number of messages to return (defaults to 10 when omitted or <= 0).",
+				},
 			}),
-			Requires: scopeRead,
-			Provider: ProviderM365,
+			Annotations: toolAnnotations(true, false, true, true),
+			Requires:    scopeRead,
+			Provider:    ProviderM365,
 		},
 		{
 			Name:        "m365_outlook_get",
 			Description: "Get a single Outlook message by id via Microsoft Graph (read-only).",
 			InputSchema: objectSchema(map[string]any{
-				"account":    map[string]any{"type": "string"},
-				"message_id": map[string]any{"type": "string"},
+				"account": map[string]any{
+					"type":        paramTypeString,
+					"description": descM365Account,
+				},
+				"message_id": map[string]any{
+					"type":        paramTypeString,
+					"description": "Microsoft Graph Outlook message ID returned by m365_outlook_search (for example \"AAMkAGI2...\").",
+				},
 			}, "message_id"),
-			Requires: scopeRead,
-			Provider: ProviderM365,
+			Annotations: toolAnnotations(true, false, true, true),
+			Requires:    scopeRead,
+			Provider:    ProviderM365,
 		},
 		{
 			Name:        "m365_calendar_events",
 			Description: "List Microsoft 365 calendar events via Microsoft Graph (read-only).",
 			InputSchema: objectSchema(map[string]any{
-				"account": map[string]any{"type": "string"},
-				"from":    map[string]any{"type": "string"},
-				"to":      map[string]any{"type": "string"},
-				"top":     map[string]any{"type": "integer"},
+				"account": map[string]any{
+					"type":        paramTypeString,
+					"description": descM365Account,
+				},
+				"from": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional range start timestamp in ISO 8601 / RFC 3339 format (for example \"2026-12-09T00:00:00Z\"). Must be provided together with \"to\" to query a calendar view.",
+				},
+				"to": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional range end timestamp in ISO 8601 / RFC 3339 format (for example \"2026-12-16T00:00:00Z\"). Must be provided together with \"from\" to query a calendar view.",
+				},
+				"top": map[string]any{
+					"type":        paramTypeInteger,
+					"description": "Optional maximum number of events to return (defaults to 10 when omitted or <= 0).",
+				},
 			}),
-			Requires: scopeRead,
-			Provider: ProviderM365,
+			Annotations: toolAnnotations(true, false, true, true),
+			Requires:    scopeRead,
+			Provider:    ProviderM365,
 		},
 		{
 			Name:        "m365_calendar_freebusy",
 			Description: "Query Microsoft 365 free/busy availability via Microsoft Graph (read-only).",
 			InputSchema: objectSchema(map[string]any{
-				"account": map[string]any{"type": "string"},
-				"users":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"from":    map[string]any{"type": "string"},
-				"to":      map[string]any{"type": "string"},
+				"account": map[string]any{
+					"type":        paramTypeString,
+					"description": descM365Account,
+				},
+				"users": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": paramTypeString},
+					"description": "Non-empty list of Microsoft 365 user email addresses or UPNs to check (for example [\"ops@contoso.com\", \"team@contoso.com\"]).",
+				},
+				"from": map[string]any{
+					"type":        paramTypeString,
+					"description": "Start of the availability window in ISO 8601 / RFC 3339 format (for example \"2026-12-09T09:00:00Z\").",
+				},
+				"to": map[string]any{
+					"type":        paramTypeString,
+					"description": "End of the availability window in ISO 8601 / RFC 3339 format (for example \"2026-12-09T17:00:00Z\").",
+				},
 			}, "users", "from", "to"),
-			Requires: scopeRead,
-			Provider: ProviderM365,
+			Annotations: toolAnnotations(true, false, true, true),
+			Requires:    scopeRead,
+			Provider:    ProviderM365,
 		},
 		{
 			Name:        "gmail_send",
 			Description: "Send an email via Gmail (requires workit:write and non-read-only server).",
 			InputSchema: objectSchema(map[string]any{
-				"account":     map[string]any{"type": "string"},
-				"to":          map[string]any{"type": "string"},
-				"cc":          map[string]any{"type": "string"},
-				"subject":     map[string]any{"type": "string"},
-				"body":        map[string]any{"type": "string"},
-				"thread_id":   map[string]any{"type": "string"},
-				"in_reply_to": map[string]any{"type": "string"},
-				"references":  map[string]any{"type": "string"},
+				"account": map[string]any{
+					"type":        paramTypeString,
+					"description": descGoogleAccount,
+				},
+				"to": map[string]any{
+					"type":        paramTypeString,
+					"description": "Recipient email address or RFC 5322 comma-separated list (for example \"team@example.com\" or \"Operations Team <ops@example.com>\").",
+				},
+				"cc": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional CC recipient email address or RFC 5322 comma-separated list (for example \"finance@example.com\").",
+				},
+				"subject": map[string]any{
+					"type":        paramTypeString,
+					"description": "Email subject line (for example \"Q4 Roadmap Follow-up\"). Must not contain CR/LF or NUL characters.",
+				},
+				"body": map[string]any{
+					"type":        paramTypeString,
+					"description": "Plain-text email body content (non-empty).",
+				},
+				"thread_id": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional Gmail thread ID to attach this reply to an existing conversation (for example \"18f4a2b3c4d5e6f7\").",
+				},
+				"in_reply_to": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional RFC 5322 Message-ID of the message being replied to (for example \"<msg-123@example.com>\").",
+				},
+				"references": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional space-separated RFC 5322 Message-IDs for email threading (for example \"<root@example.com> <parent@example.com>\").",
+				},
 			}, "to", "subject", "body"),
-			Requires: scopeWrite,
-			IsWrite:  true,
-			Provider: ProviderGoogle,
+			Annotations: toolAnnotations(false, true, false, true),
+			Requires:    scopeWrite,
+			IsWrite:     true,
+			Provider:    ProviderGoogle,
 		},
 		{
 			Name:        "calendar_create_event",
 			Description: "Create a Google Calendar event (requires workit:write and non-read-only server).",
 			InputSchema: objectSchema(map[string]any{
-				"account":     map[string]any{"type": "string"},
-				"calendar_id": map[string]any{"type": "string"},
-				"summary":     map[string]any{"type": "string"},
-				"description": map[string]any{"type": "string"},
-				"location":    map[string]any{"type": "string"},
-				"start":       map[string]any{"type": "string"},
-				"end":         map[string]any{"type": "string"},
-				"attendees":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"account": map[string]any{
+					"type":        paramTypeString,
+					"description": descGoogleAccount,
+				},
+				"calendar_id": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional target Google Calendar ID (for example \"primary\"). Defaults to \"primary\".",
+				},
+				"summary": map[string]any{
+					"type":        paramTypeString,
+					"description": "Event title or summary (for example \"Product Sync\").",
+				},
+				"description": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional detailed event description or agenda notes.",
+				},
+				"location": map[string]any{
+					"type":        paramTypeString,
+					"description": "Optional event location or meeting room (for example \"Conference Room B\" or a meeting URL).",
+				},
+				"start": map[string]any{
+					"type":        paramTypeString,
+					"description": "Event start timestamp in RFC 3339 format with timezone offset (for example \"2026-12-10T10:00:00Z\").",
+				},
+				"end": map[string]any{
+					"type":        paramTypeString,
+					"description": "Event end timestamp in RFC 3339 format with timezone offset (for example \"2026-12-10T11:00:00Z\").",
+				},
+				"attendees": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": paramTypeString},
+					"description": "Optional list of attendee email addresses to invite (for example [\"team@example.com\"]).",
+				},
 			}, "summary", "start", "end"),
-			Requires: scopeWrite,
-			IsWrite:  true,
-			Provider: ProviderGoogle,
+			Annotations: toolAnnotations(false, true, false, true),
+			Requires:    scopeWrite,
+			IsWrite:     true,
+			Provider:    ProviderGoogle,
 		},
 	}
 
@@ -782,11 +1036,38 @@ func (r *toolRegistry) toolDriveRead(ctx context.Context, claims TokenClaims, ra
 	return out, nil
 }
 
+type gmailSearchMessage struct {
+	ID            string `json:"id"`
+	ThreadID      string `json:"thread_id"`
+	From          string `json:"from,omitempty"`
+	Subject       string `json:"subject,omitempty"`
+	Date          string `json:"date,omitempty"`
+	Snippet       string `json:"snippet,omitempty"`
+	MetadataError string `json:"metadata_error,omitempty"`
+}
+
+func clampGmailSearchLimit(val int64, includeMetadata bool) int64 {
+	if !includeMetadata {
+		return clampLimit(val)
+	}
+
+	if val <= 0 {
+		return defaultToolListLimit
+	}
+
+	if val > maxGmailSearchResults {
+		return maxGmailSearchResults
+	}
+
+	return val
+}
+
 func (r *toolRegistry) toolGmailSearch(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
 	args, err := decodeToolArgs[struct {
-		Account    string `json:"account"`
-		Query      string `json:"query"`
-		MaxResults int64  `json:"max_results"`
+		Account         string `json:"account"`
+		Query           string `json:"query"`
+		MaxResults      int64  `json:"max_results"`
+		IncludeMetadata *bool  `json:"include_metadata"`
 	}](rawArgs)
 	if err != nil {
 		return nil, err
@@ -797,7 +1078,9 @@ func (r *toolRegistry) toolGmailSearch(ctx context.Context, claims TokenClaims, 
 		return nil, err
 	}
 
-	call := svc.Users.Messages.List("me").MaxResults(clampLimit(args.MaxResults)).Context(ctx)
+	includeMetadata := args.IncludeMetadata == nil || *args.IncludeMetadata
+
+	call := svc.Users.Messages.List("me").MaxResults(clampGmailSearchLimit(args.MaxResults, includeMetadata)).Context(ctx)
 	if q := strings.TrimSpace(args.Query); q != "" {
 		call = call.Q(q)
 	}
@@ -807,18 +1090,155 @@ func (r *toolRegistry) toolGmailSearch(ctx context.Context, claims TokenClaims, 
 		return nil, fmt.Errorf("gmail search: %w", err)
 	}
 
-	messages := make([]map[string]any, 0, len(res.Messages))
+	messages := make([]gmailSearchMessage, 0, len(res.Messages))
 	for _, m := range res.Messages {
-		messages = append(messages, map[string]any{
-			"id":        m.Id,
-			"thread_id": m.ThreadId,
+		if m == nil {
+			continue
+		}
+
+		messages = append(messages, gmailSearchMessage{
+			ID:       m.Id,
+			ThreadID: m.ThreadId,
 		})
 	}
 
-	return map[string]any{
+	if includeMetadata && len(messages) > 0 {
+		if metaErr := fetchGmailSearchMetadata(ctx, svc, messages); metaErr != nil {
+			return nil, metaErr
+		}
+	}
+
+	out := map[string]any{
 		"account":  cred.Account,
 		"messages": messages,
-	}, nil
+	}
+
+	if res.NextPageToken != "" {
+		out["next_page_token"] = res.NextPageToken
+	}
+
+	if res.ResultSizeEstimate > 0 {
+		out["result_size_estimate"] = res.ResultSizeEstimate
+	}
+
+	return out, nil
+}
+
+func fetchGmailSearchMetadata(ctx context.Context, svc *gmail.Service, messages []gmailSearchMessage) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("gmail search metadata: %w", err)
+	}
+
+	workerCount := gmailSearchMetadataWorkers
+	if len(messages) < workerCount {
+		workerCount = len(messages)
+	}
+
+	jobs := make(chan int, len(messages))
+	for i := range messages {
+		jobs <- i
+	}
+
+	close(jobs)
+
+	var wg sync.WaitGroup
+
+	for range workerCount {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			for idx := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+
+				msgID := strings.TrimSpace(messages[idx].ID)
+				if msgID == "" {
+					continue
+				}
+
+				meta, metaErr := svc.Users.Messages.Get("me", msgID).
+					Format("metadata").
+					MetadataHeaders("From", "Subject", "Date").
+					Fields("id,threadId,snippet,payload/headers").
+					Context(ctx).
+					Do()
+				if metaErr != nil {
+					if ctx.Err() != nil {
+						return
+					}
+
+					messages[idx].MetadataError = classifyGmailMetadataError(metaErr)
+
+					continue
+				}
+
+				applyGmailSearchMetadata(&messages[idx], meta)
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("gmail search metadata: %w", err)
+	}
+
+	return nil
+}
+
+func classifyGmailMetadataError(err error) string {
+	var apiErr *gapi.Error
+	if errors.As(err, &apiErr) {
+		switch apiErr.Code {
+		case http.StatusNotFound:
+			return "not_found"
+		case http.StatusForbidden:
+			return "permission_denied"
+		case http.StatusTooManyRequests:
+			return "rate_limited"
+		}
+	}
+
+	return "metadata_unavailable"
+}
+
+func applyGmailSearchMetadata(dst *gmailSearchMessage, meta *gmail.Message) {
+	if meta == nil {
+		return
+	}
+
+	dst.Snippet = meta.Snippet
+	if dst.ThreadID == "" && meta.ThreadId != "" {
+		dst.ThreadID = meta.ThreadId
+	}
+
+	if meta.Payload == nil {
+		return
+	}
+
+	for _, h := range meta.Payload.Headers {
+		if h == nil {
+			continue
+		}
+
+		switch strings.ToLower(h.Name) {
+		case "from":
+			if dst.From == "" {
+				dst.From = h.Value
+			}
+		case "subject":
+			if dst.Subject == "" {
+				dst.Subject = h.Value
+			}
+		case "date":
+			if dst.Date == "" {
+				dst.Date = h.Value
+			}
+		}
+	}
 }
 
 func (r *toolRegistry) toolGmailGet(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
