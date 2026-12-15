@@ -773,44 +773,39 @@ func effectiveURLPort(u *url.URL) string {
 	return "80"
 }
 
-func canonicalOriginAndURL(raw string) (origin, canonical string, ok bool) {
+func parseCloudConnURL(raw string) (*url.URL, bool) {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if trimmed == "" {
-		return "", "", false
+		return nil, false
 	}
 
 	u, err := url.Parse(trimmed)
 	if err != nil || u.Scheme == "" || u.Hostname() == "" || u.User != nil {
-		return "", "", false
+		return nil, false
 	}
 
-	scheme := strings.ToLower(u.Scheme)
-	rawHost := u.Hostname()
+	return u, true
+}
 
-	var canonHost string
-
-	if ip, ipErr := netip.ParseAddr(rawHost); ipErr == nil {
-		canonHost = ip.String()
-		if strings.Contains(canonHost, ":") {
-			canonHost = "[" + canonHost + "]"
-		}
-	} else {
-		asciiHost, idnaErr := idna.Lookup.ToASCII(rawHost)
-		if idnaErr != nil {
-			return "", "", false
-		}
-
-		canonHost = strings.ToLower(asciiHost)
+func sameCloudConnOrigin(a, b *url.URL) bool {
+	if !strings.EqualFold(a.Scheme, b.Scheme) || effectiveURLPort(a) != effectiveURLPort(b) {
+		return false
 	}
 
-	origin = scheme + "://" + canonHost + ":" + effectiveURLPort(u)
-	canonical = origin + strings.TrimRight(u.EscapedPath(), "/")
+	aHost := strings.Trim(a.Hostname(), "[]")
+	bHost := strings.Trim(b.Hostname(), "[]")
 
-	if u.ForceQuery || u.RawQuery != "" {
-		canonical += "?" + u.RawQuery
+	aIP, errA := netip.ParseAddr(aHost)
+	bIP, errB := netip.ParseAddr(bHost)
+
+	if errA == nil || errB == nil {
+		return errA == nil && errB == nil && aIP == bIP
 	}
 
-	return origin, canonical, true
+	asciiA, errA := idna.Lookup.ToASCII(aHost)
+	asciiB, errB := idna.Lookup.ToASCII(bHost)
+
+	return errA == nil && errB == nil && strings.EqualFold(asciiA, asciiB)
 }
 
 func (s *Server) cliAuthCommands() (loginCmd, deviceLoginCmd, connectCmd, connectNote string) {
@@ -832,12 +827,15 @@ func (s *Server) cliAuthCommands() (loginCmd, deviceLoginCmd, connectCmd, connec
 	deviceLoginCmd = "wk auth id-login --device-code" + flags
 	connectCmd = "wk auth connect google"
 
-	baseOrigin, baseCanonical, baseOK := canonicalOriginAndURL(baseClean)
-	resOrigin, resCanonical, resOK := canonicalOriginAndURL(resClean)
+	baseU, baseOK := parseCloudConnURL(baseClean)
+	resU, resOK := parseCloudConnURL(resClean)
 
 	if baseOK && resOK {
-		if baseOrigin == resOrigin {
-			if baseCanonical != resCanonical {
+		if sameCloudConnOrigin(baseU, resU) {
+			samePath := strings.TrimRight(baseU.EscapedPath(), "/") == strings.TrimRight(resU.EscapedPath(), "/")
+			sameQuery := baseU.ForceQuery == resU.ForceQuery && baseU.RawQuery == resU.RawQuery
+
+			if !samePath || !sameQuery || !strings.EqualFold(baseU.Host, resU.Host) {
 				connectCmd = "wk auth connect google --server " + baseClean
 				connectNote = fmt.Sprintf(" (`--server %s` targets the connection server base URL when it differs from the resource URI)", baseClean)
 			}

@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -16,8 +17,13 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/automagik-si/workit/internal/automagikid"
+	"github.com/automagik-si/workit/internal/cloudconn"
+	"github.com/automagik-si/workit/internal/secrets"
 )
 
 const (
@@ -387,6 +393,124 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 		forbid      []string
 	}{
 		{
+			name:        "identical default urls omit --server",
+			baseURL:     DefaultResourceURL,
+			resourceURL: DefaultResourceURL,
+			wantLines: []string{
+				"\nwk auth id-login               # interactive browser login\n",
+				"\nwk auth id-login --device-code # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google\n",
+				"\nwk auth connect google # starts browser provider consent\n",
+			},
+			forbid: []string{
+				"--server ",
+				"requires `BaseURL` and `ResourceURL` to share the same origin",
+			},
+		},
+		{
+			name:        "identical custom urls omit --server",
+			baseURL:     "https://api.example",
+			resourceURL: "https://api.example",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://api.example               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://api.example # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google\n",
+				"\nwk auth connect google # starts browser provider consent\n",
+			},
+			forbid: []string{
+				"--server ",
+				"requires `BaseURL` and `ResourceURL` to share the same origin",
+			},
+		},
+		{
+			name:        "same-path https default port in resource emits --server",
+			baseURL:     "https://api.example",
+			resourceURL: "https://api.example:443",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://api.example:443               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://api.example:443 # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google --server https://api.example\n",
+				"\nwk auth connect google --server https://api.example # starts browser provider consent\n",
+			},
+		},
+		{
+			name:        "same-path https default port in base emits --server",
+			baseURL:     "https://api.example:443",
+			resourceURL: "https://api.example",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://api.example               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://api.example # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google --server https://api.example:443\n",
+				"\nwk auth connect google --server https://api.example:443 # starts browser provider consent\n",
+			},
+		},
+		{
+			name:        "same-path http loopback default port in resource emits --server",
+			baseURL:     "http://127.0.0.1",
+			resourceURL: "http://127.0.0.1:80",
+			wantLines: []string{
+				"\nwk auth id-login --resource http://127.0.0.1:80               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource http://127.0.0.1:80 # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google --server http://127.0.0.1\n",
+				"\nwk auth connect google --server http://127.0.0.1 # starts browser provider consent\n",
+			},
+		},
+		{
+			name:        "same-path http loopback default port in base emits --server",
+			baseURL:     "http://127.0.0.1:80",
+			resourceURL: "http://127.0.0.1",
+			wantLines: []string{
+				"\nwk auth id-login --resource http://127.0.0.1               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource http://127.0.0.1 # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google --server http://127.0.0.1:80\n",
+				"\nwk auth connect google --server http://127.0.0.1:80 # starts browser provider consent\n",
+			},
+		},
+		{
+			name:        "same-path leading-zero port in resource emits --server",
+			baseURL:     "https://api.example:8443",
+			resourceURL: "https://api.example:08443",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://api.example:08443               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://api.example:08443 # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google --server https://api.example:8443\n",
+				"\nwk auth connect google --server https://api.example:8443 # starts browser provider consent\n",
+			},
+		},
+		{
+			name:        "same-path leading-zero port in base emits --server",
+			baseURL:     "https://api.example:08443",
+			resourceURL: "https://api.example:8443",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://api.example:8443               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://api.example:8443 # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google --server https://api.example:08443\n",
+				"\nwk auth connect google --server https://api.example:08443 # starts browser provider consent\n",
+			},
+		},
+		{
+			name:        "same-path equivalent ipv6 loopback spellings emit --server",
+			baseURL:     "http://[::1]",
+			resourceURL: "http://[0:0:0:0:0:0:0:1]:80",
+			wantLines: []string{
+				"\nwk auth id-login --resource http://[0:0:0:0:0:0:0:1]:80               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource http://[0:0:0:0:0:0:0:1]:80 # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google --server http://[::1]\n",
+				"\nwk auth connect google --server http://[::1] # starts browser provider consent\n",
+			},
+		},
+		{
+			name:        "same-path equivalent idna host spellings emit --server",
+			baseURL:     "https://xn--bcher-kva.example",
+			resourceURL: "https://b\u00fccher.example",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://b\u00fccher.example               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://b\u00fccher.example # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google --server https://xn--bcher-kva.example\n",
+				"\nwk auth connect google --server https://xn--bcher-kva.example # starts browser provider consent\n",
+			},
+		},
+		{
 			name:        "default port resource with mcp path",
 			baseURL:     "https://api.example",
 			resourceURL: "https://api.example:443/mcp",
@@ -421,6 +545,53 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 			},
 			forbid: []string{
 				"--server https://api.example",
+				"--server ",
+			},
+		},
+		{
+			name:        "mixed ip literal and numeric idna host omits --server and notes requirement",
+			baseURL:     "https://192.0.2.1",
+			resourceURL: "https://192%E3%80%820%E3%80%822%E3%80%821/mcp",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://192%E3%80%820%E3%80%822%E3%80%821/mcp               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://192%E3%80%820%E3%80%822%E3%80%821/mcp # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google\n",
+				"\nwk auth connect google # starts browser provider consent\n",
+				"requires `BaseURL` and `ResourceURL` to share the same origin",
+			},
+			forbid: []string{
+				"--server https://192.0.2.1",
+				"--server ",
+			},
+		},
+		{
+			name:        "mixed numeric idna host and ip literal omits --server and notes requirement",
+			baseURL:     "https://192%E3%80%820%E3%80%822%E3%80%821",
+			resourceURL: "https://192.0.2.1/mcp",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://192.0.2.1/mcp               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://192.0.2.1/mcp # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google\n",
+				"\nwk auth connect google # starts browser provider consent\n",
+				"requires `BaseURL` and `ResourceURL` to share the same origin",
+			},
+			forbid: []string{
+				"--server https://192%E3%80%820%E3%80%822%E3%80%821",
+				"--server ",
+			},
+		},
+		{
+			name:        "ipv4-mapped ipv6 and ipv4 omits --server and notes requirement",
+			baseURL:     "http://[::ffff:127.0.0.1]",
+			resourceURL: "http://127.0.0.1",
+			wantLines: []string{
+				"\nwk auth id-login --resource http://127.0.0.1               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource http://127.0.0.1 # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google\n",
+				"\nwk auth connect google # starts browser provider consent\n",
+				"requires `BaseURL` and `ResourceURL` to share the same origin",
+			},
+			forbid: []string{
 				"--server ",
 			},
 		},
@@ -1727,6 +1898,303 @@ func TestGEO_ReleaseWorkflowSemVerRegex(t *testing.T) {
 			ver := strings.TrimPrefix(tc.tag, "v")
 			if got := re.MatchString(ver); got != tc.want {
 				t.Errorf("SEMVER_RE.MatchString(%q) (from tag %q) = %v, want %v", ver, tc.tag, got, tc.want)
+			}
+		})
+	}
+}
+
+type geoRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f geoRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func extractGEOConnectServer(t *testing.T, surface, body string) string {
+	t.Helper()
+
+	re := regexp.MustCompile(`(?m)^wk auth connect google(?: --server (\S+))?(?: # starts browser provider consent)?$`)
+	matches := re.FindAllStringSubmatch(body, -1)
+
+	if len(matches) < 2 {
+		t.Fatalf("%s expected at least 2 connect command lines, got %d", surface, len(matches))
+	}
+
+	server := matches[0][1]
+	for i := 1; i < len(matches); i++ {
+		if matches[i][1] != server {
+			t.Fatalf("%s inconsistent --server across quick starts: %q vs %q", surface, server, matches[i][1])
+		}
+	}
+
+	return server
+}
+
+func TestGEO_ConnectCommandsMatchCloudConn(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("WK_KEYRING_BACKEND", "file")
+	t.Setenv("WK_KEYRING_PASSWORD", "fixture-keyring-password")
+	t.Setenv("WK_ID_SUBJECT", "")
+
+	store, err := secrets.OpenDefault()
+	if err != nil {
+		t.Fatalf("secrets.OpenDefault: %v", err)
+	}
+
+	cases := []struct {
+		name           string
+		baseURL        string
+		resourceURL    string
+		wantSameOrigin bool
+		wantServer     string
+	}{
+		{
+			name:           "identical default urls",
+			baseURL:        DefaultResourceURL,
+			resourceURL:    DefaultResourceURL,
+			wantSameOrigin: true,
+			wantServer:     "",
+		},
+		{
+			name:           "identical custom urls",
+			baseURL:        "https://api.example",
+			resourceURL:    "https://api.example",
+			wantSameOrigin: true,
+			wantServer:     "",
+		},
+		{
+			name:           "case-only host difference stays flag-free",
+			baseURL:        "https://API.example",
+			resourceURL:    "https://api.example",
+			wantSameOrigin: true,
+			wantServer:     "",
+		},
+		{
+			name:           "https default port in resource",
+			baseURL:        "https://api.example",
+			resourceURL:    "https://api.example:443",
+			wantSameOrigin: true,
+			wantServer:     "https://api.example",
+		},
+		{
+			name:           "https default port in base",
+			baseURL:        "https://api.example:443",
+			resourceURL:    "https://api.example",
+			wantSameOrigin: true,
+			wantServer:     "https://api.example:443",
+		},
+		{
+			name:           "http loopback default port in resource",
+			baseURL:        "http://127.0.0.1",
+			resourceURL:    "http://127.0.0.1:80",
+			wantSameOrigin: true,
+			wantServer:     "http://127.0.0.1",
+		},
+		{
+			name:           "http loopback default port in base",
+			baseURL:        "http://127.0.0.1:80",
+			resourceURL:    "http://127.0.0.1",
+			wantSameOrigin: true,
+			wantServer:     "http://127.0.0.1:80",
+		},
+		{
+			name:           "leading-zero port in resource",
+			baseURL:        "https://api.example:8443",
+			resourceURL:    "https://api.example:08443",
+			wantSameOrigin: true,
+			wantServer:     "https://api.example:8443",
+		},
+		{
+			name:           "leading-zero port in base",
+			baseURL:        "https://api.example:08443",
+			resourceURL:    "https://api.example:8443",
+			wantSameOrigin: true,
+			wantServer:     "https://api.example:08443",
+		},
+		{
+			name:           "equivalent ipv6 loopback spellings",
+			baseURL:        "http://[::1]",
+			resourceURL:    "http://[0:0:0:0:0:0:0:1]:80",
+			wantSameOrigin: true,
+			wantServer:     "http://[::1]",
+		},
+		{
+			name:           "equivalent idna host spellings",
+			baseURL:        "https://xn--bcher-kva.example",
+			resourceURL:    "https://b\u00fccher.example",
+			wantSameOrigin: true,
+			wantServer:     "https://xn--bcher-kva.example",
+		},
+		{
+			name:           "default port resource with mcp path",
+			baseURL:        "https://api.example",
+			resourceURL:    "https://api.example:443/mcp",
+			wantSameOrigin: true,
+			wantServer:     "https://api.example",
+		},
+		{
+			name:           "prefixed base url with root resource",
+			baseURL:        "https://api.example/workit",
+			resourceURL:    "https://api.example",
+			wantSameOrigin: true,
+			wantServer:     "https://api.example/workit",
+		},
+		{
+			name:           "cross-origin hosts",
+			baseURL:        "https://api.example",
+			resourceURL:    "https://other.example",
+			wantSameOrigin: false,
+			wantServer:     "",
+		},
+		{
+			name:           "mixed ip literal and numeric idna",
+			baseURL:        "https://192.0.2.1",
+			resourceURL:    "https://192%E3%80%820%E3%80%822%E3%80%821/mcp",
+			wantSameOrigin: false,
+			wantServer:     "",
+		},
+		{
+			name:           "mixed numeric idna and ip literal",
+			baseURL:        "https://192%E3%80%820%E3%80%822%E3%80%821",
+			resourceURL:    "https://192.0.2.1/mcp",
+			wantSameOrigin: false,
+			wantServer:     "",
+		},
+		{
+			name:           "ipv4-mapped ipv6 and ipv4",
+			baseURL:        "http://[::ffff:127.0.0.1]",
+			resourceURL:    "http://127.0.0.1",
+			wantSameOrigin: false,
+			wantServer:     "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newGEOTestServer(t, tc.baseURL, tc.resourceURL)
+			baseClean := strings.TrimRight(tc.baseURL, "/")
+
+			// Verify all three discovery surfaces agree on the emitted --server choice.
+			surfaces := map[string]string{}
+
+			for _, docPath := range []string{"/llms.txt", "/llms-full.txt"} {
+				rec := tokenBrokerRequest(srv, http.MethodGet, docPath, "")
+				if rec.Code != http.StatusOK {
+					t.Fatalf("GET %s = %d, want 200", docPath, rec.Code)
+				}
+
+				surfaces[docPath] = rec.Body.String()
+			}
+
+			mdReq := httptest.NewRequest(http.MethodGet, "/", nil)
+			mdReq.Header.Set("Accept", "text/markdown")
+
+			mdRec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(mdRec, mdReq)
+
+			if mdRec.Code != http.StatusOK {
+				t.Fatalf("GET / (markdown) = %d, want 200", mdRec.Code)
+			}
+
+			surfaces["GET / (markdown)"] = mdRec.Body.String()
+
+			var chosenServer string
+
+			first := true
+
+			for surface, body := range surfaces {
+				gotServer := extractGEOConnectServer(t, surface, body)
+				if gotServer != tc.wantServer {
+					t.Errorf("%s emitted --server %q, want %q", surface, gotServer, tc.wantServer)
+				}
+
+				if first {
+					chosenServer = gotServer
+					first = false
+				}
+			}
+
+			if _, saveErr := automagikid.SaveSession(store, automagikid.LoginResult{
+				Issuer:      DefaultUpstreamIssuer,
+				Subject:     "fixture-subject",
+				Resource:    tc.resourceURL,
+				AccessToken: "fixture-access-token",
+				ExpiresAt:   time.Now().Add(time.Hour),
+			}); saveErr != nil {
+				t.Fatalf("SaveSession: %v", saveErr)
+			}
+
+			ro := true
+
+			startResp, err := srv.connections.startConnection(
+				TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "fixture-subject"},
+				ProviderGoogle,
+				startConnectionRequest{Services: []string{"gmail"}, Readonly: &ro},
+			)
+			if err != nil {
+				t.Fatalf("startConnection: %v", err)
+			}
+
+			startBody, err := json.Marshal(startResp)
+			if err != nil {
+				t.Fatalf("marshal startConnection response: %v", err)
+			}
+
+			baseURLParsed, err := url.Parse(baseClean)
+			if err != nil {
+				t.Fatalf("parse baseURL %q: %v", baseClean, err)
+			}
+
+			wantStartPath := strings.TrimRight(baseURLParsed.EscapedPath(), "/") + "/connections/google/start"
+
+			hc := &http.Client{
+				Transport: geoRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if req.Method != http.MethodPost || req.URL.EscapedPath() != wantStartPath {
+						return &http.Response{
+							StatusCode: http.StatusNotFound,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader("not found")),
+							Request:    req,
+						}, nil
+					}
+
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(bytes.NewReader(startBody)),
+						Request:    req,
+					}, nil
+				}),
+			}
+
+			if !tc.wantSameOrigin {
+				if _, crossErr := cloudconn.New(t.Context(), store, baseClean, hc); crossErr == nil {
+					t.Fatalf("cloudconn.New(%q) unexpectedly succeeded for cross-origin resource %q", baseClean, tc.resourceURL)
+				}
+
+				return
+			}
+
+			client, err := cloudconn.New(t.Context(), store, chosenServer, hc)
+			if err != nil {
+				t.Fatalf("cloudconn.New(server=%q) failed: %v", chosenServer, err)
+			}
+
+			gotStart, err := client.Start(t.Context(), cloudconn.Google, cloudconn.StartRequest{})
+			if err != nil {
+				t.Fatalf("cloudconn.Client.Start(server=%q) failed: %v", chosenServer, err)
+			}
+
+			if gotStart.AuthURL != startResp.AuthURL {
+				t.Errorf("Start().AuthURL = %q, want %q", gotStart.AuthURL, startResp.AuthURL)
+			}
+
+			if chosenServer != "" {
+				implicitClient, implicitErr := cloudconn.New(t.Context(), store, "", hc)
+				if implicitErr == nil {
+					if _, startErr := implicitClient.Start(t.Context(), cloudconn.Google, cloudconn.StartRequest{}); startErr == nil {
+						t.Errorf("omitting --server unexpectedly succeeded for base=%q resource=%q", tc.baseURL, tc.resourceURL)
+					}
+				}
 			}
 		})
 	}
