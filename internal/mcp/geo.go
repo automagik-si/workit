@@ -7,9 +7,12 @@ import (
 	"html/template"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
+
+	"golang.org/x/net/idna"
 )
 
 const (
@@ -516,9 +519,11 @@ func parseAcceptParamValue(raw string) (string, bool) {
 }
 
 type acceptMediaRange struct {
-	mediaType string
-	charset   string
-	q         float64
+	mediaType     string
+	charset       string
+	hasCharset    bool
+	hasOtherParam bool
+	q             float64
 }
 
 func parseAcceptMediaRange(item string) (acceptMediaRange, bool) {
@@ -583,21 +588,30 @@ func parseAcceptMediaRange(item string) (acceptMediaRange, bool) {
 			return acceptMediaRange{}, false
 		}
 
-		if !seenQ && key == "charset" {
+		if key == "charset" {
 			lowerCharset := strings.ToLower(strings.TrimSpace(val))
-			if parsed.charset != "" && parsed.charset != lowerCharset {
+			if parsed.hasCharset && parsed.charset != lowerCharset {
 				return acceptMediaRange{}, false
 			}
 
 			parsed.charset = lowerCharset
+			parsed.hasCharset = true
+
+			continue
 		}
+
+		parsed.hasOtherParam = true
 	}
 
 	return parsed, true
 }
 
 func matchAcceptSpecificity(r acceptMediaRange, exactTypes []string, allowWildcards bool) int {
-	if r.charset != "" && r.charset != acceptCharsetUTF8 {
+	if r.hasOtherParam {
+		return 0
+	}
+
+	if r.hasCharset && r.charset != acceptCharsetUTF8 {
 		return 0
 	}
 
@@ -623,11 +637,12 @@ func matchAcceptSpecificity(r acceptMediaRange, exactTypes []string, allowWildca
 		return 0
 	}
 
-	if r.charset == acceptCharsetUTF8 {
-		return baseSpec*2 + 1
+	paramCount := 0
+	if r.hasCharset {
+		paramCount = 1
 	}
 
-	return baseSpec * 2
+	return baseSpec*2 + paramCount
 }
 
 // prefersMarkdown reports whether an RFC 9110 Accept header explicitly opts
@@ -746,23 +761,66 @@ func (s *Server) handleSitemapXML(w http.ResponseWriter, r *http.Request) {
 	writeGEOResponse(w, r, "application/xml; charset=utf-8", body, false)
 }
 
-func resourceHasPath(raw string) bool {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return false
+func effectiveURLPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return strings.TrimLeft(port, "0")
 	}
 
-	return strings.TrimRight(u.Path, "/") != ""
+	if strings.EqualFold(u.Scheme, httpsScheme) {
+		return "443"
+	}
+
+	return "80"
+}
+
+func canonicalOriginAndURL(raw string) (origin, canonical string, ok bool) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return "", "", false
+	}
+
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Hostname() == "" || u.User != nil {
+		return "", "", false
+	}
+
+	scheme := strings.ToLower(u.Scheme)
+	rawHost := u.Hostname()
+
+	var canonHost string
+
+	if ip, ipErr := netip.ParseAddr(rawHost); ipErr == nil {
+		canonHost = ip.String()
+		if strings.Contains(canonHost, ":") {
+			canonHost = "[" + canonHost + "]"
+		}
+	} else {
+		asciiHost, idnaErr := idna.Lookup.ToASCII(rawHost)
+		if idnaErr != nil {
+			return "", "", false
+		}
+
+		canonHost = strings.ToLower(asciiHost)
+	}
+
+	origin = scheme + "://" + canonHost + ":" + effectiveURLPort(u)
+	canonical = origin + strings.TrimRight(u.EscapedPath(), "/")
+
+	if u.ForceQuery || u.RawQuery != "" {
+		canonical += "?" + u.RawQuery
+	}
+
+	return origin, canonical, true
 }
 
 func (s *Server) cliAuthCommands() (loginCmd, deviceLoginCmd, connectCmd, connectNote string) {
-	baseURL := strings.TrimRight(s.cfg.BaseURL, "/")
-	resourceURL := strings.TrimRight(s.cfg.ResourceURL, "/")
+	baseClean := strings.TrimRight(s.cfg.BaseURL, "/")
+	resClean := strings.TrimRight(s.cfg.ResourceURL, "/")
 	issuer := strings.TrimRight(s.cfg.UpstreamIssuer, "/")
 
 	var extraFlags strings.Builder
-	if resourceURL != "" && resourceURL != DefaultResourceURL {
-		fmt.Fprintf(&extraFlags, " --resource %s", resourceURL)
+	if resClean != "" && resClean != DefaultResourceURL {
+		fmt.Fprintf(&extraFlags, " --resource %s", resClean)
 	}
 
 	if issuer != "" && issuer != DefaultUpstreamIssuer {
@@ -774,12 +832,18 @@ func (s *Server) cliAuthCommands() (loginCmd, deviceLoginCmd, connectCmd, connec
 	deviceLoginCmd = "wk auth id-login --device-code" + flags
 	connectCmd = "wk auth connect google"
 
-	hasPath := resourceHasPath(resourceURL)
-	if hasPath && baseURL != "" && originFromBaseURL(baseURL) != "" && originFromBaseURL(baseURL) == originFromBaseURL(resourceURL) {
-		connectCmd = "wk auth connect google --server " + baseURL
-		connectNote = fmt.Sprintf(" (`--server %s` targets the connection server origin when the resource URI includes a path)", baseURL)
-	} else if baseURL != "" && (hasPath || (resourceURL != "" && baseURL != resourceURL)) {
-		connectNote = fmt.Sprintf(" (for path-based resources, pass `--server %s` to target the connection server origin, which must share the stored session resource origin)", baseURL)
+	baseOrigin, baseCanonical, baseOK := canonicalOriginAndURL(baseClean)
+	resOrigin, resCanonical, resOK := canonicalOriginAndURL(resClean)
+
+	if baseOK && resOK {
+		if baseOrigin == resOrigin {
+			if baseCanonical != resCanonical {
+				connectCmd = "wk auth connect google --server " + baseClean
+				connectNote = fmt.Sprintf(" (`--server %s` targets the connection server base URL when it differs from the resource URI)", baseClean)
+			}
+		} else {
+			connectNote = " (`wk auth connect google` requires `BaseURL` and `ResourceURL` to share the same origin)"
+		}
 	}
 
 	return loginCmd, deviceLoginCmd, connectCmd, connectNote

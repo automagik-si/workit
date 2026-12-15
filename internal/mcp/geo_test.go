@@ -250,7 +250,7 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 		"RFC 8628",
 		"wk auth id-login --resource https://mcp.example.com",
 		"wk auth id-login --device-code --resource https://mcp.example.com",
-		"--server https://selfhost.example.com",
+		"requires `BaseURL` and `ResourceURL` to share the same origin",
 		"does not print a raw bearer token",
 		"starts browser provider consent",
 		"at+jwt",
@@ -273,6 +273,7 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 	for _, forbidden := range []string{
 		"~/.gemini/antigravity-cli/mcp_config.json",
 		"Native CLI (`wk`) — Full Read & Write",
+		"--server https://selfhost.example.com",
 	} {
 		if strings.Contains(body, forbidden) {
 			t.Errorf("/llms.txt must not contain %q", forbidden)
@@ -369,13 +370,112 @@ func TestGEO_LLMsTxtAndFull(t *testing.T) {
 		for _, want := range []string{
 			"wk auth id-login --resource https://api.example/mcp",
 			"wk auth id-login --device-code --resource https://api.example/mcp",
-			"wk auth connect google --server https://api.example",
+			"\nwk auth connect google --server https://api.example\n",
+			"\nwk auth connect google --server https://api.example # starts browser provider consent\n",
 		} {
 			if !strings.Contains(pathBody, want) {
 				t.Errorf("path-based /llms.txt missing %q", want)
 			}
 		}
 	})
+
+	connectCases := []struct {
+		name        string
+		baseURL     string
+		resourceURL string
+		wantLines   []string
+		forbid      []string
+	}{
+		{
+			name:        "default port resource with mcp path",
+			baseURL:     "https://api.example",
+			resourceURL: "https://api.example:443/mcp",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://api.example:443/mcp               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://api.example:443/mcp # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google --server https://api.example\n",
+				"\nwk auth connect google --server https://api.example # starts browser provider consent\n",
+			},
+		},
+		{
+			name:        "base url with path prefix and root resource",
+			baseURL:     "https://api.example/workit",
+			resourceURL: "https://api.example",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://api.example               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://api.example # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google --server https://api.example/workit\n",
+				"\nwk auth connect google --server https://api.example/workit # starts browser provider consent\n",
+			},
+		},
+		{
+			name:        "cross-origin base and resource omits --server and notes requirement",
+			baseURL:     "https://api.example",
+			resourceURL: "https://other.example",
+			wantLines: []string{
+				"\nwk auth id-login --resource https://other.example               # interactive browser login\n",
+				"\nwk auth id-login --device-code --resource https://other.example # headless / server agents (RFC 8628)\n",
+				"\nwk auth connect google\n",
+				"\nwk auth connect google # starts browser provider consent\n",
+				"requires `BaseURL` and `ResourceURL` to share the same origin",
+			},
+			forbid: []string{
+				"--server https://api.example",
+				"--server ",
+			},
+		},
+	}
+
+	for _, tc := range connectCases {
+		t.Run("connect commands/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			caseSrv := newGEOTestServer(t, tc.baseURL, tc.resourceURL)
+
+			for _, docPath := range []string{"/llms.txt", "/llms-full.txt"} {
+				docRec := tokenBrokerRequest(caseSrv, http.MethodGet, docPath, "")
+				if docRec.Code != http.StatusOK {
+					t.Fatalf("GET %s = %d, want 200", docPath, docRec.Code)
+				}
+
+				docBody := docRec.Body.String()
+				for _, want := range tc.wantLines {
+					if !strings.Contains(docBody, want) {
+						t.Errorf("%s missing %q", docPath, want)
+					}
+				}
+
+				for _, forbidden := range tc.forbid {
+					if strings.Contains(docBody, forbidden) {
+						t.Errorf("%s must not contain %q", docPath, forbidden)
+					}
+				}
+			}
+
+			mdReq := httptest.NewRequest(http.MethodGet, "/", nil)
+			mdReq.Header.Set("Accept", "text/markdown")
+
+			mdRec := httptest.NewRecorder()
+			caseSrv.Handler().ServeHTTP(mdRec, mdReq)
+
+			if mdRec.Code != http.StatusOK {
+				t.Fatalf("GET / (markdown) = %d, want 200", mdRec.Code)
+			}
+
+			mdBody := mdRec.Body.String()
+			for _, want := range tc.wantLines {
+				if !strings.Contains(mdBody, want) {
+					t.Errorf("GET / (markdown) missing %q", want)
+				}
+			}
+
+			for _, forbidden := range tc.forbid {
+				if strings.Contains(mdBody, forbidden) {
+					t.Errorf("GET / (markdown) must not contain %q", forbidden)
+				}
+			}
+		})
+	}
 }
 
 func TestGEO_MCPServerCard(t *testing.T) {
@@ -787,7 +887,10 @@ func TestGEO_HomeContentNegotiationAndDiscoveryLinks(t *testing.T) {
 		{name: "any wildcard higher weight than markdown", accept: []string{"text/markdown;q=0.3, */*;q=0.8"}},
 		{name: "markdown non-utf8 charset rejected alongside html", accept: []string{"text/html, text/markdown;charset=iso-8859-1"}},
 		{name: "markdown non-utf8 charset alone rejected", accept: []string{"text/markdown;charset=iso-8859-1"}},
+		{name: "markdown non-utf8 charset after q rejected", accept: []string{"text/markdown;q=1;charset=iso-8859-1, text/html;q=0.8"}},
 		{name: "specific utf-8 markdown q=0 overrides bare markdown", accept: []string{"text/markdown;charset=utf-8;q=0, text/markdown;q=0.9"}},
+		{name: "specific utf-8 markdown after q=0 overrides bare markdown", accept: []string{"text/markdown;q=0;charset=utf-8, text/markdown;q=1, text/html;q=0.8"}},
+		{name: "unadvertised markdown variant parameter ignored", accept: []string{"text/markdown;q=0, text/markdown;variant=GFM;q=1, text/html;q=0.8"}},
 	}
 
 	for _, tc := range htmlCases {
@@ -812,6 +915,17 @@ func TestGEO_HomeContentNegotiationAndDiscoveryLinks(t *testing.T) {
 			}
 
 			assertNoSecretLeakage(t, "GET / (html)", body)
+
+			headRec := homeRequest(http.MethodHead, tc.accept...)
+			if headRec.Code != http.StatusOK {
+				t.Fatalf("HEAD / (html) = %d, want 200", headRec.Code)
+			}
+
+			assertBrowserHeaders(t, headRec.Header(), map[string]string{
+				"Content-Type":           "text/html; charset=utf-8",
+				"X-Content-Type-Options": "nosniff",
+				"Vary":                   "Accept",
+			})
 		})
 	}
 
@@ -826,6 +940,7 @@ func TestGEO_HomeContentNegotiationAndDiscoveryLinks(t *testing.T) {
 		{name: "markdown with html q=0", accept: []string{"text/markdown;q=0.5, text/html;q=0"}},
 		{name: "uppercase media type and params", accept: []string{"TEXT/MARKDOWN; charset=utf-8; Q=0.8, text/html;q=0.7"}},
 		{name: "quoted uppercase utf-8 charset", accept: []string{`text/markdown;charset="UTF-8"`}},
+		{name: "utf-8 charset after q selects markdown", accept: []string{"text/markdown;q=1;charset=utf-8, text/html;q=0.8"}},
 		{name: "explicit html lower weight overrides higher text wildcard", accept: []string{"text/markdown;q=0.5, text/html;q=0.2, text/*;q=0.8"}},
 		{name: "markdown q=1.000", accept: []string{"text/markdown;q=1.000, text/html;q=0.9"}},
 		{name: "markdown q=1.", accept: []string{"text/markdown;q=1., text/html;q=0.9"}},
@@ -855,6 +970,22 @@ func TestGEO_HomeContentNegotiationAndDiscoveryLinks(t *testing.T) {
 			}
 
 			assertNoSecretLeakage(t, "GET / (markdown)", body)
+
+			headRec := homeRequest(http.MethodHead, tc.accept...)
+			if headRec.Code != http.StatusOK {
+				t.Fatalf("HEAD / (markdown) = %d, want 200", headRec.Code)
+			}
+
+			assertBrowserHeaders(t, headRec.Header(), map[string]string{
+				"Content-Type":           "text/markdown; charset=utf-8",
+				"X-Content-Type-Options": "nosniff",
+				"Cache-Control":          homeMarkdownCacheValue,
+				"Vary":                   "Accept",
+			})
+
+			if headRec.Body.Len() != 0 {
+				t.Errorf("HEAD / (markdown) body len = %d, want 0", headRec.Body.Len())
+			}
 		})
 	}
 
