@@ -134,7 +134,7 @@ test("deterministic bundle matches sources and forbids unsafe APIs", async () =>
     "new Function",
     "toJSON",
   ];
-  for (const name of ["shell.js", "crypto.mjs", "wrap.mjs", "prf.mjs", "unlock.mjs", "entry.mjs"]) {
+  for (const name of ["shell.js", "crypto.mjs", "wrap.mjs", "prf.mjs", "trust.mjs", "unlock.mjs", "entry.mjs"]) {
     const src = readFileSync(resolve(here, name), "utf8");
     for (const token of forbiddenEverywhere) {
       assert.equal(src.includes(token), false, name + " must not reference " + token);
@@ -241,6 +241,8 @@ test("verifyAction strips prf and clientExtensionResults from network payload", 
   assert.equal(verifyReq.init.credentials, "same-origin");
   assert.equal(verifyReq.init.mode, "same-origin");
   assert.equal(verifyReq.init.cache, "no-store");
+  assert.equal(verifyReq.init.referrer, "");
+  assert.equal(verifyReq.init.referrerPolicy, "same-origin");
 
   const parsed = JSON.parse(verifyReq.init.body);
   assert.deepEqual(

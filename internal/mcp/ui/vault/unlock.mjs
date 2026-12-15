@@ -34,8 +34,12 @@ import {
   extractPRFFirst32,
 } from "./prf.mjs";
 import { decodeBase64URL, encodeBase64URL } from "./shell.js";
+import { getPinnedGuestTrustSet } from "./trust.mjs";
 
 export const VAULT_EXECUTE_CLIENT_ID = "workit-vault-ui";
+
+export const PROVIDER_REAUTH_GUIDANCE =
+  "Vault epoch changed. Existing provider grants were retired — revoke old upstream tokens at Google/Microsoft if compromised, then reconnect each provider below.";
 
 export function buildRecoveryPrintViewText(groupedRecoveryCode, subject) {
   return [
@@ -60,7 +64,7 @@ function normalizeTrustSet(trustSetInput) {
   }
   if (typeof trustSetInput.entries === "function" && typeof trustSetInput.get === "function") {
     for (const [k, v] of trustSetInput.entries()) {
-      out.set(String(k), v instanceof Uint8Array ? v : decodeBase64URL(String(v)));
+      out.set(String(k), v instanceof Uint8Array ? new Uint8Array(v) : decodeBase64URL(String(v)));
     }
     return out;
   }
@@ -76,19 +80,35 @@ function normalizeTrustSet(trustSetInput) {
   if (typeof trustSetInput === "object") {
     for (const key of Object.keys(trustSetInput)) {
       const val = trustSetInput[key];
-      out.set(key, val instanceof Uint8Array ? val : decodeBase64URL(String(val)));
+      out.set(key, val instanceof Uint8Array ? new Uint8Array(val) : decodeBase64URL(String(val)));
     }
   }
   return out;
 }
 
-function buildContextFromManifest(manifest, override) {
-  const v = override || (manifest && manifest.vault);
-  if (!manifest || !v) {
-    throw new Error("vault manifest is required");
+function parseUnixTimestampSec(val) {
+  if (typeof val === "number" && Number.isFinite(val)) {
+    return Math.floor(val);
   }
-  const vaultId = v.vaultId instanceof Uint8Array ? v.vaultId : decodeBase64URL(v.vault_id);
-  const recipientPk = v.recipientPk instanceof Uint8Array ? v.recipientPk : decodeBase64URL(v.recipient_pk);
+  if (typeof val === "string" && val.length > 0) {
+    const ms = Date.parse(val);
+    if (!Number.isNaN(ms)) {
+      return Math.floor(ms / 1000);
+    }
+  }
+  return null;
+}
+
+function buildContextFromVault(manifest, vaultInfo) {
+  if (!manifest || !vaultInfo) {
+    throw new Error("vault manifest and unlocked vault material are required");
+  }
+  const vaultId =
+    vaultInfo.vaultId instanceof Uint8Array ? vaultInfo.vaultId : decodeBase64URL(vaultInfo.vault_id);
+  const recipientPk =
+    vaultInfo.recipientPk instanceof Uint8Array
+      ? vaultInfo.recipientPk
+      : decodeBase64URL(vaultInfo.recipient_pk);
   return {
     vBytes: buildVaultContextV({
       environment: manifest.environment,
@@ -97,11 +117,111 @@ function buildContextFromManifest(manifest, override) {
       subject: manifest.subject,
       rpId: manifest.rp_id,
       vaultId,
-      epoch: BigInt(v.epoch),
+      epoch: BigInt(vaultInfo.epoch),
       vaultPublicKey: recipientPk,
     }),
     vaultId,
     recipientPk,
+  };
+}
+
+// Shared strict pre-open grant selection & freshness verifier used by BOTH ACK and execute
+// BEFORE opening W or sealing "guest-use".
+export function verifySelectedGrantPreOpen({
+  manifest,
+  grant,
+  trustSet,
+  vaultId,
+  epoch,
+  recipientPk,
+  requirePending,
+  requireCurrent,
+  nowSec,
+}) {
+  if (!manifest || !grant || typeof grant !== "object") {
+    throw new Error("manifest and selected grant record are required");
+  }
+  if (!grant.grant_id || !grant.blob || !grant.signer_id || !grant.receipt) {
+    throw new Error("selected grant record must include grant_id, blob, signer_id, and receipt");
+  }
+  if (!grant.blob_hash || !grant.binding_hash) {
+    throw new Error("selected grant record must include blob_hash and binding_hash");
+  }
+  if (typeof grant.generation !== "number" || grant.generation <= 0) {
+    throw new Error("selected grant record must include positive generation");
+  }
+  if (typeof nowSec !== "number" || !Number.isFinite(nowSec) || nowSec <= 0) {
+    throw new Error("valid current clock timestamp is required");
+  }
+  if (requirePending && grant.state !== "pending") {
+    throw new Error("selected grant is not in pending state");
+  }
+  if (requireCurrent && grant.state !== "current") {
+    throw new Error("selected grant is not in current state");
+  }
+
+  const blobBytes = decodeBase64URL(grant.blob);
+  const signerIdBytes = decodeBase64URL(grant.signer_id);
+  const receiptBytes = decodeBase64URL(grant.receipt);
+
+  verifyReceipt(trustSet, signerIdBytes, receiptBytes, blobBytes);
+
+  const parsed = parseSealedBlob(blobBytes);
+  const b = parsed.binding;
+  const blobHashB64 = encodeBase64URL(parsed.blobDigest);
+  const bindingHashB64 = encodeBase64URL(parsed.bindingDigest);
+  const parsedGrantIdB64 = encodeBase64URL(b.grantId);
+
+  // Compare signed GrantBinding and computed digests against the selected grant row.
+  if (
+    parsedGrantIdB64 !== grant.grant_id ||
+    b.generation !== BigInt(grant.generation) ||
+    blobHashB64 !== grant.blob_hash ||
+    bindingHashB64 !== grant.binding_hash ||
+    b.provider !== grant.provider ||
+    b.account !== grant.account ||
+    (typeof grant.epoch === "number" && b.epoch !== BigInt(grant.epoch))
+  ) {
+    throw new Error("selected grant record does not match verified sealed blob binding or digests");
+  }
+
+  // Verify active vault context and full 32-byte SHA-256(vault.recipient_pk).
+  const expectedPubHash = sha256Digest(recipientPk);
+  if (
+    b.environment !== manifest.environment ||
+    b.resourceURL !== manifest.resource_url ||
+    b.issuer !== manifest.issuer ||
+    b.subject !== manifest.subject ||
+    b.mode !== "vault" ||
+    !constantTimeEqual(b.vaultId, vaultId) ||
+    b.epoch !== BigInt(epoch) ||
+    !constantTimeEqual(b.ownerPublicKeyHash, expectedPubHash)
+  ) {
+    throw new Error("grant binding mismatch against active vault context or recipient key");
+  }
+
+  // Strictly exclusive freshness enforcement: now < expiresAt (and now < pendingUntil for ACK).
+  if (BigInt(nowSec) >= b.expiresAt) {
+    throw new Error("grant binding is expired");
+  }
+  if (grant.expires_at !== undefined && grant.expires_at !== null) {
+    const rowExp = parseUnixTimestampSec(grant.expires_at);
+    if (rowExp === null || nowSec >= rowExp) {
+      throw new Error("selected grant row is expired");
+    }
+  }
+  if (requirePending) {
+    const pendingDeadline = parseUnixTimestampSec(grant.pending_until);
+    if (pendingDeadline === null || nowSec >= pendingDeadline) {
+      throw new Error("pending grant ACK deadline has expired");
+    }
+  }
+
+  return {
+    parsed,
+    blobBytes,
+    blobHashB64,
+    bindingHashB64,
   };
 }
 
@@ -111,9 +231,28 @@ export function createVaultClient(shell, config) {
   let unlockedSeed = null;
   let unlockedVaultId = null;
   let unlockedEpoch = 0;
+  let unlockedRevision = 0;
   let unlockedRecipientPk = null;
   let cachedManifest = null;
-  const pinnedTrustSet = normalizeTrustSet(cfg.pinnedTrustSet);
+  let cachedUnlockedGrants = [];
+
+  const pinnedTrustSet =
+    cfg.pinnedTrustSet !== undefined
+      ? normalizeTrustSet(cfg.pinnedTrustSet)
+      : getPinnedGuestTrustSet();
+
+  const defaultNowSec =
+    typeof cfg.nowSec === "function" ? cfg.nowSec : () => Math.floor(Date.now() / 1000);
+
+  function sampleNowSec(opts) {
+    if (opts && typeof opts.nowSecFn === "function") {
+      return Math.floor(opts.nowSecFn());
+    }
+    if (opts && typeof opts.nowSec === "number") {
+      return Math.floor(opts.nowSec);
+    }
+    return Math.floor(defaultNowSec());
+  }
 
   function wipeUnlockedMaterial() {
     if (unlockedVMK) {
@@ -133,7 +272,9 @@ export function createVaultClient(shell, config) {
       unlockedRecipientPk = null;
     }
     unlockedEpoch = 0;
+    unlockedRevision = 0;
     cachedManifest = null;
+    cachedUnlockedGrants = [];
   }
 
   if (typeof shell.onClear === "function") {
@@ -142,17 +283,30 @@ export function createVaultClient(shell, config) {
     });
   }
 
-  function setUnlockedMaterial(vmk, seed, vaultId, epoch, recipientPk) {
+  function assertOpCurrent(gen) {
+    if (typeof shell.assertGeneration === "function") {
+      shell.assertGeneration(gen);
+    }
+  }
+
+  function currentGen() {
+    return typeof shell.getGeneration === "function" ? shell.getGeneration() : 0;
+  }
+
+  function setUnlockedMaterial(gen, vmk, seed, vaultId, epoch, revision, recipientPk, grants) {
+    assertOpCurrent(gen);
     wipeUnlockedMaterial();
     unlockedVMK = shell.trackBuffer(new Uint8Array(vmk));
     unlockedSeed = shell.trackBuffer(new Uint8Array(seed));
     unlockedVaultId = shell.trackBuffer(new Uint8Array(vaultId));
     unlockedRecipientPk = shell.trackBuffer(new Uint8Array(recipientPk));
     unlockedEpoch = Number(epoch);
+    unlockedRevision = Number(revision || 0);
+    cachedUnlockedGrants = Array.isArray(grants) ? grants.slice() : [];
   }
 
   function resolveTrustSet(explicitTrustSet) {
-    if (explicitTrustSet) {
+    if (explicitTrustSet !== undefined) {
       const normalized = normalizeTrustSet(explicitTrustSet);
       if (normalized.size === 0) {
         throw new Error("explicit guest trust set is empty");
@@ -166,7 +320,9 @@ export function createVaultClient(shell, config) {
   }
 
   async function loadManifest() {
-    const res = await shell.fetchVaultAPI("/vault/v1/manifest", "GET");
+    const gen = currentGen();
+    const res = await shell.fetchVaultAPI("/vault/v1/manifest", "GET", undefined, gen);
+    assertOpCurrent(gen);
     cachedManifest = res.data;
     if (cachedManifest && cachedManifest.has_vault && cachedManifest.vault) {
       shell.setText(
@@ -174,14 +330,28 @@ export function createVaultClient(shell, config) {
         "Vault epoch " + String(cachedManifest.vault.epoch) + " (rev " + String(cachedManifest.vault.revision) + ")",
       );
       const grantCount = Array.isArray(cachedManifest.grants) ? cachedManifest.grants.length : 0;
-      shell.setText("vault-grants-list", grantCount > 0 ? String(grantCount) + " vault grant(s) enrolled" : "No vault grants enrolled");
+      shell.setText(
+        "vault-grants-list",
+        grantCount > 0 ? String(grantCount) + " vault grant(s) enrolled" : "No vault grants enrolled",
+      );
     } else {
       shell.setText("vault-meta", "No vault enrolled yet");
+      shell.setText("vault-grants-list", "No vault grants enrolled");
     }
     return cachedManifest;
   }
 
-  async function buildFreshEpochMaterial(manifest, vaultId, epoch, passkeyCredIdB64, prfInput32, prfOut32, confirmRecoveryFn) {
+  async function buildFreshEpochMaterial(
+    gen,
+    manifest,
+    vaultId,
+    epoch,
+    passkeyCredIdB64,
+    prfInput32,
+    prfOut32,
+    confirmRecoveryFn,
+  ) {
+    assertOpCurrent(gen);
     const credIdBytes = decodeBase64URL(passkeyCredIdB64);
     const vmk = shell.trackBuffer(randomBytes(VMK_SIZE));
     const kp = generateXWingKeyPair();
@@ -218,6 +388,7 @@ export function createVaultClient(shell, config) {
         wrappedVMK: null,
       };
       pkSlot.wrappedVMK = await wrapVMK(vBytes, pkSlot, prfOut32, vmk);
+      assertOpCurrent(gen);
 
       const recSlot = {
         kind: "recovery",
@@ -227,49 +398,72 @@ export function createVaultClient(shell, config) {
         wrappedVMK: null,
       };
       recSlot.wrappedVMK = await wrapVMK(vBytes, recSlot, recovery.bytes, vmk);
+      assertOpCurrent(gen);
 
       const wrappedSeed = await wrapSeed(vBytes, seedSalt, vmk, seed);
+      assertOpCurrent(gen);
 
-      // Show recovery code once locally and require explicit re-entry + test-open before committing!
+      // Show recovery code once locally and require explicit re-entry + test-open before committing.
+      const printText = buildRecoveryPrintViewText(recovery.grouped, manifest.subject);
       shell.setText("vault-recovery-display", recovery.grouped);
+      shell.setText("vault-recovery-print-view", printText);
       if (typeof confirmRecoveryFn !== "function") {
         throw new Error("explicit recovery code re-entry confirmation is required before committing");
       }
       const reentered = await confirmRecoveryFn({
         grouped: recovery.grouped,
         canonical: recovery.canonical,
-        printText: buildRecoveryPrintViewText(recovery.grouped, manifest.subject),
+        printText,
       });
+      assertOpCurrent(gen);
+
       const reenteredBytes = decodeRecoveryCode(reentered);
       try {
         if (!constantTimeEqual(reenteredBytes, recovery.bytes)) {
           throw new Error("re-entered recovery code does not match generated recovery code");
         }
-        // Local test-open of BOTH recovery slot and passkey slot AND seed -> recipientPK!
+        // Local test-open of BOTH recovery slot and passkey slot AND seed -> recipientPK.
         const testVmkRec = await unwrapVMK(vBytes, recSlot, reenteredBytes);
-        const testSeedRec = await unwrapSeedAndVerify(vBytes, seedSalt, wrappedSeed, testVmkRec, recipientPk);
-        const okRec = constantTimeEqual(testVmkRec, vmk) && constantTimeEqual(testSeedRec, seed);
-        wipeBytes(testVmkRec);
-        wipeBytes(testSeedRec);
-        if (!okRec) {
-          throw new Error("recovery slot test-open verification failed");
+        let testSeedRec = null;
+        try {
+          assertOpCurrent(gen);
+          testSeedRec = await unwrapSeedAndVerify(vBytes, seedSalt, wrappedSeed, testVmkRec, recipientPk);
+          assertOpCurrent(gen);
+          const okRec = constantTimeEqual(testVmkRec, vmk) && constantTimeEqual(testSeedRec, seed);
+          if (!okRec) {
+            throw new Error("recovery slot test-open verification failed");
+          }
+        } finally {
+          wipeBytes(testVmkRec);
+          if (testSeedRec) {
+            wipeBytes(testSeedRec);
+          }
         }
       } finally {
         wipeBytes(reenteredBytes);
       }
 
       const testVmkPk = await unwrapVMK(vBytes, pkSlot, prfOut32);
-      const testSeedPk = await unwrapSeedAndVerify(vBytes, seedSalt, wrappedSeed, testVmkPk, recipientPk);
-      const okPk = constantTimeEqual(testVmkPk, vmk) && constantTimeEqual(testSeedPk, seed);
-      wipeBytes(testVmkPk);
-      wipeBytes(testSeedPk);
-      if (!okPk) {
-        throw new Error("passkey slot test-open verification failed");
+      let testSeedPk = null;
+      try {
+        assertOpCurrent(gen);
+        testSeedPk = await unwrapSeedAndVerify(vBytes, seedSalt, wrappedSeed, testVmkPk, recipientPk);
+        assertOpCurrent(gen);
+        const okPk = constantTimeEqual(testVmkPk, vmk) && constantTimeEqual(testSeedPk, seed);
+        if (!okPk) {
+          throw new Error("passkey slot test-open verification failed");
+        }
+      } finally {
+        wipeBytes(testVmkPk);
+        if (testSeedPk) {
+          wipeBytes(testSeedPk);
+        }
       }
 
       // Wipe recovery bytes and display text immediately after local confirmation.
       wipeBytes(recovery.bytes);
       shell.setText("vault-recovery-display", "");
+      shell.setText("vault-recovery-print-view", "");
 
       return {
         vmk,
@@ -299,12 +493,15 @@ export function createVaultClient(shell, config) {
       wipeBytes(seed);
       wipeBytes(recovery.bytes);
       shell.setText("vault-recovery-display", "");
+      shell.setText("vault-recovery-print-view", "");
       throw err;
     }
   }
 
   async function createVault(opts) {
+    const gen = currentGen();
     const manifest = (opts && opts.manifest) || (await loadManifest());
+    assertOpCurrent(gen);
     if (manifest.has_vault) {
       throw new Error("vault already exists for this account");
     }
@@ -319,6 +516,7 @@ export function createVaultClient(shell, config) {
       epoch: 0,
       revision: 0,
       credentialId: credIdB64,
+      expectedGen: gen,
       buildPublicKey: (challengeBytes, rpId) =>
         buildSingleCredentialPRFOptions({
           challenge: challengeBytes,
@@ -328,12 +526,15 @@ export function createVaultClient(shell, config) {
           transports: opts && opts.transports,
         }),
     });
+    assertOpCurrent(gen);
 
     const prfOut = extractPRFFirst32(ceremony.assertion);
     shell.trackBuffer(prfOut);
+    let built = null;
     try {
       const vaultId = randomBytes(ID_SIZE);
-      const built = await buildFreshEpochMaterial(
+      built = await buildFreshEpochMaterial(
+        gen,
         manifest,
         vaultId,
         1,
@@ -342,18 +543,38 @@ export function createVaultClient(shell, config) {
         prfOut,
         opts && opts.confirmRecoveryCode,
       );
+      assertOpCurrent(gen);
+
       const createBody = Object.assign({ permit_id: ceremony.permit.permit_id }, built.payload);
-      const res = await shell.fetchVaultAPI("/vault/v1/create", "POST", createBody);
-      setUnlockedMaterial(built.vmk, built.seed, built.vaultId, res.data.epoch, built.recipientPk);
+      const res = await shell.fetchVaultAPI("/vault/v1/create", "POST", createBody, gen);
+      assertOpCurrent(gen);
+
+      setUnlockedMaterial(
+        gen,
+        built.vmk,
+        built.seed,
+        built.vaultId,
+        res.data.epoch,
+        res.data.revision,
+        built.recipientPk,
+        [],
+      );
+      shell.setText("vault-error", "");
       shell.setText("vault-status", "Vault created and unlocked");
       return res.data;
     } finally {
       wipeBytes(prfOut);
+      if (built) {
+        wipeBytes(built.vmk);
+        wipeBytes(built.seed);
+      }
     }
   }
 
   async function unlockWithPasskey(opts) {
+    const gen = currentGen();
     const manifest = (opts && opts.manifest) || (await loadManifest());
+    assertOpCurrent(gen);
     if (!manifest || !manifest.has_vault || !manifest.vault) {
       throw new Error("no vault enrolled for this account");
     }
@@ -380,6 +601,7 @@ export function createVaultClient(shell, config) {
     const ceremonyOpts = {
       epoch: manifest.vault.epoch,
       revision: manifest.vault.revision,
+      expectedGen: gen,
     };
 
     if (selectedSlots.length === 1) {
@@ -413,12 +635,13 @@ export function createVaultClient(shell, config) {
     }
 
     const ceremony = await shell.runVerifiedCeremony("vault_unlock", ceremonyOpts);
+    assertOpCurrent(gen);
 
     let prfOut;
     try {
       prfOut = extractPRFFirst32(ceremony.assertion);
     } catch (err) {
-      // Unsupported PRF: explain clearly, keep vault locked, zero silent downgrade!
+      assertOpCurrent(gen);
       wipeUnlockedMaterial();
       shell.setText("vault-error", err.message);
       shell.setText("vault-status", "Vault locked (WebAuthn PRF unavailable on this passkey/browser)");
@@ -427,11 +650,42 @@ export function createVaultClient(shell, config) {
 
     shell.trackBuffer(prfOut);
     try {
-      const matchedSlot = passkeySlots.find((s) => s.slot_id === ceremony.rawIdB64Url);
+      // Phase 2: retrieve matching wraps and grant bodies via verified same-origin CSRF-protected POST /vault/v1/unlock.
+      const unlockRes = await shell.fetchVaultAPI(
+        "/vault/v1/unlock",
+        "POST",
+        {
+          permit_id: ceremony.permit.permit_id,
+          action: "vault_unlock",
+          expected_epoch: manifest.vault.epoch,
+          expected_revision: manifest.vault.revision,
+        },
+        gen,
+      );
+      assertOpCurrent(gen);
+
+      const unlockedData = unlockRes.data;
+      if (
+        !unlockedData ||
+        unlockedData.vault_id !== manifest.vault.vault_id ||
+        unlockedData.epoch !== manifest.vault.epoch ||
+        unlockedData.revision !== manifest.vault.revision
+      ) {
+        throw new Error("unlocked vault metadata mismatch against bootstrap manifest");
+      }
+
+      const matchedSlot = (unlockedData.slots || []).find(
+        (s) => s.kind === "passkey" && s.slot_id === ceremony.rawIdB64Url,
+      );
       if (!matchedSlot) {
         throw new Error("verified passkey is not an enrolled slot in this vault");
       }
-      const ctx = buildContextFromManifest(manifest);
+      const bootstrapSlot = passkeySlots.find((s) => s.slot_id === ceremony.rawIdB64Url);
+      if (!bootstrapSlot || bootstrapSlot.prf_input !== matchedSlot.prf_input) {
+        throw new Error("unlocked passkey slot prf_input mismatch");
+      }
+
+      const ctx = buildContextFromVault(manifest, unlockedData);
       const vmk = await unwrapVMK(
         ctx.vBytes,
         {
@@ -443,28 +697,45 @@ export function createVaultClient(shell, config) {
         },
         prfOut,
       );
+      let seed = null;
       try {
-        const seed = await unwrapSeedAndVerify(
+        assertOpCurrent(gen);
+        seed = await unwrapSeedAndVerify(
           ctx.vBytes,
-          decodeBase64URL(manifest.vault.seed_salt),
-          decodeBase64URL(manifest.vault.wrapped_seed),
+          decodeBase64URL(unlockedData.seed_salt),
+          decodeBase64URL(unlockedData.wrapped_seed),
           vmk,
           ctx.recipientPk,
         );
-        setUnlockedMaterial(vmk, seed, ctx.vaultId, manifest.vault.epoch, ctx.recipientPk);
-        wipeBytes(seed);
+        assertOpCurrent(gen);
+        setUnlockedMaterial(
+          gen,
+          vmk,
+          seed,
+          ctx.vaultId,
+          unlockedData.epoch,
+          unlockedData.revision,
+          ctx.recipientPk,
+          unlockedData.grants || [],
+        );
       } finally {
         wipeBytes(vmk);
+        if (seed) {
+          wipeBytes(seed);
+        }
       }
 
+      assertOpCurrent(gen);
+      cachedManifest = manifest;
       shell.setText("vault-error", "");
-      shell.setText("vault-status", "Vault unlocked (epoch " + String(manifest.vault.epoch) + ")");
+      shell.setText("vault-status", "Vault unlocked (epoch " + String(unlockedData.epoch) + ")");
       return {
-        vaultId: manifest.vault.vault_id,
-        epoch: manifest.vault.epoch,
-        revision: manifest.vault.revision,
+        vaultId: unlockedData.vault_id,
+        epoch: unlockedData.epoch,
+        revision: unlockedData.revision,
         credentialId: ceremony.rawIdB64Url,
         permit: ceremony.permit,
+        grants: cachedUnlockedGrants.slice(),
       };
     } finally {
       wipeBytes(prfOut);
@@ -472,18 +743,62 @@ export function createVaultClient(shell, config) {
   }
 
   async function unlockWithRecoveryCode(opts) {
+    const gen = currentGen();
     const manifest = (opts && opts.manifest) || (await loadManifest());
+    assertOpCurrent(gen);
     if (!manifest || !manifest.has_vault || !manifest.vault) {
       throw new Error("no vault enrolled for this account");
-    }
-    const recSlot = (manifest.vault.slots || []).find((s) => s.kind === "recovery");
-    if (!recSlot) {
-      throw new Error("no recovery slot found in vault manifest");
     }
     const recoveryBytes = decodeRecoveryCode(opts && opts.recoveryCode);
     shell.trackBuffer(recoveryBytes);
     try {
-      const ctx = buildContextFromManifest(manifest);
+      const ceremonyOpts = {
+        epoch: manifest.vault.epoch,
+        revision: manifest.vault.revision,
+        expectedGen: gen,
+      };
+      if (opts && typeof opts.credentialId === "string" && opts.credentialId.length > 0) {
+        ceremonyOpts.credentialId = opts.credentialId;
+        ceremonyOpts.allowCredentials = [
+          {
+            type: "public-key",
+            id: decodeBase64URL(opts.credentialId),
+          },
+        ];
+      }
+
+      const ceremony = await shell.runVerifiedCeremony("vault_recover", ceremonyOpts);
+      assertOpCurrent(gen);
+
+      const unlockRes = await shell.fetchVaultAPI(
+        "/vault/v1/unlock",
+        "POST",
+        {
+          permit_id: ceremony.permit.permit_id,
+          action: "vault_recover",
+          expected_epoch: manifest.vault.epoch,
+          expected_revision: manifest.vault.revision,
+        },
+        gen,
+      );
+      assertOpCurrent(gen);
+
+      const unlockedData = unlockRes.data;
+      if (
+        !unlockedData ||
+        unlockedData.vault_id !== manifest.vault.vault_id ||
+        unlockedData.epoch !== manifest.vault.epoch ||
+        unlockedData.revision !== manifest.vault.revision
+      ) {
+        throw new Error("unlocked recovery vault metadata mismatch against bootstrap manifest");
+      }
+
+      const recSlot = (unlockedData.slots || []).find((s) => s.kind === "recovery");
+      if (!recSlot) {
+        throw new Error("no recovery slot returned for vault recovery");
+      }
+
+      const ctx = buildContextFromVault(manifest, unlockedData);
       const vmk = await unwrapVMK(
         ctx.vBytes,
         {
@@ -495,25 +810,43 @@ export function createVaultClient(shell, config) {
         },
         recoveryBytes,
       );
+      let seed = null;
       try {
-        const seed = await unwrapSeedAndVerify(
+        assertOpCurrent(gen);
+        seed = await unwrapSeedAndVerify(
           ctx.vBytes,
-          decodeBase64URL(manifest.vault.seed_salt),
-          decodeBase64URL(manifest.vault.wrapped_seed),
+          decodeBase64URL(unlockedData.seed_salt),
+          decodeBase64URL(unlockedData.wrapped_seed),
           vmk,
           ctx.recipientPk,
         );
-        setUnlockedMaterial(vmk, seed, ctx.vaultId, manifest.vault.epoch, ctx.recipientPk);
-        wipeBytes(seed);
+        assertOpCurrent(gen);
+        setUnlockedMaterial(
+          gen,
+          vmk,
+          seed,
+          ctx.vaultId,
+          unlockedData.epoch,
+          unlockedData.revision,
+          ctx.recipientPk,
+          unlockedData.grants || [],
+        );
       } finally {
         wipeBytes(vmk);
+        if (seed) {
+          wipeBytes(seed);
+        }
       }
+
+      assertOpCurrent(gen);
+      cachedManifest = manifest;
       shell.setText("vault-error", "");
       shell.setText("vault-status", "Vault unlocked locally with recovery code");
       return {
-        vaultId: manifest.vault.vault_id,
-        epoch: manifest.vault.epoch,
-        revision: manifest.vault.revision,
+        vaultId: unlockedData.vault_id,
+        epoch: unlockedData.epoch,
+        revision: unlockedData.revision,
+        grants: cachedUnlockedGrants.slice(),
       };
     } finally {
       wipeBytes(recoveryBytes);
@@ -521,11 +854,13 @@ export function createVaultClient(shell, config) {
   }
 
   async function addPasskeySlot(opts) {
+    const gen = currentGen();
     const manifest = (opts && opts.manifest) || (await loadManifest());
+    assertOpCurrent(gen);
     if (!manifest || !manifest.has_vault || !manifest.vault) {
       throw new Error("no vault enrolled");
     }
-    if (!unlockedVMK || unlockedEpoch !== manifest.vault.epoch) {
+    if (!unlockedVMK || !unlockedRecipientPk || unlockedEpoch !== manifest.vault.epoch) {
       throw new Error("vault must be unlocked (via passkey or recovery code) before adding a second passkey");
     }
     const newCredIdB64 = opts && opts.newCredentialId;
@@ -536,64 +871,113 @@ export function createVaultClient(shell, config) {
     const prfInput = randomBytes(PRF_INPUT_SIZE);
     const salt = randomBytes(SALT_SIZE);
 
-    const ceremony = await shell.runVerifiedCeremony("vault_add_slot", {
+    const buildOpts = (challengeBytes, rpId) =>
+      buildSingleCredentialPRFOptions({
+        challenge: challengeBytes,
+        rpId,
+        credentialId: newCredIdBytes,
+        prfInput,
+        transports: opts && opts.transports,
+      });
+
+    // Assertion #1: fresh UV + PRF for new credential #2 to wrap the live VMK.
+    const ceremony1 = await shell.runVerifiedCeremony("vault_add_slot", {
       epoch: manifest.vault.epoch,
       revision: manifest.vault.revision,
       credentialId: newCredIdB64,
-      buildPublicKey: (challengeBytes, rpId) =>
-        buildSingleCredentialPRFOptions({
-          challenge: challengeBytes,
-          rpId,
-          credentialId: newCredIdBytes,
-          prfInput,
-          transports: opts && opts.transports,
-        }),
+      expectedGen: gen,
+      buildPublicKey: buildOpts,
     });
+    assertOpCurrent(gen);
+    if (ceremony1.rawIdB64Url !== newCredIdB64) {
+      throw new Error("first passkey assertion returned unexpected credential id");
+    }
 
-    const prfOut = extractPRFFirst32(ceremony.assertion);
-    shell.trackBuffer(prfOut);
+    const prfOut1 = extractPRFFirst32(ceremony1.assertion);
+    shell.trackBuffer(prfOut1);
+
+    const ctx = buildContextFromVault(manifest, {
+      vaultId: unlockedVaultId,
+      epoch: manifest.vault.epoch,
+      recipientPk: unlockedRecipientPk,
+    });
+    const newSlot = {
+      kind: "passkey",
+      slotId: newCredIdBytes,
+      prfInput,
+      salt,
+      wrappedVMK: null,
+    };
+
     try {
-      const ctx = buildContextFromManifest(manifest);
-      const newSlot = {
-        kind: "passkey",
-        slotId: newCredIdBytes,
-        prfInput,
-        salt,
-        wrappedVMK: null,
-      };
-      newSlot.wrappedVMK = await wrapVMK(ctx.vBytes, newSlot, prfOut, unlockedVMK);
+      newSlot.wrappedVMK = await wrapVMK(ctx.vBytes, newSlot, prfOut1, unlockedVMK);
+      assertOpCurrent(gen);
+    } finally {
+      wipeBytes(prfOut1);
+    }
 
-      // Test-open reproduction of the new wrap BEFORE CAS append!
-      const reopenedVmk = await unwrapVMK(ctx.vBytes, newSlot, prfOut);
-      const matches = constantTimeEqual(reopenedVmk, unlockedVMK);
-      wipeBytes(reopenedVmk);
-      if (!matches) {
-        throw new Error("new passkey wrap test-open failed");
+    // Assertion #2 (RFC §2B-6 item 6): obtain a SECOND fresh verified WebAuthn assertion
+    // for the SAME credential #2 and stable prfInput, reopen wrappedVMK with the second PRF output,
+    // and verify constant-time equality with the live VMK BEFORE calling POST /vault/v1/slots/add!
+    const ceremony2 = await shell.runVerifiedCeremony("vault_add_slot", {
+      epoch: manifest.vault.epoch,
+      revision: manifest.vault.revision,
+      credentialId: newCredIdB64,
+      expectedGen: gen,
+      buildPublicKey: buildOpts,
+    });
+    assertOpCurrent(gen);
+    if (ceremony2.rawIdB64Url !== newCredIdB64) {
+      throw new Error("second passkey assertion returned unexpected credential id");
+    }
+
+    const prfOut2 = extractPRFFirst32(ceremony2.assertion);
+    shell.trackBuffer(prfOut2);
+    try {
+      const reopenedVmk = await unwrapVMK(ctx.vBytes, newSlot, prfOut2);
+      try {
+        assertOpCurrent(gen);
+        const matches = Boolean(unlockedVMK) && constantTimeEqual(reopenedVmk, unlockedVMK);
+        if (!matches) {
+          throw new Error("second passkey assertion did not reproduce the wrapped VMK");
+        }
+      } finally {
+        wipeBytes(reopenedVmk);
       }
 
-      const res = await shell.fetchVaultAPI("/vault/v1/slots/add", "POST", {
-        permit_id: ceremony.permit.permit_id,
-        vault_id: manifest.vault.vault_id,
-        expected_epoch: manifest.vault.epoch,
-        expected_revision: manifest.vault.revision,
-        slot: {
-          kind: "passkey",
-          slot_id: ceremony.rawIdB64Url,
-          epoch: manifest.vault.epoch,
-          prf_input: encodeBase64URL(prfInput),
-          salt: encodeBase64URL(salt),
-          wrapped_vmk: encodeBase64URL(newSlot.wrappedVMK),
+      const res = await shell.fetchVaultAPI(
+        "/vault/v1/slots/add",
+        "POST",
+        {
+          permit_id: ceremony2.permit.permit_id,
+          vault_id: manifest.vault.vault_id,
+          expected_epoch: manifest.vault.epoch,
+          expected_revision: manifest.vault.revision,
+          slot: {
+            kind: "passkey",
+            slot_id: ceremony2.rawIdB64Url,
+            epoch: manifest.vault.epoch,
+            prf_input: encodeBase64URL(prfInput),
+            salt: encodeBase64URL(salt),
+            wrapped_vmk: encodeBase64URL(newSlot.wrappedVMK),
+          },
         },
-      });
+        gen,
+      );
+      assertOpCurrent(gen);
+      unlockedRevision = res.data.revision;
+      shell.setText("vault-error", "");
       shell.setText("vault-status", "Added passkey slot (rev " + String(res.data.revision) + ")");
       return res.data;
     } finally {
-      wipeBytes(prfOut);
+      wipeBytes(prfOut2);
     }
   }
 
   async function removePasskeySlot(opts) {
+    const gen = currentGen();
     const manifest = (opts && opts.manifest) || (await loadManifest());
+    assertOpCurrent(gen);
     if (!manifest || !manifest.has_vault || !manifest.vault) {
       throw new Error("no vault enrolled");
     }
@@ -605,32 +989,50 @@ export function createVaultClient(shell, config) {
     const ceremony = await shell.runVerifiedCeremony("vault_remove_slot", {
       epoch: manifest.vault.epoch,
       revision: manifest.vault.revision,
+      expectedGen: gen,
     });
+    assertOpCurrent(gen);
 
-    const res = await shell.fetchVaultAPI("/vault/v1/slots/" + slotIdB64, "DELETE", {
-      permit_id: ceremony.permit.permit_id,
-      vault_id: manifest.vault.vault_id,
-      expected_epoch: manifest.vault.epoch,
-      expected_revision: manifest.vault.revision,
-      kind: (opts && opts.kind) || "passkey",
-    });
+    const res = await shell.fetchVaultAPI(
+      "/vault/v1/slots/" + slotIdB64,
+      "DELETE",
+      {
+        permit_id: ceremony.permit.permit_id,
+        vault_id: manifest.vault.vault_id,
+        expected_epoch: manifest.vault.epoch,
+        expected_revision: manifest.vault.revision,
+        kind: (opts && opts.kind) || "passkey",
+      },
+      gen,
+    );
+    assertOpCurrent(gen);
+    unlockedRevision = res.data.revision;
+    shell.setText("vault-error", "");
     shell.setText("vault-status", "Removed passkey slot (rev " + String(res.data.revision) + ")");
     return res.data;
   }
 
   async function recoverVault(opts) {
+    const gen = currentGen();
     const manifest = (opts && opts.manifest) || (await loadManifest());
+    assertOpCurrent(gen);
     if (!manifest || !manifest.has_vault || !manifest.vault) {
       throw new Error("no vault enrolled");
     }
-    // Step 1: prove recovery code opens the existing vault locally.
-    await unlockWithRecoveryCode({ manifest, recoveryCode: opts && opts.recoveryCode });
-
-    // Step 2: require fresh UV + working 32B replacement PRF on active replacement ID credential!
     const replCredIdB64 = opts && opts.replacementCredentialId;
     if (typeof replCredIdB64 !== "string" || replCredIdB64.length === 0) {
       throw new Error("replacementCredentialId is required to complete recovery");
     }
+
+    // Step 1: verified recovery unlock proves the 52-char recovery code opens the existing vault locally.
+    await unlockWithRecoveryCode({
+      manifest,
+      recoveryCode: opts && opts.recoveryCode,
+      credentialId: replCredIdB64,
+    });
+    assertOpCurrent(gen);
+
+    // Step 2: require fresh UV + working 32B replacement PRF on active replacement ID credential.
     const replCredIdBytes = decodeBase64URL(replCredIdB64);
     const prfInput = randomBytes(PRF_INPUT_SIZE);
 
@@ -638,6 +1040,7 @@ export function createVaultClient(shell, config) {
       epoch: manifest.vault.epoch,
       revision: manifest.vault.revision,
       credentialId: replCredIdB64,
+      expectedGen: gen,
       buildPublicKey: (challengeBytes, rpId) =>
         buildSingleCredentialPRFOptions({
           challenge: challengeBytes,
@@ -647,13 +1050,16 @@ export function createVaultClient(shell, config) {
           transports: opts && opts.transports,
         }),
     });
+    assertOpCurrent(gen);
 
     const prfOut = extractPRFFirst32(ceremony.assertion);
     shell.trackBuffer(prfOut);
+    let built = null;
     try {
       const vaultId = decodeBase64URL(manifest.vault.vault_id);
       const nextEpoch = manifest.vault.epoch + 1;
-      const built = await buildFreshEpochMaterial(
+      built = await buildFreshEpochMaterial(
+        gen,
         manifest,
         vaultId,
         nextEpoch,
@@ -662,6 +1068,8 @@ export function createVaultClient(shell, config) {
         prfOut,
         opts && opts.confirmNewRecoveryCode,
       );
+      assertOpCurrent(gen);
+
       const resetBody = Object.assign(
         {
           permit_id: ceremony.permit.permit_id,
@@ -672,17 +1080,36 @@ export function createVaultClient(shell, config) {
         },
         built.payload,
       );
-      const res = await shell.fetchVaultAPI("/vault/v1/reset", "POST", resetBody);
-      setUnlockedMaterial(built.vmk, built.seed, built.vaultId, res.data.epoch, built.recipientPk);
+      const res = await shell.fetchVaultAPI("/vault/v1/reset", "POST", resetBody, gen);
+      assertOpCurrent(gen);
+
+      setUnlockedMaterial(
+        gen,
+        built.vmk,
+        built.seed,
+        built.vaultId,
+        res.data.epoch,
+        res.data.revision,
+        built.recipientPk,
+        [],
+      );
+      shell.setText("vault-error", "");
       shell.setText("vault-status", "Vault recovered to epoch " + String(res.data.epoch));
+      shell.setText("vault-guidance", PROVIDER_REAUTH_GUIDANCE);
       return res.data;
     } finally {
       wipeBytes(prfOut);
+      if (built) {
+        wipeBytes(built.vmk);
+        wipeBytes(built.seed);
+      }
     }
   }
 
   async function destructiveResetVault(opts) {
+    const gen = currentGen();
     const manifest = (opts && opts.manifest) || (await loadManifest());
+    assertOpCurrent(gen);
     if (!manifest || !manifest.has_vault || !manifest.vault) {
       throw new Error("no vault enrolled");
     }
@@ -700,6 +1127,7 @@ export function createVaultClient(shell, config) {
       epoch: manifest.vault.epoch,
       revision: manifest.vault.revision,
       credentialId: replCredIdB64,
+      expectedGen: gen,
       buildPublicKey: (challengeBytes, rpId) =>
         buildSingleCredentialPRFOptions({
           challenge: challengeBytes,
@@ -709,13 +1137,16 @@ export function createVaultClient(shell, config) {
           transports: opts.transports,
         }),
     });
+    assertOpCurrent(gen);
 
     const prfOut = extractPRFFirst32(ceremony.assertion);
     shell.trackBuffer(prfOut);
+    let built = null;
     try {
       const vaultId = decodeBase64URL(manifest.vault.vault_id);
       const nextEpoch = manifest.vault.epoch + 1;
-      const built = await buildFreshEpochMaterial(
+      built = await buildFreshEpochMaterial(
+        gen,
         manifest,
         vaultId,
         nextEpoch,
@@ -724,6 +1155,8 @@ export function createVaultClient(shell, config) {
         prfOut,
         opts.confirmNewRecoveryCode,
       );
+      assertOpCurrent(gen);
+
       const resetBody = Object.assign(
         {
           permit_id: ceremony.permit.permit_id,
@@ -734,24 +1167,46 @@ export function createVaultClient(shell, config) {
         },
         built.payload,
       );
-      const res = await shell.fetchVaultAPI("/vault/v1/reset", "POST", resetBody);
-      setUnlockedMaterial(built.vmk, built.seed, built.vaultId, res.data.epoch, built.recipientPk);
+      const res = await shell.fetchVaultAPI("/vault/v1/reset", "POST", resetBody, gen);
+      assertOpCurrent(gen);
+
+      setUnlockedMaterial(
+        gen,
+        built.vmk,
+        built.seed,
+        built.vaultId,
+        res.data.epoch,
+        res.data.revision,
+        built.recipientPk,
+        [],
+      );
+      shell.setText("vault-error", "");
       shell.setText("vault-status", "Vault reset to epoch " + String(res.data.epoch));
+      shell.setText("vault-guidance", PROVIDER_REAUTH_GUIDANCE);
       return res.data;
     } finally {
       wipeBytes(prfOut);
+      if (built) {
+        wipeBytes(built.vmk);
+        wipeBytes(built.seed);
+      }
     }
   }
 
   async function startVaultGrant(opts) {
+    const gen = currentGen();
     const manifest = (opts && opts.manifest) || (await loadManifest());
+    assertOpCurrent(gen);
     if (!manifest || !manifest.has_vault || !manifest.vault) {
       throw new Error("vault must exist before connecting a provider");
     }
     const ceremony = await shell.runVerifiedCeremony("vault_connect", {
       epoch: manifest.vault.epoch,
       revision: manifest.vault.revision,
+      expectedGen: gen,
     });
+    assertOpCurrent(gen);
+
     const body = {
       permit_id: ceremony.permit.permit_id,
       provider: opts.provider,
@@ -764,110 +1219,147 @@ export function createVaultClient(shell, config) {
     if (typeof opts.readonly === "boolean") {
       body.readonly = opts.readonly;
     }
-    const res = await shell.fetchVaultAPI("/vault/v1/grants/start", "POST", body);
+    const res = await shell.fetchVaultAPI("/vault/v1/grants/start", "POST", body, gen);
+    assertOpCurrent(gen);
     return res.data;
   }
 
+  function resolveSelectedGrant(opts) {
+    if (opts && opts.grant) {
+      return opts.grant;
+    }
+    if (opts && typeof opts.grantId === "string" && opts.grantId.length > 0) {
+      const found = cachedUnlockedGrants.find((g) => g && g.grant_id === opts.grantId);
+      if (found) {
+        return found;
+      }
+    }
+    return null;
+  }
+
   async function ackPendingGrant(opts) {
-    const manifest = (opts && opts.manifest) || (await loadManifest());
+    const gen = currentGen();
+    const manifest = (opts && opts.manifest) || cachedManifest || (await loadManifest());
+    assertOpCurrent(gen);
     if (!manifest || !manifest.has_vault || !manifest.vault) {
       throw new Error("no vault enrolled");
     }
-    if (!unlockedSeed || !unlockedRecipientPk || unlockedEpoch !== manifest.vault.epoch) {
+    if (!unlockedSeed || !unlockedRecipientPk || !unlockedVaultId || unlockedEpoch !== manifest.vault.epoch) {
       throw new Error("vault must be unlocked to verify and ACK pending grant");
     }
-    const grant = opts && opts.grant;
+    const grant = resolveSelectedGrant(opts);
     if (!grant || !grant.blob || !grant.signer_id || !grant.receipt) {
-      throw new Error("pending grant metadata with blob and receipt is required");
+      throw new Error("verified unlocked pending grant with blob and receipt is required");
     }
     const trustSet = resolveTrustSet(opts && opts.trustSet);
-    const blobBytes = decodeBase64URL(grant.blob);
-    const signerIdBytes = decodeBase64URL(grant.signer_id);
-    const receiptBytes = decodeBase64URL(grant.receipt);
 
-    verifyReceipt(trustSet, signerIdBytes, receiptBytes, blobBytes);
+    // Shared pre-open verifier BEFORE opening W: receipt, binding/digests vs selected row, active context, fresh clock & pending deadline!
+    const preNowSec = sampleNowSec(opts);
+    const verified = verifySelectedGrantPreOpen({
+      manifest,
+      grant,
+      trustSet,
+      vaultId: unlockedVaultId,
+      epoch: manifest.vault.epoch,
+      recipientPk: unlockedRecipientPk,
+      requirePending: true,
+      requireCurrent: false,
+      nowSec: preNowSec,
+    });
 
-    // Test-open W locally with unlocked vault seed and verify binding context before ACKing!
-    const opened = await openGrantDEK(unlockedSeed, blobBytes, unlockedRecipientPk);
-    wipeBytes(opened.dek);
-
-    const b = opened.binding;
-    if (
-      b.environment !== manifest.environment ||
-      b.resourceURL !== manifest.resource_url ||
-      b.issuer !== manifest.issuer ||
-      b.subject !== manifest.subject ||
-      b.mode !== "vault" ||
-      !constantTimeEqual(b.vaultId, unlockedVaultId) ||
-      b.epoch !== BigInt(manifest.vault.epoch)
-    ) {
-      throw new Error("pending grant binding mismatch against active vault");
+    // Test-open W locally with unlocked vault seed ONLY AFTER pre-open verifier passes.
+    const opened = await openGrantDEK(unlockedSeed, verified.blobBytes, unlockedRecipientPk);
+    try {
+      assertOpCurrent(gen);
+    } finally {
+      wipeBytes(opened.dek);
     }
-
-    const blobHashB64 = encodeBase64URL(opened.blobDigest);
-    const bindingHashB64 = encodeBase64URL(opened.bindingDigest);
 
     const ceremony = await shell.runVerifiedCeremony("vault_connect", {
       epoch: manifest.vault.epoch,
       revision: manifest.vault.revision,
-      proposalDigest: blobHashB64,
+      proposalDigest: verified.blobHashB64,
+      expectedGen: gen,
+    });
+    assertOpCurrent(gen);
+
+    // Re-sample fresh clock AFTER WebAuthn ceremony and enforce strictly exclusive pending & grant expiry!
+    const postAuthNowSec = sampleNowSec(opts);
+    verifySelectedGrantPreOpen({
+      manifest,
+      grant,
+      trustSet,
+      vaultId: unlockedVaultId,
+      epoch: manifest.vault.epoch,
+      recipientPk: unlockedRecipientPk,
+      requirePending: true,
+      requireCurrent: false,
+      nowSec: postAuthNowSec,
     });
 
-    const res = await shell.fetchVaultAPI("/vault/v1/grants/ack", "POST", {
-      permit_id: ceremony.permit.permit_id,
-      grant_id: encodeBase64URL(b.grantId),
-      epoch: manifest.vault.epoch,
-      expected_revision: manifest.vault.revision,
-      generation: Number(b.generation),
-      blob_hash: blobHashB64,
-      binding_hash: bindingHashB64,
-    });
+    const res = await shell.fetchVaultAPI(
+      "/vault/v1/grants/ack",
+      "POST",
+      {
+        permit_id: ceremony.permit.permit_id,
+        grant_id: grant.grant_id,
+        epoch: manifest.vault.epoch,
+        expected_revision: manifest.vault.revision,
+        generation: Number(grant.generation),
+        blob_hash: verified.blobHashB64,
+        binding_hash: verified.bindingHashB64,
+      },
+      gen,
+    );
+    assertOpCurrent(gen);
+
+    // Update cached grant state locally if present.
+    cachedUnlockedGrants = cachedUnlockedGrants.map((g) =>
+      g && g.grant_id === grant.grant_id
+        ? Object.assign({}, g, { state: res.data.state, revision: res.data.revision, pending_until: undefined })
+        : g,
+    );
+    shell.setText("vault-error", "");
     shell.setText("vault-status", "Grant acknowledged (gen " + String(res.data.generation) + ")");
     return res.data;
   }
 
   async function executeInteractiveRead(opts) {
-    const manifest = (opts && opts.manifest) || (await loadManifest());
+    const gen = currentGen();
+    const manifest = (opts && opts.manifest) || cachedManifest || (await loadManifest());
+    assertOpCurrent(gen);
     if (!manifest || !manifest.has_vault || !manifest.vault) {
       throw new Error("no vault enrolled");
     }
-    if (!unlockedSeed || !unlockedRecipientPk || unlockedEpoch !== manifest.vault.epoch) {
+    if (!unlockedSeed || !unlockedRecipientPk || !unlockedVaultId || unlockedEpoch !== manifest.vault.epoch) {
       throw new Error("vault must be unlocked before interactive execution");
     }
-    const grant = opts && opts.grant;
+    const grant = resolveSelectedGrant(opts);
     if (!grant || !grant.grant_id || !grant.blob || !grant.signer_id || !grant.receipt) {
-      throw new Error("grant metadata is required");
+      throw new Error("verified unlocked grant metadata is required");
     }
     const trustSet = resolveTrustSet(opts && opts.trustSet);
-    const blobBytes = decodeBase64URL(grant.blob);
-    const signerIdBytes = decodeBase64URL(grant.signer_id);
-    const receiptBytes = decodeBase64URL(grant.receipt);
 
-    verifyReceipt(trustSet, signerIdBytes, receiptBytes, blobBytes);
-
-    const parsedBlob = parseSealedBlob(blobBytes);
-    const b = parsedBlob.binding;
-    const expectedPubHash = sha256Digest(unlockedRecipientPk);
-    if (
-      b.environment !== manifest.environment ||
-      b.resourceURL !== manifest.resource_url ||
-      b.issuer !== manifest.issuer ||
-      b.subject !== manifest.subject ||
-      b.mode !== "vault" ||
-      !constantTimeEqual(b.vaultId, unlockedVaultId) ||
-      b.epoch !== BigInt(manifest.vault.epoch) ||
-      !constantTimeEqual(b.ownerPublicKeyHash, expectedPubHash)
-    ) {
-      throw new Error("grant binding context mismatch");
-    }
+    // Shared pre-open verifier BEFORE requesting offer or opening W.
+    const preNowSec = sampleNowSec(opts);
+    const verified = verifySelectedGrantPreOpen({
+      manifest,
+      grant,
+      trustSet,
+      vaultId: unlockedVaultId,
+      epoch: manifest.vault.epoch,
+      recipientPk: unlockedRecipientPk,
+      requirePending: false,
+      requireCurrent: true,
+      nowSec: preNowSec,
+    });
 
     const requestJson =
       typeof opts.requestRaw === "string" ? opts.requestRaw : JSON.stringify(opts.request);
     const requestHash = sha256Digest(utf8Bytes(requestJson));
     const requestHashB64 = encodeBase64URL(requestHash);
 
-    const nowSec = typeof opts.nowSec === "number" ? opts.nowSec : Math.floor(Date.now() / 1000);
-    const deadline = typeof opts.deadline === "number" ? opts.deadline : nowSec + 60;
+    const deadline = typeof opts.deadline === "number" ? opts.deadline : preNowSec + 60;
     const proposal = {
       action: "mcp_read",
       client_id: VAULT_EXECUTE_CLIENT_ID,
@@ -883,7 +1375,9 @@ export function createVaultClient(shell, config) {
       epoch: manifest.vault.epoch,
       revision: manifest.vault.revision,
       proposalDigest: requestHashB64,
+      expectedGen: gen,
     });
+    assertOpCurrent(gen);
 
     const offerRes = await shell.fetchVaultAPI(
       "/vault/v1/grants/" + grant.grant_id + "/offer",
@@ -894,11 +1388,37 @@ export function createVaultClient(shell, config) {
         expected_revision: manifest.vault.revision,
         proposal,
       },
+      gen,
     );
+    assertOpCurrent(gen);
     const offer = offerRes.data;
 
-    if (typeof offer.offer_expiry !== "number" || offer.offer_expiry <= nowSec) {
+    // Sample a FRESH clock AFTER WebAuthn + server offer response and enforce strictly exclusive freshness!
+    const postOfferNowSec = sampleNowSec(opts);
+    verifySelectedGrantPreOpen({
+      manifest,
+      grant,
+      trustSet,
+      vaultId: unlockedVaultId,
+      epoch: manifest.vault.epoch,
+      recipientPk: unlockedRecipientPk,
+      requirePending: false,
+      requireCurrent: true,
+      nowSec: postOfferNowSec,
+    });
+
+    if (
+      !offer ||
+      offer.grant_id !== grant.grant_id ||
+      Number(offer.generation) !== Number(grant.generation)
+    ) {
+      throw new Error("guest offer grant_id or generation mismatch against selected grant");
+    }
+    if (typeof offer.offer_expiry !== "number" || postOfferNowSec >= offer.offer_expiry) {
       throw new Error("guest offer is expired or invalid");
+    }
+    if (postOfferNowSec >= proposal.deadline) {
+      throw new Error("operation proposal deadline has expired");
     }
 
     const guestPub = decodeBase64URL(offer.guest_public_key);
@@ -913,8 +1433,8 @@ export function createVaultClient(shell, config) {
       requestHash,
     });
     const transcriptBytes = marshalGuestOfferTranscript({
-      bindingBytes: parsedBlob.outerB,
-      blobDigest: parsedBlob.blobDigest,
+      bindingBytes: verified.parsed.outerB,
+      blobDigest: verified.parsed.blobDigest,
       proposalBytes: qBytes,
       bootId: decodeBase64URL(offer.boot_id),
       challenge: decodeBase64URL(offer.challenge),
@@ -929,10 +1449,12 @@ export function createVaultClient(shell, config) {
       transcriptBytes,
     );
 
-    const opened = await openGrantDEK(unlockedSeed, blobBytes, unlockedRecipientPk);
+    const opened = await openGrantDEK(unlockedSeed, verified.blobBytes, unlockedRecipientPk);
     let guestFrame;
     try {
+      assertOpCurrent(gen);
       guestFrame = await sealGuestUse(guestPub, opened.dek, transcriptBytes);
+      assertOpCurrent(gen);
     } finally {
       wipeBytes(opened.dek);
     }
@@ -941,7 +1463,19 @@ export function createVaultClient(shell, config) {
       epoch: manifest.vault.epoch,
       revision: manifest.vault.revision,
       proposalDigest: requestHashB64,
+      expectedGen: gen,
     });
+    assertOpCurrent(gen);
+
+    // Sample fresh clock again after second WebAuthn before submitting execute!
+    const postExecNowSec = sampleNowSec(opts);
+    if (
+      postExecNowSec >= offer.offer_expiry ||
+      postExecNowSec >= proposal.deadline ||
+      BigInt(postExecNowSec) >= verified.parsed.binding.expiresAt
+    ) {
+      throw new Error("guest offer or grant expired before execute dispatch");
+    }
 
     const execPayloadText =
       '{"permit_id":' +
@@ -958,33 +1492,52 @@ export function createVaultClient(shell, config) {
       requestJson +
       "}";
 
-    const execRes = await shell.fetchVaultAPI("/vault/v1/execute", "POST", execPayloadText);
+    const execRes = await shell.fetchVaultAPI("/vault/v1/execute", "POST", execPayloadText, gen);
+    assertOpCurrent(gen);
+
     const rendered =
       execRes.data && Array.isArray(execRes.data.content)
         ? execRes.data.content.map((c) => String((c && c.text) || "")).join("\n")
         : JSON.stringify(execRes.data);
+    shell.setText("vault-error", "");
     shell.setText("vault-exec-output", rendered);
     return execRes.data;
   }
 
   async function deleteVaultGrant(opts) {
+    const gen = currentGen();
     const manifest = (opts && opts.manifest) || (await loadManifest());
+    assertOpCurrent(gen);
     const grant = opts && opts.grant;
     if (!grant || !grant.grant_id) {
       throw new Error("grant is required");
     }
     const action = (opts && opts.action) || "vault_connect";
+    const expectedEpoch = grant.epoch || (manifest.vault && manifest.vault.epoch) || 1;
+    const expectedRevision = grant.revision || 0;
     const ceremony = await shell.runVerifiedCeremony(action, {
-      epoch: grant.epoch || (manifest.vault && manifest.vault.epoch) || 1,
-      revision: grant.revision || 0,
+      epoch: expectedEpoch,
+      revision: expectedRevision,
+      expectedGen: gen,
     });
-    await shell.fetchVaultAPI("/vault/v1/grants/" + grant.grant_id, "DELETE", {
-      permit_id: ceremony.permit.permit_id,
-      action,
-      expected_epoch: grant.epoch || (manifest.vault && manifest.vault.epoch) || 1,
-      expected_generation: grant.generation || 0,
-      expected_revision: grant.revision || 0,
-    });
+    assertOpCurrent(gen);
+
+    await shell.fetchVaultAPI(
+      "/vault/v1/grants/" + grant.grant_id,
+      "DELETE",
+      {
+        permit_id: ceremony.permit.permit_id,
+        action,
+        expected_epoch: expectedEpoch,
+        expected_generation: grant.generation || 0,
+        expected_revision: expectedRevision,
+      },
+      gen,
+    );
+    assertOpCurrent(gen);
+
+    cachedUnlockedGrants = cachedUnlockedGrants.filter((g) => !g || g.grant_id !== grant.grant_id);
+    shell.setText("vault-error", "");
     shell.setText("vault-status", "Vault grant deleted");
     return true;
   }
@@ -1002,6 +1555,8 @@ export function createVaultClient(shell, config) {
     ackPendingGrant,
     executeInteractiveRead,
     deleteVaultGrant,
+    getUnlockedGrants: () => cachedUnlockedGrants.slice(),
+    getManifest: () => cachedManifest,
     lock: () => {
       wipeUnlockedMaterial();
       shell.lock();
@@ -1009,7 +1564,9 @@ export function createVaultClient(shell, config) {
     getUnlockedState: () => ({
       unlocked: Boolean(unlockedVMK && unlockedSeed),
       epoch: unlockedEpoch,
+      revision: unlockedRevision,
       hasManifest: Boolean(cachedManifest),
+      grantCount: cachedUnlockedGrants.length,
     }),
   };
 }

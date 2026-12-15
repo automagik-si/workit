@@ -501,6 +501,122 @@ func TestVaultHTTPDisabledGateAndSecurityGuards(t *testing.T) {
 			t.Fatalf("POST /vault/v1/create = %d, body = %s", cRec.Code, cRec.Body.String())
 		}
 
+		// Finding 10: GET /vault/v1/manifest MUST return public bootstrap metadata ONLY
+		// (NO wrapped_seed, NO seed_salt, NO recipient_pk, NO salt, NO wrapped_vmk, NO blob)!
+		mAfterReq := httptest.NewRequestWithContext(ctx, http.MethodGet, "/vault/v1/manifest", nil)
+		mAfterReq.AddCookie(sessCookie)
+		mAfterRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(mAfterRec, mAfterReq)
+
+		if mAfterRec.Code != http.StatusOK {
+			t.Fatalf("GET /vault/v1/manifest after create = %d, body = %s", mAfterRec.Code, mAfterRec.Body.String())
+		}
+
+		rawManifest := mAfterRec.Body.String()
+		for _, forbiddenField := range []string{`"wrapped_seed"`, `"seed_salt"`, `"recipient_pk"`, `"wrapped_vmk"`, `"salt"`, `"blob":`} {
+			if strings.Contains(rawManifest, forbiddenField) {
+				t.Fatalf("GET /vault/v1/manifest leaked %s before verified unlock: %s", forbiddenField, rawManifest)
+			}
+		}
+
+		// Finding 10: POST /vault/v1/unlock MUST reject missing Origin (403), missing CSRF (403), and unverified permit (403).
+		unlockBodyBad, _ := json.Marshal(vaultUnlockHTTPRequest{
+			PermitID:         encodeCanonicalBase64URL(bytes.Repeat([]byte{0x44}, 32)),
+			Action:           vaultActionUnlock,
+			ExpectedEpoch:    1,
+			ExpectedRevision: 1,
+		})
+		for _, tc := range []struct {
+			name   string
+			origin string
+			csrf   string
+		}{
+			{name: "missing_origin", origin: "", csrf: csrfToken},
+			{name: "missing_csrf", origin: resourceURL, csrf: ""},
+			{name: "unverified_permit", origin: resourceURL, csrf: csrfToken},
+		} {
+			uReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/unlock", bytes.NewReader(unlockBodyBad))
+			if tc.origin != "" {
+				uReq.Header.Set("Origin", tc.origin)
+			}
+
+			if tc.csrf != "" {
+				uReq.Header.Set(vaultCSRFHeader, tc.csrf)
+			}
+
+			uReq.AddCookie(sessCookie)
+			uRec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(uRec, uReq)
+
+			if uRec.Code != http.StatusForbidden {
+				t.Fatalf("POST /vault/v1/unlock (%s) = %d, want 403", tc.name, uRec.Code)
+			}
+		}
+
+		// Valid verified vault_unlock permit retrieves wrapped_seed + recipient_pk + matching passkey slot ONLY.
+		permitUnlock := issueTestVaultPermit(
+			ctx, t, srv, resourceURL, sessCookie, csrfToken,
+			vaultActionUnlock, 1, 1, nil, credID, p256Key, vaultCOSEAlgES256,
+			byte(vaultWebAuthnFlagUP|vaultWebAuthnFlagUV), 3,
+		)
+		unlockBodyOK, _ := json.Marshal(vaultUnlockHTTPRequest{
+			PermitID:         permitUnlock,
+			Action:           vaultActionUnlock,
+			ExpectedEpoch:    1,
+			ExpectedRevision: 1,
+		})
+		uOKReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/unlock", bytes.NewReader(unlockBodyOK))
+		uOKReq.Header.Set("Origin", resourceURL)
+		uOKReq.Header.Set(vaultCSRFHeader, csrfToken)
+		uOKReq.AddCookie(sessCookie)
+		uOKRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(uOKRec, uOKReq)
+
+		if uOKRec.Code != http.StatusOK {
+			t.Fatalf("POST /vault/v1/unlock valid = %d, body = %s", uOKRec.Code, uOKRec.Body.String())
+		}
+
+		var unlocked vaultUnlockHTTPResponse
+		if unmErr := json.Unmarshal(uOKRec.Body.Bytes(), &unlocked); unmErr != nil {
+			t.Fatal(unmErr)
+		}
+
+		if unlocked.WrappedSeed != createPayload.WrappedSeed || unlocked.RecipientPK != createPayload.RecipientPK || len(unlocked.Slots) != 1 || unlocked.Slots[0].Kind != string(VaultSlotPasskey) || unlocked.Slots[0].WrappedVMK != createPayload.PasskeySlot.WrappedVMK {
+			t.Fatalf("unexpected /vault/v1/unlock response: %+v", unlocked)
+		}
+
+		// Valid verified vault_recover permit retrieves recovery slot ONLY.
+		permitRecover := issueTestVaultPermit(
+			ctx, t, srv, resourceURL, sessCookie, csrfToken,
+			vaultActionRecover, 1, 1, nil, credID, p256Key, vaultCOSEAlgES256,
+			byte(vaultWebAuthnFlagUP|vaultWebAuthnFlagUV), 4,
+		)
+		unlockRecBody, _ := json.Marshal(vaultUnlockHTTPRequest{
+			PermitID:         permitRecover,
+			Action:           vaultActionRecover,
+			ExpectedEpoch:    1,
+			ExpectedRevision: 1,
+		})
+		uRecReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/unlock", bytes.NewReader(unlockRecBody))
+		uRecReq.Header.Set("Origin", resourceURL)
+		uRecReq.Header.Set(vaultCSRFHeader, csrfToken)
+		uRecReq.AddCookie(sessCookie)
+		uRecRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(uRecRec, uRecReq)
+
+		if uRecRec.Code != http.StatusOK {
+			t.Fatalf("POST /vault/v1/unlock recover = %d, body = %s", uRecRec.Code, uRecRec.Body.String())
+		}
+
+		var unlockedRec vaultUnlockHTTPResponse
+		if unmErr := json.Unmarshal(uRecRec.Body.Bytes(), &unlockedRec); unmErr != nil {
+			t.Fatal(unmErr)
+		}
+
+		if len(unlockedRec.Slots) != 1 || unlockedRec.Slots[0].Kind != string(VaultSlotRecovery) || unlockedRec.Slots[0].WrappedVMK != createPayload.RecoverySlot.WrappedVMK {
+			t.Fatalf("unexpected /vault/v1/unlock recover response: %+v", unlockedRec)
+		}
+
 		// Replaying create permit MUST fail with 403.
 		cReq2 := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/create", bytes.NewReader(cBytes))
 		cReq2.Header.Set("Origin", resourceURL)
@@ -517,7 +633,7 @@ func TestVaultHTTPDisabledGateAndSecurityGuards(t *testing.T) {
 		permitRm1 := issueTestVaultPermit(
 			ctx, t, srv, resourceURL, sessCookie, csrfToken,
 			vaultActionRemoveSlot, 1, 1, nil, credID, p256Key, vaultCOSEAlgES256,
-			byte(vaultWebAuthnFlagUP|vaultWebAuthnFlagUV), 3,
+			byte(vaultWebAuthnFlagUP|vaultWebAuthnFlagUV), 5,
 		)
 		rmBody1, _ := json.Marshal(vaultSlotDeleteHTTPRequest{
 			PermitID:         permitRm1,
@@ -540,7 +656,7 @@ func TestVaultHTTPDisabledGateAndSecurityGuards(t *testing.T) {
 		permitRmLast := issueTestVaultPermit(
 			ctx, t, srv, resourceURL, sessCookie, csrfToken,
 			vaultActionRemoveSlot, 1, 2, nil, credID, p256Key, vaultCOSEAlgES256,
-			byte(vaultWebAuthnFlagUP|vaultWebAuthnFlagUV), 4,
+			byte(vaultWebAuthnFlagUP|vaultWebAuthnFlagUV), 6,
 		)
 		rmBodyLast, _ := json.Marshal(vaultSlotDeleteHTTPRequest{
 			PermitID:         permitRmLast,

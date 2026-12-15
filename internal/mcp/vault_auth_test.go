@@ -569,6 +569,7 @@ type mockPlaneAIDServer struct {
 	overrideIDAud     any
 	overrideIDKid     string
 	overrideIDTTL     *time.Duration
+	overrideRPID      string
 	extraJWKSKids     []string
 	passkeys          map[string]*mockPlaneAPasskey // sub + "|" + credID -> passkey
 	userHandles       map[string]*string            // sub -> optional userHandleB64Url (nil by default per Better Auth)
@@ -919,11 +920,16 @@ func (m *mockPlaneAIDServer) handleLookup(w http.ResponseWriter, r *http.Request
 		"kid": m.kid,
 	}
 
+	rpID := defaultVaultRPID
+	if m.overrideRPID != "" {
+		rpID = m.overrideRPID
+	}
+
 	payload := idPasskeyProofPayload{
 		Iss:              m.issuer,
 		Aud:              req.Audience,
 		Sub:              req.Sub,
-		RPID:             defaultVaultRPID,
+		RPID:             rpID,
 		UserHandleB64URL: userHandle,
 		Nonce:            req.Nonce,
 		IAT:              now,

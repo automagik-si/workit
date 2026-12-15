@@ -27,19 +27,99 @@
             <p class="who" id="vault-subject"></p>
             <p class="note" id="vault-meta"></p>
             <p class="note" id="vault-permit"></p>
+            <p class="note" id="vault-guidance"></p>
             <p class="note" id="vault-error" role="alert"></p>
-            <p class="note" id="vault-grants-list"></p>
-            <pre class="note" id="vault-recovery-display"></pre>
-            <div class="stack">
+
+            <section class="stack" aria-label="Session controls">
               <a class="button primary" href="{{.SignInHref}}">Sign in with Automagik ID</a>
               <button class="button primary" id="vault-unlock-btn" type="button">Unlock with passkey</button>
-              <label class="note" for="vault-recovery-input">Offline recovery code (52-char base32)</label>
-              <input id="vault-recovery-input" type="password" autocomplete="off" spellcheck="false" autocapitalize="characters">
-              <button class="button secondary" id="vault-recovery-unlock-btn" type="button">Unlock with recovery code</button>
               <button class="button secondary" id="vault-lock-btn" type="button">Lock vault</button>
               <button class="button secondary" id="vault-logout-btn" type="button">Sign out</button>
-            </div>
-            <pre class="note" id="vault-exec-output"></pre>
+            </section>
+
+            <section class="stack" aria-label="Create browser vault">
+              <h2>1. Setup / Create Vault</h2>
+              <label class="note" for="vault-create-cred-select">Active passkey credential for vault setup</label>
+              <select id="vault-create-cred-select"></select>
+              <button class="button primary" id="vault-create-btn" type="button">Create browser vault</button>
+              <pre class="note" id="vault-recovery-display"></pre>
+              <pre class="note" id="vault-recovery-print-view"></pre>
+              <button class="button secondary" id="vault-recovery-print-btn" type="button">Print recovery code (spooler risk warning)</button>
+              <label class="note" for="vault-recovery-confirm">Re-enter generated 52-char recovery code to confirm</label>
+              <input id="vault-recovery-confirm" type="password" autocomplete="off" spellcheck="false" autocapitalize="characters">
+              <button class="button primary" id="vault-recovery-confirm-btn" type="button">Confirm recovery code and commit</button>
+              <button class="button secondary" id="vault-recovery-cancel-btn" type="button">Cancel recovery confirmation</button>
+            </section>
+
+            <section class="stack" aria-label="Recovery unlock and epoch renewal">
+              <h2>2. Recovery Unlock &amp; Epoch Renewal</h2>
+              <label class="note" for="vault-recovery-input">Offline recovery code (52-char base32)</label>
+              <input id="vault-recovery-input" type="password" autocomplete="off" spellcheck="false" autocapitalize="characters">
+              <label class="note" for="vault-recovery-cred-select">Replacement passkey credential for new epoch</label>
+              <select id="vault-recovery-cred-select"></select>
+              <button class="button secondary" id="vault-recovery-unlock-btn" type="button">Recover vault and renew epoch</button>
+            </section>
+
+            <section class="stack" aria-label="Passkey slot management">
+              <h2>3. Passkey Slots</h2>
+              <p class="note" id="vault-slots-list"></p>
+              <label class="note" for="vault-add-slot-select">Add second active passkey</label>
+              <select id="vault-add-slot-select"></select>
+              <button class="button secondary" id="vault-add-slot-btn" type="button">Add passkey slot</button>
+              <label class="note" for="vault-remove-slot-select">Enrolled passkey slot to remove</label>
+              <select id="vault-remove-slot-select"></select>
+              <label class="note" for="vault-remove-slot-confirm">
+                <input id="vault-remove-slot-confirm" type="checkbox">
+                Confirm removing the selected passkey slot
+              </label>
+              <button class="button secondary" id="vault-remove-slot-btn" type="button">Remove passkey slot</button>
+            </section>
+
+            <section class="stack" aria-label="Destructive vault reset">
+              <h2>4. Destructive Reset (All Methods Lost)</h2>
+              <label class="note" for="vault-reset-cred-select">Replacement active passkey credential</label>
+              <select id="vault-reset-cred-select"></select>
+              <label class="note" for="vault-reset-confirm-check">
+                <input id="vault-reset-confirm-check" type="checkbox">
+                I understand existing sealed grants will be retired and must be reauthorized
+              </label>
+              <label class="note" for="vault-reset-confirm-text">Type RESET to confirm destructive reset</label>
+              <input id="vault-reset-confirm-text" type="text" autocomplete="off" spellcheck="false">
+              <button class="button secondary" id="vault-reset-btn" type="button">Destructive vault reset</button>
+            </section>
+
+            <section class="stack" aria-label="Provider grants and interactive read">
+              <h2>5. Provider Grants &amp; Interactive Read</h2>
+              <p class="note" id="vault-grants-list"></p>
+              <button class="button secondary" id="vault-connect-google-btn" type="button">Connect Google (read-only)</button>
+              <button class="button secondary" id="vault-connect-m365-btn" type="button">Connect Microsoft 365 (read-only)</button>
+              <a class="button secondary" id="vault-authorize-link"></a>
+              <label class="note" for="vault-grant-select">Selected vault grant</label>
+              <select id="vault-grant-select"></select>
+              <button class="button primary" id="vault-ack-grant-btn" type="button">Acknowledge pending grant</button>
+              <label class="note" for="vault-delete-grant-confirm">
+                <input id="vault-delete-grant-confirm" type="checkbox">
+                Confirm deleting the selected provider grant
+              </label>
+              <button class="button secondary" id="vault-delete-grant-btn" type="button">Delete selected grant</button>
+
+              <label class="note" for="vault-exec-op-select">Compiled read operation</label>
+              <select id="vault-exec-op-select">
+                <option value="gmail_search">gmail_search</option>
+                <option value="gmail_get">gmail_get</option>
+                <option value="calendar_list">calendar_list</option>
+                <option value="m365_outlook_search">m365_outlook_search</option>
+                <option value="m365_calendar_list">m365_calendar_list</option>
+              </select>
+              <label class="note" for="vault-exec-args-input">Read arguments JSON</label>
+              <input id="vault-exec-args-input" type="text" autocomplete="off" spellcheck="false">
+              <label class="note" for="vault-exec-approve-check">
+                <input id="vault-exec-approve-check" type="checkbox">
+                Approve exact read operation on selected grant
+              </label>
+              <button class="button primary" id="vault-exec-btn" type="button">Execute approved read</button>
+              <pre class="note" id="vault-exec-output"></pre>
+            </section>
           </div>
         </article>
       </main>

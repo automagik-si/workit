@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/subtle"
 	"encoding/hex"
@@ -34,6 +35,13 @@ const (
 	errCodeVaultSignerUnavail = "guest_signer_unavailable"
 )
 
+type vaultBootstrapSlotHTTP struct {
+	Kind     string `json:"kind"`
+	SlotID   string `json:"slot_id"`
+	Epoch    int64  `json:"epoch,omitempty"`
+	PRFInput string `json:"prf_input,omitempty"`
+}
+
 type vaultSlotHTTP struct {
 	Kind       string `json:"kind"`
 	SlotID     string `json:"slot_id"`
@@ -51,13 +59,10 @@ type vaultCreateSlotInput struct {
 }
 
 type vaultManifestVaultHTTP struct {
-	VaultID     string          `json:"vault_id"`
-	Epoch       int64           `json:"epoch"`
-	Revision    int64           `json:"revision"`
-	RecipientPK string          `json:"recipient_pk"`
-	SeedSalt    string          `json:"seed_salt"`
-	WrappedSeed string          `json:"wrapped_seed"`
-	Slots       []vaultSlotHTTP `json:"slots"`
+	VaultID  string                   `json:"vault_id"`
+	Epoch    int64                    `json:"epoch"`
+	Revision int64                    `json:"revision"`
+	Slots    []vaultBootstrapSlotHTTP `json:"slots"`
 }
 
 type vaultManifestCredentialHTTP struct {
@@ -67,6 +72,22 @@ type vaultManifestCredentialHTTP struct {
 	BackedUp     bool     `json:"backed_up"`
 	Transports   []string `json:"transports,omitempty"`
 	PRFEnabled   *bool    `json:"prf_enabled"`
+}
+
+type vaultManifestGrantSummaryHTTP struct {
+	GrantID         string     `json:"grant_id"`
+	Provider        Provider   `json:"provider"`
+	Account         string     `json:"account"`
+	Generation      int64      `json:"generation"`
+	State           GrantState `json:"state"`
+	Revision        int64      `json:"revision"`
+	Epoch           int64      `json:"epoch"`
+	ExpiresAt       time.Time  `json:"expires_at"`
+	PendingUntil    *time.Time `json:"pending_until,omitempty"`
+	RequestedScopes []string   `json:"requested_scopes,omitempty"`
+	ConfirmedScopes []string   `json:"confirmed_scopes,omitempty"`
+	BlobHash        string     `json:"blob_hash"`
+	BindingHash     string     `json:"binding_hash"`
 }
 
 type vaultManifestGrantHTTP struct {
@@ -94,16 +115,35 @@ type vaultManifestSignerHTTP struct {
 }
 
 type vaultManifestHTTPResponse struct {
-	Environment  string                        `json:"environment"`
-	ResourceURL  string                        `json:"resource_url"`
-	Issuer       string                        `json:"issuer"`
-	Subject      string                        `json:"subject"`
-	RPID         string                        `json:"rp_id"`
-	HasVault     bool                          `json:"has_vault"`
-	Vault        *vaultManifestVaultHTTP       `json:"vault,omitempty"`
-	Credentials  []vaultManifestCredentialHTTP `json:"credentials"`
-	Grants       []vaultManifestGrantHTTP      `json:"grants"`
-	GuestSigners []vaultManifestSignerHTTP     `json:"guest_signers"`
+	Environment  string                          `json:"environment"`
+	ResourceURL  string                          `json:"resource_url"`
+	Issuer       string                          `json:"issuer"`
+	Subject      string                          `json:"subject"`
+	RPID         string                          `json:"rp_id"`
+	HasVault     bool                            `json:"has_vault"`
+	Exists       bool                            `json:"exists"`
+	Vault        *vaultManifestVaultHTTP         `json:"vault,omitempty"`
+	Credentials  []vaultManifestCredentialHTTP   `json:"credentials"`
+	Grants       []vaultManifestGrantSummaryHTTP `json:"grants"`
+	GuestSigners []vaultManifestSignerHTTP       `json:"guest_signers"`
+}
+
+type vaultUnlockHTTPRequest struct {
+	PermitID         string `json:"permit_id"`
+	Action           string `json:"action"`
+	ExpectedEpoch    int64  `json:"expected_epoch"`
+	ExpectedRevision int64  `json:"expected_revision"`
+}
+
+type vaultUnlockHTTPResponse struct {
+	VaultID     string                   `json:"vault_id"`
+	Epoch       int64                    `json:"epoch"`
+	Revision    int64                    `json:"revision"`
+	RecipientPK string                   `json:"recipient_pk"`
+	SeedSalt    string                   `json:"seed_salt"`
+	WrappedSeed string                   `json:"wrapped_seed"`
+	Slots       []vaultSlotHTTP          `json:"slots"`
+	Grants      []vaultManifestGrantHTTP `json:"grants"`
 }
 
 type vaultCreateHTTPRequest struct {
@@ -179,7 +219,7 @@ func (s *Server) handleVaultManifest(w http.ResponseWriter, r *http.Request) {
 		Subject:      sess.Subject,
 		RPID:         s.vaultAuth.rpID,
 		Credentials:  []vaultManifestCredentialHTTP{},
-		Grants:       []vaultManifestGrantHTTP{},
+		Grants:       []vaultManifestGrantSummaryHTTP{},
 		GuestSigners: s.manifestGuestSigners(),
 	}
 
@@ -223,8 +263,131 @@ func (s *Server) handleVaultManifest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	slotList := make([]vaultSlotHTTP, 0, len(slots))
+	slotList := make([]vaultBootstrapSlotHTTP, 0, len(slots))
 	for _, sl := range slots {
+		item := vaultBootstrapSlotHTTP{
+			Kind:   string(sl.Kind),
+			SlotID: encodeCanonicalBase64URL(sl.SlotID),
+			Epoch:  sl.Epoch,
+		}
+		if len(sl.PRFInput) > 0 {
+			item.PRFInput = encodeCanonicalBase64URL(sl.PRFInput)
+		}
+
+		slotList = append(slotList, item)
+	}
+
+	resp.HasVault = true
+	resp.Exists = true
+	resp.Vault = &vaultManifestVaultHTTP{
+		VaultID:  encodeCanonicalBase64URL(vaultRec.VaultID),
+		Epoch:    vaultRec.Epoch,
+		Revision: vaultRec.Revision,
+		Slots:    slotList,
+	}
+
+	if s.vaultGrants != nil {
+		grants, grantErr := s.vaultGrants.listManifestGrantSummaries(r.Context(), sess.Tenant, vaultRec)
+		if grantErr != nil {
+			writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "failed to load vault grants")
+			return
+		}
+
+		resp.Grants = grants
+	}
+
+	writeJSONResponse(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleVaultUnlock(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeOAuthError(w, http.StatusMethodNotAllowed, errCodeMethodNotAllowed, "POST required")
+
+		return
+	}
+
+	sess, ok := s.vaultAuth.authenticateVaultMutation(w, r)
+	if !ok {
+		return
+	}
+
+	var req vaultUnlockHTTPRequest
+	if err := readStrictCustodyJSON(w, r, &req); err != nil {
+		writeCustodyDecodeError(w, err)
+		return
+	}
+
+	if _, err := decodeCanonicalBase64URL(req.PermitID, vaultChallengeIDBytes); err != nil {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "permit_id must be canonical 32-byte base64url")
+		return
+	}
+
+	action := strings.TrimSpace(req.Action)
+	if action == "" {
+		action = vaultActionUnlock
+	}
+
+	if action != vaultActionUnlock && action != vaultActionRecover {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "action must be vault_unlock or vault_recover")
+		return
+	}
+
+	if _, allowed := vaultActionAuthorized(sess, action); !allowed {
+		writeOAuthError(w, http.StatusForbidden, errCodeInsufficientScope, "insufficient scope for vault unlock action")
+		return
+	}
+
+	if req.ExpectedEpoch <= 0 || req.ExpectedRevision <= 0 {
+		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, "expected_epoch and expected_revision must be positive")
+		return
+	}
+
+	verifiedCredID, permitErr := s.vaultAuth.consumePermit(
+		sess.Tenant,
+		sess.SessionID,
+		req.PermitID,
+		action,
+		req.ExpectedEpoch,
+		req.ExpectedRevision,
+		nil,
+	)
+	if permitErr != nil {
+		writeVaultPermitError(w, permitErr)
+		return
+	}
+
+	vaultRec, err := s.vaultAuth.vaultStore.GetVaultByOwner(r.Context(), sess.Tenant)
+	if err != nil {
+		writeVaultStoreError(w, err)
+		return
+	}
+
+	if vaultRec.Epoch != req.ExpectedEpoch || vaultRec.Revision != req.ExpectedRevision {
+		writeOAuthError(w, http.StatusConflict, errCodeVaultConflict, "vault epoch or revision conflict")
+		return
+	}
+
+	slots, err := s.vaultAuth.vaultStore.GetVaultSlots(r.Context(), sess.Tenant, vaultRec.VaultID)
+	if err != nil {
+		writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "failed to load vault slots")
+		return
+	}
+
+	matchedSlots := make([]vaultSlotHTTP, 0, 1)
+
+	for _, sl := range slots {
+		switch action {
+		case vaultActionUnlock:
+			if sl.Kind != VaultSlotPasskey || subtle.ConstantTimeCompare(sl.SlotID, verifiedCredID) != 1 {
+				continue
+			}
+		case vaultActionRecover:
+			if sl.Kind != VaultSlotRecovery {
+				continue
+			}
+		}
+
 		item := vaultSlotHTTP{
 			Kind:       string(sl.Kind),
 			SlotID:     encodeCanonicalBase64URL(sl.SlotID),
@@ -236,31 +399,36 @@ func (s *Server) handleVaultManifest(w http.ResponseWriter, r *http.Request) {
 			item.PRFInput = encodeCanonicalBase64URL(sl.PRFInput)
 		}
 
-		slotList = append(slotList, item)
+		matchedSlots = append(matchedSlots, item)
 	}
 
-	resp.HasVault = true
-	resp.Vault = &vaultManifestVaultHTTP{
+	if len(matchedSlots) == 0 {
+		writeOAuthError(w, http.StatusNotFound, errCodeVaultSlotNotFound, "matching vault wrap slot not found")
+		return
+	}
+
+	grants := []vaultManifestGrantHTTP{}
+
+	if s.vaultGrants != nil {
+		loadedGrants, grantErr := s.vaultGrants.listUnlockedVaultGrants(r.Context(), sess.Tenant, vaultRec)
+		if grantErr != nil {
+			writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "failed to load vault grant bodies")
+			return
+		}
+
+		grants = loadedGrants
+	}
+
+	writeJSONResponse(w, http.StatusOK, vaultUnlockHTTPResponse{
 		VaultID:     encodeCanonicalBase64URL(vaultRec.VaultID),
 		Epoch:       vaultRec.Epoch,
 		Revision:    vaultRec.Revision,
 		RecipientPK: encodeCanonicalBase64URL(vaultRec.RecipientPK),
 		SeedSalt:    encodeCanonicalBase64URL(vaultRec.SeedSalt),
 		WrappedSeed: encodeCanonicalBase64URL(vaultRec.WrappedSeed),
-		Slots:       slotList,
-	}
-
-	if s.vaultGrants != nil {
-		grants, grantErr := s.vaultGrants.listManifestGrants(r.Context(), sess.Tenant, vaultRec)
-		if grantErr != nil {
-			writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "failed to load vault grants")
-			return
-		}
-
-		resp.Grants = grants
-	}
-
-	writeJSONResponse(w, http.StatusOK, resp)
+		Slots:       matchedSlots,
+		Grants:      grants,
+	})
 }
 
 func (s *Server) manifestGuestSigners() []vaultManifestSignerHTTP {
@@ -685,12 +853,50 @@ func (s *Server) handleVaultReset(w http.ResponseWriter, r *http.Request) {
 	unlockTenant := s.vaultGrants.lockTenantVault(sess.Tenant)
 	defer unlockTenant()
 
-	// Freeze in-flight use and collect known vault grant accounts for artifact purge before epoch reset.
-	var retiredAccounts []grantAccountMeta
-	if s.vaultGrants != nil {
-		retiredAccounts = s.vaultGrants.freezeVaultForReset(r.Context(), sess.Tenant, vaultID)
+	// Step 1: Acquire reversible freeze and validate expected (vault_id, epoch, revision) FIRST
+	// before canceling pending work, invoking hooks, or recording disconnects.
+	unfreezeTenant := s.vaultGrants.freezeTenant(sess.Tenant)
+	defer unfreezeTenant()
+
+	currentVault, curErr := s.vaultAuth.vaultStore.GetVaultByOwner(r.Context(), sess.Tenant)
+	if curErr != nil {
+		writeVaultStoreError(w, curErr)
+		return
 	}
 
+	if !bytes.Equal(currentVault.VaultID, vaultID) ||
+		currentVault.Epoch != req.ExpectedEpoch ||
+		currentVault.Revision != req.ExpectedRevision {
+		writeOAuthError(w, http.StatusConflict, errCodeVaultConflict, "vault epoch or revision conflict")
+		return
+	}
+
+	// Step 2: Reliably enumerate ALL affected grants & accounts BEFORE canceling or retiring.
+	var (
+		retiredAccounts []grantAccountMeta
+		retiredGrantIDs [][]byte
+	)
+
+	if s.vaultGrants != nil {
+		if _, _, preEnumErr := s.vaultGrants.collectVaultResetTargets(r.Context(), sess.Tenant, vaultID); preEnumErr != nil {
+			writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "failed to enumerate vault grants before reset")
+			return
+		}
+
+		// Step 3: Cancel and drain in-flight vault executions & callbacks before committing epoch retirement.
+		s.vaultGrants.cancelAndDrainTenant(sess.Tenant, vaultID)
+
+		// Re-enumerate after draining in case an in-flight callback committed just before cancellation.
+		var enumErr error
+
+		retiredAccounts, retiredGrantIDs, enumErr = s.vaultGrants.collectVaultResetTargets(r.Context(), sess.Tenant, vaultID)
+		if enumErr != nil {
+			writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "failed to enumerate vault grants after drain")
+			return
+		}
+	}
+
+	// Step 4: Commit atomic CAS epoch reset in store BEFORE irreversible cancellation/purge.
 	updated, err := s.vaultAuth.vaultStore.ResetVaultEpoch(r.Context(), VaultResetInput{
 		Expected: VaultExpected{
 			VaultID:  vaultID,
@@ -707,6 +913,11 @@ func (s *Server) handleVaultReset(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeVaultStoreError(w, err)
 		return
+	}
+
+	// Step 5: ONLY AFTER committed retirement, apply irreversible cancellation, hooks, disconnects, and artifact purge.
+	if s.vaultGrants != nil {
+		s.vaultGrants.commitVaultResetCleanup(sess.Tenant, vaultID, retiredAccounts, retiredGrantIDs)
 	}
 
 	if s.artifacts != nil {

@@ -11316,7 +11316,7 @@ func TestSecurityMutation_26_VaultMultiPasskeyPRFRecoveryAndReset(t *testing.T) 
 				GuestSignerID:             guestID,
 				GuestTrustSet:             trustSet,
 				GoogleClientID:            "gid-vault-26",
-				GoogleClientSecret:        "gauth-vault-26",
+				GoogleClientSecret:        "test",
 				GoogleAuthURL:             mockGoogle.URL + "/google/auth",
 				GoogleTokenURL:            mockGoogle.URL + "/google/token",
 				GoogleUserinfoURL:         mockGoogle.URL + "/google/userinfo",
@@ -11596,10 +11596,101 @@ func TestSecurityMutation_26_VaultMultiPasskeyPRFRecoveryAndReset(t *testing.T) 
 				t.Fatalf("google callback = %d, body = %s", cbG.Code, cbG.Body.String())
 			}
 
-			// Returning-tab GET /vault/v1/manifest sees the pending grant with blob + receipt!
-			recMan1 := doVaultJSON(http.MethodGet, "/vault/v1/manifest", nil)
+			// Returning-tab flow MUST work from a BRAND-NEW browser login session (NOT reusing the start session)!
+			var (
+				returnCookie *http.Cookie
+				returnCSRF   string
+			)
+			if backend == "sqlite" {
+				returnCookie, returnCSRF = loginTestVaultBrowserSession(ctx, t, srv, planeA, sub, "/vault")
+				if returnCookie.Value == sessCookie.Value || returnCSRF == csrfToken {
+					t.Fatal("returning-tab login session must be distinct from start session")
+				}
+			} else {
+				retSessID := encodeCanonicalBase64URL(bytes.Repeat([]byte{0x7c}, 32))
+
+				returnCSRF = encodeCanonicalBase64URL(bytes.Repeat([]byte{0x7d}, 32))
+				if insErr := srv.vaultAuth.insertSession(&vaultSession{
+					SessionID: retSessID,
+					CSRFToken: returnCSRF,
+					Tenant:    tenant.normalized(),
+					Subject:   sub,
+					Scopes:    []string{scopeRead, scopeWrite},
+					CreatedAt: nowFn(),
+					ExpiresAt: nowFn().Add(5 * time.Minute),
+				}, nowFn()); insErr != nil {
+					t.Fatal(insErr)
+				}
+				returnCookie = &http.Cookie{Name: srv.vaultAuth.sessionCookieName, Value: retSessID, Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode}
+			}
+
+			doVaultJSONWithSession := func(cookie *http.Cookie, csrf, method, path string, payload any) *httptest.ResponseRecorder {
+				t.Helper()
+
+				var bodyReader *bytes.Reader
+
+				if payload != nil {
+					switch v := payload.(type) {
+					case string:
+						bodyReader = bytes.NewReader([]byte(v))
+					case []byte:
+						bodyReader = bytes.NewReader(v)
+					default:
+						raw, mErr := json.Marshal(v)
+						if mErr != nil {
+							t.Fatal(mErr)
+						}
+						bodyReader = bytes.NewReader(raw)
+					}
+				} else {
+					bodyReader = bytes.NewReader(nil)
+				}
+
+				req := httptest.NewRequestWithContext(ctx, method, path, bodyReader)
+				req.AddCookie(cookie)
+
+				if method != http.MethodGet && method != http.MethodHead {
+					req.Header.Set("Origin", resourceURL)
+					req.Header.Set(vaultCSRFHeader, csrf)
+					req.Header.Set("Content-Type", "application/json")
+				}
+				rec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(rec, req)
+
+				return rec
+			}
+
+			unlockVaultMaterial := func(cookie *http.Cookie, csrf, credID string, signer any, alg int64, flags byte, counter uint32) vaultUnlockHTTPResponse {
+				t.Helper()
+
+				pUnlock := issueTestVaultPermit(ctx, t, srv, resourceURL, cookie, csrf, vaultActionUnlock, 1, 2, nil, credID, signer, alg, flags, counter)
+
+				recU := doVaultJSONWithSession(cookie, csrf, http.MethodPost, "/vault/v1/unlock", vaultUnlockHTTPRequest{
+					PermitID:         pUnlock,
+					Action:           vaultActionUnlock,
+					ExpectedEpoch:    1,
+					ExpectedRevision: 2,
+				})
+				if recU.Code != http.StatusOK {
+					t.Fatalf("POST /vault/v1/unlock = %d, body = %s", recU.Code, recU.Body.String())
+				}
+
+				var out vaultUnlockHTTPResponse
+				if unmErr := json.Unmarshal(recU.Body.Bytes(), &out); unmErr != nil {
+					t.Fatal(unmErr)
+				}
+
+				return out
+			}
+
+			// Returning-tab GET /vault/v1/manifest on the BRAND-NEW session sees pending grant summary (NO raw blobs/wraps!).
+			recMan1 := doVaultJSONWithSession(returnCookie, returnCSRF, http.MethodGet, "/vault/v1/manifest", nil)
 			if recMan1.Code != http.StatusOK {
 				t.Fatalf("manifest after google callback = %d", recMan1.Code)
+			}
+
+			if strings.Contains(recMan1.Body.String(), `"blob":`) || strings.Contains(recMan1.Body.String(), `"wrapped_seed"`) {
+				t.Fatalf("bootstrap manifest leaked wrapped material or blob: %s", recMan1.Body.String())
 			}
 
 			var man1 vaultManifestHTTPResponse
@@ -11611,11 +11702,17 @@ func TestSecurityMutation_26_VaultMultiPasskeyPRFRecoveryAndReset(t *testing.T) 
 				t.Fatalf("unexpected pending manifest grants: %+v", man1.Grants)
 			}
 
-			// Client verifies guest receipt & test-opens W before ACKing!
-			gBlob1, _ := decodeCanonicalBase64URLRange(man1.Grants[0].Blob, 1, grantseal.MaxSealedGrantBlobBytes)
-			gSig1, _ := decodeCanonicalBase64URL(man1.Grants[0].Receipt, grantseal.SignatureSize)
+			// Verified POST /vault/v1/unlock on the BRAND-NEW returning-tab session retrieves matching wraps + pending grant blob/receipt!
+			unlocked1 := unlockVaultMaterial(returnCookie, returnCSRF, pk1ID, pk1Key, vaultCOSEAlgES256, singleFlags, 12)
+			if len(unlocked1.Grants) != 1 || unlocked1.Grants[0].State != GrantStatePending {
+				t.Fatalf("unexpected unlocked pending grants: %+v", unlocked1.Grants)
+			}
 
-			gSigner1, _ := decodeCanonicalBase64URLRange(man1.Grants[0].SignerID, 1, grantseal.MaxSignerIDBytes)
+			// Client verifies guest receipt & test-opens W before ACKing on the returning-tab session!
+			gBlob1, _ := decodeCanonicalBase64URLRange(unlocked1.Grants[0].Blob, 1, grantseal.MaxSealedGrantBlobBytes)
+			gSig1, _ := decodeCanonicalBase64URL(unlocked1.Grants[0].Receipt, grantseal.SignatureSize)
+
+			gSigner1, _ := decodeCanonicalBase64URLRange(unlocked1.Grants[0].SignerID, 1, grantseal.MaxSignerIDBytes)
 			if verErr := grantseal.VerifyReceipt(trustSet, grantseal.Receipt{SignerID: gSigner1, Signature: gSig1}, gBlob1); verErr != nil {
 				t.Fatalf("VerifyReceipt google: %v", verErr)
 			}
@@ -11624,20 +11721,20 @@ func TestSecurityMutation_26_VaultMultiPasskeyPRFRecoveryAndReset(t *testing.T) 
 				t.Fatalf("OpenGrantDEK google pending: %v", dekErr)
 			}
 
-			gBlobHash1, _ := decodeCanonicalBase64URL(man1.Grants[0].BlobHash, grantHashLen)
-			pAckG := issueTestVaultPermit(ctx, t, srv, resourceURL, sessCookie, csrfToken, vaultActionConnect, 1, 2, gBlobHash1, pk1ID, pk1Key, vaultCOSEAlgES256, singleFlags, 12)
+			gBlobHash1, _ := decodeCanonicalBase64URL(unlocked1.Grants[0].BlobHash, grantHashLen)
+			pAckG := issueTestVaultPermit(ctx, t, srv, resourceURL, returnCookie, returnCSRF, vaultActionConnect, 1, 2, gBlobHash1, pk1ID, pk1Key, vaultCOSEAlgES256, singleFlags, 13)
 
-			recAckG := doVaultJSON(http.MethodPost, "/vault/v1/grants/ack", vaultGrantAckHTTPRequest{
+			recAckG := doVaultJSONWithSession(returnCookie, returnCSRF, http.MethodPost, "/vault/v1/grants/ack", vaultGrantAckHTTPRequest{
 				PermitID:         pAckG,
-				GrantID:          man1.Grants[0].GrantID,
+				GrantID:          unlocked1.Grants[0].GrantID,
 				Epoch:            1,
 				ExpectedRevision: 2,
 				Generation:       1,
-				BlobHash:         man1.Grants[0].BlobHash,
-				BindingHash:      man1.Grants[0].BindingHash,
+				BlobHash:         unlocked1.Grants[0].BlobHash,
+				BindingHash:      unlocked1.Grants[0].BindingHash,
 			})
 			if recAckG.Code != http.StatusOK {
-				t.Fatalf("grants/ack google = %d, body = %s", recAckG.Code, recAckG.Body.String())
+				t.Fatalf("grants/ack google on returning-tab session = %d, body = %s", recAckG.Code, recAckG.Body.String())
 			}
 
 			// 4. Interactive 1B Google read execution WITH Tier 1B rotation CAS (gen 1 -> gen 2)!
@@ -11752,7 +11849,7 @@ func TestSecurityMutation_26_VaultMultiPasskeyPRFRecoveryAndReset(t *testing.T) 
 			}
 
 			// First Google execute rotates refresh token + narrows confirmed scopes + shortens expiry -> generation 2!
-			execG1 := execVaultRead(man1.Grants[0], toolGmailSearch, `{"account":"alice-vault@example.test","query":"in:inbox"}`, []string{toolGmailSearch}, pk2ID, pk2Priv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+			execG1 := execVaultRead(unlocked1.Grants[0], toolGmailSearch, `{"account":"alice-vault@example.test","query":"in:inbox"}`, []string{toolGmailSearch}, pk2ID, pk2Priv, vaultCOSEAlgEdDSA, syncedFlags, 0)
 			if !execG1.Rotated || execG1.Generation != 2 || execG1.IsError {
 				t.Fatalf("first Google vault execute = %+v, want Rotated=true Generation=2 IsError=false", execG1)
 			}
@@ -11762,7 +11859,7 @@ func TestSecurityMutation_26_VaultMultiPasskeyPRFRecoveryAndReset(t *testing.T) 
 				t.Fatal("execute response leaked raw access or refresh token")
 			}
 
-			// Fetch manifest -> generation 2 is committed & usable on second execute with zero user interruption!
+			// Fetch manifest summary + verified unlock -> generation 2 is committed & usable on second execute!
 			recMan2 := doVaultJSON(http.MethodGet, "/vault/v1/manifest", nil)
 			var man2 vaultManifestHTTPResponse
 
@@ -11771,7 +11868,12 @@ func TestSecurityMutation_26_VaultMultiPasskeyPRFRecoveryAndReset(t *testing.T) 
 				t.Fatalf("manifest after Google rotation = %+v", man2.Grants)
 			}
 
-			execG2 := execVaultRead(man2.Grants[0], toolGmailSearch, `{"account":"alice-vault@example.test","query":"in:inbox"}`, []string{toolGmailSearch}, pk2ID, pk2Priv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+			unlocked2 := unlockVaultMaterial(sessCookie, csrfToken, pk2ID, pk2Priv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+			if len(unlocked2.Grants) != 1 || unlocked2.Grants[0].Generation != 2 {
+				t.Fatalf("unlocked grants after Google rotation = %+v", unlocked2.Grants)
+			}
+
+			execG2 := execVaultRead(unlocked2.Grants[0], toolGmailSearch, `{"account":"alice-vault@example.test","query":"in:inbox"}`, []string{toolGmailSearch}, pk2ID, pk2Priv, vaultCOSEAlgEdDSA, syncedFlags, 0)
 			if execG2.Rotated || execG2.Generation != 2 || execG2.IsError {
 				t.Fatalf("second Google vault execute = %+v, want Rotated=false Generation=2 IsError=false", execG2)
 			}
@@ -11818,19 +11920,17 @@ func TestSecurityMutation_26_VaultMultiPasskeyPRFRecoveryAndReset(t *testing.T) 
 				t.Fatalf("m365 callback = %d, body = %s", cbM.Code, cbM.Body.String())
 			}
 
-			recMan3 := doVaultJSON(http.MethodGet, "/vault/v1/manifest", nil)
-			var man3 vaultManifestHTTPResponse
-			_ = json.Unmarshal(recMan3.Body.Bytes(), &man3)
+			unlocked3 := unlockVaultMaterial(sessCookie, csrfToken, pk2ID, pk2Priv, vaultCOSEAlgEdDSA, syncedFlags, 0)
 			var m365Grant vaultManifestGrantHTTP
 
-			for _, g := range man3.Grants {
+			for _, g := range unlocked3.Grants {
 				if g.Provider == ProviderM365 {
 					m365Grant = g
 				}
 			}
 
 			if m365Grant.GrantID == "" || m365Grant.State != GrantStatePending {
-				t.Fatalf("missing pending M365 grant in manifest: %+v", man3.Grants)
+				t.Fatalf("missing pending M365 grant in unlocked response: %+v", unlocked3.Grants)
 			}
 
 			mBlobHash, _ := decodeCanonicalBase64URL(m365Grant.BlobHash, grantHashLen)
@@ -12348,7 +12448,7 @@ process.stdout.write(toHex(guestFrame));
 		}
 	})
 
-	// 2. Cold server restart recovery: SQLite vault & grants persist across restart while RAM sessions/offers are evicted!
+	// 2. Cold server restart recovery: SQLite vault & persisted grant survive restart while RAM sessions & RAM offers are evicted!
 	t.Run("cold_server_restart_evicts_ram_and_preserves_vault", func(t *testing.T) {
 		t.Parallel()
 
@@ -12360,6 +12460,40 @@ process.stdout.write(toHex(guestFrame));
 		guestPriv := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x6b}, ed25519.SeedSize))
 		guestPub := guestPriv.Public().(ed25519.PublicKey)
 		guestID := []byte("guest-cold-27")
+		trustSet := map[string]ed25519.PublicKey{string(guestID): guestPub}
+
+		mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+
+			switch {
+			case r.URL.Path == "/google/token":
+				_ = r.ParseForm()
+				if r.FormValue("grant_type") == "authorization_code" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"access_token":  "cold-google-at-1",
+						"refresh_token": "cold-google-rt-1",
+						"expires_in":    3600,
+						"scope":         "https://www.googleapis.com/auth/gmail.readonly",
+						"token_type":    "Bearer",
+					})
+
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token": "cold-google-at-2",
+					"expires_in":   3600,
+					"scope":        "https://www.googleapis.com/auth/gmail.readonly",
+					"token_type":   "Bearer",
+				})
+			case r.URL.Path == "/google/userinfo":
+				_ = json.NewEncoder(w).Encode(map[string]any{"email": "cold-restart@example.test"})
+			case strings.Contains(r.URL.Path, "/gmail/v1/users/me/messages"):
+				_ = json.NewEncoder(w).Encode(map[string]any{"messages": []map[string]any{{"id": "cold-msg-1"}}})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(mockGoogle.Close)
 
 		dbPath := filepath.Join(t.TempDir(), "case27-cold.db")
 
@@ -12388,7 +12522,13 @@ process.stdout.write(toHex(guestFrame));
 				VaultRPID:                 defaultVaultRPID,
 				GuestSignerKey:            guestPriv,
 				GuestSignerID:             guestID,
-				GuestTrustSet:             map[string]ed25519.PublicKey{string(guestID): guestPub},
+				GuestTrustSet:             trustSet,
+				GoogleClientID:            "gid-cold-27",
+				GoogleClientSecret:        "test",
+				GoogleAuthURL:             mockGoogle.URL + "/google/auth",
+				GoogleTokenURL:            mockGoogle.URL + "/google/token",
+				GoogleUserinfoURL:         mockGoogle.URL + "/google/userinfo",
+				GoogleAPIEndpoint:         mockGoogle.URL,
 				HTTPClient:                planeA.httpServer.Client(),
 				Now:                       nowFn,
 			})
@@ -12408,13 +12548,17 @@ process.stdout.write(toHex(guestFrame));
 			t.Fatal(err)
 		}
 		credID := planeA.registerPasskeyWithDeviceType(sub, bytes.Repeat([]byte{0x81}, 16), encodeTestCOSEEd25519(edPub), 0, true, "multiDevice", true)
+		syncedFlags := byte(vaultWebAuthnFlagUP | vaultWebAuthnFlagUV | vaultWebAuthnFlagBE | vaultWebAuthnFlagBS)
 
 		srv1, st1 := newColdSrv()
 		cookie1, csrf1 := loginTestVaultBrowserSession(ctx, t, srv1, planeA, sub, "/vault")
 
-		_, xPub, _ := grantseal.GenerateKeyPair()
+		xPriv, xPub, err := grantseal.GenerateKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
 		vaultID := bytes.Repeat([]byte{0x82}, vaultIDLen)
-		pCreate := issueTestVaultPermit(ctx, t, srv1, resourceURL, cookie1, csrf1, vaultActionCreate, 0, 0, nil, credID, edPriv, vaultCOSEAlgEdDSA, byte(vaultWebAuthnFlagUP|vaultWebAuthnFlagUV|vaultWebAuthnFlagBE|vaultWebAuthnFlagBS), 0)
+		pCreate := issueTestVaultPermit(ctx, t, srv1, resourceURL, cookie1, csrf1, vaultActionCreate, 0, 0, nil, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
 		cRaw, _ := json.Marshal(vaultCreateHTTPRequest{
 			PermitID:    pCreate,
 			VaultID:     encodeCanonicalBase64URL(vaultID),
@@ -12441,8 +12585,106 @@ process.stdout.write(toHex(guestFrame));
 		srv1.Handler().ServeHTTP(cRec, cReq)
 
 		if cRec.Code != http.StatusCreated {
-			t.Fatalf("create before restart = %d", cRec.Code)
+			t.Fatalf("create before restart = %d, body = %s", cRec.Code, cRec.Body.String())
 		}
+
+		// Enroll and ACK a persisted Google grant BEFORE cold restart!
+		roTrue := true
+		pStart := issueTestVaultPermit(ctx, t, srv1, resourceURL, cookie1, csrf1, vaultActionConnect, 1, 1, nil, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		startBody, _ := json.Marshal(vaultGrantStartHTTPRequest{
+			PermitID:         pStart,
+			Provider:         "google",
+			Services:         []string{"gmail"},
+			Readonly:         &roTrue,
+			ExpectedEpoch:    1,
+			ExpectedRevision: 1,
+		})
+		sReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/grants/start", bytes.NewReader(startBody))
+		sReq.Header.Set("Origin", resourceURL)
+		sReq.Header.Set(vaultCSRFHeader, csrf1)
+		sReq.AddCookie(cookie1)
+		sRec := httptest.NewRecorder()
+		srv1.Handler().ServeHTTP(sRec, sReq)
+
+		if sRec.Code != http.StatusOK {
+			t.Fatalf("grants/start before restart = %d, body = %s", sRec.Code, sRec.Body.String())
+		}
+		var started vaultGrantStartHTTPResponse
+		_ = json.Unmarshal(sRec.Body.Bytes(), &started)
+
+		cbRec, _ := runConnectionConsentFlow(ctx, t, srv1, ProviderGoogle, started.AuthorizeURL, "code-cold-27")
+		if cbRec.Code != http.StatusOK {
+			t.Fatalf("callback before restart = %d", cbRec.Code)
+		}
+
+		// Unlock to get pending grant digest & ACK it so it is persisted as current!
+		pUnl1 := issueTestVaultPermit(ctx, t, srv1, resourceURL, cookie1, csrf1, vaultActionUnlock, 1, 1, nil, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		uRaw1, _ := json.Marshal(vaultUnlockHTTPRequest{PermitID: pUnl1, Action: vaultActionUnlock, ExpectedEpoch: 1, ExpectedRevision: 1})
+		uReq1 := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/unlock", bytes.NewReader(uRaw1))
+		uReq1.Header.Set("Origin", resourceURL)
+		uReq1.Header.Set(vaultCSRFHeader, csrf1)
+		uReq1.AddCookie(cookie1)
+		uRec1 := httptest.NewRecorder()
+		srv1.Handler().ServeHTTP(uRec1, uReq1)
+		var unl1 vaultUnlockHTTPResponse
+
+		_ = json.Unmarshal(uRec1.Body.Bytes(), &unl1)
+		if len(unl1.Grants) != 1 {
+			t.Fatalf("expected 1 grant before restart, got %d", len(unl1.Grants))
+		}
+
+		blobHashBytes, _ := decodeCanonicalBase64URL(unl1.Grants[0].BlobHash, grantHashLen)
+		pAck := issueTestVaultPermit(ctx, t, srv1, resourceURL, cookie1, csrf1, vaultActionConnect, 1, 1, blobHashBytes, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		ackRaw, _ := json.Marshal(vaultGrantAckHTTPRequest{
+			PermitID:         pAck,
+			GrantID:          unl1.Grants[0].GrantID,
+			Epoch:            1,
+			ExpectedRevision: 1,
+			Generation:       1,
+			BlobHash:         unl1.Grants[0].BlobHash,
+			BindingHash:      unl1.Grants[0].BindingHash,
+		})
+		aReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/grants/ack", bytes.NewReader(ackRaw))
+		aReq.Header.Set("Origin", resourceURL)
+		aReq.Header.Set(vaultCSRFHeader, csrf1)
+		aReq.AddCookie(cookie1)
+		aRec := httptest.NewRecorder()
+		srv1.Handler().ServeHTTP(aRec, aReq)
+
+		if aRec.Code != http.StatusOK {
+			t.Fatalf("grants/ack before restart = %d, body = %s", aRec.Code, aRec.Body.String())
+		}
+
+		// Create an outstanding RAM offer BEFORE cold restart!
+		reqRaw := `{"tool":"gmail_search","arguments":{"account":"cold-restart@example.test","query":"in:inbox"}}`
+		reqHash := sha256.Sum256([]byte(reqRaw))
+		pOff1 := issueTestVaultPermit(ctx, t, srv1, resourceURL, cookie1, csrf1, vaultActionExecute, 1, 1, reqHash[:], credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		prop := custodyProposalHTTP{
+			Action:     custodyActionMCPRead,
+			ClientID:   vaultExecuteClientID,
+			AllowedOps: []string{toolGmailSearch},
+			ResourceConstraints: map[string]string{
+				custodyConstraintProvider: "google",
+				custodyConstraintAccount:  "cold-restart@example.test",
+				custodyConstraintTool:     toolGmailSearch,
+			},
+			MaxCalls:    1,
+			Deadline:    uint64(nowFn().Add(45 * time.Second).Unix()),
+			RequestHash: encodeCanonicalBase64URL(reqHash[:]),
+		}
+		offBody1, _ := json.Marshal(vaultGrantOfferHTTPRequest{PermitID: pOff1, ExpectedEpoch: 1, ExpectedRevision: 1, Proposal: prop})
+		oReq1 := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/grants/"+unl1.Grants[0].GrantID+"/offer", bytes.NewReader(offBody1))
+		oReq1.Header.Set("Origin", resourceURL)
+		oReq1.Header.Set(vaultCSRFHeader, csrf1)
+		oReq1.AddCookie(cookie1)
+		oRec1 := httptest.NewRecorder()
+		srv1.Handler().ServeHTTP(oRec1, oReq1)
+
+		if oRec1.Code != http.StatusOK {
+			t.Fatalf("offer before restart = %d, body = %s", oRec1.Code, oRec1.Body.String())
+		}
+		var staleOffer vaultGrantOfferHTTPResponse
+		_ = json.Unmarshal(oRec1.Body.Bytes(), &staleOffer)
 
 		// Cold restart: close server & SQLite store, then reopen fresh!
 		_ = srv1.Close()
@@ -12455,7 +12697,7 @@ process.stdout.write(toHex(guestFrame));
 			_ = st2.Close()
 		})
 
-		// Old RAM session cookie MUST be rejected (401) after cold restart!
+		// 1. Old RAM session cookie MUST be rejected (401) after cold restart!
 		oldReq := httptest.NewRequestWithContext(ctx, http.MethodGet, "/vault/v1/manifest", nil)
 		oldReq.AddCookie(cookie1)
 		oldRec := httptest.NewRecorder()
@@ -12465,8 +12707,8 @@ process.stdout.write(toHex(guestFrame));
 			t.Fatalf("old session after cold restart = %d, want 401", oldRec.Code)
 		}
 
-		// Fresh login after restart recovers the persisted vault manifest!
-		cookie2, _ := loginTestVaultBrowserSession(ctx, t, srv2, planeA, sub, "/vault")
+		// 2. Fresh login after restart recovers BOTH persisted vault AND persisted grant!
+		cookie2, csrf2 := loginTestVaultBrowserSession(ctx, t, srv2, planeA, sub, "/vault")
 		newReq := httptest.NewRequestWithContext(ctx, http.MethodGet, "/vault/v1/manifest", nil)
 		newReq.AddCookie(cookie2)
 		newRec := httptest.NewRecorder()
@@ -12478,8 +12720,847 @@ process.stdout.write(toHex(guestFrame));
 		var man vaultManifestHTTPResponse
 
 		_ = json.Unmarshal(newRec.Body.Bytes(), &man)
-		if !man.HasVault || man.Vault.VaultID != encodeCanonicalBase64URL(vaultID) || man.Vault.Epoch != 1 {
+		if !man.HasVault || man.Vault.VaultID != encodeCanonicalBase64URL(vaultID) || man.Vault.Epoch != 1 || len(man.Grants) != 1 || man.Grants[0].State != GrantStateCurrent {
 			t.Fatalf("unexpected manifest after cold restart: %+v", man)
+		}
+
+		// 3. Old RAM offer from before restart MUST be evicted (404/410) when presented on fresh session!
+		pExecStale := issueTestVaultPermit(ctx, t, srv2, resourceURL, cookie2, csrf2, vaultActionExecute, 1, 1, reqHash[:], credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		staleExecBody := `{"permit_id":"` + pExecStale + `","expected_epoch":1,"expected_revision":1,"offer_id":"` + staleOffer.OfferID + `","guest_frame":"` + encodeCanonicalBase64URL(bytes.Repeat([]byte{0x11}, grantseal.Frame32Size)) + `","request":` + reqRaw + `}`
+		seReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/execute", strings.NewReader(staleExecBody))
+		seReq.Header.Set("Origin", resourceURL)
+		seReq.Header.Set(vaultCSRFHeader, csrf2)
+		seReq.AddCookie(cookie2)
+		seRec := httptest.NewRecorder()
+		srv2.Handler().ServeHTTP(seRec, seReq)
+
+		if seRec.Code != http.StatusNotFound && seRec.Code != http.StatusGone {
+			t.Fatalf("stale pre-restart RAM offer execute = %d, want 404 or 410", seRec.Code)
+		}
+
+		// 4. Fresh verified unlock + fresh offer + execute SUCCEEDS on the persisted grant after cold restart!
+		pUnl2 := issueTestVaultPermit(ctx, t, srv2, resourceURL, cookie2, csrf2, vaultActionUnlock, 1, 1, nil, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		uRaw2, _ := json.Marshal(vaultUnlockHTTPRequest{PermitID: pUnl2, Action: vaultActionUnlock, ExpectedEpoch: 1, ExpectedRevision: 1})
+		uReq2 := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/unlock", bytes.NewReader(uRaw2))
+		uReq2.Header.Set("Origin", resourceURL)
+		uReq2.Header.Set(vaultCSRFHeader, csrf2)
+		uReq2.AddCookie(cookie2)
+		uRec2 := httptest.NewRecorder()
+		srv2.Handler().ServeHTTP(uRec2, uReq2)
+
+		if uRec2.Code != http.StatusOK {
+			t.Fatalf("unlock after restart = %d, body = %s", uRec2.Code, uRec2.Body.String())
+		}
+		var unl2 vaultUnlockHTTPResponse
+
+		_ = json.Unmarshal(uRec2.Body.Bytes(), &unl2)
+		if len(unl2.Grants) != 1 {
+			t.Fatalf("expected 1 unlocked grant after restart, got %d", len(unl2.Grants))
+		}
+
+		pOff2 := issueTestVaultPermit(ctx, t, srv2, resourceURL, cookie2, csrf2, vaultActionExecute, 1, 1, reqHash[:], credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		offBody2, _ := json.Marshal(vaultGrantOfferHTTPRequest{PermitID: pOff2, ExpectedEpoch: 1, ExpectedRevision: 1, Proposal: prop})
+		oReq2 := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/grants/"+unl2.Grants[0].GrantID+"/offer", bytes.NewReader(offBody2))
+		oReq2.Header.Set("Origin", resourceURL)
+		oReq2.Header.Set(vaultCSRFHeader, csrf2)
+		oReq2.AddCookie(cookie2)
+		oRec2 := httptest.NewRecorder()
+		srv2.Handler().ServeHTTP(oRec2, oReq2)
+
+		if oRec2.Code != http.StatusOK {
+			t.Fatalf("fresh offer after restart = %d, body = %s", oRec2.Code, oRec2.Body.String())
+		}
+		var freshOff vaultGrantOfferHTTPResponse
+		_ = json.Unmarshal(oRec2.Body.Bytes(), &freshOff)
+
+		blobBytes2, _ := decodeCanonicalBase64URLRange(unl2.Grants[0].Blob, 1, grantseal.MaxSealedGrantBlobBytes)
+
+		dek2, bind2, err := grantseal.OpenGrantDEK(xPriv, blobBytes2)
+		if err != nil {
+			t.Fatalf("OpenGrantDEK after restart: %v", err)
+		}
+		defer clear(dek2)
+
+		bootID2, _ := decodeCanonicalBase64URL(freshOff.BootID, grantseal.IDSize)
+		ch2, _ := decodeCanonicalBase64URL(freshOff.Challenge, grantseal.ChallengeSize)
+		gPubBytes2, _ := decodeCanonicalBase64URL(freshOff.GuestPublicKey, grantseal.PublicKeySize)
+		gPub2, _ := grantseal.ParsePublicKey(gPubBytes2)
+
+		tBytes2, err := (grantseal.GuestOfferTranscript{
+			Binding:    bind2,
+			BlobDigest: sha256.Sum256(blobBytes2),
+			Proposal: grantseal.OperationProposal{
+				Action:              prop.Action,
+				ClientID:            prop.ClientID,
+				AllowedOps:          prop.AllowedOps,
+				ResourceConstraints: prop.ResourceConstraints,
+				MaxCalls:            prop.MaxCalls,
+				Deadline:            prop.Deadline,
+				RequestHash:         reqHash,
+			},
+			BootID:         bootID2,
+			Challenge:      ch2,
+			GuestPublicKey: gPub2,
+			OfferExpiry:    freshOff.OfferExpiry,
+		}).MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		frame2, err := grantseal.SealGuestUse(gPub2, dek2, tBytes2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pExec2 := issueTestVaultPermit(ctx, t, srv2, resourceURL, cookie2, csrf2, vaultActionExecute, 1, 1, reqHash[:], credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		execBody2 := `{"permit_id":"` + pExec2 + `","expected_epoch":1,"expected_revision":1,"offer_id":"` + freshOff.OfferID + `","guest_frame":"` + encodeCanonicalBase64URL(frame2) + `","request":` + reqRaw + `}`
+		eReq2 := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/execute", strings.NewReader(execBody2))
+		eReq2.Header.Set("Origin", resourceURL)
+		eReq2.Header.Set(vaultCSRFHeader, csrf2)
+		eReq2.AddCookie(cookie2)
+		eRec2 := httptest.NewRecorder()
+		srv2.Handler().ServeHTTP(eRec2, eReq2)
+
+		if eRec2.Code != http.StatusOK {
+			t.Fatalf("fresh execute after restart = %d, body = %s", eRec2.Code, eRec2.Body.String())
+		}
+	})
+}
+
+// TestSecurityMutation_27b_VaultLifecycleDrainAndReversibleFreeze covers:
+//   - Finding 8: synchronized tracking and draining of in-flight vault executions (between refresh
+//     return and tool dispatch) and callbacks (before DB publication) on Reset, Delete, and Server.Close().
+//   - Finding 9: reversible freeze + CAS validation BEFORE irreversible cancellation (stale 409 Reset/Delete
+//     leaves existing pending starts, active RAM offers, lease cancel hooks, disconnect markers, and account
+//     artifacts intact), AND reliable account enumeration failing cleanly without partial retirement.
+func TestSecurityMutation_27b_VaultLifecycleDrainAndReversibleFreeze(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+
+	setupFixture := func(t *testing.T, sub string) (
+		*Server,
+		*SQLiteTokenStore,
+		*mockPlaneAIDServer,
+		*http.Cookie,
+		string,
+		string,
+		ed25519.PrivateKey,
+		grantseal.PrivateKey,
+		[]byte,
+		*atomic.Int64,
+	) {
+		t.Helper()
+
+		resourceURL := "https://workit.automagik.si"
+		masterKey := bytes.Repeat([]byte{0x71}, masterKeyLen)
+		now := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time { return now }
+		planeA := newMockPlaneAIDServer(t, resourceURL, nowFn)
+		guestPriv := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x72}, ed25519.SeedSize))
+		guestPub := guestPriv.Public().(ed25519.PublicKey)
+		guestID := []byte("guest-drain-27b")
+
+		var gmailCalls atomic.Int64
+		mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+
+			switch {
+			case r.URL.Path == "/google/token":
+				_ = r.ParseForm()
+				if r.FormValue("grant_type") == "authorization_code" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"access_token":  "drain-at-1",
+						"refresh_token": "drain-rt-1",
+						"expires_in":    3600,
+						"scope":         "https://www.googleapis.com/auth/gmail.readonly",
+						"token_type":    "Bearer",
+					})
+
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token": "drain-at-2",
+					"expires_in":   3600,
+					"scope":        "https://www.googleapis.com/auth/gmail.readonly",
+					"token_type":   "Bearer",
+				})
+			case r.URL.Path == "/google/userinfo":
+				_ = json.NewEncoder(w).Encode(map[string]any{"email": "drain-user@example.test"})
+			case strings.Contains(r.URL.Path, "/gmail/v1/users/me/messages"):
+				gmailCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"messages": []map[string]any{{"id": "m-1"}}})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(mockGoogle.Close)
+
+		dbPath := filepath.Join(t.TempDir(), sub+".db")
+
+		store, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.nowFn = nowFn
+
+		t.Cleanup(func() { _ = store.Close() })
+
+		srv, err := NewServer(Config{
+			BaseURL:                   resourceURL,
+			ResourceURL:               resourceURL,
+			Environment:               "staging",
+			UpstreamIssuer:            planeA.issuer,
+			UpstreamAuthURL:           planeA.issuer + "/oauth2/authorize",
+			UpstreamTokenURL:          planeA.issuer + "/oauth2/token",
+			UpstreamJWKSURL:           planeA.issuer + "/jwks",
+			UpstreamClientID:          planeA.clientID,
+			UpstreamClientSecret:      planeA.clientAuth,
+			UpstreamPasskeyLookupURL:  planeA.httpServer.URL + "/api/id/passkeys/v1/lookup",
+			UpstreamPasskeyCounterURL: planeA.httpServer.URL + "/api/id/passkeys/v1/counter",
+			MasterKey:                 masterKey,
+			TokenStore:                store,
+			EnableBrowserVault:        true,
+			VaultRPID:                 defaultVaultRPID,
+			GuestSignerKey:            guestPriv,
+			GuestSignerID:             guestID,
+			GuestTrustSet:             map[string]ed25519.PublicKey{string(guestID): guestPub},
+			GoogleClientID:            "gid-drain",
+			GoogleClientSecret:        "test",
+			GoogleAuthURL:             mockGoogle.URL + "/google/auth",
+			GoogleTokenURL:            mockGoogle.URL + "/google/token",
+			GoogleUserinfoURL:         mockGoogle.URL + "/google/userinfo",
+			GoogleAPIEndpoint:         mockGoogle.URL,
+			HTTPClient:                planeA.httpServer.Client(),
+			Now:                       nowFn,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		t.Cleanup(func() { _ = srv.Close() })
+
+		edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		credID := planeA.registerPasskeyWithDeviceType(sub, bytes.Repeat([]byte{0x91}, 16), encodeTestCOSEEd25519(edPub), 0, true, "multiDevice", true)
+		syncedFlags := byte(vaultWebAuthnFlagUP | vaultWebAuthnFlagUV | vaultWebAuthnFlagBE | vaultWebAuthnFlagBS)
+		cookie, csrf := loginTestVaultBrowserSession(ctx, t, srv, planeA, sub, "/vault")
+
+		xPriv, xPub, err := grantseal.GenerateKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		vaultID := bytes.Repeat([]byte{0x92}, vaultIDLen)
+		pCreate := issueTestVaultPermit(ctx, t, srv, resourceURL, cookie, csrf, vaultActionCreate, 0, 0, nil, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		cRaw, _ := json.Marshal(vaultCreateHTTPRequest{
+			PermitID:    pCreate,
+			VaultID:     encodeCanonicalBase64URL(vaultID),
+			RecipientPK: encodeCanonicalBase64URL(xPub.Bytes()),
+			SeedSalt:    encodeCanonicalBase64URL(bytes.Repeat([]byte{0x93}, vaultSaltLen)),
+			WrappedSeed: encodeCanonicalBase64URL(bytes.Repeat([]byte{0x94}, vaultWrappedKeyLen)),
+			PasskeySlot: vaultCreateSlotInput{
+				SlotID:     credID,
+				PRFInput:   encodeCanonicalBase64URL(bytes.Repeat([]byte{0x95}, vaultPRFInputLen)),
+				Salt:       encodeCanonicalBase64URL(bytes.Repeat([]byte{0x96}, vaultSaltLen)),
+				WrappedVMK: encodeCanonicalBase64URL(bytes.Repeat([]byte{0x97}, vaultWrappedKeyLen)),
+			},
+			RecoverySlot: vaultCreateSlotInput{
+				SlotID:     encodeCanonicalBase64URL(bytes.Repeat([]byte{0x98}, vaultIDLen)),
+				Salt:       encodeCanonicalBase64URL(bytes.Repeat([]byte{0x99}, vaultSaltLen)),
+				WrappedVMK: encodeCanonicalBase64URL(bytes.Repeat([]byte{0x9a}, vaultWrappedKeyLen)),
+			},
+		})
+		cReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/create", bytes.NewReader(cRaw))
+		cReq.Header.Set("Origin", resourceURL)
+		cReq.Header.Set(vaultCSRFHeader, csrf)
+		cReq.AddCookie(cookie)
+		cRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(cRec, cReq)
+
+		if cRec.Code != http.StatusCreated {
+			t.Fatalf("create = %d, body = %s", cRec.Code, cRec.Body.String())
+		}
+
+		return srv, store, planeA, cookie, csrf, credID, edPriv, xPriv, vaultID, &gmailCalls
+	}
+
+	enrollAndAckGrant := func(
+		t *testing.T,
+		srv *Server,
+		cookie *http.Cookie,
+		csrf, credID string,
+		edPriv ed25519.PrivateKey,
+	) vaultManifestGrantHTTP {
+		t.Helper()
+
+		resourceURL := srv.cfg.ResourceURL
+		syncedFlags := byte(vaultWebAuthnFlagUP | vaultWebAuthnFlagUV | vaultWebAuthnFlagBE | vaultWebAuthnFlagBS)
+		roTrue := true
+		pStart := issueTestVaultPermit(ctx, t, srv, resourceURL, cookie, csrf, vaultActionConnect, 1, 1, nil, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		sRaw, _ := json.Marshal(vaultGrantStartHTTPRequest{
+			PermitID:         pStart,
+			Provider:         "google",
+			Services:         []string{"gmail"},
+			Readonly:         &roTrue,
+			ExpectedEpoch:    1,
+			ExpectedRevision: 1,
+		})
+		sReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/grants/start", bytes.NewReader(sRaw))
+		sReq.Header.Set("Origin", resourceURL)
+		sReq.Header.Set(vaultCSRFHeader, csrf)
+		sReq.AddCookie(cookie)
+		sRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(sRec, sReq)
+
+		if sRec.Code != http.StatusOK {
+			t.Fatalf("grants/start = %d, body = %s", sRec.Code, sRec.Body.String())
+		}
+		var stResp vaultGrantStartHTTPResponse
+		_ = json.Unmarshal(sRec.Body.Bytes(), &stResp)
+
+		cbRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderGoogle, stResp.AuthorizeURL, "code-drain")
+		if cbRec.Code != http.StatusOK {
+			t.Fatalf("callback = %d", cbRec.Code)
+		}
+
+		pUnl := issueTestVaultPermit(ctx, t, srv, resourceURL, cookie, csrf, vaultActionUnlock, 1, 1, nil, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		uRaw, _ := json.Marshal(vaultUnlockHTTPRequest{PermitID: pUnl, Action: vaultActionUnlock, ExpectedEpoch: 1, ExpectedRevision: 1})
+		uReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/unlock", bytes.NewReader(uRaw))
+		uReq.Header.Set("Origin", resourceURL)
+		uReq.Header.Set(vaultCSRFHeader, csrf)
+		uReq.AddCookie(cookie)
+		uRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(uRec, uReq)
+		var unl vaultUnlockHTTPResponse
+
+		_ = json.Unmarshal(uRec.Body.Bytes(), &unl)
+		if len(unl.Grants) != 1 {
+			t.Fatalf("expected 1 grant, got %d", len(unl.Grants))
+		}
+
+		bHash, _ := decodeCanonicalBase64URL(unl.Grants[0].BlobHash, grantHashLen)
+		pAck := issueTestVaultPermit(ctx, t, srv, resourceURL, cookie, csrf, vaultActionConnect, 1, 1, bHash, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		aRaw, _ := json.Marshal(vaultGrantAckHTTPRequest{
+			PermitID:         pAck,
+			GrantID:          unl.Grants[0].GrantID,
+			Epoch:            1,
+			ExpectedRevision: 1,
+			Generation:       1,
+			BlobHash:         unl.Grants[0].BlobHash,
+			BindingHash:      unl.Grants[0].BindingHash,
+		})
+		aReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/grants/ack", bytes.NewReader(aRaw))
+		aReq.Header.Set("Origin", resourceURL)
+		aReq.Header.Set(vaultCSRFHeader, csrf)
+		aReq.AddCookie(cookie)
+		aRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(aRec, aReq)
+
+		if aRec.Code != http.StatusOK {
+			t.Fatalf("ack = %d, body = %s", aRec.Code, aRec.Body.String())
+		}
+
+		return unl.Grants[0]
+	}
+
+	makeOfferAndFrame := func(
+		t *testing.T,
+		srv *Server,
+		cookie *http.Cookie,
+		csrf, credID string,
+		edPriv ed25519.PrivateKey,
+		xPriv grantseal.PrivateKey,
+		grant vaultManifestGrantHTTP,
+	) (string, string, string, [sha256.Size]byte) {
+		t.Helper()
+
+		resourceURL := srv.cfg.ResourceURL
+		syncedFlags := byte(vaultWebAuthnFlagUP | vaultWebAuthnFlagUV | vaultWebAuthnFlagBE | vaultWebAuthnFlagBS)
+		reqRaw := `{"tool":"gmail_search","arguments":{"account":"drain-user@example.test","query":"in:inbox"}}`
+		reqHash := sha256.Sum256([]byte(reqRaw))
+		pOff := issueTestVaultPermit(ctx, t, srv, resourceURL, cookie, csrf, vaultActionExecute, 1, 1, reqHash[:], credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		prop := custodyProposalHTTP{
+			Action:     custodyActionMCPRead,
+			ClientID:   vaultExecuteClientID,
+			AllowedOps: []string{toolGmailSearch},
+			ResourceConstraints: map[string]string{
+				custodyConstraintProvider: "google",
+				custodyConstraintAccount:  "drain-user@example.test",
+				custodyConstraintTool:     toolGmailSearch,
+			},
+			MaxCalls:    1,
+			Deadline:    uint64(srv.cfg.Now().Add(45 * time.Second).Unix()),
+			RequestHash: encodeCanonicalBase64URL(reqHash[:]),
+		}
+		oRaw, _ := json.Marshal(vaultGrantOfferHTTPRequest{PermitID: pOff, ExpectedEpoch: 1, ExpectedRevision: 1, Proposal: prop})
+		oReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/grants/"+grant.GrantID+"/offer", bytes.NewReader(oRaw))
+		oReq.Header.Set("Origin", resourceURL)
+		oReq.Header.Set(vaultCSRFHeader, csrf)
+		oReq.AddCookie(cookie)
+		oRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(oRec, oReq)
+
+		if oRec.Code != http.StatusOK {
+			t.Fatalf("offer = %d, body = %s", oRec.Code, oRec.Body.String())
+		}
+		var off vaultGrantOfferHTTPResponse
+		_ = json.Unmarshal(oRec.Body.Bytes(), &off)
+
+		blobBytes, _ := decodeCanonicalBase64URLRange(grant.Blob, 1, grantseal.MaxSealedGrantBlobBytes)
+
+		dek, bind, err := grantseal.OpenGrantDEK(xPriv, blobBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(dek)
+		bootID, _ := decodeCanonicalBase64URL(off.BootID, grantseal.IDSize)
+		ch, _ := decodeCanonicalBase64URL(off.Challenge, grantseal.ChallengeSize)
+		gPubBytes, _ := decodeCanonicalBase64URL(off.GuestPublicKey, grantseal.PublicKeySize)
+		gPub, _ := grantseal.ParsePublicKey(gPubBytes)
+
+		tBytes, err := (grantseal.GuestOfferTranscript{
+			Binding:    bind,
+			BlobDigest: sha256.Sum256(blobBytes),
+			Proposal: grantseal.OperationProposal{
+				Action:              prop.Action,
+				ClientID:            prop.ClientID,
+				AllowedOps:          prop.AllowedOps,
+				ResourceConstraints: prop.ResourceConstraints,
+				MaxCalls:            prop.MaxCalls,
+				Deadline:            prop.Deadline,
+				RequestHash:         reqHash,
+			},
+			BootID:         bootID,
+			Challenge:      ch,
+			GuestPublicKey: gPub,
+			OfferExpiry:    off.OfferExpiry,
+		}).MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		frame, err := grantseal.SealGuestUse(gPub, dek, tBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return off.OfferID, encodeCanonicalBase64URL(frame), reqRaw, reqHash
+	}
+
+	// 1. Finding 8a: Refresh-return / tool-entry barrier proves retired read NEVER dispatches after Reset!
+	t.Run("reset_drains_in_flight_execute_before_tool_dispatch", func(t *testing.T) {
+		t.Parallel()
+
+		srv, _, _, cookie, csrf, credID, edPriv, xPriv, vaultID, gmailCalls := setupFixture(t, "user-drain-exec")
+		grant := enrollAndAckGrant(t, srv, cookie, csrf, credID, edPriv)
+		offerID, frameB64, reqRaw, reqHash := makeOfferAndFrame(t, srv, cookie, csrf, credID, edPriv, xPriv, grant)
+
+		enteredBarrier := make(chan struct{})
+
+		srv.vaultGrants.mu.Lock()
+		srv.vaultGrants.testHookAfterRefreshBeforeDispatch = func(opCtx context.Context) {
+			close(enteredBarrier)
+			<-opCtx.Done()
+		}
+		srv.vaultGrants.mu.Unlock()
+
+		syncedFlags := byte(vaultWebAuthnFlagUP | vaultWebAuthnFlagUV | vaultWebAuthnFlagBE | vaultWebAuthnFlagBS)
+		pExec := issueTestVaultPermit(ctx, t, srv, srv.cfg.ResourceURL, cookie, csrf, vaultActionExecute, 1, 1, reqHash[:], credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		execBody := `{"permit_id":"` + pExec + `","expected_epoch":1,"expected_revision":1,"offer_id":"` + offerID + `","guest_frame":"` + frameB64 + `","request":` + reqRaw + `}`
+
+		execCodeCh := make(chan int, 1)
+
+		go func() {
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/execute", strings.NewReader(execBody))
+			req.Header.Set("Origin", srv.cfg.ResourceURL)
+			req.Header.Set(vaultCSRFHeader, csrf)
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+
+			execCodeCh <- rec.Code
+		}()
+
+		<-enteredBarrier
+
+		// Trigger destructive Reset while execute is paused between refresh return and tool dispatch!
+		_, xPub2, _ := grantseal.GenerateKeyPair()
+		pReset := issueTestVaultPermit(ctx, t, srv, srv.cfg.ResourceURL, cookie, csrf, vaultActionReset, 1, 1, nil, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		resetRaw, _ := json.Marshal(vaultResetHTTPRequest{
+			PermitID:           pReset,
+			Action:             vaultActionReset,
+			ConfirmDestructive: true,
+			VaultID:            encodeCanonicalBase64URL(vaultID),
+			ExpectedEpoch:      1,
+			ExpectedRevision:   1,
+			RecipientPK:        encodeCanonicalBase64URL(xPub2.Bytes()),
+			SeedSalt:           encodeCanonicalBase64URL(bytes.Repeat([]byte{0x41}, vaultSaltLen)),
+			WrappedSeed:        encodeCanonicalBase64URL(bytes.Repeat([]byte{0x42}, vaultWrappedKeyLen)),
+			PasskeySlot: vaultCreateSlotInput{
+				SlotID:     credID,
+				PRFInput:   encodeCanonicalBase64URL(bytes.Repeat([]byte{0x43}, vaultPRFInputLen)),
+				Salt:       encodeCanonicalBase64URL(bytes.Repeat([]byte{0x44}, vaultSaltLen)),
+				WrappedVMK: encodeCanonicalBase64URL(bytes.Repeat([]byte{0x45}, vaultWrappedKeyLen)),
+			},
+			RecoverySlot: vaultCreateSlotInput{
+				SlotID:     encodeCanonicalBase64URL(bytes.Repeat([]byte{0x46}, vaultIDLen)),
+				Salt:       encodeCanonicalBase64URL(bytes.Repeat([]byte{0x47}, vaultSaltLen)),
+				WrappedVMK: encodeCanonicalBase64URL(bytes.Repeat([]byte{0x48}, vaultWrappedKeyLen)),
+			},
+		})
+		rReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/reset", bytes.NewReader(resetRaw))
+		rReq.Header.Set("Origin", srv.cfg.ResourceURL)
+		rReq.Header.Set(vaultCSRFHeader, csrf)
+		rReq.AddCookie(cookie)
+		rRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rRec, rReq)
+
+		if rRec.Code != http.StatusOK {
+			t.Fatalf("reset while execute paused = %d, body = %s", rRec.Code, rRec.Body.String())
+		}
+
+		execCode := <-execCodeCh
+		if execCode == http.StatusOK {
+			t.Fatalf("retired execute must not succeed after reset, got 200")
+		}
+
+		if gmailCalls.Load() != 0 {
+			t.Fatalf("retired tool dispatched %d times after reset, want 0", gmailCalls.Load())
+		}
+	})
+
+	// 2. Finding 8b: Callback publication barrier proves Reset cancels & drains callback with zero late grant rows!
+	t.Run("reset_drains_in_flight_callback_publication", func(t *testing.T) {
+		t.Parallel()
+
+		srv, store, planeA, cookie, csrf, credID, edPriv, _, vaultID, _ := setupFixture(t, "user-drain-cb")
+		syncedFlags := byte(vaultWebAuthnFlagUP | vaultWebAuthnFlagUV | vaultWebAuthnFlagBE | vaultWebAuthnFlagBS)
+		roTrue := true
+		pStart := issueTestVaultPermit(ctx, t, srv, srv.cfg.ResourceURL, cookie, csrf, vaultActionConnect, 1, 1, nil, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		sRaw, _ := json.Marshal(vaultGrantStartHTTPRequest{
+			PermitID:         pStart,
+			Provider:         "google",
+			Services:         []string{"gmail"},
+			Readonly:         &roTrue,
+			ExpectedEpoch:    1,
+			ExpectedRevision: 1,
+		})
+		sReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/grants/start", bytes.NewReader(sRaw))
+		sReq.Header.Set("Origin", srv.cfg.ResourceURL)
+		sReq.Header.Set(vaultCSRFHeader, csrf)
+		sReq.AddCookie(cookie)
+		sRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(sRec, sReq)
+		var stResp vaultGrantStartHTTPResponse
+		_ = json.Unmarshal(sRec.Body.Bytes(), &stResp)
+
+		cbBarrier := make(chan struct{})
+
+		srv.vaultGrants.mu.Lock()
+		srv.vaultGrants.testHookBeforeCallbackCommit = func(opCtx context.Context) {
+			close(cbBarrier)
+			<-opCtx.Done()
+		}
+		srv.vaultGrants.mu.Unlock()
+
+		cbDone := make(chan int, 1)
+
+		go func() {
+			cbRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderGoogle, stResp.AuthorizeURL, "code-drain-cb")
+			cbDone <- cbRec.Code
+		}()
+
+		<-cbBarrier
+
+		_, xPub2, _ := grantseal.GenerateKeyPair()
+		pReset := issueTestVaultPermit(ctx, t, srv, srv.cfg.ResourceURL, cookie, csrf, vaultActionReset, 1, 1, nil, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		resetRaw, _ := json.Marshal(vaultResetHTTPRequest{
+			PermitID:           pReset,
+			Action:             vaultActionReset,
+			ConfirmDestructive: true,
+			VaultID:            encodeCanonicalBase64URL(vaultID),
+			ExpectedEpoch:      1,
+			ExpectedRevision:   1,
+			RecipientPK:        encodeCanonicalBase64URL(xPub2.Bytes()),
+			SeedSalt:           encodeCanonicalBase64URL(bytes.Repeat([]byte{0x51}, vaultSaltLen)),
+			WrappedSeed:        encodeCanonicalBase64URL(bytes.Repeat([]byte{0x52}, vaultWrappedKeyLen)),
+			PasskeySlot: vaultCreateSlotInput{
+				SlotID:     credID,
+				PRFInput:   encodeCanonicalBase64URL(bytes.Repeat([]byte{0x53}, vaultPRFInputLen)),
+				Salt:       encodeCanonicalBase64URL(bytes.Repeat([]byte{0x54}, vaultSaltLen)),
+				WrappedVMK: encodeCanonicalBase64URL(bytes.Repeat([]byte{0x55}, vaultWrappedKeyLen)),
+			},
+			RecoverySlot: vaultCreateSlotInput{
+				SlotID:     encodeCanonicalBase64URL(bytes.Repeat([]byte{0x56}, vaultIDLen)),
+				Salt:       encodeCanonicalBase64URL(bytes.Repeat([]byte{0x57}, vaultSaltLen)),
+				WrappedVMK: encodeCanonicalBase64URL(bytes.Repeat([]byte{0x58}, vaultWrappedKeyLen)),
+			},
+		})
+		rReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/reset", bytes.NewReader(resetRaw))
+		rReq.Header.Set("Origin", srv.cfg.ResourceURL)
+		rReq.Header.Set(vaultCSRFHeader, csrf)
+		rReq.AddCookie(cookie)
+		rRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rRec, rReq)
+
+		if rRec.Code != http.StatusOK {
+			t.Fatalf("reset during callback = %d, body = %s", rRec.Code, rRec.Body.String())
+		}
+
+		if code := <-cbDone; code == http.StatusOK {
+			t.Fatalf("canceled callback returned 200 after reset")
+		}
+
+		heads, err := store.ListGrantsByOwner(ctx, TenantKey{Issuer: planeA.issuer, Subject: "user-drain-cb"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if len(heads) != 0 {
+			t.Fatalf("expected 0 committed grant heads after canceled callback, got %d", len(heads))
+		}
+	})
+
+	// 3. Finding 8c: Server.Close() cancels and drains in-flight vault execute cleanly before returning!
+	t.Run("server_close_drains_in_flight_vault_work", func(t *testing.T) {
+		t.Parallel()
+
+		srv, _, _, cookie, csrf, credID, edPriv, xPriv, _, gmailCalls := setupFixture(t, "user-drain-close")
+		grant := enrollAndAckGrant(t, srv, cookie, csrf, credID, edPriv)
+		offerID, frameB64, reqRaw, reqHash := makeOfferAndFrame(t, srv, cookie, csrf, credID, edPriv, xPriv, grant)
+
+		entered := make(chan struct{})
+		allowExit := make(chan struct{})
+
+		srv.vaultGrants.mu.Lock()
+		srv.vaultGrants.testHookBeforeToolDispatch = func(opCtx context.Context) {
+			close(entered)
+			<-opCtx.Done()
+			<-allowExit
+		}
+		srv.vaultGrants.mu.Unlock()
+
+		syncedFlags := byte(vaultWebAuthnFlagUP | vaultWebAuthnFlagUV | vaultWebAuthnFlagBE | vaultWebAuthnFlagBS)
+		pExec := issueTestVaultPermit(ctx, t, srv, srv.cfg.ResourceURL, cookie, csrf, vaultActionExecute, 1, 1, reqHash[:], credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		execBody := `{"permit_id":"` + pExec + `","expected_epoch":1,"expected_revision":1,"offer_id":"` + offerID + `","guest_frame":"` + frameB64 + `","request":` + reqRaw + `}`
+
+		execDone := make(chan struct{})
+		go func() {
+			defer close(execDone)
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/execute", strings.NewReader(execBody))
+			req.Header.Set("Origin", srv.cfg.ResourceURL)
+			req.Header.Set(vaultCSRFHeader, csrf)
+			req.AddCookie(cookie)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+		}()
+
+		<-entered
+
+		closeDone := make(chan struct{})
+		go func() {
+			defer close(closeDone)
+			_ = srv.Close()
+		}()
+
+		// Close MUST wait until the in-flight op finishes draining!
+		select {
+		case <-closeDone:
+			t.Fatal("Server.Close() returned before in-flight vault execute drained")
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		close(allowExit)
+		<-closeDone
+		<-execDone
+
+		if gmailCalls.Load() != 0 {
+			t.Fatalf("tool dispatched %d times after Close(), want 0", gmailCalls.Load())
+		}
+	})
+
+	// 4. Finding 9: Stale 409 Reset/Delete leaves pending starts, active offers, lease cancel hook, and artifacts 100% untouched;
+	// failed account enumeration on Reset fails cleanly without partial retirement!
+	t.Run("stale_cas_and_failed_enumeration_leave_live_work_intact", func(t *testing.T) {
+		t.Parallel()
+
+		srv, store, planeA, cookie, csrf, credID, edPriv, xPriv, vaultID, _ := setupFixture(t, "user-f9-cas")
+		tenant := TenantKey{Issuer: planeA.issuer, Subject: "user-f9-cas"}
+		grant := enrollAndAckGrant(t, srv, cookie, csrf, credID, edPriv)
+		offerID, _, _, _ := makeOfferAndFrame(t, srv, cookie, csrf, credID, edPriv, xPriv, grant)
+
+		// Put a real account artifact and record a lease cancel hook counter!
+		artGen := srv.artifacts.CaptureGeneration(tenant, ProviderGoogle, "drain-user@example.test")
+
+		art, artErr := srv.artifacts.Put(tenant, artifactPutParams{
+			Provider: ProviderGoogle,
+			Account:  "drain-user@example.test",
+			SourceOp: "drive.files.export",
+			SourceID: "doc-1",
+			Filename: "doc.txt",
+			MimeType: "text/plain",
+		}, artGen, strings.NewReader("keep-me"))
+		if artErr != nil {
+			t.Fatal(artErr)
+		}
+
+		var cancelHookCalls atomic.Int64
+
+		srv.vaultGrants.mu.Lock()
+		srv.vaultGrants.onVaultCancel = func(_ TenantKey, _ []byte) {
+			cancelHookCalls.Add(1)
+		}
+		srv.vaultGrants.mu.Unlock()
+
+		// Stale 409 Reset (expected_revision=99 != 1) MUST leave offer, artifact, and cancelHook untouched!
+		syncedFlags := byte(vaultWebAuthnFlagUP | vaultWebAuthnFlagUV | vaultWebAuthnFlagBE | vaultWebAuthnFlagBS)
+		_, xPub2, _ := grantseal.GenerateKeyPair()
+		pStaleReset := issueTestVaultPermit(ctx, t, srv, srv.cfg.ResourceURL, cookie, csrf, vaultActionReset, 1, 99, nil, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		staleResetRaw, _ := json.Marshal(vaultResetHTTPRequest{
+			PermitID:           pStaleReset,
+			Action:             vaultActionReset,
+			ConfirmDestructive: true,
+			VaultID:            encodeCanonicalBase64URL(vaultID),
+			ExpectedEpoch:      1,
+			ExpectedRevision:   99,
+			RecipientPK:        encodeCanonicalBase64URL(xPub2.Bytes()),
+			SeedSalt:           encodeCanonicalBase64URL(bytes.Repeat([]byte{0x61}, vaultSaltLen)),
+			WrappedSeed:        encodeCanonicalBase64URL(bytes.Repeat([]byte{0x62}, vaultWrappedKeyLen)),
+			PasskeySlot: vaultCreateSlotInput{
+				SlotID:     credID,
+				PRFInput:   encodeCanonicalBase64URL(bytes.Repeat([]byte{0x63}, vaultPRFInputLen)),
+				Salt:       encodeCanonicalBase64URL(bytes.Repeat([]byte{0x64}, vaultSaltLen)),
+				WrappedVMK: encodeCanonicalBase64URL(bytes.Repeat([]byte{0x65}, vaultWrappedKeyLen)),
+			},
+			RecoverySlot: vaultCreateSlotInput{
+				SlotID:     encodeCanonicalBase64URL(bytes.Repeat([]byte{0x66}, vaultIDLen)),
+				Salt:       encodeCanonicalBase64URL(bytes.Repeat([]byte{0x67}, vaultSaltLen)),
+				WrappedVMK: encodeCanonicalBase64URL(bytes.Repeat([]byte{0x68}, vaultWrappedKeyLen)),
+			},
+		})
+		srReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/reset", bytes.NewReader(staleResetRaw))
+		srReq.Header.Set("Origin", srv.cfg.ResourceURL)
+		srReq.Header.Set(vaultCSRFHeader, csrf)
+		srReq.AddCookie(cookie)
+		srRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(srRec, srReq)
+
+		if srRec.Code != http.StatusConflict {
+			t.Fatalf("stale reset = %d, want 409", srRec.Code)
+		}
+
+		// Verify offer, artifact, and lease cancel hook are 100% intact!
+		srv.vaultGrants.mu.Lock()
+		_, offerStillPresent := srv.vaultGrants.offers[offerID]
+		srv.vaultGrants.mu.Unlock()
+
+		if !offerStillPresent {
+			t.Fatal("stale 409 reset wiped live RAM offer")
+		}
+
+		if cancelHookCalls.Load() != 0 {
+			t.Fatalf("stale 409 reset invoked cancel hook %d times, want 0", cancelHookCalls.Load())
+		}
+
+		if _, f, rel, openErr := srv.artifacts.OpenVerified(tenant, art.ID); openErr != nil {
+			t.Fatalf("stale 409 reset purged account artifact: %v", openErr)
+		} else {
+			_ = f.Close()
+
+			rel()
+		}
+
+		// Stale 409 Delete Grant (expected_revision=99 != 2) MUST also leave offer & artifact intact!
+		pStaleDel := issueTestVaultPermit(ctx, t, srv, srv.cfg.ResourceURL, cookie, csrf, vaultActionConnect, 1, 99, nil, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		staleDelRaw, _ := json.Marshal(vaultGrantDeleteHTTPRequest{
+			PermitID:           pStaleDel,
+			Action:             vaultActionConnect,
+			ExpectedEpoch:      1,
+			ExpectedGeneration: 1,
+			ExpectedRevision:   99,
+		})
+		sdReq := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/vault/v1/grants/"+grant.GrantID, bytes.NewReader(staleDelRaw))
+		sdReq.Header.Set("Origin", srv.cfg.ResourceURL)
+		sdReq.Header.Set(vaultCSRFHeader, csrf)
+		sdReq.AddCookie(cookie)
+		sdRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(sdRec, sdReq)
+
+		if sdRec.Code != http.StatusConflict {
+			t.Fatalf("stale grant delete = %d, want 409, body = %s", sdRec.Code, sdRec.Body.String())
+		}
+
+		srv.vaultGrants.mu.Lock()
+		_, offerAfterStaleDel := srv.vaultGrants.offers[offerID]
+		srv.vaultGrants.mu.Unlock()
+
+		if !offerAfterStaleDel {
+			t.Fatal("stale 409 grant delete wiped live RAM offer")
+		}
+
+		if _, f, rel, openErr := srv.artifacts.OpenVerified(tenant, art.ID); openErr != nil {
+			t.Fatalf("stale 409 grant delete purged account artifact: %v", openErr)
+		} else {
+			_ = f.Close()
+
+			rel()
+		}
+
+		// Failed account enumeration on Reset (clear RAM caches & delete body directly in SQLite so GetVaultGrant fails):
+		// Reset MUST fail cleanly (503) WITHOUT partial vault reset and WITHOUT invoking cancelHook!
+		grantIDBytes, _ := decodeCanonicalBase64URL(grant.GrantID, grantIDLen)
+
+		srv.vaultGrants.mu.Lock()
+		clear(srv.vaultGrants.grantAccounts)
+		clear(srv.vaultGrants.offers)
+		srv.vaultGrants.mu.Unlock()
+
+		if _, execErr := store.db.ExecContext(ctx, `DELETE FROM mcp_vault_grants WHERE grant_id = ?`, grantIDBytes); execErr != nil {
+			t.Fatal(execErr)
+		}
+
+		pFailEnum := issueTestVaultPermit(ctx, t, srv, srv.cfg.ResourceURL, cookie, csrf, vaultActionReset, 1, 1, nil, credID, edPriv, vaultCOSEAlgEdDSA, syncedFlags, 0)
+		failEnumRaw, _ := json.Marshal(vaultResetHTTPRequest{
+			PermitID:           pFailEnum,
+			Action:             vaultActionReset,
+			ConfirmDestructive: true,
+			VaultID:            encodeCanonicalBase64URL(vaultID),
+			ExpectedEpoch:      1,
+			ExpectedRevision:   1,
+			RecipientPK:        encodeCanonicalBase64URL(xPub2.Bytes()),
+			SeedSalt:           encodeCanonicalBase64URL(bytes.Repeat([]byte{0x61}, vaultSaltLen)),
+			WrappedSeed:        encodeCanonicalBase64URL(bytes.Repeat([]byte{0x62}, vaultWrappedKeyLen)),
+			PasskeySlot: vaultCreateSlotInput{
+				SlotID:     credID,
+				PRFInput:   encodeCanonicalBase64URL(bytes.Repeat([]byte{0x63}, vaultPRFInputLen)),
+				Salt:       encodeCanonicalBase64URL(bytes.Repeat([]byte{0x64}, vaultSaltLen)),
+				WrappedVMK: encodeCanonicalBase64URL(bytes.Repeat([]byte{0x65}, vaultWrappedKeyLen)),
+			},
+			RecoverySlot: vaultCreateSlotInput{
+				SlotID:     encodeCanonicalBase64URL(bytes.Repeat([]byte{0x66}, vaultIDLen)),
+				Salt:       encodeCanonicalBase64URL(bytes.Repeat([]byte{0x67}, vaultSaltLen)),
+				WrappedVMK: encodeCanonicalBase64URL(bytes.Repeat([]byte{0x68}, vaultWrappedKeyLen)),
+			},
+		})
+		feReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/reset", bytes.NewReader(failEnumRaw))
+		feReq.Header.Set("Origin", srv.cfg.ResourceURL)
+		feReq.Header.Set(vaultCSRFHeader, csrf)
+		feReq.AddCookie(cookie)
+		feRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(feRec, feReq)
+
+		if feRec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("failed account enumeration reset = %d, want 503, body = %s", feRec.Code, feRec.Body.String())
+		}
+
+		if cancelHookCalls.Load() != 0 {
+			t.Fatalf("failed enumeration reset invoked cancel hook %d times, want 0", cancelHookCalls.Load())
+		}
+
+		stillVault, vErr := store.GetVaultByOwner(ctx, tenant)
+		if vErr != nil || stillVault.Epoch != 1 || stillVault.Revision != 1 {
+			t.Fatalf("vault partially mutated on failed enumeration: err=%v vault=%+v", vErr, stillVault)
 		}
 	})
 }

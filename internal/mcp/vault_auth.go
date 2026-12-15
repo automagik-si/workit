@@ -552,6 +552,7 @@ func (s *Server) registerVaultRoutes() {
 	s.mux.HandleFunc("/vault/v1/challenge", vaultSecureHeaders(s.vaultAuth.handleChallenge))
 	s.mux.HandleFunc("/vault/v1/verify", vaultSecureHeaders(s.vaultAuth.handleVerify))
 	s.mux.HandleFunc("/vault/v1/manifest", vaultSecureHeaders(s.handleVaultManifest))
+	s.mux.HandleFunc("/vault/v1/unlock", vaultSecureHeaders(s.handleVaultUnlock))
 	s.mux.HandleFunc("/vault/v1/create", vaultSecureHeaders(s.handleVaultCreate))
 	s.mux.HandleFunc("/vault/v1/slots/add", vaultSecureHeaders(s.handleVaultSlotAdd))
 	s.mux.HandleFunc("/vault/v1/slots/", vaultSecureHeaders(s.handleVaultSlotDelete))

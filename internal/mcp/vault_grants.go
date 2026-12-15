@@ -83,6 +83,16 @@ func (o *ephemeralVaultOffer) wipe() {
 	o.challenge = nil
 }
 
+type vaultInFlightOp struct {
+	id      uint64
+	kind    string
+	tenant  TenantKey
+	vaultID []byte
+	grantID []byte
+	cancel  context.CancelFunc
+	done    chan struct{}
+}
+
 type vaultGrantEngine struct {
 	environment string
 	resourceURL string
@@ -104,7 +114,15 @@ type vaultGrantEngine struct {
 	offers        map[string]*ephemeralVaultOffer
 	pendingStarts map[string]vaultPendingStartMeta
 	grantAccounts map[string]grantAccountMeta
+	frozenTenants map[TenantKey]int
+	frozenGrants  map[string]int
+	nextOpID      uint64
+	inFlight      map[uint64]*vaultInFlightOp
 	onVaultCancel func(tenant TenantKey, vaultID []byte)
+
+	testHookBeforeCallbackCommit       func(ctx context.Context)
+	testHookAfterRefreshBeforeDispatch func(ctx context.Context)
+	testHookBeforeToolDispatch         func(ctx context.Context)
 }
 
 func newVaultGrantEngine(cfg vaultGrantEngineConfig) *vaultGrantEngine {
@@ -133,6 +151,9 @@ func newVaultGrantEngine(cfg vaultGrantEngineConfig) *vaultGrantEngine {
 		offers:        make(map[string]*ephemeralVaultOffer),
 		pendingStarts: make(map[string]vaultPendingStartMeta),
 		grantAccounts: make(map[string]grantAccountMeta),
+		frozenTenants: make(map[TenantKey]int),
+		frozenGrants:  make(map[string]int),
+		inFlight:      make(map[uint64]*vaultInFlightOp),
 	}
 }
 
@@ -164,8 +185,6 @@ func (e *vaultGrantEngine) Close() {
 	}
 
 	e.mu.Lock()
-	defer e.mu.Unlock()
-
 	e.closed = true
 
 	if e.sweepTimer != nil {
@@ -180,6 +199,197 @@ func (e *vaultGrantEngine) Close() {
 
 	clear(e.pendingStarts)
 	clear(e.grantAccounts)
+
+	waitChans := make([]chan struct{}, 0, len(e.inFlight))
+	for _, op := range e.inFlight {
+		op.cancel()
+		waitChans = append(waitChans, op.done)
+	}
+	e.mu.Unlock()
+
+	for _, ch := range waitChans {
+		<-ch
+	}
+}
+
+func (e *vaultGrantEngine) isFrozenOrClosedLocked(tenant TenantKey, grantID []byte) bool {
+	if e.closed {
+		return true
+	}
+
+	norm := tenant.normalized()
+	if e.frozenTenants[norm] > 0 {
+		return true
+	}
+
+	if len(grantID) > 0 && e.frozenGrants[vaultGrantKeyHex(grantID)] > 0 {
+		return true
+	}
+
+	return false
+}
+
+func (e *vaultGrantEngine) isFrozenOrClosed(tenant TenantKey, grantID []byte) bool {
+	if e == nil {
+		return true
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	return e.isFrozenOrClosedLocked(tenant, grantID)
+}
+
+func (e *vaultGrantEngine) freezeTenant(tenant TenantKey) func() {
+	if e == nil {
+		return func() {}
+	}
+
+	norm := tenant.normalized()
+
+	e.mu.Lock()
+	e.frozenTenants[norm]++
+	e.mu.Unlock()
+
+	var once sync.Once
+
+	return func() {
+		once.Do(func() {
+			e.mu.Lock()
+			if cur := e.frozenTenants[norm]; cur <= 1 {
+				delete(e.frozenTenants, norm)
+			} else {
+				e.frozenTenants[norm] = cur - 1
+			}
+			e.mu.Unlock()
+		})
+	}
+}
+
+func (e *vaultGrantEngine) freezeGrant(grantID []byte) func() {
+	if e == nil || len(grantID) == 0 {
+		return func() {}
+	}
+
+	grantHex := vaultGrantKeyHex(grantID)
+
+	e.mu.Lock()
+	e.frozenGrants[grantHex]++
+	e.mu.Unlock()
+
+	var once sync.Once
+
+	return func() {
+		once.Do(func() {
+			e.mu.Lock()
+			if cur := e.frozenGrants[grantHex]; cur <= 1 {
+				delete(e.frozenGrants, grantHex)
+			} else {
+				e.frozenGrants[grantHex] = cur - 1
+			}
+			e.mu.Unlock()
+		})
+	}
+}
+
+func (e *vaultGrantEngine) admitOpLocked(
+	ctx context.Context,
+	kind string,
+	tenant TenantKey,
+	vaultID []byte,
+	grantID []byte,
+) (context.Context, func(), error) {
+	if e.closed {
+		return nil, nil, errCustodyEngineClosed
+	}
+
+	norm := tenant.normalized()
+	if e.isFrozenOrClosedLocked(norm, grantID) {
+		if kind == "callback" {
+			return nil, nil, errSealedTxCanceled
+		}
+
+		return nil, nil, errGrantCASConflict
+	}
+
+	e.nextOpID++
+	id := e.nextOpID
+	opCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	e.inFlight[id] = &vaultInFlightOp{
+		id:      id,
+		kind:    kind,
+		tenant:  norm,
+		vaultID: cloneBytes(vaultID),
+		grantID: cloneBytes(grantID),
+		cancel:  cancel,
+		done:    done,
+	}
+
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			e.mu.Lock()
+			delete(e.inFlight, id)
+			e.mu.Unlock()
+			cancel()
+			close(done)
+		})
+	}
+
+	return opCtx, release, nil
+}
+
+func (e *vaultGrantEngine) cancelAndDrainTenant(tenant TenantKey, vaultID []byte) {
+	if e == nil {
+		return
+	}
+
+	norm := tenant.normalized()
+
+	e.mu.Lock()
+
+	waitChans := make([]chan struct{}, 0, len(e.inFlight))
+	for _, op := range e.inFlight {
+		if op.tenant != norm {
+			continue
+		}
+
+		if len(vaultID) > 0 && len(op.vaultID) > 0 && !bytes.Equal(op.vaultID, vaultID) {
+			continue
+		}
+
+		op.cancel()
+		waitChans = append(waitChans, op.done)
+	}
+	e.mu.Unlock()
+
+	for _, ch := range waitChans {
+		<-ch
+	}
+}
+
+func (e *vaultGrantEngine) cancelAndDrainGrant(tenant TenantKey, grantID []byte) {
+	if e == nil || len(grantID) == 0 {
+		return
+	}
+
+	norm := tenant.normalized()
+
+	e.mu.Lock()
+
+	waitChans := make([]chan struct{}, 0, len(e.inFlight))
+	for _, op := range e.inFlight {
+		if op.tenant == norm && bytes.Equal(op.grantID, grantID) {
+			op.cancel()
+			waitChans = append(waitChans, op.done)
+		}
+	}
+	e.mu.Unlock()
+
+	for _, ch := range waitChans {
+		<-ch
+	}
 }
 
 func (e *vaultGrantEngine) pruneLocked(now time.Time) {
@@ -276,26 +486,116 @@ func (e *vaultGrantEngine) cancelVaultActivity(tenant TenantKey, vaultID []byte)
 	}
 }
 
-func (e *vaultGrantEngine) freezeVaultForReset(ctx context.Context, tenant TenantKey, vaultID []byte) []grantAccountMeta {
+func (e *vaultGrantEngine) collectVaultResetTargets(
+	ctx context.Context,
+	tenant TenantKey,
+	vaultID []byte,
+) ([]grantAccountMeta, [][]byte, error) {
 	if e == nil {
-		return nil
+		return nil, nil, nil
+	}
+
+	norm := tenant.normalized()
+
+	var (
+		retired  []grantAccountMeta
+		grantIDs [][]byte
+	)
+
+	seenAccounts := make(map[string]struct{})
+	addAccount := func(meta grantAccountMeta) {
+		if meta.account == "" {
+			return
+		}
+
+		key := string(meta.provider) + "\x00" + meta.account
+		if _, exists := seenAccounts[key]; exists {
+			return
+		}
+
+		seenAccounts[key] = struct{}{}
+
+		retired = append(retired, meta)
+	}
+
+	if e.grantStore == nil || e.vaultStore == nil {
+		return nil, nil, errMissingVaultStore
+	}
+
+	heads, err := e.grantStore.ListGrantsByOwner(ctx, norm)
+	if err != nil {
+		return nil, nil, fmt.Errorf("enumerate vault grants for reset: %w", err)
+	}
+
+	e.mu.Lock()
+
+	accountSnapshot := make(map[string]grantAccountMeta, len(e.grantAccounts))
+	for k, v := range e.grantAccounts {
+		if v.tenant == norm {
+			accountSnapshot[k] = v
+		}
+	}
+
+	for _, offer := range e.offers {
+		if offer.tenant == norm && bytes.Equal(offer.vaultID, vaultID) && offer.account != "" {
+			addAccount(grantAccountMeta{tenant: norm, provider: offer.provider, account: offer.account})
+		}
+	}
+	e.mu.Unlock()
+
+	for _, h := range heads {
+		if h.Mode != CustodyVault || !bytes.Equal(h.VaultID, vaultID) {
+			continue
+		}
+
+		grantIDs = append(grantIDs, cloneBytes(h.GrantID))
+		grantHex := vaultGrantKeyHex(h.GrantID)
+
+		if meta, ok := accountSnapshot[grantHex]; ok && meta.account != "" {
+			addAccount(meta)
+			continue
+		}
+
+		body, bodyErr := e.vaultStore.GetVaultGrant(ctx, norm, h.GrantID)
+		if bodyErr != nil {
+			return nil, nil, fmt.Errorf("load vault grant body for reset cleanup: %w", bodyErr)
+		}
+
+		binding, _, inspErr := grantseal.InspectGrant(body.Blob)
+		if inspErr != nil || binding.Account == "" {
+			return nil, nil, fmt.Errorf("inspect vault grant account for reset cleanup: %w", inspErr)
+		}
+
+		addAccount(grantAccountMeta{
+			tenant:   norm,
+			provider: h.Provider,
+			account:  binding.Account,
+		})
+	}
+
+	return retired, grantIDs, nil
+}
+
+func (e *vaultGrantEngine) commitVaultResetCleanup(
+	tenant TenantKey,
+	vaultID []byte,
+	retiredAccounts []grantAccountMeta,
+	retiredGrantIDs [][]byte,
+) {
+	if e == nil {
+		return
 	}
 
 	norm := tenant.normalized()
 
 	var (
 		pendingGrantIDs [][]byte
-		retired         []grantAccountMeta
 		cancelHook      func(TenantKey, []byte)
 	)
 
 	e.mu.Lock()
 	for k, offer := range e.offers {
 		if offer.tenant == norm && bytes.Equal(offer.vaultID, vaultID) {
-			if offer.account != "" {
-				retired = append(retired, grantAccountMeta{tenant: norm, provider: offer.provider, account: offer.account})
-			}
-
 			offer.wipe()
 			delete(e.offers, k)
 		}
@@ -307,6 +607,10 @@ func (e *vaultGrantEngine) freezeVaultForReset(ctx context.Context, tenant Tenan
 
 			delete(e.pendingStarts, k)
 		}
+	}
+
+	for _, gid := range retiredGrantIDs {
+		delete(e.grantAccounts, vaultGrantKeyHex(gid))
 	}
 
 	cancelHook = e.onVaultCancel
@@ -321,60 +625,50 @@ func (e *vaultGrantEngine) freezeVaultForReset(ctx context.Context, tenant Tenan
 		e.connections.cancelSealedGrant(norm, gid)
 	}
 
-	if e.grantStore != nil {
-		if heads, err := e.grantStore.ListGrantsByOwner(ctx, norm); err == nil {
-			for _, h := range heads {
-				if h.Mode != CustodyVault || !bytes.Equal(h.VaultID, vaultID) {
-					continue
-				}
-
-				e.connections.cancelSealedGrant(norm, h.GrantID)
-
-				if meta, ok := e.popGrantAccount(norm, h.GrantID); ok && meta.account != "" {
-					retired = append(retired, meta)
-					continue
-				}
-
-				if body, bodyErr := e.vaultStore.GetVaultGrant(ctx, norm, h.GrantID); bodyErr == nil {
-					if binding, _, inspErr := grantseal.InspectGrant(body.Blob); inspErr == nil && binding.Account != "" {
-						retired = append(retired, grantAccountMeta{
-							tenant:   norm,
-							provider: h.Provider,
-							account:  binding.Account,
-						})
-					}
-				}
-			}
-		}
+	for _, gid := range retiredGrantIDs {
+		e.connections.cancelSealedGrant(norm, gid)
 	}
 
-	for _, meta := range retired {
+	for _, meta := range retiredAccounts {
 		if meta.account != "" {
 			e.connections.recordDisconnect(meta.tenant, meta.provider, meta.account)
 		}
 	}
-
-	return retired
 }
 
-func (e *vaultGrantEngine) popGrantAccount(tenant TenantKey, grantID []byte) (grantAccountMeta, bool) {
-	grantHex := vaultGrantKeyHex(grantID)
-	norm := tenant.normalized()
-
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	meta, ok := e.grantAccounts[grantHex]
-	if !ok || meta.tenant != norm {
-		return grantAccountMeta{}, false
+func (e *vaultGrantEngine) listManifestGrantSummaries(
+	ctx context.Context,
+	tenant TenantKey,
+	vault VaultRecord,
+) ([]vaultManifestGrantSummaryHTTP, error) {
+	unlocked, err := e.listUnlockedVaultGrants(ctx, tenant, vault)
+	if err != nil {
+		return nil, err
 	}
 
-	delete(e.grantAccounts, grantHex)
+	out := make([]vaultManifestGrantSummaryHTTP, 0, len(unlocked))
+	for _, g := range unlocked {
+		out = append(out, vaultManifestGrantSummaryHTTP{
+			GrantID:         g.GrantID,
+			Provider:        g.Provider,
+			Account:         g.Account,
+			Generation:      g.Generation,
+			State:           g.State,
+			Revision:        g.Revision,
+			Epoch:           g.Epoch,
+			ExpiresAt:       g.ExpiresAt,
+			PendingUntil:    g.PendingUntil,
+			RequestedScopes: g.RequestedScopes,
+			ConfirmedScopes: g.ConfirmedScopes,
+			BlobHash:        g.BlobHash,
+			BindingHash:     g.BindingHash,
+		})
+	}
 
-	return meta, true
+	return out, nil
 }
 
-func (e *vaultGrantEngine) listManifestGrants(
+func (e *vaultGrantEngine) listUnlockedVaultGrants(
 	ctx context.Context,
 	tenant TenantKey,
 	vault VaultRecord,
@@ -664,6 +958,14 @@ func (s *Server) handleVaultGrantStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.vaultGrants.isFrozenOrClosedLocked(sess.Tenant, started.GrantID) {
+		s.vaultGrants.mu.Unlock()
+		s.connections.cancelSealedGrant(sess.Tenant, started.GrantID)
+		writeOAuthError(w, http.StatusConflict, errCodeVaultConflict, "vault is undergoing reset")
+
+		return
+	}
+
 	s.vaultGrants.pruneLocked(now)
 
 	if len(s.vaultGrants.pendingStarts) >= vaultMaxPendingStartsRAM {
@@ -736,12 +1038,21 @@ func (s *vaultGrantSink) HandleSealedCallback(ctx context.Context, result Sealed
 		return errSealedTxCanceled
 	}
 
+	opCtx, releaseOp, admitErr := e.admitOpLocked(ctx, "callback", normTenant, s.vaultID, result.Transaction.GrantID)
+	if admitErr != nil {
+		e.mu.Unlock()
+		return admitErr
+	}
+
 	delete(e.pendingStarts, grantHex)
 	e.scheduleSweepLocked(now)
+	beforeCommitHook := e.testHookBeforeCallbackCommit
 	e.mu.Unlock()
 
+	defer releaseOp()
+
 	// Re-verify active vault epoch and recipient public key before sealing and staging.
-	vaultRec, err := e.vaultStore.GetVaultByOwner(ctx, normTenant)
+	vaultRec, err := e.vaultStore.GetVaultByOwner(opCtx, normTenant)
 	if err != nil {
 		return fmt.Errorf("verify active vault for callback: %w", err)
 	}
@@ -844,41 +1155,36 @@ func (s *vaultGrantSink) HandleSealedCallback(ctx context.Context, result Sealed
 		Revision:      1,
 	}
 
-	createdHead, err := e.grantStore.CreatePendingGrant(ctx, normTenant, normAccount, head)
-	if err != nil {
-		clear(blob)
-		return fmt.Errorf("create pending vault grant head: %w", err)
+	if beforeCommitHook != nil {
+		beforeCommitHook(opCtx)
 	}
 
-	putErr := e.vaultStore.PutVaultGrant(
-		ctx,
-		VaultGrantExpected{
-			GrantExpected: grantExpectedFromHead(normTenant, createdHead),
-			BlobHash:      blobDigest[:],
-			BindingHash:   bindingDigest[:],
-		},
+	if opCtx.Err() != nil || e.isFrozenOrClosed(normTenant, result.Transaction.GrantID) {
+		clear(blob)
+		return errSealedTxCanceled
+	}
+
+	_, err = e.vaultStore.CreatePendingVaultGrant(
+		opCtx,
+		normTenant,
+		normAccount,
+		head,
 		VaultGrantBody{
-			GrantID:    cloneBytes(createdHead.GrantID),
+			GrantID:    cloneBytes(head.GrantID),
 			VaultID:    cloneBytes(s.vaultID),
-			Generation: createdHead.Generation,
+			Generation: head.Generation,
 			Blob:       blob,
 			SignerID:   receipt.SignerID,
 			Receipt:    receipt.Signature,
 		},
 	)
-	if putErr != nil {
+	if err != nil {
 		clear(blob)
-
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCustodyCleanupTimeout)
-		_ = e.grantStore.DeleteGrant(cleanupCtx, grantExpectedFromHead(normTenant, createdHead))
-
-		cancel()
-
-		return fmt.Errorf("store pending vault grant body: %w", putErr)
+		return fmt.Errorf("create pending vault grant atomically: %w", err)
 	}
 
 	e.mu.Lock()
-	if !e.closed && len(e.grantAccounts) < maxRAMGrantAccounts {
+	if opCtx.Err() == nil && !e.isFrozenOrClosedLocked(normTenant, result.Transaction.GrantID) && len(e.grantAccounts) < maxRAMGrantAccounts {
 		e.grantAccounts[grantHex] = grantAccountMeta{
 			tenant:   normTenant,
 			provider: result.Provider,
@@ -952,6 +1258,11 @@ func (s *Server) handleVaultGrantAck(w http.ResponseWriter, r *http.Request) {
 		blobHash,
 	); permitErr != nil {
 		writeVaultPermitError(w, permitErr)
+		return
+	}
+
+	if s.vaultGrants.isFrozenOrClosed(sess.Tenant, grantID) {
+		writeOAuthError(w, http.StatusConflict, errCodeGrantConflict, "grant or vault is undergoing retirement")
 		return
 	}
 
@@ -1331,6 +1642,14 @@ func (e *vaultGrantEngine) createVaultOffer(
 		return vaultGrantOfferHTTPResponse{}, errCustodyEngineClosed
 	}
 
+	if e.isFrozenOrClosedLocked(sess.Tenant, head.GrantID) {
+		e.mu.Unlock()
+		clear(challenge)
+		clear(transcriptBytes)
+
+		return vaultGrantOfferHTTPResponse{}, errGrantCASConflict
+	}
+
 	e.pruneLocked(now)
 
 	if len(e.offers) >= maxRAMOffers {
@@ -1419,24 +1738,41 @@ func (e *vaultGrantEngine) validateVaultProposal(
 	return e.custody.validateReadOpsAndConstraints(head.Provider, binding.Account, q.AllowedOps, q.ResourceConstraints)
 }
 
-func (e *vaultGrantEngine) popVaultOffer(offerID string) (*ephemeralVaultOffer, bool) {
+func (e *vaultGrantEngine) popVaultOfferAndAdmit(
+	ctx context.Context,
+	offerID string,
+	tenant TenantKey,
+) (*ephemeralVaultOffer, context.Context, func(), error) {
 	trimmed := strings.TrimSpace(offerID)
 	if trimmed == "" {
-		return nil, false
+		return nil, nil, nil, errCustodyOfferNotFound
 	}
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if e.closed {
+		return nil, nil, nil, errCustodyEngineClosed
+	}
+
 	offer, ok := e.offers[trimmed]
 	if !ok {
-		return nil, false
+		return nil, nil, nil, errCustodyOfferNotFound
+	}
+
+	if e.isFrozenOrClosedLocked(tenant, offer.grantID) {
+		return nil, nil, nil, errGrantCASConflict
+	}
+
+	opCtx, releaseOp, admitErr := e.admitOpLocked(ctx, "execute", tenant, offer.vaultID, offer.grantID)
+	if admitErr != nil {
+		return nil, nil, nil, admitErr
 	}
 
 	delete(e.offers, trimmed)
 	e.scheduleSweepLocked(e.nowFn().UTC())
 
-	return offer, true
+	return offer, opCtx, releaseOp, nil
 }
 
 func (s *Server) handleVaultExecute(w http.ResponseWriter, r *http.Request) {
@@ -1545,10 +1881,11 @@ func (e *vaultGrantEngine) executeVaultOffer(
 		return vaultExecuteHTTPResponse{}, errCustodyEngineClosed
 	}
 
-	offer, ok := e.popVaultOffer(offerID)
-	if !ok {
-		return vaultExecuteHTTPResponse{}, errCustodyOfferNotFound
+	offer, opCtx, releaseOp, popErr := e.popVaultOfferAndAdmit(ctx, offerID, sess.Tenant)
+	if popErr != nil {
+		return vaultExecuteHTTPResponse{}, popErr
 	}
+	defer releaseOp()
 	defer offer.wipe()
 
 	now := e.nowFn().UTC()
@@ -1601,9 +1938,53 @@ func (e *vaultGrantEngine) executeVaultOffer(
 		return vaultExecuteHTTPResponse{}, errGrantVersionConflict
 	}
 
-	accessToken, accessExpiry, finalBinding, finalGen, rotated, err := e.exchangeAndPersistVaultGrant(ctx, offer, innerBinding, string(refreshBytes))
+	accessToken, accessExpiry, finalBinding, finalGen, rotated, err := e.exchangeAndPersistVaultGrant(opCtx, offer, innerBinding, string(refreshBytes))
 	if err != nil {
 		return vaultExecuteHTTPResponse{}, err
+	}
+
+	e.mu.Lock()
+	afterRefreshHook := e.testHookAfterRefreshBeforeDispatch
+	beforeDispatchHook := e.testHookBeforeToolDispatch
+	e.mu.Unlock()
+
+	if afterRefreshHook != nil {
+		afterRefreshHook(opCtx)
+	}
+
+	// Re-verify non-retired lifecycle, vault epoch, and grant state immediately before tool dispatch.
+	if opCtx.Err() != nil || e.isFrozenOrClosed(offer.tenant, offer.grantID) {
+		return vaultExecuteHTTPResponse{}, errGrantCASConflict
+	}
+
+	curVault, vErr := e.vaultStore.GetVaultByOwner(opCtx, offer.tenant)
+	if vErr != nil || !bytes.Equal(curVault.VaultID, offer.vaultID) || curVault.Epoch != offer.epoch {
+		return vaultExecuteHTTPResponse{}, errVaultCASConflict
+	}
+
+	curHead, hErr := e.grantStore.GetGrant(opCtx, offer.tenant, offer.grantID)
+	if hErr != nil {
+		if errors.Is(hErr, errGrantNotFound) {
+			return vaultExecuteHTTPResponse{}, errCustodyGrantDeleted
+		}
+
+		return vaultExecuteHTTPResponse{}, fmt.Errorf("re-verify vault grant before dispatch: %w", hErr)
+	}
+
+	if curHead.Mode != CustodyVault ||
+		curHead.State != GrantStateCurrent ||
+		!bytes.Equal(curHead.VaultID, offer.vaultID) ||
+		curHead.Epoch != offer.epoch ||
+		curHead.Generation != finalGen {
+		return vaultExecuteHTTPResponse{}, errGrantCASConflict
+	}
+
+	if beforeDispatchHook != nil {
+		beforeDispatchHook(opCtx)
+	}
+
+	if opCtx.Err() != nil || e.isFrozenOrClosed(offer.tenant, offer.grantID) {
+		return vaultExecuteHTTPResponse{}, errGrantCASConflict
 	}
 
 	effectiveScopes := cloneStringSlice(finalBinding.RequestedScopes)
@@ -1640,7 +2021,7 @@ func (e *vaultGrantEngine) executeVaultOffer(
 		ExpiresAt: sess.ExpiresAt,
 	}
 
-	dispatchCtx := withResolvedGrantExecution(ctx, exec)
+	dispatchCtx := withResolvedGrantExecution(opCtx, exec)
 
 	toolResult, rpcCode, callErr := e.tools.call(dispatchCtx, directClaims, mcpProfileFull, toolReq.Tool, toolReq.Arguments)
 	if callErr != nil {
@@ -1794,10 +2175,9 @@ func (e *vaultGrantEngine) exchangeAndPersistVaultGrant(
 	return exchangeRes.AccessToken, exchangeRes.AccessExpiry, innerBinding, exchangingHead.Generation, false, nil
 }
 
-// persistVaultRotation enforces the Tier 1B rotation rule: atomically CAS the new generation in
-// mcp_grant_heads AND mcp_vault_grants (StageGrantReplacement -> UpdateVaultGrant -> CommitGrant)
-// BEFORE executing the read operation, so rotated refresh tokens are never lost and never expose
-// a current head without a matching sealed body.
+// persistVaultRotation enforces the Tier 1B rotation rule: atomically replace the exchanging head
+// (generation+1, current) AND mcp_vault_grants body inside ONE single store transaction BEFORE
+// executing the read operation, so rotated refresh tokens are never lost and head/body never diverge.
 func (e *vaultGrantEngine) persistVaultRotation(
 	ctx context.Context,
 	offer *ephemeralVaultOffer,
@@ -1850,60 +2230,30 @@ func (e *vaultGrantEngine) persistVaultRotation(
 		return grantseal.GrantBinding{}, 0, fmt.Errorf("compute rotated vault binding digest: %w", err)
 	}
 
-	pendingUntil := now.Add(defaultSealedPendingTTL)
-	if grantExpiry.Before(pendingUntil) {
-		pendingUntil = grantExpiry
-	}
-
 	storeCtx, storeCancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCustodyCleanupTimeout)
 	defer storeCancel()
 
-	stagedHead, err := e.grantStore.StageGrantReplacement(
+	committed, err := e.vaultStore.CommitVaultGrantReplacement(
 		storeCtx,
 		exchangingExpected,
 		int64(nextGen), //nolint:gosec // Bounded positive generation.
 		nextBlobDigest[:],
 		nextBindingDigest[:],
 		grantExpiry.Unix(),
-		pendingUntil.Unix(),
-	)
-	if err != nil {
-		clear(nextBlob)
-		_ = e.custody.lockGrantAfterFailure(ctx, exchangingExpected)
-
-		return grantseal.GrantBinding{}, 0, fmt.Errorf("stage rotated vault grant head: %w", err)
-	}
-
-	stagedExpected := grantExpectedFromHead(offer.tenant, stagedHead)
-
-	updErr := e.vaultStore.UpdateVaultGrant(
-		storeCtx,
-		VaultGrantExpected{
-			GrantExpected: stagedExpected,
-			BlobHash:      nextBlobDigest[:],
-			BindingHash:   nextBindingDigest[:],
-		},
-		exchangingExpected.Generation,
 		VaultGrantBody{
-			GrantID:    cloneBytes(stagedHead.GrantID),
+			GrantID:    cloneBytes(exchangingExpected.GrantID),
 			VaultID:    cloneBytes(offer.vaultID),
-			Generation: stagedHead.Generation,
+			Generation: int64(nextGen), //nolint:gosec // Bounded positive generation.
 			Blob:       nextBlob,
 			SignerID:   nextReceipt.SignerID,
 			Receipt:    nextReceipt.Signature,
 		},
 	)
-	if updErr != nil {
-		clear(nextBlob)
-		_ = e.custody.lockGrantAfterFailure(ctx, stagedExpected)
-
-		return grantseal.GrantBinding{}, 0, fmt.Errorf("update rotated vault grant body: %w", updErr)
-	}
-
-	committed, err := e.grantStore.CommitGrant(storeCtx, stagedExpected, nextBlobDigest[:], nextBindingDigest[:])
 	if err != nil {
-		_ = e.custody.lockGrantAfterFailure(ctx, stagedExpected)
-		return grantseal.GrantBinding{}, 0, fmt.Errorf("commit rotated vault grant head: %w", err)
+		clear(nextBlob)
+		_ = e.custody.lockGrantAfterFailure(ctx, exchangingExpected)
+
+		return grantseal.GrantBinding{}, 0, fmt.Errorf("commit rotated vault grant atomically: %w", err)
 	}
 
 	return nextBinding, committed.Generation, nil
@@ -1993,10 +2343,17 @@ func (e *vaultGrantEngine) deleteVaultGrant(
 	norm := tenant.normalized()
 	grantHex := vaultGrantKeyHex(grantID)
 
+	// Step 1: Acquire reversible freeze before validating version or canceling anything.
+	unfreeze := e.freezeGrant(grantID)
+	defer unfreeze()
+
+	// Step 2: Validate expected version and reliably resolve account metadata read-only FIRST.
+	// If CAS fails (409) or account enumeration fails, exit cleanly leaving pending work/offers/artifacts untouched.
 	var (
 		knownMeta    grantAccountMeta
 		hasKnownMeta bool
-		hadPending   bool
+		hasPending   bool
+		hasHead      bool
 	)
 
 	e.mu.Lock()
@@ -2005,59 +2362,22 @@ func (e *vaultGrantEngine) deleteVaultGrant(
 		hasKnownMeta = true
 	}
 
-	if st, ok := e.pendingStarts[grantHex]; ok && st.tenant == norm {
-		hadPending = true
-
-		delete(e.pendingStarts, grantHex)
-	}
-	e.mu.Unlock()
-
 	if !hasKnownMeta {
-		if body, bodyErr := e.vaultStore.GetVaultGrant(ctx, norm, grantID); bodyErr == nil {
-			if binding, _, inspErr := grantseal.InspectGrant(body.Blob); inspErr == nil && binding.Account != "" {
-				knownMeta = grantAccountMeta{
-					tenant:   norm,
-					provider: Provider(binding.Provider),
-					account:  binding.Account,
-				}
-				hasKnownMeta = true
-			}
-		}
-	}
-
-	if hasKnownMeta && knownMeta.account != "" {
-		acctLock := e.providers.credentialLock(norm, knownMeta.provider, knownMeta.account)
-		acctLock.Lock()
-		defer acctLock.Unlock()
-	}
-
-	e.connections.cancelSealedGrant(norm, grantID)
-
-	unlockGrant := e.connections.lockSealedGrant(grantID)
-	defer unlockGrant()
-
-	e.mu.Lock()
-	for k, offer := range e.offers {
-		if offer.tenant == norm && bytes.Equal(offer.grantID, grantID) {
-			if !hasKnownMeta && offer.account != "" {
+		for _, offer := range e.offers {
+			if offer.tenant == norm && bytes.Equal(offer.grantID, grantID) && offer.account != "" {
 				knownMeta = grantAccountMeta{tenant: norm, provider: offer.provider, account: offer.account}
 				hasKnownMeta = true
-			}
 
-			offer.wipe()
-			delete(e.offers, k)
+				break
+			}
 		}
 	}
 
-	delete(e.grantAccounts, grantHex)
-	e.scheduleSweepLocked(e.nowFn().UTC())
-	e.mu.Unlock()
-
-	if hasKnownMeta && knownMeta.account != "" {
-		e.connections.recordDisconnect(norm, knownMeta.provider, knownMeta.account)
+	pendingMeta, pendingOK := e.pendingStarts[grantHex]
+	if pendingOK && pendingMeta.tenant == norm {
+		hasPending = true
 	}
-
-	deleted := hadPending
+	e.mu.Unlock()
 
 	head, err := e.grantStore.GetGrant(ctx, norm, grantID)
 	switch {
@@ -2070,7 +2390,84 @@ func (e *vaultGrantEngine) deleteVaultGrant(
 			return false, errGrantCASConflict
 		}
 
-		if delErr := e.grantStore.DeleteGrant(ctx, grantExpectedFromHead(norm, head)); delErr != nil {
+		if !hasKnownMeta {
+			body, bodyErr := e.vaultStore.GetVaultGrant(ctx, norm, grantID)
+			if bodyErr != nil {
+				return false, fmt.Errorf("load vault grant body for delete cleanup: %w", bodyErr)
+			}
+
+			binding, _, inspErr := grantseal.InspectGrant(body.Blob)
+			if inspErr != nil || binding.Account == "" {
+				return false, fmt.Errorf("inspect vault grant account for delete cleanup: %w", inspErr)
+			}
+
+			knownMeta = grantAccountMeta{
+				tenant:   norm,
+				provider: Provider(binding.Provider),
+				account:  binding.Account,
+			}
+			hasKnownMeta = true
+		}
+
+		hasHead = true
+	case errors.Is(err, errGrantNotFound):
+		if !hasPending {
+			return false, nil
+		}
+
+		if pendingMeta.epoch != expectedEpoch || expectedGeneration != 0 || expectedRevision != 0 {
+			return false, errGrantCASConflict
+		}
+	default:
+		return false, fmt.Errorf("load vault grant head for delete: %w", err)
+	}
+
+	// Step 3: Cancel and drain in-flight executions/callbacks for this grant BEFORE acquiring credential/grant locks.
+	e.cancelAndDrainGrant(norm, grantID)
+
+	// Step 4: Under canonical lock ordering (credentialLock -> lockSealedGrant), re-verify version and commit DB deletion.
+	var acctUnlock func()
+
+	if hasKnownMeta && knownMeta.account != "" {
+		acctLock := e.providers.credentialLock(norm, knownMeta.provider, knownMeta.account)
+		acctLock.Lock()
+		acctUnlock = acctLock.Unlock
+	}
+
+	unlockGrant := e.connections.lockSealedGrant(grantID)
+
+	var deleted bool
+
+	curHead, curErr := e.grantStore.GetGrant(ctx, norm, grantID)
+	switch {
+	case curErr == nil:
+		if curHead.Mode != CustodyVault {
+			unlockGrant()
+
+			if acctUnlock != nil {
+				acctUnlock()
+			}
+
+			return false, errCustodyModeConflict
+		}
+
+		if curHead.Epoch != expectedEpoch || curHead.Generation != expectedGeneration || curHead.Revision != expectedRevision {
+			unlockGrant()
+
+			if acctUnlock != nil {
+				acctUnlock()
+			}
+
+			return false, errGrantCASConflict
+		}
+
+		if delErr := e.grantStore.DeleteGrant(ctx, grantExpectedFromHead(norm, curHead)); delErr != nil {
+			unlockGrant()
+
+			if acctUnlock != nil {
+				acctUnlock()
+			}
+
 			if errors.Is(delErr, errGrantNotFound) {
 				return false, nil
 			}
@@ -2079,14 +2476,57 @@ func (e *vaultGrantEngine) deleteVaultGrant(
 		}
 
 		deleted = true
-	case errors.Is(err, errGrantNotFound):
-		// Pending pre-callback start without a stored grant head row yet.
+	case errors.Is(curErr, errGrantNotFound):
+		if !hasPending && hasHead {
+			unlockGrant()
+
+			if acctUnlock != nil {
+				acctUnlock()
+			}
+
+			return false, nil
+		}
+
+		deleted = hasPending
 	default:
-		return false, fmt.Errorf("load vault grant head for delete: %w", err)
+		unlockGrant()
+
+		if acctUnlock != nil {
+			acctUnlock()
+		}
+
+		return false, fmt.Errorf("re-verify vault grant head for delete: %w", curErr)
 	}
 
-	if hasKnownMeta && knownMeta.account != "" && e.artifacts != nil {
-		e.artifacts.PurgeAccount(norm, knownMeta.provider, knownMeta.account)
+	unlockGrant()
+
+	if acctUnlock != nil {
+		acctUnlock()
+	}
+
+	// Step 5: ONLY AFTER committed deletion, apply irreversible cancellation, disconnect markers, and artifact purge.
+	e.mu.Lock()
+	delete(e.pendingStarts, grantHex)
+
+	for k, offer := range e.offers {
+		if offer.tenant == norm && bytes.Equal(offer.grantID, grantID) {
+			offer.wipe()
+			delete(e.offers, k)
+		}
+	}
+
+	delete(e.grantAccounts, grantHex)
+	e.scheduleSweepLocked(e.nowFn().UTC())
+	e.mu.Unlock()
+
+	e.connections.cancelSealedGrant(norm, grantID)
+
+	if hasKnownMeta && knownMeta.account != "" {
+		e.connections.recordDisconnect(norm, knownMeta.provider, knownMeta.account)
+
+		if e.artifacts != nil {
+			e.artifacts.PurgeAccount(norm, knownMeta.provider, knownMeta.account)
+		}
 	}
 
 	return deleted, nil

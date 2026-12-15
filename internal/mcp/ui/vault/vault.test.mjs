@@ -7,6 +7,7 @@ import vm from "node:vm";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const bundlePath = resolve(here, "../assets/vault.js");
+const templatePath = resolve(here, "../templates/vault.html");
 const vectorsPath = resolve(here, "../../../grantseal/testdata/v1/vectors.json");
 
 function loadCommittedVaultBundle() {
@@ -23,6 +24,7 @@ function loadCommittedVaultBundle() {
     btoa,
     atob,
     Buffer,
+    URL,
     AbortController,
     setTimeout,
     clearTimeout,
@@ -41,11 +43,54 @@ function toHex(bytes) {
   return Buffer.from(bytes).toString("hex");
 }
 
-function makeMockElement() {
+function extractTemplateElementIds() {
+  const html = readFileSync(templatePath, "utf8");
+  const ids = new Set();
+  for (const m of html.matchAll(/\bid="([^"]+)"/g)) {
+    ids.add(m[1]);
+  }
+  return Array.from(ids);
+}
+
+function makeMockElement(tagName = "div") {
   const listeners = new Map();
+  const attrs = new Map();
+  const children = [];
   let textVal = "";
   let inputVal = "";
-  return {
+  let checkedVal = false;
+  const el = {
+    tagName: tagName.toUpperCase(),
+    get firstChild() {
+      return children.length > 0 ? children[0] : null;
+    },
+    get children() {
+      return children;
+    },
+    appendChild(child) {
+      children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = children.indexOf(child);
+      if (idx >= 0) children.splice(idx, 1);
+      return child;
+    },
+    setAttribute(k, v) {
+      attrs.set(String(k), String(v));
+    },
+    getAttribute(k) {
+      return attrs.has(String(k)) ? attrs.get(String(k)) : null;
+    },
+    removeAttribute(k) {
+      attrs.delete(String(k));
+    },
+    get href() {
+      return attrs.get("href") || "";
+    },
+    set href(v) {
+      attrs.set("href", String(v));
+    },
     get textContent() {
       return textVal;
     },
@@ -58,6 +103,12 @@ function makeMockElement() {
     set value(v) {
       inputVal = String(v);
     },
+    get checked() {
+      return checkedVal;
+    },
+    set checked(v) {
+      checkedVal = Boolean(v);
+    },
     set innerHTML(_v) {
       throw new Error("forbidden innerHTML write");
     },
@@ -68,53 +119,177 @@ function makeMockElement() {
       throw new Error("forbidden insertAdjacentHTML call");
     },
     addEventListener(name, fn) {
-      listeners.set(name, fn);
+      const arr = listeners.get(name) || [];
+      arr.push(fn);
+      listeners.set(name, arr);
+    },
+    hasListener(name) {
+      return (listeners.get(name) || []).length > 0;
+    },
+    click() {
+      for (const fn of listeners.get("click") || []) {
+        fn();
+      }
     },
   };
+  return el;
 }
 
-function makeMockDOM() {
-  const ids = [
-    "vault-subject",
-    "vault-meta",
-    "vault-permit",
-    "vault-status",
-    "vault-error",
-    "vault-grants-list",
-    "vault-recovery-display",
-    "vault-recovery-input",
-    "vault-recovery-confirm",
-    "vault-exec-output",
-    "vault-lock-btn",
-    "vault-logout-btn",
-  ];
-  const elements = new Map(ids.map((id) => [id, makeMockElement()]));
+function makeTemplateDOM(extraIds = []) {
+  const allIds = new Set([...extractTemplateElementIds(), ...extraIds]);
+  const elements = new Map();
+  for (const id of allIds) {
+    elements.set(id, makeMockElement());
+  }
+  const execOpSelect = elements.get("vault-exec-op-select");
+  if (execOpSelect) {
+    execOpSelect.value = "gmail_search";
+  }
   const docListeners = new Map();
   const winListeners = new Map();
+  let printCount = 0;
+
+  const document = {
+    readyState: "complete",
+    visibilityState: "visible",
+    getElementById: (id) => elements.get(id) || null,
+    createElement: (tag) => makeMockElement(tag),
+    addEventListener(name, fn) {
+      const arr = docListeners.get(name) || [];
+      arr.push(fn);
+      docListeners.set(name, arr);
+    },
+    dispatch(name, evt) {
+      for (const fn of docListeners.get(name) || []) fn(evt);
+    },
+  };
+
+  const window = {
+    location: { origin: "https://workit.automagik.si" },
+    print() {
+      printCount += 1;
+    },
+    getPrintCount() {
+      return printCount;
+    },
+    addEventListener(name, fn) {
+      const arr = winListeners.get(name) || [];
+      arr.push(fn);
+      winListeners.set(name, arr);
+    },
+    dispatch(name, evt) {
+      for (const fn of winListeners.get(name) || []) fn(evt);
+    },
+  };
+
+  return { document, window, elements };
+}
+
+async function flushMicrotasks(rounds = 30) {
+  for (let i = 0; i < rounds; i += 1) {
+    await new Promise((r) => setTimeout(r, 0));
+  }
+}
+
+// Helper to sign and seal a valid vault grant using the real local/interop pinned signer key
+// matching vectors.json (vault_mode_broker_session, "guest-v1-signer-01") so NO trust override is needed!
+async function makePinnedSignedVaultGrant({
+  environment,
+  resourceURL,
+  issuer,
+  subject,
+  vaultIdBytes,
+  epoch,
+  grantIdBytes,
+  generation,
+  provider,
+  account,
+  recipientPk,
+  issuedAt,
+  expiresAt,
+  state,
+  pendingUntil,
+  revision,
+}) {
+  const vecs = JSON.parse(readFileSync(vectorsPath, "utf8"));
+  const vCase = vecs.cases[1];
+  const signerIdStr = Buffer.from(fromHex(vCase.signer_id_hex)).toString("utf8");
+  const signerSeed = fromHex(vCase.signer_seed_hex);
+
+  // Use Node's built-in Ed25519 signing (offline stdlib node:crypto) with the exact vector seed.
+  const nodeCrypto = await import("node:crypto");
+  const pkcs8Prefix = Buffer.from("302e020100300506032b657004220420", "hex");
+  const privKey = nodeCrypto.createPrivateKey({
+    key: Buffer.concat([pkcs8Prefix, Buffer.from(signerSeed)]),
+    format: "der",
+    type: "pkcs8",
+  });
+
+  const binding = {
+    environment,
+    resourceURL,
+    issuer,
+    subject,
+    mode: "vault",
+    vaultId: vaultIdBytes,
+    epoch: BigInt(epoch),
+    grantId: grantIdBytes,
+    generation: BigInt(generation),
+    provider,
+    account,
+    requestedScopes: ["https://www.googleapis.com/auth/gmail.readonly"],
+    confirmedScopes: ["https://www.googleapis.com/auth/gmail.readonly"],
+    ownerPublicKeyHash: vault.sha256Digest(recipientPk),
+    issuedAt: BigInt(issuedAt),
+    expiresAt: BigInt(expiresAt),
+  };
+  const outerB = vault.marshalGrantBinding(binding);
+  const dek = vault.randomBytes(32);
+  const nonce = vault.randomBytes(12);
+  const plainP = vault.encodeFields(vault.utf8Bytes("workit/provider/v1"), outerB, vault.utf8Bytes("dummy-refresh-token"));
+  const aad = vault.encodeFields(vault.utf8Bytes("workit/grant/v1"), outerB);
+  const aesKey = await globalThis.crypto.subtle.importKey("raw", dek, { name: "AES-GCM" }, false, ["encrypt"]);
+  const ctBuf = await globalThis.crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: aad }, aesKey, plainP);
+  const sealedData = new Uint8Array(nonce.length + ctBuf.byteLength);
+  sealedData.set(nonce, 0);
+  sealedData.set(new Uint8Array(ctBuf), nonce.length);
+  const wrapCtx = vault.encodeFields(outerB, vault.sha256Digest(sealedData));
+  const wrappedDEK = await vault.sealKey32(recipientPk, dek, vault.PURPOSE_OWNER_DEK, wrapCtx);
+  const blob = vault.encodeFields(vault.utf8Bytes("workit/sealed/v1"), outerB, sealedData, wrappedDEK);
+  const blobDigest = vault.sha256Digest(blob);
+  const bindingDigest = vault.sha256Digest(outerB);
+  const receiptMsg = vault.encodeFields(vault.utf8Bytes("workit/receipt/v1"), blobDigest);
+  const receiptSig = new Uint8Array(nodeCrypto.sign(null, Buffer.from(receiptMsg), privKey));
+
+  const signOfferFn = (transcriptBytes) => {
+    const offerMsg = vault.encodeFields(vault.utf8Bytes("workit/offer/v1"), transcriptBytes);
+    return new Uint8Array(nodeCrypto.sign(null, Buffer.from(offerMsg), privKey));
+  };
+
   return {
-    elements,
-    document: {
-      visibilityState: "visible",
-      getElementById: (id) => elements.get(id) || null,
-      addEventListener(name, fn) {
-        const arr = docListeners.get(name) || [];
-        arr.push(fn);
-        docListeners.set(name, arr);
-      },
-      dispatch(name, evt) {
-        for (const fn of docListeners.get(name) || []) fn(evt);
-      },
+    grantRow: {
+      grant_id: vault.encodeBase64URL(grantIdBytes),
+      provider,
+      account,
+      generation,
+      state,
+      revision: revision || 1,
+      epoch,
+      expires_at: new Date(expiresAt * 1000).toISOString(),
+      pending_until: pendingUntil ? new Date(pendingUntil * 1000).toISOString() : undefined,
+      requested_scopes: binding.requestedScopes,
+      confirmed_scopes: binding.confirmedScopes,
+      blob: vault.encodeBase64URL(blob),
+      blob_hash: vault.encodeBase64URL(blobDigest),
+      binding_hash: vault.encodeBase64URL(bindingDigest),
+      signer_id: vault.encodeBase64URL(vault.utf8Bytes(signerIdStr)),
+      receipt: vault.encodeBase64URL(receiptSig),
     },
-    window: {
-      addEventListener(name, fn) {
-        const arr = winListeners.get(name) || [];
-        arr.push(fn);
-        winListeners.set(name, arr);
-      },
-      dispatch(name, evt) {
-        for (const fn of winListeners.get(name) || []) fn(evt);
-      },
-    },
+    signerIdStr,
+    outerB,
+    blobDigest,
+    dek,
+    signOfferFn,
   };
 }
 
@@ -211,12 +386,10 @@ test("vault VMK and seed wrap/unwrap enforce context, recipient_pk equality, and
   const openedSeed = await vault.unwrapSeedAndVerify(vBytes, seedSalt, wrappedSeed, vmk, kp.publicKey);
   assert.equal(toHex(openedSeed), toHex(kp.seed));
 
-  // Tampered wrappedVMK MUST fail authentication.
   const badWrap = new Uint8Array(slot.wrappedVMK);
   badWrap[badWrap.length - 1] ^= 0xff;
   await assert.rejects(() => vault.unwrapVMK(vBytes, Object.assign({}, slot, { wrappedVMK: badWrap }), prfOut));
 
-  // Wrong epoch in V MUST fail authentication.
   const wrongV = vault.buildVaultContextV({
     environment: "staging",
     resourceURL: "https://workit.automagik.si",
@@ -229,7 +402,6 @@ test("vault VMK and seed wrap/unwrap enforce context, recipient_pk equality, and
   });
   await assert.rejects(() => vault.unwrapVMK(wrongV, slot, prfOut));
 
-  // Mismatched expected recipient_pk MUST fail seed verification.
   const otherKp = vault.generateXWingKeyPair();
   await assert.rejects(() => vault.unwrapSeedAndVerify(vBytes, seedSalt, wrappedSeed, vmk, otherKp.publicKey));
 });
@@ -243,13 +415,11 @@ test("52-char RFC 4648 uppercase base32 recovery code enforces canonical encodin
   const decoded = vault.decodeRecoveryCode(gen.grouped);
   assert.equal(toHex(decoded), toHex(gen.bytes));
 
-  // Reject padding, lowercase, wrong length, invalid alphabet, and non-canonical trailing bits.
   assert.throws(() => vault.decodeRecoveryCode(gen.canonical + "="));
   assert.throws(() => vault.decodeRecoveryCode(gen.canonical.toLowerCase()));
   assert.throws(() => vault.decodeRecoveryCode(gen.canonical.slice(0, 51)));
   assert.throws(() => vault.decodeRecoveryCode("0".repeat(52)));
 
-  // Flip last char to set non-zero trailing unused 4 bits (32 bytes = 256 bits, 52*5 = 260 bits -> 4 trailing zero bits).
   const allZeroBytes = new Uint8Array(32);
   const zeroCode = vault.encodeRecoveryCode(allZeroBytes);
   assert.equal(zeroCode, "A".repeat(52));
@@ -290,7 +460,6 @@ test("PRF options support single and multi-credential evalByCredential and fail 
   assert.equal(toHex(multi.extensions.prf.evalByCredential[vault.encodeBase64URL(c1)].first), toHex(in1));
   assert.equal(toHex(multi.extensions.prf.evalByCredential[vault.encodeBase64URL(c2)].first), toHex(in2));
 
-  // Missing or wrong-length PRF output MUST throw PRFUnsupportedError.
   assert.throws(() => vault.extractPRFFirst32({ getClientExtensionResults: () => ({}) }), vault.PRFUnsupportedError);
   assert.throws(
     () => vault.extractPRFFirst32({ getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(16) } } }) }),
@@ -303,9 +472,10 @@ test("PRF options support single and multi-credential evalByCredential and fail 
   assert.equal(ok[0], 0x77);
 });
 
-test("full vault client ceremony: create, add 2nd passkey, multi-passkey unlock, unsupported PRF refusal, recovery, and zero secret leakage", async () => {
-  const { document, window, elements } = makeMockDOM();
+test("real entry.mjs IIFE (zero CommonJS bypass) wires ALL ceremonies, built-in pinned trust set, 2-phase unlock, and failed recovery confirmation", async () => {
+  const { document, window, elements } = makeTemplateDOM();
   const capturedNetwork = [];
+
   const cred1Bytes = new Uint8Array([11, 12, 13, 14, 15, 16]);
   const cred2Bytes = new Uint8Array([21, 22, 23, 24, 25, 26]);
   const cred3Bytes = new Uint8Array([31, 32, 33, 34, 35, 36]);
@@ -313,7 +483,6 @@ test("full vault client ceremony: create, add 2nd passkey, multi-passkey unlock,
   const cred2Id = vault.encodeBase64URL(cred2Bytes);
   const cred3Id = vault.encodeBase64URL(cred3Bytes);
 
-  // Deterministic per-(credential, prfInput) mock PRF hardware outputs.
   const computeMockPRF = (credId, input32) => {
     const tag = new Uint8Array(1 + input32.length);
     tag[0] = credId === cred1Id ? 1 : credId === cred2Id ? 2 : 3;
@@ -323,13 +492,22 @@ test("full vault client ceremony: create, add 2nd passkey, multi-passkey unlock,
 
   let storedVault = null;
   let storedSlots = [];
+  let storedGrants = [];
   let nextPermitIdx = 1;
-  let prfDisabledForNextCall = false;
+  const permitMap = new Map();
   let forceSelectedCred = cred1Id;
+  let assertionCount = 0;
+  let activeOffer = null;
+  let nowSec = Math.floor(Date.now() / 1000);
 
   const mockFetch = async (url, init) => {
     const bodyText = init && init.body ? String(init.body) : "";
-    capturedNetwork.push({ url, method: init.method, body: bodyText });
+    capturedNetwork.push({ url, method: init.method, headers: init.headers, referrer: init.referrer, referrerPolicy: init.referrerPolicy, body: bodyText });
+    // Finding 2 check on every browser request:
+    assert.equal(init.mode, "same-origin");
+    assert.equal(init.credentials, "same-origin");
+    assert.equal(init.referrer, "");
+    assert.equal(init.referrerPolicy, "same-origin");
 
     if (url === "/vault/v1/session") {
       return {
@@ -337,9 +515,9 @@ test("full vault client ceremony: create, add 2nd passkey, multi-passkey unlock,
         status: 200,
         json: async () => ({
           authenticated: true,
-          subject: "user-multi-01",
+          subject: "user-iife-01",
           scopes: ["workit:read", "workit:write"],
-          csrf_token: "csrf-session-01",
+          csrf_token: "csrf-iife-01",
           rp_id: "automagik.si",
           has_vault: Boolean(storedVault),
           vault_epoch: storedVault ? storedVault.epoch : 0,
@@ -348,6 +526,7 @@ test("full vault client ceremony: create, add 2nd passkey, multi-passkey unlock,
       };
     }
     if (url === "/vault/v1/manifest") {
+      // Finding 10: bootstrap manifest MUST omit wrapped_seed, seed_salt, recipient_pk, salt, wrapped_vmk, blob, signer_id, receipt!
       return {
         ok: true,
         status: 200,
@@ -355,27 +534,53 @@ test("full vault client ceremony: create, add 2nd passkey, multi-passkey unlock,
           environment: "staging",
           resource_url: "https://workit.automagik.si",
           issuer: "https://id.automagik.si/api/auth",
-          subject: "user-multi-01",
+          subject: "user-iife-01",
           rp_id: "automagik.si",
           has_vault: Boolean(storedVault),
-          vault: storedVault ? Object.assign({}, storedVault, { slots: storedSlots.slice() }) : null,
+          exists: Boolean(storedVault),
+          vault: storedVault
+            ? {
+                vault_id: storedVault.vault_id,
+                epoch: storedVault.epoch,
+                revision: storedVault.revision,
+                slots: storedSlots.map((s) => ({
+                  kind: s.kind,
+                  slot_id: s.slot_id,
+                  epoch: s.epoch,
+                  prf_input: s.prf_input,
+                })),
+              }
+            : null,
           credentials: [
             { credential_id: cred1Id, active: true, device_type: "multiDevice", backed_up: true, prf_enabled: null },
             { credential_id: cred2Id, active: true, device_type: "singleDevice", backed_up: false, prf_enabled: false },
             { credential_id: cred3Id, active: true, device_type: "multiDevice", backed_up: true, prf_enabled: null },
           ],
-          grants: [],
+          grants: storedGrants.map((g) => ({
+            grant_id: g.grantRow.grant_id,
+            provider: g.grantRow.provider,
+            account: g.grantRow.account,
+            generation: g.grantRow.generation,
+            state: g.grantRow.state,
+            revision: g.grantRow.revision,
+            epoch: g.grantRow.epoch,
+            expires_at: g.grantRow.expires_at,
+            pending_until: g.grantRow.pending_until,
+            blob_hash: g.grantRow.blob_hash,
+            binding_hash: g.grantRow.binding_hash,
+          })),
           guest_signers: [],
         }),
       };
     }
     if (url === "/vault/v1/challenge") {
       const req = JSON.parse(bodyText);
+      const chId = vault.encodeBase64URL(new Uint8Array(32).fill(nextPermitIdx));
       return {
         ok: true,
         status: 200,
         json: async () => ({
-          challenge_id: vault.encodeBase64URL(new Uint8Array(32).fill(nextPermitIdx)),
+          challenge_id: chId,
           challenge: vault.encodeBase64URL(new Uint8Array(32).fill(nextPermitIdx + 10)),
           rp_id: "automagik.si",
           action: req.action,
@@ -383,12 +588,38 @@ test("full vault client ceremony: create, add 2nd passkey, multi-passkey unlock,
       };
     }
     if (url === "/vault/v1/verify") {
+      const req = JSON.parse(bodyText);
       const pid = vault.encodeBase64URL(new Uint8Array(32).fill(nextPermitIdx + 50));
       nextPermitIdx += 1;
+      permitMap.set(pid, { credId: req.raw_id });
       return {
         ok: true,
         status: 200,
-        json: async () => ({ permit_id: pid, action: "verified", expires_at: "2026-12-15T17:00:00Z" }),
+        json: async () => ({ permit_id: pid, action: "verified", expires_at: "2026-12-15T20:00:00Z" }),
+      };
+    }
+    if (url === "/vault/v1/unlock") {
+      const req = JSON.parse(bodyText);
+      assert.equal(init.headers["X-Workit-Vault-CSRF"], "csrf-iife-01");
+      const meta = permitMap.get(req.permit_id);
+      assert.ok(meta, "unlock requires verified permit");
+      permitMap.delete(req.permit_id);
+      const matchedSlots = storedSlots.filter((s) =>
+        req.action === "vault_recover" ? s.kind === "recovery" : s.kind === "passkey" && s.slot_id === meta.credId,
+      );
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          vault_id: storedVault.vault_id,
+          epoch: storedVault.epoch,
+          revision: storedVault.revision,
+          recipient_pk: storedVault.recipient_pk,
+          seed_salt: storedVault.seed_salt,
+          wrapped_seed: storedVault.wrapped_seed,
+          slots: matchedSlots,
+          grants: storedGrants.map((g) => g.grantRow),
+        }),
       };
     }
     if (url === "/vault/v1/create") {
@@ -417,6 +648,142 @@ test("full vault client ceremony: create, add 2nd passkey, multi-passkey unlock,
         json: async () => ({ vault_id: storedVault.vault_id, epoch: storedVault.epoch, revision: storedVault.revision }),
       };
     }
+    if (url.startsWith("/vault/v1/slots/") && init.method === "DELETE") {
+      const slotId = url.slice("/vault/v1/slots/".length);
+      storedSlots = storedSlots.filter((s) => !(s.kind === "passkey" && s.slot_id === slotId));
+      storedVault.revision += 1;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ vault_id: storedVault.vault_id, epoch: storedVault.epoch, revision: storedVault.revision }),
+      };
+    }
+    if (url === "/vault/v1/grants/start") {
+      const req = JSON.parse(bodyText);
+      const gid = new Uint8Array(16).fill(0x91);
+      const signed = await makePinnedSignedVaultGrant({
+        environment: "staging",
+        resourceURL: "https://workit.automagik.si",
+        issuer: "https://id.automagik.si/api/auth",
+        subject: "user-iife-01",
+        vaultIdBytes: vault.decodeBase64URL(storedVault.vault_id),
+        epoch: storedVault.epoch,
+        grantIdBytes: gid,
+        generation: 1,
+        provider: req.provider,
+        account: "alice@example.test",
+        recipientPk: vault.decodeBase64URL(storedVault.recipient_pk),
+        issuedAt: nowSec - 10,
+        expiresAt: nowSec + 86400,
+        state: "pending",
+        pendingUntil: nowSec + 300,
+        revision: 1,
+      });
+      storedGrants = [signed];
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          grant_id: signed.grantRow.grant_id,
+          vault_id: storedVault.vault_id,
+          epoch: storedVault.epoch,
+          authorize_url: "https://workit.automagik.si/connections/google/begin?ticket=t1",
+          expires_at: new Date((nowSec + 300) * 1000).toISOString(),
+        }),
+      };
+    }
+    if (url === "/vault/v1/grants/ack") {
+      const req = JSON.parse(bodyText);
+      const g = storedGrants.find((item) => item.grantRow.grant_id === req.grant_id);
+      assert.ok(g);
+      g.grantRow.state = "current";
+      g.grantRow.revision += 1;
+      g.grantRow.pending_until = undefined;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          grant_id: g.grantRow.grant_id,
+          generation: g.grantRow.generation,
+          state: "current",
+          revision: g.grantRow.revision,
+          expires_at: g.grantRow.expires_at,
+        }),
+      };
+    }
+    if (url.endsWith("/offer") && init.method === "POST") {
+      const req = JSON.parse(bodyText);
+      const g = storedGrants[0];
+      const guestKp = vault.generateXWingKeyPair();
+      const bootId = new Uint8Array(16).fill(0x55);
+      const challenge = new Uint8Array(32).fill(0x66);
+      const offerExpiry = nowSec + 60;
+      const qBytes = vault.marshalOperationProposal({
+        action: req.proposal.action,
+        clientId: req.proposal.client_id,
+        sid: req.proposal.sid,
+        allowedOps: req.proposal.allowed_ops,
+        resourceConstraints: req.proposal.resource_constraints,
+        maxCalls: BigInt(req.proposal.max_calls),
+        deadline: BigInt(req.proposal.deadline),
+        requestHash: vault.decodeBase64URL(req.proposal.request_hash),
+      });
+      const transcriptBytes = vault.marshalGuestOfferTranscript({
+        bindingBytes: g.outerB,
+        blobDigest: g.blobDigest,
+        proposalBytes: qBytes,
+        bootId,
+        challenge,
+        guestPublicKey: guestKp.publicKey,
+        offerExpiry: BigInt(offerExpiry),
+      });
+      const sig = g.signOfferFn(transcriptBytes);
+      const offerId = vault.encodeBase64URL(new Uint8Array(32).fill(0x77));
+      activeOffer = { offerId, guestSeed: guestKp.seed, transcriptBytes, expectedDek: g.dek };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          offer_id: offerId,
+          grant_id: g.grantRow.grant_id,
+          generation: g.grantRow.generation,
+          boot_id: vault.encodeBase64URL(bootId),
+          challenge: vault.encodeBase64URL(challenge),
+          guest_public_key: vault.encodeBase64URL(guestKp.publicKey),
+          offer_expiry: offerExpiry,
+          signer_id: vault.encodeBase64URL(vault.utf8Bytes(g.signerIdStr)),
+          offer_signature: vault.encodeBase64URL(sig),
+        }),
+      };
+    }
+    if (url === "/vault/v1/execute") {
+      const req = JSON.parse(bodyText);
+      assert.ok(activeOffer && req.offer_id === activeOffer.offerId);
+      const openedDek = await vault.openKey32(
+        activeOffer.guestSeed,
+        vault.decodeBase64URL(req.guest_frame),
+        vault.PURPOSE_GUEST_USE,
+        activeOffer.transcriptBytes,
+      );
+      assert.equal(toHex(openedDek), toHex(activeOffer.expectedDek));
+      activeOffer = null;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          grant_id: storedGrants[0].grantRow.grant_id,
+          generation: 1,
+          rotated: false,
+          tool: req.request.tool,
+          is_error: false,
+          content: [{ type: "text", text: "Inbox subject: Quarterly Report" }],
+        }),
+      };
+    }
+    if (url.startsWith("/vault/v1/grants/") && init.method === "DELETE") {
+      storedGrants = [];
+      return { ok: true, status: 204 };
+    }
     if (url === "/vault/v1/reset") {
       const req = JSON.parse(bodyText);
       storedVault = {
@@ -431,21 +798,26 @@ test("full vault client ceremony: create, add 2nd passkey, multi-passkey unlock,
         Object.assign({ kind: "passkey", epoch: storedVault.epoch }, req.passkey_slot),
         Object.assign({ kind: "recovery", epoch: storedVault.epoch }, req.recovery_slot),
       ];
+      storedGrants = [];
       return {
         ok: true,
         status: 200,
         json: async () => ({ vault_id: storedVault.vault_id, epoch: storedVault.epoch, revision: storedVault.revision }),
       };
     }
-    throw new Error("unexpected fetch url: " + url);
+    throw new Error("unexpected fetch url: " + init.method + " " + url);
   };
 
-  const mockNav = {
+  window.fetch = mockFetch;
+  window.setTimeout = () => 1;
+  window.clearTimeout = () => {};
+  window.navigator = {
     credentials: {
       async get(req) {
+        assertionCount += 1;
         const pk = req.publicKey;
         const allowIds = (pk.allowCredentials || []).map((d) => vault.encodeBase64URL(d.id));
-        const chosen = allowIds.includes(forceSelectedCred) ? forceSelectedCred : allowIds[0];
+        const chosen = allowIds.includes(forceSelectedCred) ? forceSelectedCred : allowIds[0] || forceSelectedCred;
         const chosenBytes = vault.decodeBase64URL(chosen);
         let prfInput = null;
         if (pk.extensions && pk.extensions.prf) {
@@ -455,12 +827,10 @@ test("full vault client ceremony: create, add 2nd passkey, multi-passkey unlock,
             prfInput = pk.extensions.prf.evalByCredential[chosen].first;
           }
         }
-        const prfDisabled = prfDisabledForNextCall;
-        prfDisabledForNextCall = false;
         return {
           rawId: chosenBytes.buffer,
           getClientExtensionResults() {
-            if (prfDisabled || !prfInput) return {};
+            if (!prfInput) return {};
             return { prf: { results: { first: computeMockPRF(chosen, prfInput).buffer } } };
           },
           response: {
@@ -473,73 +843,724 @@ test("full vault client ceremony: create, add 2nd passkey, multi-passkey unlock,
     },
   };
 
+  // Load committed IIFE WITHOUT module/CommonJS exports — exact browser execution!
+  const code = readFileSync(bundlePath, "utf8");
+  const browserSandbox = {
+    window,
+    document,
+    navigator: window.navigator,
+    crypto: globalThis.crypto,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+    DataView,
+    BigInt,
+    btoa,
+    atob,
+    URL,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+  };
+  vm.runInNewContext(code, browserSandbox);
+  await flushMicrotasks();
+
+  // Verify initial session + manifest bootstrap populated credential selector and registered handlers!
+  assert.equal(elements.get("vault-meta").textContent, "No vault enrolled yet");
+  assert.equal(elements.get("vault-create-cred-select").value, cred1Id);
+  assert.equal(elements.get("vault-create-btn").hasListener("click"), true);
+  assert.equal(elements.get("vault-unlock-btn").hasListener("click"), true);
+  assert.equal(elements.get("vault-add-slot-btn").hasListener("click"), true);
+  assert.equal(elements.get("vault-remove-slot-btn").hasListener("click"), true);
+  assert.equal(elements.get("vault-recovery-unlock-btn").hasListener("click"), true);
+  assert.equal(elements.get("vault-reset-btn").hasListener("click"), true);
+  assert.equal(elements.get("vault-connect-google-btn").hasListener("click"), true);
+  assert.equal(elements.get("vault-ack-grant-btn").hasListener("click"), true);
+  assert.equal(elements.get("vault-exec-btn").hasListener("click"), true);
+  assert.equal(elements.get("vault-delete-grant-btn").hasListener("click"), true);
+
+  // 1. Setup / Create Vault through DOM: verify print view spooler warning + mismatched re-entry blocks commit!
+  elements.get("vault-create-btn").click();
+  await flushMicrotasks();
+  const generatedCode1 = elements.get("vault-recovery-display").textContent;
+  assert.equal(generatedCode1.split("-").length, 13);
+  assert.equal(elements.get("vault-recovery-print-view").textContent.includes("spooler"), true);
+  elements.get("vault-recovery-print-btn").click();
+  assert.equal(window.getPrintCount(), 1);
+
+  // Enter WRONG recovery code -> MUST block commit (no POST /vault/v1/create)!
+  elements.get("vault-recovery-confirm").value = "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA";
+  elements.get("vault-recovery-confirm-btn").click();
+  await flushMicrotasks();
+  assert.equal(elements.get("vault-error").textContent.includes("does not match"), true);
+  assert.equal(capturedNetwork.some((r) => r.url === "/vault/v1/create"), false);
+
+  // Enter VALID recovery code -> commit succeeds!
+  elements.get("vault-recovery-confirm").value = generatedCode1;
+  elements.get("vault-recovery-confirm-btn").click();
+  await flushMicrotasks();
+  assert.equal(storedVault.epoch, 1);
+  assert.equal(elements.get("vault-recovery-display").textContent, "");
+
+  // 2. Lock -> Unlock DIRECTLY via served button WITHOUT manual session reload!
+  elements.get("vault-lock-btn").click();
+  assert.equal(elements.get("vault-status").textContent, "Vault locked.");
+  elements.get("vault-unlock-btn").click();
+  await flushMicrotasks();
+  assert.equal(elements.get("vault-error").textContent, "");
+  assert.equal(elements.get("vault-status").textContent.includes("Vault unlocked"), true);
+  assert.equal(capturedNetwork.some((r) => r.url === "/vault/v1/unlock"), true);
+
+  // 3. Add 2nd passkey slot through DOM -> MUST perform TWO fresh WebAuthn assertions on cred2!
+  elements.get("vault-add-slot-select").value = cred2Id;
+  forceSelectedCred = cred2Id;
+  const assertionsBeforeAdd = assertionCount;
+  elements.get("vault-add-slot-btn").click();
+  await flushMicrotasks();
+  assert.equal(assertionCount - assertionsBeforeAdd, 2, "addPasskeySlot must execute 2 fresh assertions");
+  assert.equal(storedSlots.filter((s) => s.kind === "passkey").length, 2);
+
+  // 4. Remove passkey slot: blocked without checkbox, succeeds with checkbox!
+  elements.get("vault-remove-slot-select").value = cred2Id;
+  elements.get("vault-remove-slot-confirm").checked = false;
+  elements.get("vault-remove-slot-btn").click();
+  await flushMicrotasks();
+  assert.equal(elements.get("vault-error").textContent.includes("confirmation box"), true);
+  assert.equal(storedSlots.filter((s) => s.kind === "passkey").length, 2);
+
+  elements.get("vault-remove-slot-confirm").checked = true;
+  elements.get("vault-remove-slot-btn").click();
+  await flushMicrotasks();
+  assert.equal(storedSlots.filter((s) => s.kind === "passkey").length, 1);
+
+  // 5. Connect Google -> Returning-Tab ACK (uses built-in pinned trust set!) -> Interactive Compiled Read -> Delete!
+  forceSelectedCred = cred1Id;
+  elements.get("vault-connect-google-btn").click();
+  await flushMicrotasks();
+  assert.equal(elements.get("vault-authorize-link").getAttribute("href"), "/connections/google/begin?ticket=t1");
+
+  // Lock (simulate returning tab) and click ACK directly -> triggers session reload + unlock + verified ACK!
+  elements.get("vault-lock-btn").click();
+  elements.get("vault-ack-grant-btn").click();
+  await flushMicrotasks();
+  assert.equal(elements.get("vault-error").textContent, "");
+  assert.equal(storedGrants[0].grantRow.state, "current");
+
+  // Execute approved read: blocked without approval checkbox, succeeds with checkbox and renders text-only output!
+  elements.get("vault-exec-op-select").value = "gmail_search";
+  elements.get("vault-exec-args-input").value = '{"query":"Quarterly"}';
+  elements.get("vault-exec-approve-check").checked = false;
+  elements.get("vault-exec-btn").click();
+  await flushMicrotasks();
+  assert.equal(elements.get("vault-error").textContent.includes("approval box"), true);
+
+  elements.get("vault-exec-approve-check").checked = true;
+  elements.get("vault-exec-btn").click();
+  await flushMicrotasks();
+  assert.equal(elements.get("vault-error").textContent, "");
+  assert.equal(elements.get("vault-exec-output").textContent, "Inbox subject: Quarterly Report");
+
+  // Delete grant: blocked without checkbox, succeeds with checkbox!
+  elements.get("vault-delete-grant-confirm").checked = false;
+  elements.get("vault-delete-grant-btn").click();
+  await flushMicrotasks();
+  assert.equal(elements.get("vault-error").textContent.includes("confirmation box"), true);
+  assert.equal(storedGrants.length, 1);
+
+  elements.get("vault-delete-grant-confirm").checked = true;
+  elements.get("vault-delete-grant-btn").click();
+  await flushMicrotasks();
+  assert.equal(storedGrants.length, 0);
+
+  // 6. Recovery Unlock + Epoch Renewal (advances epoch 1 -> 2 + shows provider reauthorization guidance)!
+  elements.get("vault-recovery-input").value = generatedCode1;
+  elements.get("vault-recovery-cred-select").value = cred3Id;
+  forceSelectedCred = cred3Id;
+  elements.get("vault-recovery-unlock-btn").click();
+  await flushMicrotasks();
+  const generatedCode2 = elements.get("vault-recovery-display").textContent;
+  assert.equal(generatedCode2.split("-").length, 13);
+  assert.notEqual(generatedCode2, generatedCode1);
+  elements.get("vault-recovery-confirm").value = generatedCode2;
+  elements.get("vault-recovery-confirm-btn").click();
+  await flushMicrotasks();
+  assert.equal(storedVault.epoch, 2);
+  assert.equal(elements.get("vault-guidance").textContent.includes("reconnect"), true);
+
+  // 7. Destructive Reset (blocked without checkbox + RESET, succeeds with both -> epoch 2 -> 3)!
+  elements.get("vault-reset-cred-select").value = cred1Id;
+  elements.get("vault-reset-confirm-check").checked = true;
+  elements.get("vault-reset-confirm-text").value = "NOPE";
+  elements.get("vault-reset-btn").click();
+  await flushMicrotasks();
+  assert.equal(elements.get("vault-error").textContent.includes("RESET"), true);
+  assert.equal(storedVault.epoch, 2);
+
+  elements.get("vault-reset-confirm-text").value = "RESET";
+  forceSelectedCred = cred1Id;
+  elements.get("vault-reset-btn").click();
+  await flushMicrotasks();
+  const generatedCode3 = elements.get("vault-recovery-display").textContent;
+  assert.equal(generatedCode3.split("-").length, 13);
+  elements.get("vault-recovery-confirm").value = generatedCode3;
+  elements.get("vault-recovery-confirm-btn").click();
+  await flushMicrotasks();
+  assert.equal(storedVault.epoch, 3);
+  assert.equal(elements.get("vault-guidance").textContent.includes("reconnect"), true);
+
+  // Verify zero recovery code or extension results ever crossed the network!
+  const allWire = capturedNetwork.map((r) => r.body).join("\n");
+  assert.equal(allWire.includes(generatedCode1), false);
+  assert.equal(allWire.includes(generatedCode1.replace(/-/g, "")), false);
+  assert.equal(allWire.includes(generatedCode2), false);
+  assert.equal(allWire.includes(generatedCode3), false);
+  assert.equal(allWire.includes("clientExtensionResults"), false);
+});
+
+test("Finding 4: shared pre-open verifier rejects mismatched grant row, expired pending ACK, and stale/delayed expired offer after WebAuthn", async () => {
+  const { document, window } = makeTemplateDOM();
+  const kp = vault.generateXWingKeyPair();
+  const vaultIdBytes = new Uint8Array(16).fill(0x33);
+  const grantIdBytes = new Uint8Array(16).fill(0x44);
+  let clockSec = 1797331200;
+
+  const signedPending = await makePinnedSignedVaultGrant({
+    environment: "staging",
+    resourceURL: "https://workit.automagik.si",
+    issuer: "https://id.automagik.si/api/auth",
+    subject: "user-f4",
+    vaultIdBytes,
+    epoch: 1,
+    grantIdBytes,
+    generation: 1,
+    provider: "google",
+    account: "alice@example.test",
+    recipientPk: kp.publicKey,
+    issuedAt: clockSec - 10,
+    expiresAt: clockSec + 3600,
+    state: "pending",
+    pendingUntil: clockSec + 60,
+    revision: 1,
+  });
+
+  const manifest = {
+    environment: "staging",
+    resource_url: "https://workit.automagik.si",
+    issuer: "https://id.automagik.si/api/auth",
+    subject: "user-f4",
+    rp_id: "automagik.si",
+    has_vault: true,
+    vault: {
+      vault_id: vault.encodeBase64URL(vaultIdBytes),
+      epoch: 1,
+      revision: 1,
+      slots: [],
+    },
+    credentials: [],
+    grants: [],
+  };
+
+  // Direct unit checks on shared verifier using built-in pinned trust set:
+  const pinned = vault.getPinnedGuestTrustSet();
+  assert.ok(
+    vault.verifySelectedGrantPreOpen({
+      manifest,
+      grant: signedPending.grantRow,
+      trustSet: pinned,
+      vaultId: vaultIdBytes,
+      epoch: 1,
+      recipientPk: kp.publicKey,
+      requirePending: true,
+      requireCurrent: false,
+      nowSec: clockSec,
+    }),
+  );
+
+  // Mismatched selected row fields MUST be rejected BEFORE opening W!
+  for (const [field, badVal] of [
+    ["grant_id", vault.encodeBase64URL(new Uint8Array(16).fill(0x99))],
+    ["generation", 2],
+    ["blob_hash", vault.encodeBase64URL(new Uint8Array(32).fill(0x99))],
+    ["binding_hash", vault.encodeBase64URL(new Uint8Array(32).fill(0x99))],
+    ["provider", "m365"],
+    ["account", "mallory@example.test"],
+  ]) {
+    const tampered = Object.assign({}, signedPending.grantRow, { [field]: badVal });
+    assert.throws(
+      () =>
+        vault.verifySelectedGrantPreOpen({
+          manifest,
+          grant: tampered,
+          trustSet: pinned,
+          vaultId: vaultIdBytes,
+          epoch: 1,
+          recipientPk: kp.publicKey,
+          requirePending: true,
+          requireCurrent: false,
+          nowSec: clockSec,
+        }),
+      /does not match/,
+      "expected rejection for mismatched " + field,
+    );
+  }
+
+  // Strictly exclusive pending deadline: nowSec === pendingUntil MUST fail!
+  assert.throws(
+    () =>
+      vault.verifySelectedGrantPreOpen({
+        manifest,
+        grant: signedPending.grantRow,
+        trustSet: pinned,
+        vaultId: vaultIdBytes,
+        epoch: 1,
+        recipientPk: kp.publicKey,
+        requirePending: true,
+        requireCurrent: false,
+        nowSec: clockSec + 60,
+      }),
+    /expired/,
+  );
+
+  // End-to-end client test: clock advances past offer_expiry during WebAuthn/server offer -> rejected BEFORE execute!
+  const cred1Bytes = new Uint8Array([1, 2, 3, 4, 5, 6]);
+  const cred1Id = vault.encodeBase64URL(cred1Bytes);
+  const prfInput = new Uint8Array(32).fill(0x12);
+  const prfOut = new Uint8Array(32).fill(0x13);
+  const salt = new Uint8Array(32).fill(0x14);
+  const seedSalt = new Uint8Array(32).fill(0x15);
+  const vmk = new Uint8Array(32).fill(0x16);
+  const vBytes = vault.buildVaultContextV({
+    environment: manifest.environment,
+    resourceURL: manifest.resource_url,
+    issuer: manifest.issuer,
+    subject: manifest.subject,
+    rpId: manifest.rp_id,
+    vaultId: vaultIdBytes,
+    epoch: 1n,
+    vaultPublicKey: kp.publicKey,
+  });
+  const pkSlot = { kind: "passkey", slotId: cred1Bytes, prfInput, salt, wrappedVMK: null };
+  pkSlot.wrappedVMK = await vault.wrapVMK(vBytes, pkSlot, prfOut, vmk);
+  const wrappedSeed = await vault.wrapSeed(vBytes, seedSalt, vmk, kp.seed);
+
+  const signedCurrent = await makePinnedSignedVaultGrant({
+    environment: manifest.environment,
+    resourceURL: manifest.resource_url,
+    issuer: manifest.issuer,
+    subject: manifest.subject,
+    vaultIdBytes,
+    epoch: 1,
+    grantIdBytes,
+    generation: 1,
+    provider: "google",
+    account: "alice@example.test",
+    recipientPk: kp.publicKey,
+    issuedAt: clockSec - 10,
+    expiresAt: clockSec + 3600,
+    state: "current",
+    revision: 2,
+  });
+
+  manifest.vault.slots = [{ kind: "passkey", slot_id: cred1Id, epoch: 1, prf_input: vault.encodeBase64URL(prfInput) }];
+  let executeCalled = false;
+  let ackCalled = false;
+
   const shell = vault.createVaultShell({
     document,
     window,
-    fetch: mockFetch,
-    navigator: mockNav,
     setTimeout: () => 1,
     clearTimeout: () => {},
+    navigator: {
+      credentials: {
+        async get() {
+          return {
+            rawId: cred1Bytes.buffer,
+            getClientExtensionResults: () => ({ prf: { results: { first: prfOut.buffer } } }),
+            response: {
+              clientDataJSON: new Uint8Array([123, 125]).buffer,
+              authenticatorData: new Uint8Array(37).fill(5).buffer,
+              signature: new Uint8Array(64).fill(6).buffer,
+            },
+          };
+        },
+      },
+    },
+    fetch: async (url) => {
+      if (url === "/vault/v1/session") {
+        return { ok: true, status: 200, json: async () => ({ authenticated: true, subject: "user-f4", csrf_token: "csrf-f4", rp_id: "automagik.si", has_vault: true }) };
+      }
+      if (url === "/vault/v1/manifest") {
+        return { ok: true, status: 200, json: async () => manifest };
+      }
+      if (url === "/vault/v1/challenge") {
+        return { ok: true, status: 200, json: async () => ({ challenge_id: vault.encodeBase64URL(new Uint8Array(32).fill(1)), challenge: vault.encodeBase64URL(new Uint8Array(32).fill(2)), rp_id: "automagik.si" }) };
+      }
+      if (url === "/vault/v1/verify") {
+        return { ok: true, status: 200, json: async () => ({ permit_id: vault.encodeBase64URL(new Uint8Array(32).fill(3)), action: "ok" }) };
+      }
+      if (url === "/vault/v1/unlock") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            vault_id: manifest.vault.vault_id,
+            epoch: 1,
+            revision: 1,
+            recipient_pk: vault.encodeBase64URL(kp.publicKey),
+            seed_salt: vault.encodeBase64URL(seedSalt),
+            wrapped_seed: vault.encodeBase64URL(wrappedSeed),
+            slots: [{ kind: "passkey", slot_id: cred1Id, epoch: 1, prf_input: vault.encodeBase64URL(prfInput), salt: vault.encodeBase64URL(salt), wrapped_vmk: vault.encodeBase64URL(pkSlot.wrappedVMK) }],
+            grants: [signedCurrent.grantRow],
+          }),
+        };
+      }
+      if (url.endsWith("/offer")) {
+        // Simulate server delay: clock advances past offer_expiry before offer arrives!
+        const expiredOfferTime = clockSec + 30;
+        clockSec += 35;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            offer_id: vault.encodeBase64URL(new Uint8Array(32).fill(9)),
+            grant_id: signedCurrent.grantRow.grant_id,
+            generation: 1,
+            boot_id: vault.encodeBase64URL(new Uint8Array(16).fill(1)),
+            challenge: vault.encodeBase64URL(new Uint8Array(32).fill(2)),
+            guest_public_key: vault.encodeBase64URL(vault.generateXWingKeyPair().publicKey),
+            offer_expiry: expiredOfferTime,
+            signer_id: signedCurrent.grantRow.signer_id,
+            offer_signature: vault.encodeBase64URL(new Uint8Array(64).fill(3)),
+          }),
+        };
+      }
+      if (url === "/vault/v1/execute") {
+        executeCalled = true;
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
+      if (url === "/vault/v1/grants/ack") {
+        ackCalled = true;
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
+      throw new Error("unexpected url " + url);
+    },
   });
-  shell.installLifecycleGuards();
+
+  const client = vault.createVaultClient(shell, { nowSec: () => clockSec });
+  await shell.loadSession();
+  await client.unlockWithPasskey();
+
+  // Delayed/expired offer MUST throw BEFORE execute is called!
+  await assert.rejects(
+    () =>
+      client.executeInteractiveRead({
+        grant: signedCurrent.grantRow,
+        allowedOps: ["gmail_search"],
+        resourceConstraints: { provider: "google", account: "alice@example.test", tool: "gmail_search" },
+        requestRaw: '{"tool":"gmail_search","arguments":{}}',
+      }),
+    /expired/,
+  );
+  assert.equal(executeCalled, false);
+
+  // Expired pending ACK (advance clock past pending_until) MUST throw BEFORE POST /grants/ack!
+  clockSec = 1797331200 + 61;
+  await assert.rejects(
+    () => client.ackPendingGrant({ grant: signedPending.grantRow }),
+    /expired/,
+  );
+  assert.equal(ackCalled, false);
+});
+
+test("Finding 5: addPasskeySlot aborts without submitting on differing 2nd PRF output or 2nd assertion cancellation", async () => {
+  const { document, window } = makeTemplateDOM();
+  const cred1Bytes = new Uint8Array([1, 2, 3, 4]);
+  const cred2Bytes = new Uint8Array([5, 6, 7, 8]);
+  const cred1Id = vault.encodeBase64URL(cred1Bytes);
+  const cred2Id = vault.encodeBase64URL(cred2Bytes);
+
+  let mode = "differ"; // "differ" | "cancel"
+  let addCallCount = 0;
+  let cred2AssertNum = 0;
+
+  const shell = vault.createVaultShell({
+    document,
+    window,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    navigator: {
+      credentials: {
+        async get(req) {
+          const allowIds = (req.publicKey.allowCredentials || []).map((d) => vault.encodeBase64URL(d.id));
+          const chosen = allowIds[0] || cred1Id;
+          if (chosen === cred2Id) {
+            cred2AssertNum += 1;
+            if (cred2AssertNum === 2 && mode === "cancel") {
+              throw new Error("NotAllowedError: user cancelled second assertion");
+            }
+            const outByte = cred2AssertNum === 1 ? 0xaa : 0xbb; // differs on 2nd assertion!
+            return {
+              rawId: cred2Bytes.buffer,
+              getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(32).fill(outByte).buffer } } }),
+              response: {
+                clientDataJSON: new Uint8Array([123, 125]).buffer,
+                authenticatorData: new Uint8Array(37).fill(5).buffer,
+                signature: new Uint8Array(64).fill(6).buffer,
+              },
+            };
+          }
+          return {
+            rawId: cred1Bytes.buffer,
+            getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(32).fill(0x11).buffer } } }),
+            response: {
+              clientDataJSON: new Uint8Array([123, 125]).buffer,
+              authenticatorData: new Uint8Array(37).fill(5).buffer,
+              signature: new Uint8Array(64).fill(6).buffer,
+            },
+          };
+        },
+      },
+    },
+    fetch: async (url, init) => {
+      if (url === "/vault/v1/session") {
+        return { ok: true, status: 200, json: async () => ({ authenticated: true, subject: "u5", csrf_token: "csrf-5", rp_id: "automagik.si", has_vault: false }) };
+      }
+      if (url === "/vault/v1/manifest") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            environment: "staging",
+            resource_url: "https://workit.automagik.si",
+            issuer: "https://id.automagik.si/api/auth",
+            subject: "u5",
+            rp_id: "automagik.si",
+            has_vault: Boolean(stored),
+            vault: stored ? { vault_id: stored.vault_id, epoch: 1, revision: 1, slots: [] } : null,
+            credentials: [],
+            grants: [],
+          }),
+        };
+      }
+      if (url === "/vault/v1/challenge") {
+        return { ok: true, status: 200, json: async () => ({ challenge_id: vault.encodeBase64URL(new Uint8Array(32).fill(1)), challenge: vault.encodeBase64URL(new Uint8Array(32).fill(2)), rp_id: "automagik.si" }) };
+      }
+      if (url === "/vault/v1/verify") {
+        return { ok: true, status: 200, json: async () => ({ permit_id: vault.encodeBase64URL(new Uint8Array(32).fill(3)), action: "ok" }) };
+      }
+      if (url === "/vault/v1/create") {
+        stored = JSON.parse(init.body);
+        return { ok: true, status: 201, json: async () => ({ vault_id: stored.vault_id, epoch: 1, revision: 1 }) };
+      }
+      if (url === "/vault/v1/slots/add") {
+        addCallCount += 1;
+        return { ok: true, status: 200, json: async () => ({ epoch: 1, revision: 2 }) };
+      }
+      throw new Error("unexpected url " + url);
+    },
+  });
+
+  let stored = null;
   const client = vault.createVaultClient(shell);
   await shell.loadSession();
-
-  // 1. Create vault with passkey #1 and confirmed 52-char recovery code.
-  let savedRecoveryCode = "";
-  const created = await client.createVault({
+  await client.createVault({
     credentialId: cred1Id,
-    confirmRecoveryCode: async ({ grouped, printText }) => {
-      assert.equal(printText.includes("spooler"), true);
-      savedRecoveryCode = grouped;
-      return grouped;
-    },
+    confirmRecoveryCode: async ({ grouped }) => grouped,
   });
-  assert.equal(created.epoch, 1);
-  assert.equal(client.getUnlockedState().unlocked, true);
 
-  // 2. Add second passkey (even though prf_enabled hint is false, real assertion works!).
-  forceSelectedCred = cred2Id;
-  const added = await client.addPasskeySlot({ newCredentialId: cred2Id });
-  assert.equal(added.epoch, 1);
-  assert.equal(added.revision, 2);
+  // Case A: 2nd assertion produces differing PRF output -> aborts WITHOUT POST /vault/v1/slots/add!
+  mode = "differ";
+  cred2AssertNum = 0;
+  await assert.rejects(() => client.addPasskeySlot({ newCredentialId: cred2Id }));
+  assert.equal(cred2AssertNum, 2);
+  assert.equal(addCallCount, 0);
 
-  // 3. Lock and re-authenticate, then unlock via multi-credential evalByCredential selecting passkey #2!
-  client.lock();
-  assert.equal(client.getUnlockedState().unlocked, false);
-  await shell.loadSession();
-  forceSelectedCred = cred2Id;
-  const unlocked2 = await client.unlockWithPasskey();
-  assert.equal(unlocked2.credentialId, cred2Id);
-  assert.equal(client.getUnlockedState().unlocked, true);
+  // Case B: user cancels 2nd assertion -> aborts WITHOUT POST /vault/v1/slots/add!
+  mode = "cancel";
+  cred2AssertNum = 0;
+  await assert.rejects(() => client.addPasskeySlot({ newCredentialId: cred2Id }), /cancelled/);
+  assert.equal(cred2AssertNum, 2);
+  assert.equal(addCallCount, 0);
+});
 
-  // 4. Unsupported PRF on assertion MUST keep vault locked with clear error & zero downgrade.
-  client.lock();
-  await shell.loadSession();
-  prfDisabledForNextCall = true;
-  await assert.rejects(() => client.unlockWithPasskey(), vault.PRFUnsupportedError);
-  assert.equal(client.getUnlockedState().unlocked, false);
-  assert.equal(elements.get("vault-error").textContent.includes("no silent downgrade"), true);
+test("Finding 6: delayed Web Crypto unwrap/recovery across lock, pagehide, visibilitychange, idle, and bfcache leaves zero state or DOM repopulation", async () => {
+  for (const trigger of ["lock", "pagehide", "hidden", "idle", "bfcache"]) {
+    const { document, window, elements } = makeTemplateDOM();
+    let idleCb = null;
+    const kp = vault.generateXWingKeyPair();
+    const vaultIdBytes = new Uint8Array(16).fill(0x51);
+    const credBytes = new Uint8Array([9, 8, 7, 6]);
+    const credId = vault.encodeBase64URL(credBytes);
+    const prfInput = new Uint8Array(32).fill(0x52);
+    const prfOut = new Uint8Array(32).fill(0x53);
+    const salt = new Uint8Array(32).fill(0x54);
+    const seedSalt = new Uint8Array(32).fill(0x55);
+    const vmk = new Uint8Array(32).fill(0x56);
 
-  // 5. Recover using saved 52-char recovery code + replacement passkey #3 -> advances to epoch 2!
-  forceSelectedCred = cred3Id;
-  let newRecoveryCode = "";
-  const recovered = await client.recoverVault({
-    recoveryCode: savedRecoveryCode,
-    replacementCredentialId: cred3Id,
-    confirmNewRecoveryCode: async ({ grouped }) => {
-      newRecoveryCode = grouped;
-      return grouped;
-    },
-  });
-  assert.equal(recovered.epoch, 2);
-  assert.notEqual(newRecoveryCode, savedRecoveryCode);
+    const vBytes = vault.buildVaultContextV({
+      environment: "staging",
+      resourceURL: "https://workit.automagik.si",
+      issuer: "https://id.automagik.si/api/auth",
+      subject: "u6",
+      rpId: "automagik.si",
+      vaultId: vaultIdBytes,
+      epoch: 1n,
+      vaultPublicKey: kp.publicKey,
+    });
+    const pkSlot = { kind: "passkey", slotId: credBytes, prfInput, salt, wrappedVMK: null };
+    pkSlot.wrappedVMK = await vault.wrapVMK(vBytes, pkSlot, prfOut, vmk);
+    const wrappedSeed = await vault.wrapSeed(vBytes, seedSalt, vmk, kp.seed);
 
-  // 6. Verify ZERO PRF outputs, recovery code, or extension results ever crossed the network!
-  const allWire = capturedNetwork.map((r) => r.body).join("\n");
-  assert.equal(allWire.includes(savedRecoveryCode), false);
-  assert.equal(allWire.includes(savedRecoveryCode.replace(/-/g, "")), false);
-  assert.equal(allWire.includes(newRecoveryCode), false);
-  assert.equal(allWire.includes("clientExtensionResults"), false);
-  assert.equal(allWire.includes("getClientExtensionResults"), false);
+    // Pause during Web Crypto subtle.decrypt inside unwrapVMK/unwrapSeedAndVerify!
+    let releaseDecrypt = null;
+    let decryptStarted = null;
+    const decryptReady = new Promise((r) => {
+      decryptStarted = r;
+    });
+    const origSubtle = globalThis.crypto.subtle;
+    const delayedCrypto = {
+      getRandomValues: (arr) => globalThis.crypto.getRandomValues(arr),
+      subtle: {
+        importKey: (...args) => origSubtle.importKey(...args),
+        deriveKey: (...args) => origSubtle.deriveKey(...args),
+        encrypt: (...args) => origSubtle.encrypt(...args),
+        decrypt: async (...args) => {
+          decryptStarted();
+          await new Promise((r) => {
+            releaseDecrypt = r;
+          });
+          return origSubtle.decrypt(...args);
+        },
+      },
+    };
+
+    // Load fresh bundle instance bound to delayedCrypto so real subtle.decrypt pauses mid-unwrap!
+    const code = readFileSync(bundlePath, "utf8");
+    const sb = {
+      module: { exports: {} },
+      crypto: delayedCrypto,
+      TextEncoder,
+      TextDecoder,
+      Uint8Array,
+      ArrayBuffer,
+      DataView,
+      BigInt,
+      btoa,
+      atob,
+      Buffer,
+      URL,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+    };
+    vm.runInNewContext(code, sb);
+    const delayedVault = sb.module.exports;
+
+    const shell = delayedVault.createVaultShell({
+      document,
+      window,
+      setTimeout: (fn) => {
+        idleCb = fn;
+        return 42;
+      },
+      clearTimeout: () => {
+        idleCb = null;
+      },
+      navigator: {
+        credentials: {
+          async get() {
+            return {
+              rawId: credBytes.buffer,
+              getClientExtensionResults: () => ({ prf: { results: { first: prfOut.buffer } } }),
+              response: {
+                clientDataJSON: new Uint8Array([123, 125]).buffer,
+                authenticatorData: new Uint8Array(37).fill(5).buffer,
+                signature: new Uint8Array(64).fill(6).buffer,
+              },
+            };
+          },
+        },
+      },
+      fetch: async (url) => {
+        if (url === "/vault/v1/session") {
+          return { ok: true, status: 200, json: async () => ({ authenticated: true, subject: "u6", csrf_token: "csrf-6", rp_id: "automagik.si", has_vault: true }) };
+        }
+        if (url === "/vault/v1/manifest") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              environment: "staging",
+              resource_url: "https://workit.automagik.si",
+              issuer: "https://id.automagik.si/api/auth",
+              subject: "u6",
+              rp_id: "automagik.si",
+              has_vault: true,
+              vault: {
+                vault_id: vault.encodeBase64URL(vaultIdBytes),
+                epoch: 1,
+                revision: 1,
+                slots: [{ kind: "passkey", slot_id: credId, epoch: 1, prf_input: vault.encodeBase64URL(prfInput) }],
+              },
+              credentials: [],
+              grants: [],
+            }),
+          };
+        }
+        if (url === "/vault/v1/challenge") {
+          return { ok: true, status: 200, json: async () => ({ challenge_id: vault.encodeBase64URL(new Uint8Array(32).fill(1)), challenge: vault.encodeBase64URL(new Uint8Array(32).fill(2)), rp_id: "automagik.si" }) };
+        }
+        if (url === "/vault/v1/verify") {
+          return { ok: true, status: 200, json: async () => ({ permit_id: vault.encodeBase64URL(new Uint8Array(32).fill(3)), action: "vault_unlock" }) };
+        }
+        if (url === "/vault/v1/unlock") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              vault_id: vault.encodeBase64URL(vaultIdBytes),
+              epoch: 1,
+              revision: 1,
+              recipient_pk: vault.encodeBase64URL(kp.publicKey),
+              seed_salt: vault.encodeBase64URL(seedSalt),
+              wrapped_seed: vault.encodeBase64URL(wrappedSeed),
+              slots: [{ kind: "passkey", slot_id: credId, epoch: 1, prf_input: vault.encodeBase64URL(prfInput), salt: vault.encodeBase64URL(salt), wrapped_vmk: vault.encodeBase64URL(pkSlot.wrappedVMK) }],
+              grants: [],
+            }),
+          };
+        }
+        throw new Error("unexpected url " + url);
+      },
+    });
+    shell.installLifecycleGuards();
+    const client = delayedVault.createVaultClient(shell);
+    await shell.loadSession();
+
+    const unlockPromise = client.unlockWithPasskey();
+    await decryptReady;
+
+    // Trigger clear while Web Crypto decrypt is still in flight!
+    if (trigger === "lock") {
+      shell.lock();
+    } else if (trigger === "pagehide") {
+      window.dispatch("pagehide", {});
+    } else if (trigger === "hidden") {
+      document.visibilityState = "hidden";
+      document.dispatch("visibilitychange", {});
+    } else if (trigger === "idle") {
+      assert.ok(idleCb);
+      idleCb();
+    } else if (trigger === "bfcache") {
+      window.dispatch("pageshow", { persisted: true });
+    }
+
+    releaseDecrypt();
+    await assert.rejects(() => unlockPromise, /cancelled after state clear/);
+
+    assert.equal(client.getUnlockedState().unlocked, false, trigger + ": must remain locked");
+    assert.equal(shell.getState().trackedBufferCount, 0, trigger + ": zero tracked buffers");
+    assert.equal(elements.get("vault-status").textContent.includes("unlocked"), false, trigger + ": status must not repopulate");
+    assert.equal(elements.get("vault-recovery-display").textContent, "");
+  }
 });
