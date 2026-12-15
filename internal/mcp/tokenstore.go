@@ -305,14 +305,21 @@ func isMemorySQLitePath(dbPath string) bool {
 	return lower == ":memory:" || strings.Contains(lower, "mode=memory")
 }
 
-// sqliteDiskPath maps a SQLite DSN to the file it names on disk. It reports
-// false for in-memory databases, which have no file to protect.
-func sqliteDiskPath(dsn string) (string, bool) {
-	if isMemorySQLitePath(dsn) {
-		return "", false
+var errInvalidSQLiteURI = errors.New("mcp: invalid sqlite file URI")
+
+// ResolveSQLiteDBPath maps a SQLite DSN or path to the on-disk database file
+// path, reporting inMemory=true for in-memory or unnamed ephemeral DSNs.
+func ResolveSQLiteDBPath(raw string) (string, bool, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false, nil
 	}
 
-	name, _, _ := strings.Cut(dsn, "?")
+	if isMemorySQLitePath(trimmed) {
+		return "", true, nil
+	}
+
+	name, _, _ := strings.Cut(trimmed, "?")
 
 	if rest, isURI := strings.CutPrefix(name, "file:"); isURI {
 		name = rest
@@ -320,7 +327,7 @@ func sqliteDiskPath(dsn string) (string, bool) {
 			// file://<authority>/<path>: drop the (empty or localhost) authority.
 			slash := strings.IndexByte(name[2:], '/')
 			if slash < 0 {
-				return "", false
+				return "", false, fmt.Errorf("%w %q: missing path", errInvalidSQLiteURI, raw)
 			}
 
 			name = name[2+slash:]
@@ -328,16 +335,30 @@ func sqliteDiskPath(dsn string) (string, bool) {
 
 		// SQLite decodes %HH escapes in the path of a file: URI. Plain
 		// filesystem paths are used as written.
-		if decoded, err := url.PathUnescape(name); err == nil {
-			name = decoded
+		decoded, err := url.PathUnescape(name)
+		if err != nil {
+			return "", false, fmt.Errorf("%w %q: %w", errInvalidSQLiteURI, raw, err)
 		}
+
+		name = decoded
 	}
 
-	if name == "" || name == ":memory:" {
+	if name == "" || strings.EqualFold(name, ":memory:") {
+		return "", true, nil
+	}
+
+	return filepath.Clean(name), false, nil
+}
+
+// sqliteDiskPath maps a SQLite DSN to the file it names on disk. It reports
+// false for in-memory databases, which have no file to protect.
+func sqliteDiskPath(dsn string) (string, bool) {
+	diskPath, inMemory, err := ResolveSQLiteDBPath(dsn)
+	if err != nil || inMemory || diskPath == "" {
 		return "", false
 	}
 
-	return filepath.Clean(name), true
+	return diskPath, true
 }
 
 // sqliteCreatesFile reports whether opening dsn may create a missing database

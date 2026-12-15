@@ -491,4 +491,221 @@ func TestMCPServe_ArtifactFlagsPrecedenceDryRunAndEphemeralValidation(t *testing
 			t.Fatalf("expected failed ephemeral preflight to leave dir untouched, found %d entries", len(entries))
 		}
 	})
+
+	t.Run("dry-run never creates db parent directory", func(t *testing.T) {
+		absentParent := filepath.Join(t.TempDir(), "never-created-parent")
+		dbPath := filepath.Join(absentParent, "mcp_tokens.db")
+
+		_ = runMCPServeDryRunJSON(t, "--db-path", dbPath)
+
+		if _, statErr := os.Stat(absentParent); !os.IsNotExist(statErr) {
+			t.Fatalf("expected --dry-run to not create %q, statErr=%v", absentParent, statErr)
+		}
+	})
+
+	t.Run("require-ephemeral-artifacts rejects overlapping absent artifact dir without creating dir or db", func(t *testing.T) {
+		absentDir := filepath.Join(t.TempDir(), "absent-ephemeral")
+		overlapDB := filepath.Join(absentDir, "token.db")
+
+		_ = captureStderr(t, func() {
+			err := Execute([]string{
+				"mcp", "serve",
+				"--addr", "127.0.0.1:0",
+				"--require-ephemeral-artifacts",
+				"--artifact-dir", absentDir,
+				"--db-path", overlapDB,
+			})
+			if err == nil {
+				t.Fatal("expected error for absent overlapping --artifact-dir/--db-path with --require-ephemeral-artifacts")
+			}
+			if !strings.Contains(err.Error(), "artifact_ephemeral_required") {
+				t.Fatalf("expected artifact_ephemeral_required error, got %v", err)
+			}
+		})
+
+		if _, statErr := os.Stat(absentDir); !os.IsNotExist(statErr) {
+			t.Fatalf("expected absent dir %q to remain absent after error, statErr=%v", absentDir, statErr)
+		}
+	})
+
+	t.Run("require-ephemeral-artifacts validates dir before creating separate db parent or touching existing non-tmpfs dir", func(t *testing.T) {
+		nonTmpfsDir := filepath.Join(t.TempDir(), "existing-non-tmpfs")
+		if err := os.MkdirAll(nonTmpfsDir, 0o700); err != nil {
+			t.Fatalf("mkdir nonTmpfsDir: %v", err)
+		}
+		if err := os.Chmod(nonTmpfsDir, 0o700); err != nil {
+			t.Fatalf("chmod nonTmpfsDir: %v", err)
+		}
+
+		// Case 1: overlapping DB inside existing non-tmpfs dir leaves dir untouched.
+		overlapDB := filepath.Join(nonTmpfsDir, "token.db")
+		_ = captureStderr(t, func() {
+			err := Execute([]string{
+				"mcp", "serve",
+				"--addr", "127.0.0.1:0",
+				"--require-ephemeral-artifacts",
+				"--artifact-dir", nonTmpfsDir,
+				"--db-path", overlapDB,
+			})
+			if err == nil {
+				t.Fatal("expected error for existing non-tmpfs overlapping path")
+			}
+		})
+
+		entries, readErr := os.ReadDir(nonTmpfsDir)
+		if readErr != nil {
+			t.Fatalf("readdir nonTmpfsDir: %v", readErr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected existing non-tmpfs dir untouched after overlap rejection, found %d entries", len(entries))
+		}
+
+		// Case 2: separate absent DB parent must NOT be created when ephemeral preflight fails.
+		separateDBParent := filepath.Join(t.TempDir(), "separate-db-state")
+		separateDB := filepath.Join(separateDBParent, "token.db")
+		_ = captureStderr(t, func() {
+			err := Execute([]string{
+				"mcp", "serve",
+				"--addr", "127.0.0.1:0",
+				"--require-ephemeral-artifacts",
+				"--artifact-dir", nonTmpfsDir,
+				"--db-path", separateDB,
+			})
+			if err == nil {
+				t.Fatal("expected error for non-tmpfs artifact dir with separate db")
+			}
+			if !strings.Contains(err.Error(), "artifact_ephemeral_required") {
+				t.Fatalf("expected artifact_ephemeral_required error, got %v", err)
+			}
+		})
+
+		if _, statErr := os.Stat(separateDBParent); !os.IsNotExist(statErr) {
+			t.Fatalf("expected separate db parent %q to remain absent after failed ephemeral preflight, statErr=%v", separateDBParent, statErr)
+		}
+
+		entries, readErr = os.ReadDir(nonTmpfsDir)
+		if readErr != nil {
+			t.Fatalf("readdir nonTmpfsDir: %v", readErr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected existing non-tmpfs dir untouched after preflight rejection, found %d entries", len(entries))
+		}
+	})
+
+	t.Run("SQLite URI DSNs resolve cleanly without creating literal file: dirs", func(t *testing.T) {
+		wd := t.TempDir()
+		t.Chdir(wd)
+
+		// 1. file::memory:?cache=shared resolves as in-memory (temp artifact source).
+		reqMem := runMCPServeDryRunJSON(t, "--db-path", "file::memory:?cache=shared")
+		if got := reqMem["artifact_dir"]; got != "" {
+			t.Fatalf("artifact_dir = %v, want empty string for file::memory:?cache=shared", got)
+		}
+		if got := reqMem["artifact_dir_source"]; got != "temp" {
+			t.Fatalf("artifact_dir_source = %v, want temp for file::memory:?cache=shared", got)
+		}
+		if _, statErr := os.Stat(filepath.Join(wd, "file:")); !os.IsNotExist(statErr) {
+			t.Fatalf("unexpected literal file: directory created in cwd, statErr=%v", statErr)
+		}
+
+		// 2. file:///abs/path.db resolves its real sibling directory cleanly.
+		absStateDir := filepath.Join(t.TempDir(), "uri-state")
+		uriDB := "file://" + filepath.ToSlash(filepath.Join(absStateDir, "mcp_tokens.db")) + "?cache=shared"
+		reqURI := runMCPServeDryRunJSON(t, "--db-path", uriDB)
+		wantSibling := filepath.Clean(filepath.Join(absStateDir, "artifacts"))
+		if got := reqURI["artifact_dir"]; got != wantSibling {
+			t.Fatalf("artifact_dir = %v, want %q for file URI", got, wantSibling)
+		}
+		if got := reqURI["artifact_dir_source"]; got != "db-sibling" {
+			t.Fatalf("artifact_dir_source = %v, want db-sibling for file URI", got)
+		}
+		if _, statErr := os.Stat(filepath.Join(wd, "file:")); !os.IsNotExist(statErr) {
+			t.Fatalf("unexpected literal file: directory created in cwd for file URI, statErr=%v", statErr)
+		}
+		if _, statErr := os.Stat(absStateDir); !os.IsNotExist(statErr) {
+			t.Fatalf("expected dry-run not to create %q, statErr=%v", absStateDir, statErr)
+		}
+	})
+
+	t.Run("artifact-max-total-bytes uses strict base-10 across Kong and direct struct paths", func(t *testing.T) {
+		cases := []struct {
+			raw     string
+			want    int64
+			wantErr bool
+		}{
+			{raw: "0100", want: 100},
+			{raw: "0", want: mcp.DefaultArtifactMaxTotalBytes},
+			{raw: "50331648", want: 50331648},
+			{raw: "0x10", wantErr: true},
+			{raw: "-1", wantErr: true},
+		}
+
+		for _, tc := range cases {
+			t.Run("kong-flag-"+tc.raw, func(t *testing.T) {
+				unsetEnvForTest(t, "WK_ARTIFACT_MAX_TOTAL_BYTES")
+
+				if tc.wantErr {
+					_ = captureStderr(t, func() {
+						err := Execute([]string{"--dry-run", "mcp", "serve", "--artifact-max-total-bytes=" + tc.raw})
+						if err == nil {
+							t.Fatalf("expected error for --artifact-max-total-bytes=%s", tc.raw)
+						}
+						if ExitCode(err) != 2 {
+							t.Fatalf("expected exit code 2, got %d (%v)", ExitCode(err), err)
+						}
+					})
+					return
+				}
+
+				req := runMCPServeDryRunJSON(t, "--artifact-max-total-bytes="+tc.raw)
+				if got, ok := req["artifact_max_total_bytes"].(float64); !ok || int64(got) != tc.want {
+					t.Fatalf("kong flag %q -> artifact_max_total_bytes = %v, want %d", tc.raw, req["artifact_max_total_bytes"], tc.want)
+				}
+			})
+
+			t.Run("kong-env-"+tc.raw, func(t *testing.T) {
+				t.Setenv("WK_ARTIFACT_MAX_TOTAL_BYTES", tc.raw)
+
+				if tc.wantErr {
+					_ = captureStderr(t, func() {
+						err := Execute([]string{"--dry-run", "mcp", "serve"})
+						if err == nil {
+							t.Fatalf("expected error for WK_ARTIFACT_MAX_TOTAL_BYTES=%s", tc.raw)
+						}
+						if ExitCode(err) != 2 {
+							t.Fatalf("expected exit code 2, got %d (%v)", ExitCode(err), err)
+						}
+					})
+					return
+				}
+
+				req := runMCPServeDryRunJSON(t)
+				if got, ok := req["artifact_max_total_bytes"].(float64); !ok || int64(got) != tc.want {
+					t.Fatalf("kong env %q -> artifact_max_total_bytes = %v, want %d", tc.raw, req["artifact_max_total_bytes"], tc.want)
+				}
+			})
+
+			t.Run("direct-struct-env-"+tc.raw, func(t *testing.T) {
+				t.Setenv("WK_ARTIFACT_MAX_TOTAL_BYTES", tc.raw)
+
+				cfg, _, err := (&MCPServeCmd{}).buildConfig(&RootFlags{})
+				if tc.wantErr {
+					if err == nil {
+						t.Fatalf("expected buildConfig error for WK_ARTIFACT_MAX_TOTAL_BYTES=%s", tc.raw)
+					}
+					if ExitCode(err) != 2 {
+						t.Fatalf("expected exit code 2, got %d (%v)", ExitCode(err), err)
+					}
+					return
+				}
+
+				if err != nil {
+					t.Fatalf("buildConfig(%q): %v", tc.raw, err)
+				}
+				if cfg.ArtifactMaxTotalBytes != tc.want {
+					t.Fatalf("direct struct %q -> ArtifactMaxTotalBytes = %d, want %d", tc.raw, cfg.ArtifactMaxTotalBytes, tc.want)
+				}
+			})
+		}
+	})
 }

@@ -2,8 +2,22 @@
 
 package mcp
 
-import "fmt"
+import (
+	"fmt"
+	"os"
+)
 
-func verifyEphemeralTmpfsDir(_ string, _ int64) error {
-	return fmt.Errorf("%w: ephemeral tmpfs verification is only supported on Linux", errArtifactEphemeralRequired)
+func verifyEphemeralTmpfsDir(dir string, minCapacityBytes int64) error {
+	root, _, err := openAndVerifyEphemeralTmpfsRoot(dir, minCapacityBytes)
+	if err != nil {
+		return err
+	}
+
+	_ = root.Close()
+
+	return nil
+}
+
+func openAndVerifyEphemeralTmpfsRoot(_ string, _ int64) (*os.Root, string, error) {
+	return nil, "", fmt.Errorf("%w: ephemeral tmpfs verification is only supported on Linux", errArtifactEphemeralRequired)
 }

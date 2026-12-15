@@ -33,74 +33,134 @@ type mountInfoEntry struct {
 // current effective UID, mounted rw,nodev,nosuid,noexec, and with sufficient
 // filesystem capacity.
 func verifyEphemeralTmpfsDir(dir string, minCapacityBytes int64) error {
+	root, _, err := openAndVerifyEphemeralTmpfsRoot(dir, minCapacityBytes)
+	if err != nil {
+		return err
+	}
+
+	_ = root.Close()
+
+	return nil
+}
+
+// openAndVerifyEphemeralTmpfsRoot verifies dir as a dedicated ephemeral tmpfs
+// mount and returns the pinned *os.Root handle for that exact verified
+// directory together with its canonical cleaned path.
+func openAndVerifyEphemeralTmpfsRoot(dir string, minCapacityBytes int64) (*os.Root, string, error) {
 	trimmed := strings.TrimSpace(dir)
 	if trimmed == "" {
-		return fmt.Errorf("%w: artifact directory must be explicitly configured", errArtifactEphemeralRequired)
+		return nil, "", fmt.Errorf("%w: artifact directory must be explicitly configured", errArtifactEphemeralRequired)
 	}
 
 	cleaned := filepath.Clean(trimmed)
 	if !filepath.IsAbs(cleaned) {
-		return fmt.Errorf("%w: artifact directory %q must be an absolute path", errArtifactEphemeralRequired, trimmed)
+		return nil, "", fmt.Errorf("%w: artifact directory %q must be an absolute path", errArtifactEphemeralRequired, trimmed)
 	}
 
 	info, err := os.Lstat(cleaned)
 	if err != nil {
-		return fmt.Errorf("%w: stat artifact directory %q: %w", errArtifactEphemeralRequired, cleaned, err)
+		return nil, "", fmt.Errorf("%w: stat artifact directory %q: %w", errArtifactEphemeralRequired, cleaned, err)
 	}
 
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%w: artifact directory %q must not be a symlink", errArtifactEphemeralRequired, cleaned)
+		return nil, "", fmt.Errorf("%w: artifact directory %q must not be a symlink", errArtifactEphemeralRequired, cleaned)
 	}
 
 	if !info.IsDir() {
-		return fmt.Errorf("%w: artifact path %q is not a directory", errArtifactEphemeralRequired, cleaned)
+		return nil, "", fmt.Errorf("%w: artifact path %q is not a directory", errArtifactEphemeralRequired, cleaned)
 	}
 
 	resolved, err := filepath.EvalSymlinks(cleaned)
 	if err != nil {
-		return fmt.Errorf("%w: resolve artifact directory %q: %w", errArtifactEphemeralRequired, cleaned, err)
+		return nil, "", fmt.Errorf("%w: resolve artifact directory %q: %w", errArtifactEphemeralRequired, cleaned, err)
 	}
 
 	if resolved != cleaned {
-		return fmt.Errorf("%w: artifact directory %q contains symlink component (resolves to %q)", errArtifactEphemeralRequired, cleaned, resolved)
+		return nil, "", fmt.Errorf("%w: artifact directory %q contains symlink component (resolves to %q)", errArtifactEphemeralRequired, cleaned, resolved)
 	}
 
-	fd, err := syscall.Open(cleaned, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	// Pin the directory via *os.Root so all subsequent store operations remain
+	// confined to this exact directory handle.
+	root, err := os.OpenRoot(cleaned)
 	if err != nil {
-		return fmt.Errorf("%w: open artifact directory %q without following symlinks: %w", errArtifactEphemeralRequired, cleaned, err)
+		return nil, "", fmt.Errorf("%w: open artifact directory root %q: %w", errArtifactEphemeralRequired, cleaned, err)
 	}
 
-	defer func() { _ = syscall.Close(fd) }()
+	closeRoot := true
+
+	defer func() {
+		if closeRoot {
+			_ = root.Close()
+		}
+	}()
+
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: open pinned artifact directory %q: %w", errArtifactEphemeralRequired, cleaned, err)
+	}
+
+	defer func() { _ = dirFile.Close() }()
+
+	fd := int(dirFile.Fd())
 
 	var st syscall.Stat_t
 	if fstatErr := syscall.Fstat(fd, &st); fstatErr != nil {
-		return fmt.Errorf("%w: fstat artifact directory %q: %w", errArtifactEphemeralRequired, cleaned, fstatErr)
+		return nil, "", fmt.Errorf("%w: fstat artifact directory %q: %w", errArtifactEphemeralRequired, cleaned, fstatErr)
 	}
 
 	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
-		return fmt.Errorf("%w: opened artifact path %q is not a directory", errArtifactEphemeralRequired, cleaned)
+		return nil, "", fmt.Errorf("%w: opened artifact path %q is not a directory", errArtifactEphemeralRequired, cleaned)
 	}
 
-	if perm := st.Mode & 0o777; perm != 0o700 {
-		return fmt.Errorf("%w: artifact directory %q mode is %04o, want 0700", errArtifactEphemeralRequired, cleaned, perm)
+	// Re-verify non-symlink path identity against the pinned root FD to eliminate
+	// any symlink swap between the pre-open check and os.OpenRoot.
+	noFollowFD, err := syscall.Open(cleaned, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: open artifact directory %q without following symlinks: %w", errArtifactEphemeralRequired, cleaned, err)
+	}
+
+	var noFollowSt syscall.Stat_t
+	noFollowStatErr := syscall.Fstat(noFollowFD, &noFollowSt)
+	_ = syscall.Close(noFollowFD)
+
+	if noFollowStatErr != nil {
+		return nil, "", fmt.Errorf("%w: fstat non-symlink artifact directory %q: %w", errArtifactEphemeralRequired, cleaned, noFollowStatErr)
+	}
+
+	if noFollowSt.Dev != st.Dev || noFollowSt.Ino != st.Ino {
+		return nil, "", fmt.Errorf("%w: artifact directory %q changed during verification", errArtifactEphemeralRequired, cleaned)
+	}
+
+	resolvedAfter, err := filepath.EvalSymlinks(cleaned)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: resolve artifact directory %q after open: %w", errArtifactEphemeralRequired, cleaned, err)
+	}
+
+	if resolvedAfter != cleaned {
+		return nil, "", fmt.Errorf("%w: artifact directory %q contains symlink component (resolves to %q)", errArtifactEphemeralRequired, cleaned, resolvedAfter)
+	}
+
+	// Mask 0o7777 so setuid, setgid, and sticky bits are also rejected.
+	if perm := st.Mode & 0o7777; perm != 0o700 {
+		return nil, "", fmt.Errorf("%w: artifact directory %q mode is %04o, want 0700", errArtifactEphemeralRequired, cleaned, perm)
 	}
 
 	euid := os.Geteuid()
 	if euid < 0 || uint64(st.Uid) != uint64(euid) {
-		return fmt.Errorf("%w: artifact directory %q owner uid %d does not match effective uid %d", errArtifactEphemeralRequired, cleaned, st.Uid, euid)
+		return nil, "", fmt.Errorf("%w: artifact directory %q owner uid %d does not match effective uid %d", errArtifactEphemeralRequired, cleaned, st.Uid, euid)
 	}
 
 	var stfs syscall.Statfs_t
 	if statfsErr := syscall.Fstatfs(fd, &stfs); statfsErr != nil {
-		return fmt.Errorf("%w: fstatfs artifact directory %q: %w", errArtifactEphemeralRequired, cleaned, statfsErr)
+		return nil, "", fmt.Errorf("%w: fstatfs artifact directory %q: %w", errArtifactEphemeralRequired, cleaned, statfsErr)
 	}
 
 	if int64(stfs.Type) != tmpfsMagic {
-		return fmt.Errorf("%w: artifact directory %q is not on tmpfs (fs magic 0x%x)", errArtifactEphemeralRequired, cleaned, int64(stfs.Type))
+		return nil, "", fmt.Errorf("%w: artifact directory %q is not on tmpfs (fs magic 0x%x)", errArtifactEphemeralRequired, cleaned, int64(stfs.Type))
 	}
 
 	if stfs.Bsize <= 0 || stfs.Blocks == 0 {
-		return fmt.Errorf("%w: artifact directory %q tmpfs reports zero capacity", errArtifactEphemeralRequired, cleaned)
+		return nil, "", fmt.Errorf("%w: artifact directory %q tmpfs reports zero capacity", errArtifactEphemeralRequired, cleaned)
 	}
 
 	bsize := uint64(stfs.Bsize)
@@ -112,7 +172,7 @@ func verifyEphemeralTmpfsDir(dir string, minCapacityBytes int64) error {
 
 	if minCapacityBytes > 0 {
 		if totalBytes < uint64(minCapacityBytes) {
-			return fmt.Errorf(
+			return nil, "", fmt.Errorf(
 				"%w: artifact directory %q tmpfs capacity %d bytes is smaller than required %d bytes",
 				errArtifactEphemeralRequired,
 				cleaned,
@@ -121,32 +181,32 @@ func verifyEphemeralTmpfsDir(dir string, minCapacityBytes int64) error {
 			)
 		}
 	} else if stfs.Bavail == 0 {
-		return fmt.Errorf("%w: artifact directory %q tmpfs reports zero available space", errArtifactEphemeralRequired, cleaned)
+		return nil, "", fmt.Errorf("%w: artifact directory %q tmpfs reports zero available space", errArtifactEphemeralRequired, cleaned)
 	}
 
 	mountFile, err := os.Open(procSelfMountInfo)
 	if err != nil {
-		return fmt.Errorf("%w: open %s: %w", errArtifactEphemeralRequired, procSelfMountInfo, err)
+		return nil, "", fmt.Errorf("%w: open %s: %w", errArtifactEphemeralRequired, procSelfMountInfo, err)
 	}
 
 	defer func() { _ = mountFile.Close() }()
 
 	entry, found, err := parseMountInfoForPath(mountFile, cleaned)
 	if err != nil {
-		return fmt.Errorf("%w: parse %s: %w", errArtifactEphemeralRequired, procSelfMountInfo, err)
+		return nil, "", fmt.Errorf("%w: parse %s: %w", errArtifactEphemeralRequired, procSelfMountInfo, err)
 	}
 
 	if !found {
-		return fmt.Errorf("%w: no mountinfo entry found for %q", errArtifactEphemeralRequired, cleaned)
+		return nil, "", fmt.Errorf("%w: no mountinfo entry found for %q", errArtifactEphemeralRequired, cleaned)
 	}
 
 	if err := verifyMountInfoEntry(entry, cleaned); err != nil {
-		return err
+		return nil, "", err
 	}
 
 	wantDev := formatLinuxDev(uint64(st.Dev))
 	if entry.majorMinor != "" && entry.majorMinor != wantDev {
-		return fmt.Errorf(
+		return nil, "", fmt.Errorf(
 			"%w: artifact directory %q device %s does not match mountinfo device %s",
 			errArtifactEphemeralRequired,
 			cleaned,
@@ -155,7 +215,9 @@ func verifyEphemeralTmpfsDir(dir string, minCapacityBytes int64) error {
 		)
 	}
 
-	return nil
+	closeRoot = false
+
+	return root, cleaned, nil
 }
 
 // parseMountInfoForPath finds the active longest-prefix mount entry for target

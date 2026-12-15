@@ -59,22 +59,58 @@ type MCPCmd struct {
 	Serve MCPServeCmd `cmd:"" name:"serve" help:"Start the cloud-native Streamable HTTP MCP server"`
 }
 
+type decimalByteSize int64
+
+func (d *decimalByteSize) UnmarshalText(text []byte) error {
+	v, err := parseArtifactMaxTotalBytes(string(text))
+	if err != nil {
+		return err
+	}
+
+	*d = decimalByteSize(v)
+
+	return nil
+}
+
+func (d *decimalByteSize) Decode(ctx *kong.DecodeContext) error {
+	var raw string
+	if err := ctx.Scan.PopValueInto("bytes", &raw); err != nil {
+		return err
+	}
+
+	return d.UnmarshalText([]byte(raw))
+}
+
+func parseArtifactMaxTotalBytes(raw string) (int64, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil
+	}
+
+	v, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("must be a base-10 integer (got %q): %w", raw, err)
+	}
+
+	return v, nil
+}
+
 type MCPServeCmd struct {
-	Addr                      string `name:"addr" env:"WK_MCP_ADDR" help:"HTTP listen address" default:":8080"`
-	ResourceURL               string `name:"resource-url" env:"WK_MCP_RESOURCE_URL" help:"Canonical public MCP resource URL" default:"https://workit.automagik.si"`
-	BaseURL                   string `name:"base-url" env:"WK_MCP_BASE_URL" help:"Public base URL for OAuth endpoints and metadata (defaults to --resource-url)"`
-	Issuer                    string `name:"issuer" env:"WK_MCP_ISSUER" help:"Upstream Automagik ID OIDC issuer URL" default:"https://id.automagik.si/api/auth"`
-	DBPath                    string `name:"db-path" env:"WK_MCP_DB_PATH" help:"SQLite token store path (default: <config_dir>/mcp_tokens.db)"`
-	AllowedOrigins            string `name:"allowed-origins" env:"WK_MCP_ALLOWED_ORIGINS" help:"Comma-separated allowed browser Origin URLs"`
-	AppName                   string `name:"app-name" env:"WK_MCP_APP_NAME" help:"Application name shown on verification and legal pages" default:"Workit MCP"`
-	SupportEmail              string `name:"support-email" env:"WK_MCP_SUPPORT_EMAIL" help:"Support email shown on verification and legal pages" default:"support@automagik.dev"`
-	OperatorName              string `name:"operator-name" env:"WK_MCP_OPERATOR_NAME" help:"Operator name shown on verification and legal pages" default:"Automagik"`
-	UpstreamClientID          string `name:"upstream-client-id" env:"WK_MCP_WORKIT_CLIENT_ID" help:"Upstream Automagik ID OAuth client ID" default:"workit-mcp"`
-	UpstreamClientSecret      string `name:"upstream-client-secret" help:"Upstream Automagik ID OAuth client secret (overrides the WK_MCP_WORKIT_CLIENT_SECRET secret file and environment variable)"`
-	SecretsDir                string `name:"secrets-dir" env:"WK_MCP_SECRETS_DIR" help:"Directory holding one file per secret, named by its key; a present file wins over the environment variable of the same name" default:"/run/arca-secrets"`
-	ArtifactDir               string `name:"artifact-dir" env:"WK_ARTIFACT_DIR" help:"Directory for ephemeral MCP artifacts (default: sibling artifacts dir of --db-path, or temp dir for in-memory DB)"`
-	ArtifactMaxTotalBytes     int64  `name:"artifact-max-total-bytes" env:"WK_ARTIFACT_MAX_TOTAL_BYTES" help:"Global artifact store capacity budget in bytes across all tenants (0 uses default 96 MiB)" default:"0"`
-	RequireEphemeralArtifacts bool   `name:"require-ephemeral-artifacts" env:"WK_MCP_REQUIRE_EPHEMERAL_ARTIFACTS" help:"Require --artifact-dir/WK_ARTIFACT_DIR to be a pre-existing 0700 dedicated tmpfs mount with nodev,nosuid,noexec (Linux only)"`
+	Addr                      string          `name:"addr" env:"WK_MCP_ADDR" help:"HTTP listen address" default:":8080"`
+	ResourceURL               string          `name:"resource-url" env:"WK_MCP_RESOURCE_URL" help:"Canonical public MCP resource URL" default:"https://workit.automagik.si"`
+	BaseURL                   string          `name:"base-url" env:"WK_MCP_BASE_URL" help:"Public base URL for OAuth endpoints and metadata (defaults to --resource-url)"`
+	Issuer                    string          `name:"issuer" env:"WK_MCP_ISSUER" help:"Upstream Automagik ID OIDC issuer URL" default:"https://id.automagik.si/api/auth"`
+	DBPath                    string          `name:"db-path" env:"WK_MCP_DB_PATH" help:"SQLite token store path (default: <config_dir>/mcp_tokens.db)"`
+	AllowedOrigins            string          `name:"allowed-origins" env:"WK_MCP_ALLOWED_ORIGINS" help:"Comma-separated allowed browser Origin URLs"`
+	AppName                   string          `name:"app-name" env:"WK_MCP_APP_NAME" help:"Application name shown on verification and legal pages" default:"Workit MCP"`
+	SupportEmail              string          `name:"support-email" env:"WK_MCP_SUPPORT_EMAIL" help:"Support email shown on verification and legal pages" default:"support@automagik.dev"`
+	OperatorName              string          `name:"operator-name" env:"WK_MCP_OPERATOR_NAME" help:"Operator name shown on verification and legal pages" default:"Automagik"`
+	UpstreamClientID          string          `name:"upstream-client-id" env:"WK_MCP_WORKIT_CLIENT_ID" help:"Upstream Automagik ID OAuth client ID" default:"workit-mcp"`
+	UpstreamClientSecret      string          `name:"upstream-client-secret" help:"Upstream Automagik ID OAuth client secret (overrides the WK_MCP_WORKIT_CLIENT_SECRET secret file and environment variable)"`
+	SecretsDir                string          `name:"secrets-dir" env:"WK_MCP_SECRETS_DIR" help:"Directory holding one file per secret, named by its key; a present file wins over the environment variable of the same name" default:"/run/arca-secrets"`
+	ArtifactDir               string          `name:"artifact-dir" env:"WK_ARTIFACT_DIR" help:"Directory for ephemeral MCP artifacts (default: sibling artifacts dir of --db-path, or temp dir for in-memory DB)"`
+	ArtifactMaxTotalBytes     decimalByteSize `name:"artifact-max-total-bytes" env:"WK_ARTIFACT_MAX_TOTAL_BYTES" help:"Global artifact store capacity budget in bytes across all tenants (0 uses default 96 MiB)" default:"0"`
+	RequireEphemeralArtifacts bool            `name:"require-ephemeral-artifacts" env:"WK_MCP_REQUIRE_EPHEMERAL_ARTIFACTS" help:"Require --artifact-dir/WK_ARTIFACT_DIR to be a pre-existing 0700 dedicated tmpfs mount with nodev,nosuid,noexec (Linux only)"`
 
 	parsedByKong        bool
 	artifactDirFromFlag bool
@@ -117,27 +153,37 @@ func (c *MCPServeCmd) buildConfig(flags *RootFlags) (mcp.Config, string, error) 
 
 	dbPath := mcpFirstNonEmpty(c.DBPath, os.Getenv("WK_MCP_DB_PATH"))
 	if dbPath == "" {
-		dir, dirErr := config.EnsureDir()
+		dir, dirErr := config.Dir()
 		if dirErr != nil {
 			return mcp.Config{}, "", fmt.Errorf("resolve config dir for mcp token store: %w", dirErr)
 		}
 		dbPath = filepath.Join(dir, "mcp_tokens.db")
-	} else {
+	} else if !strings.HasPrefix(strings.TrimSpace(dbPath), "file:") {
 		expanded, expErr := config.ExpandPath(dbPath)
 		if expErr != nil {
 			return mcp.Config{}, "", fmt.Errorf("expand db-path: %w", expErr)
 		}
 		dbPath = expanded
-		if !isInMemorySQLitePath(dbPath) {
-			if mkErr := os.MkdirAll(filepath.Dir(dbPath), 0o700); mkErr != nil {
-				return mcp.Config{}, "", fmt.Errorf("ensure db-path dir: %w", mkErr)
-			}
-		}
 	}
 
-	artifactDir, _, artifactMaxTotalBytes, requireEphemeral, err := c.resolveArtifactSettings(dbPath)
+	diskDBPath, dbInMemory, dbErr := mcp.ResolveSQLiteDBPath(dbPath)
+	if dbErr != nil {
+		return mcp.Config{}, "", usagef("invalid --db-path %q: %w", dbPath, dbErr)
+	}
+
+	artifactDir, _, artifactMaxTotalBytes, requireEphemeral, err := c.resolveArtifactSettings(diskDBPath, dbInMemory)
 	if err != nil {
 		return mcp.Config{}, "", err
+	}
+
+	if requireEphemeral && !dbInMemory && diskDBPath != "" {
+		if pathsOverlapForEphemeralDB(artifactDir, diskDBPath) {
+			return mcp.Config{}, "", usagef(
+				"artifact_ephemeral_required: --db-path %q must not reside inside --artifact-dir %q when --require-ephemeral-artifacts is enabled",
+				diskDBPath,
+				artifactDir,
+			)
+		}
 	}
 
 	readOnly := flags != nil && flags.ReadOnly
@@ -168,11 +214,11 @@ func (c *MCPServeCmd) buildConfig(flags *RootFlags) (mcp.Config, string, error) 
 	return cfg, dbPath, nil
 }
 
-func (c *MCPServeCmd) resolveArtifactSettings(dbPath string) (string, string, int64, bool, error) {
-	maxTotalBytes := c.ArtifactMaxTotalBytes
+func (c *MCPServeCmd) resolveArtifactSettings(diskDBPath string, dbInMemory bool) (string, string, int64, bool, error) {
+	maxTotalBytes := int64(c.ArtifactMaxTotalBytes)
 	if !c.parsedByKong && maxTotalBytes == 0 {
 		if raw := strings.TrimSpace(os.Getenv("WK_ARTIFACT_MAX_TOTAL_BYTES")); raw != "" {
-			parsed, err := strconv.ParseInt(raw, 10, 64)
+			parsed, err := parseArtifactMaxTotalBytes(raw)
 			if err != nil {
 				return "", "", 0, false, usagef("invalid WK_ARTIFACT_MAX_TOTAL_BYTES %q: %w", raw, err)
 			}
@@ -250,21 +296,50 @@ func (c *MCPServeCmd) resolveArtifactSettings(dbPath string) (string, string, in
 		return "", "", 0, false, usagef("--require-ephemeral-artifacts requires an explicit --artifact-dir or WK_ARTIFACT_DIR")
 	}
 
-	if dbPath != "" && !isInMemorySQLitePath(dbPath) {
-		absDB, err := filepath.Abs(dbPath)
+	if !dbInMemory && diskDBPath != "" {
+		absDB, err := filepath.Abs(diskDBPath)
 		if err == nil {
 			return filepath.Clean(filepath.Join(filepath.Dir(absDB), "artifacts")), artifactDirSourceDBSibling, maxTotalBytes, false, nil
 		}
 
-		return filepath.Clean(filepath.Join(filepath.Dir(dbPath), "artifacts")), artifactDirSourceDBSibling, maxTotalBytes, false, nil
+		return filepath.Clean(filepath.Join(filepath.Dir(diskDBPath), "artifacts")), artifactDirSourceDBSibling, maxTotalBytes, false, nil
 	}
 
 	return "", artifactDirSourceTemp, maxTotalBytes, false, nil
 }
 
-func isInMemorySQLitePath(dbPath string) bool {
-	trimmed := strings.TrimSpace(dbPath)
-	return strings.EqualFold(trimmed, ":memory:") || strings.Contains(strings.ToLower(trimmed), "mode=memory")
+func pathsOverlapForEphemeralDB(artifactDir, dbDiskPath string) bool {
+	absArt := filepath.Clean(artifactDir)
+
+	absDB, err := filepath.Abs(dbDiskPath)
+	if err != nil {
+		absDB = filepath.Clean(dbDiskPath)
+	} else {
+		absDB = filepath.Clean(absDB)
+	}
+
+	absDBDir := filepath.Dir(absDB)
+
+	if isSubpathOrEqual(absArt, absDB) || isSubpathOrEqual(absArt, absDBDir) {
+		return true
+	}
+
+	evalArt, errArt := filepath.EvalSymlinks(absArt)
+	evalDBDir, errDB := filepath.EvalSymlinks(absDBDir)
+	if errArt == nil && errDB == nil && isSubpathOrEqual(filepath.Clean(evalArt), filepath.Clean(evalDBDir)) {
+		return true
+	}
+
+	return false
+}
+
+func isSubpathOrEqual(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 func (c *MCPServeCmd) resolveSecretsDir() (string, error) {
@@ -371,7 +446,12 @@ func (c *MCPServeCmd) Run(ctx context.Context, flags *RootFlags) error {
 		return err
 	}
 
-	_, artifactDirSource, _, _, err := c.resolveArtifactSettings(dbPath)
+	diskDBPath, dbInMemory, err := mcp.ResolveSQLiteDBPath(dbPath)
+	if err != nil {
+		return usagef("invalid --db-path %q: %w", dbPath, err)
+	}
+
+	_, artifactDirSource, _, _, err := c.resolveArtifactSettings(diskDBPath, dbInMemory)
 	if err != nil {
 		return err
 	}
@@ -395,6 +475,21 @@ func (c *MCPServeCmd) Run(ctx context.Context, flags *RootFlags) error {
 		"upstream_client_id":          cfg.UpstreamClientID,
 	}); dryRunErr != nil {
 		return dryRunErr
+	}
+
+	// Validate the required ephemeral artifact directory BEFORE creating any
+	// SQLite parent directories or opening SQLite so a rejected path never
+	// creates directories or touches durable database files.
+	if cfg.RequireEphemeralArtifacts {
+		if verifyErr := mcp.VerifyEphemeralArtifactDir(cfg.ArtifactDir, cfg.ArtifactMaxTotalBytes); verifyErr != nil {
+			return fmt.Errorf("init mcp server: %w", verifyErr)
+		}
+	}
+
+	if !dbInMemory && diskDBPath != "" {
+		if mkErr := os.MkdirAll(filepath.Dir(diskDBPath), 0o700); mkErr != nil {
+			return fmt.Errorf("ensure db-path dir: %w", mkErr)
+		}
 	}
 
 	store, err := mcp.NewSQLiteTokenStore(ctx, dbPath, cfg.MasterKey)

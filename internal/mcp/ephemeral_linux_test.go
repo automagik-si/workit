@@ -3,10 +3,12 @@
 package mcp
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -246,6 +248,24 @@ func TestVerifyEphemeralTmpfsDir_RejectsInvalidSymlinksAndNonTmpfs(t *testing.T)
 		}
 	})
 
+	t.Run("special mode bits (sticky/setgid) on 0700 directory rejected", func(t *testing.T) {
+		t.Parallel()
+
+		stickyDir := filepath.Join(base, "sticky-dir")
+		if err := os.MkdirAll(stickyDir, 0o700); err != nil {
+			t.Fatalf("mkdir stickyDir: %v", err)
+		}
+
+		if err := os.Chmod(stickyDir, 0o700|os.ModeSticky); err != nil {
+			t.Fatalf("chmod stickyDir: %v", err)
+		}
+
+		err := verifyEphemeralTmpfsDir(stickyDir, defaultArtifactMaxTotalBytes)
+		if !errors.Is(err, errArtifactEphemeralRequired) {
+			t.Fatalf("expected errArtifactEphemeralRequired for sticky 1700 dir, got %v", err)
+		}
+	})
+
 	t.Run("newArtifactStore RequireEphemeral fails closed without touching non-tmpfs dir", func(t *testing.T) {
 		t.Parallel()
 
@@ -280,4 +300,94 @@ func TestVerifyEphemeralTmpfsDir_RejectsInvalidSymlinksAndNonTmpfs(t *testing.T)
 			t.Fatalf("expected failed preflight to leave dir untouched, found %d entries", len(entries))
 		}
 	})
+}
+
+func TestArtifactStore_LinuxRootHandleDevInoLifecycle(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat dir: %v", err)
+	}
+
+	dirSt, ok := dirInfo.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("expected *syscall.Stat_t, got %T", dirInfo.Sys())
+	}
+
+	store, err := newArtifactStore(artifactStoreConfig{
+		Dir:          dir,
+		ReapInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("newArtifactStore: %v", err)
+	}
+
+	assertDevIno := func(stage string) {
+		t.Helper()
+
+		store.rootMu.RLock()
+		root := store.root
+		store.rootMu.RUnlock()
+
+		if root == nil {
+			t.Fatalf("%s: expected store.root != nil", stage)
+		}
+
+		rootInfo, statErr := root.Stat(".")
+		if statErr != nil {
+			t.Fatalf("%s: root.Stat(.): %v", stage, statErr)
+		}
+
+		rootSt, ok := rootInfo.Sys().(*syscall.Stat_t)
+		if !ok {
+			t.Fatalf("%s: expected *syscall.Stat_t, got %T", stage, rootInfo.Sys())
+		}
+
+		if rootSt.Dev != dirSt.Dev || rootSt.Ino != dirSt.Ino {
+			t.Fatalf("%s: root (Dev=%d, Ino=%d) != dir (Dev=%d, Ino=%d)", stage, rootSt.Dev, rootSt.Ino, dirSt.Dev, dirSt.Ino)
+		}
+	}
+
+	assertDevIno("init")
+
+	tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "linux-root"}
+
+	meta, err := store.Put(tenant, artifactPutParams{
+		Account:  "user@example.com",
+		Provider: ProviderGoogle,
+		Filename: "devino.bin",
+	}, 0, bytes.NewReader([]byte("linux-root-dev-ino")))
+	if err != nil {
+		_ = store.Close()
+
+		t.Fatalf("Put: %v", err)
+	}
+
+	assertDevIno("after Put")
+
+	_, _, rel, err := store.OpenVerified(tenant, meta.ID)
+	if err != nil {
+		_ = store.Close()
+
+		t.Fatalf("OpenVerified: %v", err)
+	}
+
+	assertDevIno("during OpenVerified")
+
+	rel()
+
+	if closeErr := store.Close(); closeErr != nil {
+		t.Fatalf("Close: %v", closeErr)
+	}
+
+	store.rootMu.RLock()
+	rootAfter := store.root
+	store.rootMu.RUnlock()
+
+	if rootAfter != nil {
+		t.Fatal("expected store.root == nil after Close")
+	}
 }

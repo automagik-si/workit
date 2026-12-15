@@ -892,7 +892,7 @@ func TestArtifactStore_OwnershipAndCollisionSafetyOnStartupAndClose(t *testing.T
 
 	trackedPath := filepath.Join(cleanDir, trackedMeta.ID+".bin")
 
-	leakedWorkDir, _, err := storeA.createWorkDir()
+	leakedWorkDir, _, _, err := storeA.createWorkDir()
 	if err != nil {
 		t.Fatalf("storeA createWorkDir: %v", err)
 	}
@@ -1654,13 +1654,14 @@ func TestArtifactStore_ConcurrentReservationsAndCapacityRecovery(t *testing.T) {
 	dir := t.TempDir()
 
 	store, err := newArtifactStore(artifactStoreConfig{
-		Dir:              dir,
-		TTL:              5 * time.Minute,
-		ReapInterval:     time.Hour,
-		MaxArtifactBytes: 500,
-		MaxTenantBytes:   globalCap,
-		MaxTotalBytes:    globalCap,
-		Now:              nowFn,
+		Dir:                dir,
+		TTL:                5 * time.Minute,
+		ReapInterval:       time.Hour,
+		MaxArtifactBytes:   500,
+		MaxTenantArtifacts: goroutines,
+		MaxTenantBytes:     chunkSize * (goroutines/tenantCount + 1),
+		MaxTotalBytes:      globalCap,
+		Now:                nowFn,
 	})
 	if err != nil {
 		t.Fatalf("newArtifactStore: %v", err)
@@ -1961,4 +1962,596 @@ func TestDOCXTrackReplace_RespectsGlobalCapacityReservation(t *testing.T) {
 	}
 
 	assertNoLeftoverTempOrWorkEntries(t, roomyDir)
+}
+
+func measureArtifactPayloadDiskBytes(dir string) int64 {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+
+	var total int64
+
+	for _, entry := range entries {
+		name := entry.Name()
+		fullPath := filepath.Join(dir, name)
+
+		if entry.IsDir() {
+			total += measureArtifactPayloadDiskBytes(fullPath)
+			continue
+		}
+
+		if name == artifactLockFilename || name == artifactMarkerFilename {
+			continue
+		}
+
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			continue
+		}
+
+		total += info.Size()
+	}
+
+	return total
+}
+
+func TestDOCXTrackReplace_GrowingEditNeverExceedsGlobalCapOnDisk(t *testing.T) {
+	t.Parallel()
+
+	contractBytes := buildTestContractDOCXBytes(t)
+	contractSize := int64(len(contractBytes))
+	globalCap := contractSize * 3
+	tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "docx-grow-tenant"}
+	claims := TokenClaims{Issuer: tenant.Issuer, Subject: tenant.Subject, Scopes: []string{scopeRead}}
+
+	dir := t.TempDir()
+
+	var peakBytes atomic.Int64
+	recordDiskUsage := func() {
+		used := measureArtifactPayloadDiskBytes(dir)
+
+		for {
+			prev := peakBytes.Load()
+			if used <= prev || peakBytes.CompareAndSwap(prev, used) {
+				break
+			}
+		}
+	}
+
+	store, err := newArtifactStore(artifactStoreConfig{
+		Dir:           dir,
+		MaxTotalBytes: globalCap,
+		ReapInterval:  time.Hour,
+		Now: func() time.Time {
+			recordDiskUsage()
+			return time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		},
+	})
+	if err != nil {
+		t.Fatalf("newArtifactStore: %v", err)
+	}
+
+	defer func() { _ = store.Close() }()
+
+	inputMeta, err := store.Put(tenant, artifactPutParams{
+		Account:  "legal@example.com",
+		Provider: ProviderGoogle,
+		Filename: "msa.docx",
+		MimeType: docxMimeType,
+	}, 0, bytes.NewReader(contractBytes))
+	if err != nil {
+		t.Fatalf("store.Put: %v", err)
+	}
+
+	var growthText strings.Builder
+	for i := range 2500 {
+		fmt.Fprintf(&growthText, "clause-expansion-%04d ", i)
+	}
+
+	editArgs, err := json.Marshal(map[string]any{
+		"artifact_id": inputMeta.ID,
+		"author":      "Counsel",
+		"edits": []map[string]any{
+			{
+				"old":            "Net 30 days",
+				"new":            growthText.String(),
+				"expected_count": 1,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal edit args: %v", err)
+	}
+
+	stopSampling := make(chan struct{})
+	samplerDone := make(chan struct{})
+
+	go func() {
+		defer close(samplerDone)
+
+		for {
+			recordDiskUsage()
+
+			select {
+			case <-stopSampling:
+				return
+			default:
+				runtime.Gosched()
+			}
+		}
+	}()
+
+	registry := &toolRegistry{artifacts: store}
+	_, trackErr := registry.toolDOCXTrackReplace(context.Background(), claims, editArgs)
+
+	close(stopSampling)
+	<-samplerDone
+
+	if !errors.Is(trackErr, errArtifactStoreFull) {
+		t.Fatalf("expected errArtifactStoreFull for growing DOCX edit past tight cap, got %v", trackErr)
+	}
+
+	if strings.Contains(trackErr.Error(), "capture baseline text") {
+		t.Fatalf("expected baseline snapshot to pass and growing edited save to hit cap, got %v", trackErr)
+	}
+
+	if peak := peakBytes.Load(); peak > globalCap {
+		t.Fatalf("peak on-disk bytes %d exceeded global cap %d", peak, globalCap)
+	}
+
+	committed, reserved, tenantResCount := artifactStoreAccounting(store)
+	if committed != contractSize || reserved != 0 || tenantResCount != 0 {
+		t.Fatalf("unexpected accounting after growing edit rejection: committed=%d want=%d reserved=%d tenantRes=%d", committed, contractSize, reserved, tenantResCount)
+	}
+
+	assertNoLeftoverTempOrWorkEntries(t, dir)
+
+	// Input artifact remains untouched and verified.
+	_, _, relOrig, err := store.OpenVerified(tenant, inputMeta.ID)
+	if err != nil {
+		t.Fatalf("OpenVerified original after growing edit rejection: %v", err)
+	}
+
+	relOrig()
+}
+
+type chmodAndFailReader struct {
+	payload []byte
+	offset  int
+	dir     string
+	failErr error
+}
+
+func (r *chmodAndFailReader) Read(p []byte) (int, error) {
+	if r.offset < len(r.payload) {
+		n := copy(p, r.payload[r.offset:])
+		r.offset += n
+
+		return n, nil
+	}
+
+	_ = os.Chmod(r.dir, 0o500)
+
+	return 0, r.failErr
+}
+
+func TestArtifactStore_FailedRemovalKeepsCapacityChargedUntilConfirmed(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0500 unlink denial test requires non-root POSIX environment")
+	}
+
+	t.Run("immediate purge failure keeps space charged until restored and retried", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+		store, err := newArtifactStore(artifactStoreConfig{
+			Dir:                dir,
+			MaxArtifactBytes:   16,
+			MaxTenantArtifacts: 1,
+			MaxTenantBytes:     4,
+			MaxTotalBytes:      4,
+			ReapInterval:       time.Hour,
+		})
+		if err != nil {
+			t.Fatalf("newArtifactStore: %v", err)
+		}
+
+		defer func() {
+			_ = os.Chmod(dir, 0o700)
+			_ = store.Close()
+		}()
+
+		tenantA := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "tenant-a"}
+		tenantB := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "tenant-b"}
+
+		meta, err := store.Put(tenantA, artifactPutParams{
+			Account:  "a@example.com",
+			Provider: ProviderGoogle,
+			Filename: "a.bin",
+		}, 0, bytes.NewReader([]byte("1234")))
+		if err != nil {
+			t.Fatalf("Put tenantA: %v", err)
+		}
+
+		artifactPath := filepath.Join(dir, meta.ID+".bin")
+
+		if chmodErr := os.Chmod(dir, 0o500); chmodErr != nil {
+			t.Fatalf("chmod 0500: %v", chmodErr)
+		}
+
+		if purged := store.PurgeAccount(tenantA, ProviderGoogle, "a@example.com"); purged != 1 {
+			t.Fatalf("PurgeAccount = %d, want 1", purged)
+		}
+
+		// File could not be unlinked; it MUST remain charged globally and for tenantA.
+		if _, statErr := os.Stat(artifactPath); statErr != nil {
+			t.Fatalf("expected file to remain on disk while dir is 0500, statErr=%v", statErr)
+		}
+
+		committed, reserved, _ := artifactStoreAccounting(store)
+		if committed != 4 || reserved != 0 {
+			t.Fatalf("expected committed=4 reserved=0 while unlink blocked, got committed=%d reserved=%d", committed, reserved)
+		}
+
+		if _, putErr := store.Put(tenantB, artifactPutParams{Filename: "b.bin"}, 0, bytes.NewReader([]byte("5678"))); !errors.Is(putErr, errArtifactStoreFull) {
+			t.Fatalf("expected errArtifactStoreFull while blocked removal stays charged, got %v", putErr)
+		}
+
+		if chmodErr := os.Chmod(dir, 0o700); chmodErr != nil {
+			t.Fatalf("restore chmod 0700: %v", chmodErr)
+		}
+
+		// Subsequent Put opportunistically retries pending removals and succeeds cleanly.
+		if _, putErr := store.Put(tenantB, artifactPutParams{Filename: "b.bin"}, 0, bytes.NewReader([]byte("5678"))); putErr != nil {
+			t.Fatalf("expected Put to succeed after restoring dir permissions, got %v", putErr)
+		}
+
+		if _, statErr := os.Stat(artifactPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected old artifact file unlinked on retry, statErr=%v", statErr)
+		}
+
+		committed, reserved, _ = artifactStoreAccounting(store)
+		if committed != 4 || reserved != 0 {
+			t.Fatalf("expected committed=4 reserved=0 after retry + new Put, got committed=%d reserved=%d", committed, reserved)
+		}
+	})
+
+	t.Run("final-reader release failure stays charged and repeated release is idempotent", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+		store, err := newArtifactStore(artifactStoreConfig{
+			Dir:                dir,
+			MaxArtifactBytes:   16,
+			MaxTenantArtifacts: 2,
+			MaxTenantBytes:     4,
+			MaxTotalBytes:      4,
+			ReapInterval:       time.Hour,
+		})
+		if err != nil {
+			t.Fatalf("newArtifactStore: %v", err)
+		}
+
+		defer func() {
+			_ = os.Chmod(dir, 0o700)
+			_ = store.Close()
+		}()
+
+		tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "tenant-reader"}
+		other := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "tenant-other"}
+
+		meta, err := store.Put(tenant, artifactPutParams{
+			Account:  "reader@example.com",
+			Provider: ProviderGoogle,
+			Filename: "held.bin",
+		}, 0, bytes.NewReader([]byte("abcd")))
+		if err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+
+		_, filePath, release, err := store.OpenVerified(tenant, meta.ID)
+		if err != nil {
+			t.Fatalf("OpenVerified: %v", err)
+		}
+
+		store.PurgeAccount(tenant, ProviderGoogle, "reader@example.com")
+
+		if chmodErr := os.Chmod(dir, 0o500); chmodErr != nil {
+			t.Fatalf("chmod 0500: %v", chmodErr)
+		}
+
+		// Final release attempts unlink, fails due to 0500, and keeps bytes charged.
+		release()
+		// Repeated release calls must be strictly idempotent.
+		release()
+		release()
+
+		if _, statErr := os.Stat(filePath); statErr != nil {
+			t.Fatalf("expected held file still on disk after failed unlink, statErr=%v", statErr)
+		}
+
+		committed, reserved, _ := artifactStoreAccounting(store)
+		if committed != 4 || reserved != 0 {
+			t.Fatalf("expected committed=4 reserved=0 after failed final release, got committed=%d reserved=%d", committed, reserved)
+		}
+
+		if _, putErr := store.Put(other, artifactPutParams{Filename: "blocked.bin"}, 0, bytes.NewReader([]byte("wxyz"))); !errors.Is(putErr, errArtifactStoreFull) {
+			t.Fatalf("expected errArtifactStoreFull while failed final release stays charged, got %v", putErr)
+		}
+
+		if chmodErr := os.Chmod(dir, 0o700); chmodErr != nil {
+			t.Fatalf("restore chmod 0700: %v", chmodErr)
+		}
+
+		if _, putErr := store.Put(other, artifactPutParams{Filename: "ok.bin"}, 0, bytes.NewReader([]byte("wxyz"))); putErr != nil {
+			t.Fatalf("expected Put to succeed after retry frees blocked file, got %v", putErr)
+		}
+
+		// Calling release again after recovery must never underflow counters.
+		release()
+
+		if _, statErr := os.Stat(filePath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected old held file removed after retry, statErr=%v", statErr)
+		}
+
+		committed, reserved, _ = artifactStoreAccounting(store)
+		if committed != 4 || reserved != 0 {
+			t.Fatalf("expected committed=4 reserved=0 after recovery and extra release, got committed=%d reserved=%d", committed, reserved)
+		}
+	})
+
+	t.Run("staging temp failed unlink stays reserved and Close surfaces persistent failure", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+		store, err := newArtifactStore(artifactStoreConfig{
+			Dir:              dir,
+			MaxArtifactBytes: 16,
+			MaxTenantBytes:   8,
+			MaxTotalBytes:    8,
+			ReapInterval:     time.Hour,
+		})
+		if err != nil {
+			t.Fatalf("newArtifactStore: %v", err)
+		}
+
+		tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "tenant-stage"}
+		other := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "tenant-other"}
+
+		_, putErr := store.Put(tenant, artifactPutParams{Filename: "broken.bin"}, 0, &chmodAndFailReader{
+			payload: []byte("1234"),
+			dir:     dir,
+			failErr: io.ErrUnexpectedEOF,
+		})
+		if !errors.Is(putErr, io.ErrUnexpectedEOF) {
+			t.Fatalf("expected io.ErrUnexpectedEOF, got %v", putErr)
+		}
+
+		committed, reserved, _ := artifactStoreAccounting(store)
+		if committed != 0 || reserved != 4 {
+			t.Fatalf("expected committed=0 reserved=4 while staging temp file cannot be unlinked, got committed=%d reserved=%d", committed, reserved)
+		}
+
+		if _, err := store.Put(other, artifactPutParams{Filename: "too-big.bin"}, 0, bytes.NewReader([]byte("12345"))); !errors.Is(err, errArtifactStoreFull) {
+			t.Fatalf("expected errArtifactStoreFull while leaked temp file holds 4 of 8 bytes, got %v", err)
+		}
+
+		// Persistent removal failure must be surfaced cleanly by Close().
+		closeErr := store.Close()
+		if closeErr == nil {
+			t.Fatal("expected Close() to return error when pending staging file cannot be unlinked")
+		}
+	})
+}
+
+func TestArtifactStore_HeldReaderCountsAgainstTenantQuotaAcrossPurgeAndExpiry(t *testing.T) {
+	t.Parallel()
+
+	var clockMu sync.Mutex
+	clock := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+
+		return clock
+	}
+
+	dir := t.TempDir()
+
+	store, err := newArtifactStore(artifactStoreConfig{
+		Dir:                dir,
+		TTL:                5 * time.Minute,
+		ReapInterval:       time.Hour,
+		MaxArtifactBytes:   8,
+		MaxTenantArtifacts: 1,
+		MaxTenantBytes:     4,
+		MaxTotalBytes:      8,
+		Now:                nowFn,
+	})
+	if err != nil {
+		t.Fatalf("newArtifactStore: %v", err)
+	}
+
+	defer func() { _ = store.Close() }()
+
+	tenantA := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "tenant-a"}
+	tenantB := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "tenant-b"}
+
+	// 1. Held reader across PurgeAccount stays counted against tenant bytes & file count.
+	meta1, err := store.Put(tenantA, artifactPutParams{
+		Account:  "a@example.com",
+		Provider: ProviderGoogle,
+		Filename: "one.bin",
+	}, 0, bytes.NewReader([]byte("1234")))
+	if err != nil {
+		t.Fatalf("Put meta1: %v", err)
+	}
+
+	_, path1, rel1, err := store.OpenVerified(tenantA, meta1.ID)
+	if err != nil {
+		t.Fatalf("OpenVerified meta1: %v", err)
+	}
+
+	if purged := store.PurgeAccount(tenantA, ProviderGoogle, "a@example.com"); purged != 1 {
+		rel1()
+		t.Fatalf("PurgeAccount = %d, want 1", purged)
+	}
+
+	genAfterPurge := store.CaptureGeneration(tenantA, ProviderGoogle, "a@example.com")
+
+	if _, putErr := store.Put(tenantA, artifactPutParams{
+		Account:  "a@example.com",
+		Provider: ProviderGoogle,
+		Filename: "two.bin",
+	}, genAfterPurge, bytes.NewReader([]byte("5678"))); !errors.Is(putErr, errArtifactQuotaExceeded) {
+		rel1()
+		t.Fatalf("expected errArtifactQuotaExceeded for same-tenant Put while purged file is still held, got %v", putErr)
+	}
+
+	// Another tenant can still use the remaining 4 bytes of global capacity.
+	metaB, err := store.Put(tenantB, artifactPutParams{
+		Account:  "b@example.com",
+		Provider: ProviderGoogle,
+		Filename: "b.bin",
+	}, 0, bytes.NewReader([]byte("bbbb")))
+	if err != nil {
+		rel1()
+		t.Fatalf("Put tenantB: %v", err)
+	}
+
+	// Release twice -> file unlinks and tenantA quota decrements exactly once.
+	rel1()
+	rel1()
+
+	if _, statErr := os.Stat(path1); !os.IsNotExist(statErr) {
+		t.Fatalf("expected path1 unlinked after release, statErr=%v", statErr)
+	}
+
+	meta2, err := store.Put(tenantA, artifactPutParams{
+		Account:  "a@example.com",
+		Provider: ProviderGoogle,
+		Filename: "two.bin",
+	}, genAfterPurge, bytes.NewReader([]byte("5678")))
+	if err != nil {
+		t.Fatalf("expected tenantA Put to succeed after release+unlink, got %v", err)
+	}
+
+	// 2. Held reader across TTL expiry stays counted against tenant count (even for a 0-byte Put) and bytes.
+	_, path2, rel2, err := store.OpenVerified(tenantA, meta2.ID)
+	if err != nil {
+		t.Fatalf("OpenVerified meta2: %v", err)
+	}
+
+	// Purge tenantB so global capacity is free, isolating tenantA quota.
+	store.PurgeAccount(tenantB, ProviderGoogle, metaB.Account)
+
+	clockMu.Lock()
+	clock = clock.Add(10 * time.Minute)
+
+	clockMu.Unlock()
+
+	if _, putErr := store.Put(tenantA, artifactPutParams{
+		Account:  "a@example.com",
+		Provider: ProviderGoogle,
+		Filename: "zero.bin",
+	}, genAfterPurge, bytes.NewReader(nil)); !errors.Is(putErr, errArtifactQuotaExceeded) {
+		rel2()
+		t.Fatalf("expected errArtifactQuotaExceeded (tenant file count) while expired file is still held, got %v", putErr)
+	}
+
+	rel2()
+	rel2()
+
+	if _, statErr := os.Stat(path2); !os.IsNotExist(statErr) {
+		t.Fatalf("expected path2 unlinked after release, statErr=%v", statErr)
+	}
+
+	if _, putErr := store.Put(tenantA, artifactPutParams{
+		Account:  "a@example.com",
+		Provider: ProviderGoogle,
+		Filename: "three.bin",
+	}, genAfterPurge, bytes.NewReader([]byte("9012"))); putErr != nil {
+		t.Fatalf("expected tenantA Put to succeed after expired held file released, got %v", putErr)
+	}
+}
+
+func TestArtifactStore_RetainsVerifiedRootHandleLifecycle(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat dir: %v", err)
+	}
+
+	store, err := newArtifactStore(artifactStoreConfig{
+		Dir:          dir,
+		ReapInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("newArtifactStore: %v", err)
+	}
+
+	assertRootMatches := func(stage string) {
+		t.Helper()
+
+		store.rootMu.RLock()
+		root := store.root
+		store.rootMu.RUnlock()
+
+		if root == nil {
+			t.Fatalf("%s: expected store.root != nil", stage)
+		}
+
+		rootInfo, statErr := root.Stat(".")
+		if statErr != nil {
+			t.Fatalf("%s: root.Stat(.): %v", stage, statErr)
+		}
+
+		if !os.SameFile(dirInfo, rootInfo) {
+			t.Fatalf("%s: root handle does not match verified artifact dir", stage)
+		}
+	}
+
+	assertRootMatches("after init")
+
+	tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "root-lifecycle"}
+
+	meta, err := store.Put(tenant, artifactPutParams{
+		Account:  "user@example.com",
+		Provider: ProviderGoogle,
+		Filename: "pinned.bin",
+	}, 0, bytes.NewReader([]byte("pinned-root-data")))
+	if err != nil {
+		_ = store.Close()
+
+		t.Fatalf("Put: %v", err)
+	}
+
+	assertRootMatches("after Put")
+
+	_, _, release, err := store.OpenVerified(tenant, meta.ID)
+	if err != nil {
+		_ = store.Close()
+
+		t.Fatalf("OpenVerified: %v", err)
+	}
+
+	assertRootMatches("during OpenVerified")
+
+	release()
+
+	if closeErr := store.Close(); closeErr != nil {
+		t.Fatalf("Close: %v", closeErr)
+	}
+
+	store.rootMu.RLock()
+	rootAfterClose := store.root
+	store.rootMu.RUnlock()
+
+	if rootAfterClose != nil {
+		t.Fatal("expected store.root == nil after Close")
+	}
 }

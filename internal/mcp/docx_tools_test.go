@@ -1868,3 +1868,29 @@ func TestDOCXTrackReplace_MixedRunsWhitespaceBudgetAndPointerNew(t *testing.T) {
 		t.Fatalf("expected actual_count:262144 preflight rejection, got isErr=%v text=%q", isErr, largeMismatchText)
 	}
 }
+
+func copyFilePrivate(srcPath, dstPath string) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return fmt.Errorf("open source file: %w", err)
+	}
+	defer src.Close()
+
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("create destination file: %w", err)
+	}
+
+	_, copyErr := io.Copy(dst, src)
+	closeErr := dst.Close()
+
+	if copyErr != nil {
+		return fmt.Errorf("copy file bytes: %w", copyErr)
+	}
+
+	if closeErr != nil {
+		return fmt.Errorf("close destination file: %w", closeErr)
+	}
+
+	return nil
+}
