@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ed25519"
@@ -15,12 +16,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/automagik-si/workit/internal/grantclient"
+	"github.com/automagik-si/workit/internal/grantseal"
 )
 
 var errSimulatedSQLiteIO = errors.New("simulated sqlite disk I/O error")
@@ -3235,6 +3240,59 @@ func runConnectionConsentFlow(
 	return cbRec, state
 }
 
+func prepareConnectionBeginPost(
+	ctx context.Context,
+	t *testing.T,
+	srv *Server,
+	provider Provider,
+	authURL string,
+) *http.Request {
+	t.Helper()
+
+	u, err := url.Parse(authURL)
+	if err != nil {
+		t.Fatalf("parse auth url: %v", err)
+	}
+
+	getReq := httptest.NewRequestWithContext(ctx, http.MethodGet, u.RequestURI(), nil)
+	getRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(getRec, getReq)
+
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("begin GET HTTP %d, want 200", getRec.Code)
+	}
+
+	resp := getRec.Result()
+	defer func() { _ = resp.Body.Close() }()
+
+	var bindCookie, csrfCookie *http.Cookie
+
+	for _, c := range resp.Cookies() {
+		switch c.Name {
+		case connBindCookieName:
+			bindCookie = c
+		case connCSRFCookieName:
+			csrfCookie = c
+		}
+	}
+
+	if bindCookie == nil || csrfCookie == nil {
+		t.Fatalf("missing bind/csrf cookies from begin GET")
+	}
+
+	form := url.Values{
+		"ticket":     {u.Query().Get("ticket")},
+		"csrf_token": {csrfCookie.Value},
+		"decision":   {"approve"},
+	}
+	postReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/connections/"+string(provider)+"/begin", strings.NewReader(form.Encode()))
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postReq.AddCookie(bindCookie)
+	postReq.AddCookie(csrfCookie)
+
+	return postReq
+}
+
 type countingTokenStore struct {
 	ProviderTokenStore
 	GrantStore
@@ -4564,5 +4622,5595 @@ func TestSecurityMutation_22_CustodyModeIsolationAndGrantHeads(t *testing.T) {
 				t.Fatalf("SealedOnly DELETE legacy shared row = %d (%s), want 204", delLegacy.Code, delLegacy.Body.String())
 			}
 		})
+	}
+}
+
+type testClientSeedStore struct {
+	mu       sync.Mutex
+	osBacked bool
+	items    map[string][]byte
+}
+
+func newTestOSClientSeedStore() *testClientSeedStore {
+	return &testClientSeedStore{osBacked: true, items: make(map[string][]byte)}
+}
+
+func (s *testClientSeedStore) IsOSBacked() bool    { return s.osBacked }
+func (s *testClientSeedStore) BackendName() string { return "test-os-keyring" }
+
+func (s *testClientSeedStore) PutSeed(key string, seed32 []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !s.osBacked {
+		return grantclient.ErrUnsupportedSecretStore
+	}
+
+	s.items[key] = bytes.Clone(seed32)
+
+	return nil
+}
+
+func (s *testClientSeedStore) GetSeed(key string) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !s.osBacked {
+		return nil, grantclient.ErrUnsupportedSecretStore
+	}
+
+	v, ok := s.items[key]
+	if !ok {
+		return nil, grantclient.ErrRecordNotFound
+	}
+
+	return bytes.Clone(v), nil
+}
+
+func (s *testClientSeedStore) DeleteSeed(key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	delete(s.items, key)
+
+	return nil
+}
+
+var (
+	errTestCustodyHTTP        = errors.New("test custody http failure")
+	errTestAckDropped         = errors.New("simulated dropped HTTP 200 after server ACK commit")
+	errTestPreDispatchAckLoss = errors.New("simulated HTTP loss before server receives ACK")
+	errTestStoreFault         = errors.New("simulated grant store fault")
+)
+
+type inProcessCustodyAPI struct {
+	mu             sync.RWMutex
+	srv            *Server
+	bearer         string
+	onBeforeAck    func(req grantclient.AckRequest)
+	onBeforeAckErr func(req grantclient.AckRequest) error
+	onAfterAck     func(req grantclient.AckRequest) error
+	corruptUseSig  bool
+}
+
+func (a *inProcessCustodyAPI) setServer(srv *Server) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.srv = srv
+}
+
+func (a *inProcessCustodyAPI) server() *Server {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+
+	return a.srv
+}
+
+func (a *inProcessCustodyAPI) doJSON(ctx context.Context, method, path string, in any) *httptest.ResponseRecorder {
+	var bodyReader *bytes.Reader
+
+	if in != nil {
+		raw, _ := json.Marshal(in)
+		bodyReader = bytes.NewReader(raw)
+	} else {
+		bodyReader = bytes.NewReader(nil)
+	}
+
+	req := httptest.NewRequestWithContext(ctx, method, path, bodyReader)
+	req.Header.Set("Authorization", "Bearer "+a.bearer)
+	req.Header.Set("Accept", "application/json")
+
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	rec := httptest.NewRecorder()
+	a.server().Handler().ServeHTTP(rec, req)
+
+	return rec
+}
+
+func (a *inProcessCustodyAPI) StartClientCustody(ctx context.Context, req grantclient.StartRequest) (grantclient.StartResponse, error) {
+	rec := a.doJSON(ctx, http.MethodPost, "/custody/v1/start", custodyStartHTTPRequest{
+		Mode:           req.Mode,
+		Provider:       req.Provider,
+		Services:       req.Services,
+		Readonly:       req.Readonly,
+		OwnerPublicKey: encodeCanonicalBase64URL(req.OwnerPublicKey),
+	})
+	if rec.Code != http.StatusOK {
+		return grantclient.StartResponse{}, fmt.Errorf("%w: start HTTP %d: %s", errTestCustodyHTTP, rec.Code, rec.Body.String())
+	}
+
+	var wire custodyStartHTTPResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &wire); err != nil {
+		return grantclient.StartResponse{}, fmt.Errorf("decode start response: %w", err)
+	}
+
+	grantID, _ := decodeCanonicalBase64URL(wire.GrantID, grantIDLen)
+	claimTok, _ := decodeCanonicalBase64URL(wire.ClaimSecret, claimSecretBytes)
+
+	return grantclient.StartResponse{
+		GrantID:      grantID,
+		AuthorizeURL: wire.AuthorizeURL,
+		ExpiresAt:    wire.ExpiresAt,
+		ClaimSecret:  claimTok,
+		Scopes:       wire.Scopes,
+	}, nil
+}
+
+func (a *inProcessCustodyAPI) ClaimClientCustody(ctx context.Context, req grantclient.ClaimRequest) (grantclient.ClaimResponse, bool, error) {
+	rec := a.doJSON(ctx, http.MethodPost, "/custody/v1/claim", custodyClaimHTTPRequest{
+		GrantID:     encodeCanonicalBase64URL(req.GrantID),
+		ClaimSecret: encodeCanonicalBase64URL(req.ClaimSecret),
+	})
+
+	switch rec.Code {
+	case http.StatusAccepted:
+		return grantclient.ClaimResponse{GrantID: bytes.Clone(req.GrantID)}, true, nil
+	case http.StatusGone:
+		return grantclient.ClaimResponse{}, false, grantclient.ErrClaimGone
+	case http.StatusOK:
+		var wire custodyClaimReadyHTTPResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &wire); err != nil {
+			return grantclient.ClaimResponse{}, false, fmt.Errorf("decode claim response: %w", err)
+		}
+
+		gid, _ := decodeCanonicalBase64URL(wire.GrantID, grantIDLen)
+		blob, _ := decodeCanonicalBase64URLRange(wire.Blob, 1, grantseal.MaxSealedGrantBlobBytes)
+		sid, _ := decodeCanonicalBase64URLRange(wire.SignerID, 1, grantseal.MaxSignerIDBytes)
+		sig, _ := decodeCanonicalBase64URL(wire.Receipt, grantseal.SignatureSize)
+
+		return grantclient.ClaimResponse{
+			GrantID:    gid,
+			Generation: uint64(wire.Generation),
+			Blob:       blob,
+			SignerID:   sid,
+			Receipt:    sig,
+			ExpiresAt:  wire.ExpiresAt,
+		}, false, nil
+	default:
+		return grantclient.ClaimResponse{}, false, fmt.Errorf("%w: claim HTTP %d: %s", errTestCustodyHTTP, rec.Code, rec.Body.String())
+	}
+}
+
+func (a *inProcessCustodyAPI) AckClientCustody(ctx context.Context, req grantclient.AckRequest) (grantclient.AckResponse, error) {
+	if a.onBeforeAck != nil {
+		a.onBeforeAck(req)
+	}
+
+	if a.onBeforeAckErr != nil {
+		if preErr := a.onBeforeAckErr(req); preErr != nil {
+			return grantclient.AckResponse{}, preErr
+		}
+	}
+
+	wireReq := custodyAckHTTPRequest{
+		GrantID:     encodeCanonicalBase64URL(req.GrantID),
+		Generation:  int64(req.Generation),
+		BlobHash:    encodeCanonicalBase64URL(req.BlobHash),
+		BindingHash: encodeCanonicalBase64URL(req.BindingHash),
+		OfferID:     req.OfferID,
+	}
+	if len(req.ClaimSecret) > 0 {
+		wireReq.ClaimSecret = encodeCanonicalBase64URL(req.ClaimSecret)
+	}
+
+	if len(req.GuestFrame) > 0 {
+		wireReq.GuestFrame = encodeCanonicalBase64URL(req.GuestFrame)
+	}
+
+	rec := a.doJSON(ctx, http.MethodPost, "/custody/v1/ack", wireReq)
+	if rec.Code == http.StatusConflict && strings.Contains(rec.Body.String(), errCodeRecoveryOfferRequired) {
+		return grantclient.AckResponse{}, grantclient.ErrRecoveryOfferRequired
+	}
+
+	if rec.Code != http.StatusOK {
+		return grantclient.AckResponse{}, fmt.Errorf("%w: ack HTTP %d: %s", errTestCustodyHTTP, rec.Code, rec.Body.String())
+	}
+
+	if a.onAfterAck != nil {
+		if dropErr := a.onAfterAck(req); dropErr != nil {
+			return grantclient.AckResponse{}, dropErr
+		}
+	}
+
+	var wire custodyAckHTTPResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &wire); err != nil {
+		return grantclient.AckResponse{}, fmt.Errorf("decode ack response: %w", err)
+	}
+
+	gid, _ := decodeCanonicalBase64URL(wire.GrantID, grantIDLen)
+
+	resp := grantclient.AckResponse{
+		GrantID:     gid,
+		Generation:  uint64(wire.Generation),
+		State:       string(wire.State),
+		Revision:    wire.Revision,
+		ExpiresAt:   wire.ExpiresAt,
+		WorkitGrant: wire.WorkitGrant,
+	}
+	if wire.WorkitGrantExpiresAt != nil {
+		resp.WorkitGrantExpiresAt = *wire.WorkitGrantExpiresAt
+	}
+
+	return resp, nil
+}
+
+func (a *inProcessCustodyAPI) OfferClientCustody(ctx context.Context, req grantclient.OfferRequest) (grantclient.OfferResponse, error) {
+	rec := a.doJSON(ctx, http.MethodPost, "/custody/v1/offer", custodyOfferHTTPRequest{
+		Blob:           encodeCanonicalBase64URL(req.Blob),
+		SignerID:       encodeCanonicalBase64URL(req.SignerID),
+		Receipt:        encodeCanonicalBase64URL(req.Receipt),
+		OwnerPublicKey: encodeCanonicalBase64URL(req.OwnerPublicKey),
+		Proposal: custodyProposalHTTP{
+			Action:              req.Proposal.Action,
+			ClientID:            req.Proposal.ClientID,
+			SID:                 req.Proposal.SID,
+			AllowedOps:          req.Proposal.AllowedOps,
+			ResourceConstraints: req.Proposal.ResourceConstraints,
+			MaxCalls:            req.Proposal.MaxCalls,
+			Deadline:            req.Proposal.Deadline,
+			RequestHash:         encodeCanonicalBase64URL(req.Proposal.RequestHash[:]),
+		},
+	})
+	if rec.Code != http.StatusOK {
+		return grantclient.OfferResponse{}, fmt.Errorf("%w: offer HTTP %d: %s", errTestCustodyHTTP, rec.Code, rec.Body.String())
+	}
+
+	var wire custodyOfferHTTPResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &wire); err != nil {
+		return grantclient.OfferResponse{}, fmt.Errorf("decode offer response: %w", err)
+	}
+
+	bootID, _ := decodeCanonicalBase64URL(wire.BootID, grantseal.IDSize)
+	challenge, _ := decodeCanonicalBase64URL(wire.Challenge, grantseal.ChallengeSize)
+	guestPub, _ := decodeCanonicalBase64URL(wire.GuestPublicKey, grantseal.PublicKeySize)
+	sid, _ := decodeCanonicalBase64URLRange(wire.SignerID, 1, grantseal.MaxSignerIDBytes)
+	sig, _ := decodeCanonicalBase64URL(wire.OfferSignature, grantseal.SignatureSize)
+
+	if a.corruptUseSig {
+		sig[0] ^= 0xff
+	}
+
+	var replTok []byte
+	if wire.ReplacementClaimSecret != "" {
+		replTok, _ = decodeCanonicalBase64URL(wire.ReplacementClaimSecret, claimSecretBytes)
+	}
+
+	return grantclient.OfferResponse{
+		OfferID:                wire.OfferID,
+		BootID:                 bootID,
+		Challenge:              challenge,
+		GuestPublicKey:         guestPub,
+		OfferExpiry:            wire.OfferExpiry,
+		SignerID:               sid,
+		OfferSignature:         sig,
+		ReplacementClaimSecret: replTok,
+	}, nil
+}
+
+func (a *inProcessCustodyAPI) UseClientCustody(ctx context.Context, req grantclient.UseRequest) (grantclient.UseResponse, error) {
+	rec := a.doJSON(ctx, http.MethodPost, "/custody/v1/use", custodyUseHTTPRequest{
+		OfferID:    req.OfferID,
+		GuestFrame: encodeCanonicalBase64URL(req.GuestFrame),
+	})
+	if rec.Code != http.StatusOK {
+		return grantclient.UseResponse{}, fmt.Errorf("%w: use HTTP %d: %s", errTestCustodyHTTP, rec.Code, rec.Body.String())
+	}
+
+	var wire custodyUseHTTPResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &wire); err != nil {
+		return grantclient.UseResponse{}, fmt.Errorf("decode use response: %w", err)
+	}
+
+	if !wire.ReplacementRequired {
+		return grantclient.UseResponse{
+			ReplacementRequired: false,
+			WorkitGrant:         wire.WorkitGrant,
+			ExpiresAt:           wire.ExpiresAt,
+		}, nil
+	}
+
+	gid, _ := decodeCanonicalBase64URL(wire.GrantID, grantIDLen)
+	blob, _ := decodeCanonicalBase64URLRange(wire.Blob, 1, grantseal.MaxSealedGrantBlobBytes)
+	sid, _ := decodeCanonicalBase64URLRange(wire.SignerID, 1, grantseal.MaxSignerIDBytes)
+	sig, _ := decodeCanonicalBase64URL(wire.Receipt, grantseal.SignatureSize)
+
+	return grantclient.UseResponse{
+		ReplacementRequired: true,
+		ExpiresAt:           wire.ExpiresAt,
+		GrantID:             gid,
+		Generation:          uint64(wire.Generation),
+		Blob:                blob,
+		SignerID:            sid,
+		Receipt:             sig,
+	}, nil
+}
+
+func (a *inProcessCustodyAPI) DeleteClientCustodyGrant(ctx context.Context, grantID []byte) error {
+	rec := a.doJSON(ctx, http.MethodDelete, "/custody/v1/grants/"+encodeCanonicalBase64URL(grantID), nil)
+	if rec.Code == http.StatusNoContent {
+		return nil
+	}
+
+	if rec.Code == http.StatusNotFound {
+		var errPayload struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(rec.Body.Bytes(), &errPayload) == nil && errPayload.Error == errCodeGrantNotFound {
+			return grantclient.ErrGrantNotFound
+		}
+	}
+
+	return fmt.Errorf("%w: delete HTTP %d: %s", errTestCustodyHTTP, rec.Code, rec.Body.String())
+}
+
+func (a *inProcessCustodyAPI) ExecuteMCPWithGrant(ctx context.Context, sessionID string, mcpBody []byte, workitGrant string) (grantclient.MCPExecutionResponse, error) {
+	sid := sessionID
+	if sid == "" {
+		initReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}`))
+		initReq.Header.Set("Authorization", "Bearer "+a.bearer)
+		initReq.Header.Set("Content-Type", "application/json")
+		initReq.Header.Set("Accept", "application/json")
+		initRec := httptest.NewRecorder()
+		a.server().Handler().ServeHTTP(initRec, initReq)
+
+		if initRec.Code != http.StatusOK {
+			return grantclient.MCPExecutionResponse{}, fmt.Errorf("%w: mcp init HTTP %d", errTestCustodyHTTP, initRec.Code)
+		}
+
+		sid = initRec.Header().Get(headerMCPSessionID)
+	}
+
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", bytes.NewReader(mcpBody))
+	req.Header.Set("Authorization", "Bearer "+a.bearer)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set(headerMCPSessionID, sid)
+	req.Header.Set(headerWorkitGrant, workitGrant)
+
+	rec := httptest.NewRecorder()
+	a.server().Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		return grantclient.MCPExecutionResponse{}, fmt.Errorf("%w: mcp post HTTP %d: %s", errTestCustodyHTTP, rec.Code, rec.Body.String())
+	}
+
+	return grantclient.MCPExecutionResponse{SessionID: sid, Body: bytes.Clone(rec.Body.Bytes())}, nil
+}
+
+// TestSecurityMutation_23_ClientCustodyEndToEndAndCrashSafety implements
+// Blue-Team Case 23: full Tier 1A client-custody lifecycle, trust-set & receipt/offer
+// verification, exact POST body hash binding on Workit-Grant, single-use handle replay
+// rejection, wrong tenant/session rejection, lost/idempotent ACK, crash at every
+// transition (pending, exchanging -> boot -> locked, replacement staged -> restart recovery ACK),
+// concurrent client serialization, Google read via POST /mcp, and offline SQLite + KEK capture audit.
+func TestSecurityMutation_23_ClientCustodyEndToEndAndCrashSafety(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	masterKey := testFixedBytes(0x61, masterKeyLen)
+	brokerKey := ed25519.NewKeyFromSeed(testFixedBytes(0x62, ed25519.SeedSize))
+	guestPriv, guestPub, guestID := newTestGuestIdentity(0x63)
+
+	aliceTenant := TenantKey{Issuer: "https://id.example.test", Subject: "alice-t1a"}
+	bobTenant := TenantKey{Issuer: "https://id.example.test", Subject: "bob-t1a"}
+	now := time.Date(2026, 12, 15, 15, 0, 0, 0, time.UTC)
+
+	const (
+		sealedGoogleRefresh1 = "rt-aaaa-1111"
+		sealedGoogleRefresh2 = "rt-aaaa-2222"
+		sharedControlRefresh = "rt-bbbb-1111"
+	)
+
+	backends := []struct {
+		name     string
+		isSQLite bool
+	}{
+		{name: "memory", isSQLite: false},
+		{name: "sqlite", isSQLite: true},
+	}
+
+	for _, backend := range backends {
+		t.Run(backend.name, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				googleAPICalls  atomic.Int64
+				rotateNext      atomic.Bool
+				failRefreshNext atomic.Bool
+			)
+
+			mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/google/token":
+					_ = r.ParseForm()
+					if r.Form.Get("grant_type") == "refresh_token" {
+						if failRefreshNext.Swap(false) {
+							w.WriteHeader(http.StatusBadRequest)
+							_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+
+							return
+						}
+
+						resp := map[string]any{
+							"access_token": "at-aaaa-1",
+							"token_type":   "Bearer",
+							"expires_in":   3600,
+							"scope":        "openid email https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.readonly",
+						}
+						if rotateNext.Swap(false) {
+							resp["refresh_token"] = sealedGoogleRefresh2
+						}
+
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(resp)
+
+						return
+					}
+
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"access_token":  "at-aaaa-0",
+						"refresh_token": sealedGoogleRefresh1,
+						"token_type":    "Bearer",
+						"expires_in":    3600,
+						"scope":         "openid email https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.readonly",
+					})
+
+				case r.URL.Path == "/google/userinfo":
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"email": "alice-sealed@example.test"})
+
+				case strings.Contains(r.URL.Path, "/gmail/v1/users/me/messages"):
+					googleAPICalls.Add(1)
+
+					if r.Header.Get(headerWorkitGrant) != "" {
+						t.Error("Workit-Grant header leaked to outgoing Google API request")
+					}
+
+					if r.Header.Get("Authorization") != "Bearer at-aaaa-1" {
+						t.Errorf("unexpected outgoing Google auth header: %q", r.Header.Get("Authorization"))
+						w.WriteHeader(http.StatusUnauthorized)
+
+						return
+					}
+
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"messages": []map[string]string{{"id": "msg-aaa-1", "threadId": "thr-aaa-1"}},
+					})
+
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(mockGoogle.Close)
+
+			var (
+				store       ProviderTokenStore
+				grantStore  GrantStore
+				dbPath      string
+				sqliteStore *SQLiteTokenStore
+			)
+
+			if backend.isSQLite {
+				dbPath = filepath.Join(t.TempDir(), "case23.db")
+
+				st, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
+				if err != nil {
+					t.Fatalf("NewSQLiteTokenStore: %v", err)
+				}
+				st.nowFn = func() time.Time { return now }
+
+				t.Cleanup(func() { _ = st.Close() })
+				store = st
+				grantStore = st
+				sqliteStore = st
+			} else {
+				st, err := NewMemoryTokenStore(masterKey)
+				if err != nil {
+					t.Fatalf("NewMemoryTokenStore: %v", err)
+				}
+				st.nowFn = func() time.Time { return now }
+				store = st
+				grantStore = st
+			}
+
+			validator := &staticDirectValidator{
+				tokens: map[string]TokenClaims{
+					"tok-alice-direct": {
+						Issuer:   aliceTenant.Issuer,
+						Subject:  aliceTenant.Subject,
+						Scopes:   []string{scopeRead, scopeWrite},
+						ClientID: "cli-direct",
+						JTI:      "jti-alice-1",
+					},
+					"tok-alice-other-jti": {
+						Issuer:   aliceTenant.Issuer,
+						Subject:  aliceTenant.Subject,
+						Scopes:   []string{scopeRead, scopeWrite},
+						ClientID: "cli-direct",
+						JTI:      "jti-alice-2",
+					},
+					"tok-bob-direct": {
+						Issuer:   bobTenant.Issuer,
+						Subject:  bobTenant.Subject,
+						Scopes:   []string{scopeRead, scopeWrite},
+						ClientID: "cli-direct",
+						JTI:      "jti-bob-1",
+					},
+				},
+			}
+
+			newSrv := func(st ProviderTokenStore) *Server {
+				s, err := NewServer(Config{
+					BaseURL:             "https://workit.example.test",
+					ResourceURL:         "https://workit.example.test",
+					UpstreamIssuer:      aliceTenant.Issuer,
+					MasterKey:           masterKey,
+					TokenStore:          st,
+					BearerValidator:     validator,
+					BrokerSigningKey:    brokerKey,
+					EnableClientCustody: true,
+					Environment:         "staging",
+					GuestSignerKey:      guestPriv,
+					GuestSignerID:       guestID,
+					GoogleClientID:      "gid-aaa",
+					GoogleClientSecret:  "gcred-aaa",
+					GoogleAuthURL:       mockGoogle.URL + "/google/auth",
+					GoogleTokenURL:      mockGoogle.URL + "/google/token",
+					GoogleUserinfoURL:   mockGoogle.URL + "/google/userinfo",
+					GoogleAPIEndpoint:   mockGoogle.URL,
+					Now:                 func() time.Time { return now },
+				})
+				if err != nil {
+					t.Fatalf("NewServer: %v", err)
+				}
+
+				t.Cleanup(func() { _ = s.Close() })
+
+				return s
+			}
+
+			srv := newSrv(store)
+
+			// 1. Refuse plaintext/non-OS keyring BEFORE consent.
+			if _, err := grantclient.NewStore(t.TempDir(), &testClientSeedStore{osBacked: false}); !errors.Is(err, grantclient.ErrUnsupportedSecretStore) {
+				t.Fatalf("plaintext SeedStore = %v, want ErrUnsupportedSecretStore", err)
+			}
+
+			// 2. Full enrollment via real grantclient.Store + grantclient.Adapter + real Server.
+			localStore, err := grantclient.NewStore(t.TempDir(), newTestOSClientSeedStore())
+			if err != nil {
+				t.Fatalf("grantclient.NewStore: %v", err)
+			}
+
+			api := &inProcessCustodyAPI{srv: srv, bearer: "tok-alice-direct"}
+			trustSet := map[string]ed25519.PublicKey{string(guestID): guestPub}
+
+			adapter, err := grantclient.NewAdapter(grantclient.AdapterConfig{
+				Store:           localStore,
+				API:             api,
+				TrustSet:        trustSet,
+				Environment:     "staging",
+				ResourceURL:     "https://workit.example.test",
+				ExpectedIssuer:  aliceTenant.Issuer,
+				ExpectedSubject: aliceTenant.Subject,
+				PollInterval:    time.Millisecond,
+				Now:             func() time.Time { return now },
+				ApproveFunc:     func(context.Context, grantclient.ApprovalPrompt) error { return nil },
+			})
+			if err != nil {
+				t.Fatalf("grantclient.NewAdapter: %v", err)
+			}
+
+			roTrue := true
+			var capturedAuthURL string
+
+			enrolled, err := adapter.Enroll(ctx, grantclient.EnrollRequest{
+				Provider: "google",
+				Services: []string{"gmail"},
+				Readonly: &roTrue,
+				OnAuthorizeURL: func(authURL string) error {
+					cbRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderGoogle, authURL, "code-alice-1")
+					if cbRec.Code != http.StatusOK {
+						return fmt.Errorf("%w: callback HTTP %d", errTestCustodyHTTP, cbRec.Code)
+					}
+
+					capturedAuthURL = authURL
+
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("adapter.Enroll: %v", err)
+			}
+
+			if !enrolled.Connected || enrolled.Generation != 1 || enrolled.Account != "alice-sealed@example.test" || capturedAuthURL == "" {
+				t.Fatalf("unexpected Enroll result: %+v", enrolled)
+			}
+
+			grantID, _ := decodeCanonicalBase64URL(enrolled.GrantID, grantIDLen)
+
+			// 3. Idempotent repeated ACK for committed generation 1 returns 200.
+			recLocal, err := localStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID)
+			if err != nil {
+				t.Fatalf("LoadRecord: %v", err)
+			}
+
+			// Verify access-token expires_in (3600s) is NOT mistaken for refresh-token lifetime when
+			// refresh_token_expires_in is absent (defaults to 90d ceiling).
+			wantDefaultExp := uint64(now.Add(defaultGrantMaxLifetime).Unix())
+			if recLocal.ExpiresAt != wantDefaultExp {
+				t.Fatalf("default enrollment expires_at = %d, want %d (90d)", recLocal.ExpiresAt, wantDefaultExp)
+			}
+
+			if _, ackErr := api.AckClientCustody(ctx, grantclient.AckRequest{
+				GrantID:     grantID,
+				Generation:  1,
+				BlobHash:    recLocal.BlobHash,
+				BindingHash: recLocal.BindingHash,
+				ClaimSecret: testFixedBytes(0x99, claimSecretBytes),
+			}); ackErr != nil {
+				t.Fatalf("idempotent re-ACK failed: %v", ackErr)
+			}
+
+			// 4. Claim after ACK MUST return 410 Gone (RAM copy dropped immediately on ACK!).
+			if _, _, claimErr := api.ClaimClientCustody(ctx, grantclient.ClaimRequest{
+				GrantID:     grantID,
+				ClaimSecret: testFixedBytes(0x99, claimSecretBytes),
+			}); !errors.Is(claimErr, grantclient.ErrClaimGone) {
+				t.Fatalf("claim after ACK = %v, want ErrClaimGone", claimErr)
+			}
+
+			// 5. End-to-end Google read via POST /mcp (workit_read) with Workit-Grant!
+			readRes, err := adapter.ExecuteRead(ctx, grantclient.ReadRequest{
+				GrantID:    grantID,
+				ClientID:   "cli-direct",
+				ToolName:   "workit_read",
+				AllowedOps: []string{"gmail.users.messages.list"},
+				ToolArguments: map[string]any{
+					"account": "alice-sealed@example.test",
+					"calls": []map[string]any{
+						{"id": "m1", "op": "gmail.users.messages.list", "args": map[string]any{}},
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("ExecuteRead Google workit_read: %v", err)
+			}
+
+			if !strings.Contains(string(readRes.Body), "msg-aaa-1") {
+				t.Fatalf("expected Gmail message in MCP read response, got: %s", string(readRes.Body))
+			}
+
+			// 5b. Offline SQLite + KEK capture check WHILE gen 1 is ACTIVE (current),
+			//     with Bob's synthetic shared positive control verified through the exact same scanner!
+			if backend.isSQLite {
+				if putErr := sqliteStore.Put(ctx, StoredCredential{
+					Tenant:       bobTenant,
+					Provider:     ProviderGoogle,
+					Account:      "bob-shared@example.test",
+					Scopes:       []string{"openid"},
+					RefreshToken: sharedControlRefresh,
+					UpdatedAt:    now,
+				}); putErr != nil {
+					t.Fatalf("Put positive control: %v", putErr)
+				}
+
+				assertOfflineSQLiteCustodyClean(
+					ctx,
+					t,
+					dbPath,
+					masterKey,
+					"case23_active_gen1",
+					sharedControlRefresh,
+					1,
+					&offlineExpectedGrantHead{
+						GrantID:      grantID,
+						Generation:   1,
+						State:        GrantStateCurrent,
+						ExpiresAt:    int64(wantDefaultExp),
+						PendingUntil: nil,
+					},
+					[]string{sealedGoogleRefresh1, sealedGoogleRefresh2},
+					[][]byte{recLocal.Blob},
+				)
+			}
+
+			// 6. Exact POST body SHA-256 binding, single-use handle replay rejection, wrong tenant/JTI rejection!
+			exactBody := []byte(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"workit_read","arguments":{"account":"alice-sealed@example.test","calls":[{"id":"m1","op":"gmail.users.messages.list"}]}}}`)
+			exactHash := sha256.Sum256(exactBody)
+
+			ownerPriv, err := localStore.LoadPrivateKey("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID)
+			if err != nil {
+				t.Fatalf("LoadPrivateKey: %v", err)
+			}
+
+			mintHandleFor := func(bodyBytes []byte, reqHash [32]byte) string {
+				offerResp, offerErr := api.OfferClientCustody(ctx, grantclient.OfferRequest{
+					Blob:           recLocal.Blob,
+					SignerID:       recLocal.SignerID,
+					Receipt:        recLocal.Receipt,
+					OwnerPublicKey: ownerPriv.PublicKeyBytes(),
+					Proposal: grantseal.OperationProposal{
+						Action:              custodyActionMCPRead,
+						ClientID:            "cli-direct",
+						AllowedOps:          []string{"gmail.users.messages.list"},
+						ResourceConstraints: map[string]string{"provider": "google", "account": "alice-sealed@example.test", "tool": "workit_read"},
+						MaxCalls:            1,
+						Deadline:            uint64(now.Add(30 * time.Second).Unix()),
+						RequestHash:         reqHash,
+					},
+				})
+				if offerErr != nil {
+					t.Fatalf("OfferClientCustody: %v", offerErr)
+				}
+
+				guestPubKey, _ := grantseal.ParsePublicKey(offerResp.GuestPublicKey)
+				binding, blobDigest, _ := grantseal.InspectGrant(recLocal.Blob)
+				tr := grantseal.GuestOfferTranscript{
+					Binding:    binding,
+					BlobDigest: blobDigest,
+					Proposal: grantseal.OperationProposal{
+						Action:              custodyActionMCPRead,
+						ClientID:            "cli-direct",
+						AllowedOps:          []string{"gmail.users.messages.list"},
+						ResourceConstraints: map[string]string{"provider": "google", "account": "alice-sealed@example.test", "tool": "workit_read"},
+						MaxCalls:            1,
+						Deadline:            uint64(now.Add(30 * time.Second).Unix()),
+						RequestHash:         reqHash,
+					},
+					BootID:         offerResp.BootID,
+					Challenge:      offerResp.Challenge,
+					GuestPublicKey: guestPubKey,
+					OfferExpiry:    offerResp.OfferExpiry,
+				}
+				tBytes, _ := tr.MarshalBinary()
+				dek, _, _ := grantseal.OpenGrantDEK(ownerPriv, recLocal.Blob)
+				frame, _ := grantseal.SealGuestUse(guestPubKey, dek, tBytes)
+				clear(dek)
+
+				useResp, useErr := api.UseClientCustody(ctx, grantclient.UseRequest{OfferID: offerResp.OfferID, GuestFrame: frame})
+				if useErr != nil {
+					t.Fatalf("UseClientCustody: %v", useErr)
+				}
+				_ = bodyBytes
+
+				return useResp.WorkitGrant
+			}
+
+			// 6a. Mutating 1 byte of POST body MUST reject handle with 403 and make ZERO provider calls!
+			mutatedHandle := mintHandleFor(exactBody, exactHash)
+			callsBefore := googleAPICalls.Load()
+
+			mutatedBody := bytes.Replace(exactBody, []byte(`"id":7`), []byte(`"id":8`), 1)
+			if _, mutErr := api.ExecuteMCPWithGrant(ctx, readRes.SessionID, mutatedBody, mutatedHandle); mutErr == nil {
+				t.Fatal("expected 1-byte mutated POST body to reject Workit-Grant handle")
+			}
+
+			if googleAPICalls.Load() != callsBefore {
+				t.Fatal("provider API was called despite mutated POST body")
+			}
+
+			// 6b. Replaying the exact same handle on exactBody MUST ALSO fail (consumed atomically on first attempt)!
+			if _, repErr := api.ExecuteMCPWithGrant(ctx, readRes.SessionID, exactBody, mutatedHandle); repErr == nil {
+				t.Fatal("expected consumed Workit-Grant handle replay to fail")
+			}
+
+			// 6c. Wrong JTI / wrong tenant MUST reject handle!
+			jtiHandle := mintHandleFor(exactBody, exactHash)
+			wrongJTIReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", bytes.NewReader(exactBody))
+			wrongJTIReq.Header.Set("Authorization", "Bearer tok-alice-other-jti")
+			wrongJTIReq.Header.Set("Content-Type", "application/json")
+			wrongJTIReq.Header.Set(headerMCPSessionID, readRes.SessionID)
+			wrongJTIReq.Header.Set(headerWorkitGrant, jtiHandle)
+			wrongJTIRec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(wrongJTIRec, wrongJTIReq)
+
+			if wrongJTIRec.Code != http.StatusForbidden {
+				t.Fatalf("wrong JTI with Workit-Grant = %d, want 403", wrongJTIRec.Code)
+			}
+
+			wrongTenantReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", bytes.NewReader(exactBody))
+			wrongTenantReq.Header.Set("Authorization", "Bearer tok-bob-direct")
+			wrongTenantReq.Header.Set("Content-Type", "application/json")
+			wrongTenantReq.Header.Set(headerMCPSessionID, readRes.SessionID)
+			wrongTenantReq.Header.Set(headerWorkitGrant, mintHandleFor(exactBody, exactHash))
+			wrongTenantRec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(wrongTenantRec, wrongTenantReq)
+
+			if wrongTenantRec.Code != http.StatusNotFound {
+				t.Fatalf("wrong tenant probing Alice's MCP session = %d, want 404", wrongTenantRec.Code)
+			}
+
+			// 7. Crash transition: replacement staged -> local fsync -> SERVER RESTART drops RAM outbox -> recovery offer ACK!
+			rotateNext.Store(true)
+			var restartedSrv *Server
+			var stagedGen2Blob []byte
+			api.onBeforeAck = func(ackReq grantclient.AckRequest) {
+				if ackReq.Generation == 2 && len(ackReq.ClaimSecret) > 0 {
+					rec2, loadErr := localStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID)
+					if loadErr != nil {
+						t.Fatalf("LoadRecord staged gen 2 before ACK: %v", loadErr)
+					}
+
+					if rec2.Generation != 2 || !rec2.PendingAck || len(rec2.Blob) == 0 {
+						t.Fatalf("unexpected staged gen 2 local record: gen=%d pending=%v blob_len=%d", rec2.Generation, rec2.PendingAck, len(rec2.Blob))
+					}
+
+					stagedGen2Blob = bytes.Clone(rec2.Blob)
+
+					// Offline SQLite + KEK capture check WHILE gen 2 replacement is STAGED (pending)!
+					if backend.isSQLite {
+						wantPendingSec := now.Add(defaultSealedPendingTTL).Unix()
+						assertOfflineSQLiteCustodyClean(
+							ctx,
+							t,
+							dbPath,
+							masterKey,
+							"case23_staged_gen2",
+							sharedControlRefresh,
+							1,
+							&offlineExpectedGrantHead{
+								GrantID:      grantID,
+								Generation:   2,
+								State:        GrantStatePending,
+								ExpiresAt:    int64(wantDefaultExp),
+								PendingUntil: &wantPendingSec,
+							},
+							[]string{sealedGoogleRefresh1, sealedGoogleRefresh2},
+							[][]byte{recLocal.Blob, stagedGen2Blob},
+						)
+					}
+
+					// Simulate server crash & restart AFTER client persisted gen 2 locally!
+					_ = srv.Close()
+					restartedSrv = newSrv(store)
+					api.setServer(restartedSrv)
+				}
+			}
+
+			rotReadRes, rotErr := adapter.ExecuteRead(ctx, grantclient.ReadRequest{
+				GrantID:    grantID,
+				ClientID:   "cli-direct",
+				ToolName:   "workit_read",
+				AllowedOps: []string{"gmail.users.messages.list"},
+				ToolArguments: map[string]any{
+					"account": "alice-sealed@example.test",
+					"calls": []map[string]any{
+						{"id": "m2", "op": "gmail.users.messages.list", "args": map[string]any{}},
+					},
+				},
+			})
+			api.onBeforeAck = nil
+
+			if rotErr != nil {
+				t.Fatalf("ExecuteRead with rotation + server restart recovery ACK: %v", rotErr)
+			}
+
+			if !rotReadRes.Rotated || rotReadRes.Generation != 2 || !strings.Contains(string(rotReadRes.Body), "msg-aaa-1") {
+				t.Fatalf("unexpected rotation+recovery result: %+v", rotReadRes)
+			}
+
+			srv = restartedSrv
+
+			// 8. Concurrent client reads serialized safely under credentialLock + local exclusive flock.
+			var wg sync.WaitGroup
+			errCh := make(chan error, 4)
+
+			for i := range 4 {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+
+					_, runErr := adapter.ExecuteRead(ctx, grantclient.ReadRequest{
+						GrantID:    grantID,
+						ClientID:   "cli-direct",
+						ToolName:   "workit_read",
+						AllowedOps: []string{"gmail.users.messages.list"},
+						ToolArguments: map[string]any{
+							"account": "alice-sealed@example.test",
+							"calls": []map[string]any{
+								{"id": fmt.Sprintf("c-%d", idx), "op": "gmail.users.messages.list", "args": map[string]any{}},
+							},
+						},
+					})
+					if runErr != nil {
+						errCh <- runErr
+					}
+				}(i)
+			}
+
+			wg.Wait()
+			close(errCh)
+
+			for runErr := range errCh {
+				t.Fatalf("concurrent ExecuteRead failed: %v", runErr)
+			}
+
+			// 9. Crash transition: exchanging -> server reboot -> LockUnresolvedExchangingGrants -> locked!
+			curHead, err := grantStore.GetGrant(ctx, aliceTenant, grantID)
+			if err != nil {
+				t.Fatalf("GetGrant before exchanging crash: %v", err)
+			}
+
+			if _, exErr := grantStore.BeginGrantExchange(ctx, grantExpectedFromHead(aliceTenant, curHead)); exErr != nil {
+				t.Fatalf("BeginGrantExchange: %v", exErr)
+			}
+
+			// Reboot server: NewServer locks unresolved exchanging rows!
+			_ = srv.Close()
+			srv = newSrv(store)
+			api.setServer(srv)
+
+			lockedHead, err := grantStore.GetGrant(ctx, aliceTenant, grantID)
+			if err != nil || lockedHead.State != GrantStateLocked {
+				t.Fatalf("head after mid-exchange crash reboot = (%+v, %v), want state=locked", lockedHead, err)
+			}
+
+			if _, err := adapter.ExecuteRead(ctx, grantclient.ReadRequest{
+				GrantID:    grantID,
+				ClientID:   "cli-direct",
+				ToolName:   "workit_read",
+				AllowedOps: []string{"gmail.users.messages.list"},
+				ToolArguments: map[string]any{
+					"calls": []map[string]any{{"id": "m-locked", "op": "gmail.users.messages.list"}},
+				},
+			}); err == nil {
+				t.Fatal("expected ExecuteRead on locked grant head to fail")
+			}
+
+			// 10. Offline SQLite + KEK capture check after gen 2 active + locked!
+			if len(stagedGen2Blob) == 0 {
+				t.Fatal("expected stagedGen2Blob to be captured before recovery ACK")
+			}
+
+			if backend.isSQLite {
+				assertOfflineSQLiteCustodyClean(
+					ctx,
+					t,
+					dbPath,
+					masterKey,
+					"case23_locked_gen2",
+					sharedControlRefresh,
+					1,
+					&offlineExpectedGrantHead{
+						GrantID:      grantID,
+						Generation:   2,
+						State:        GrantStateLocked,
+						ExpiresAt:    int64(wantDefaultExp),
+						PendingUntil: nil,
+					},
+					[]string{sealedGoogleRefresh1, sealedGoogleRefresh2},
+					[][]byte{recLocal.Blob, stagedGen2Blob},
+				)
+			}
+
+			// 11. Finding 4: Shorter Google refresh_token_expires_in (3600s, 120s, non-positive) and rotation preservation!
+			t.Run("provider_refresh_lifetime", func(t *testing.T) {
+				var (
+					clockMu          sync.Mutex
+					curTime          = now
+					enrollRefreshTTL atomic.Int64
+					rotRefreshTTL    atomic.Int64
+					rotNext          atomic.Bool
+					emailMode        atomic.Int64
+				)
+
+				nowFn := func() time.Time {
+					clockMu.Lock()
+					defer clockMu.Unlock()
+
+					return curTime
+				}
+				setTime := func(ts time.Time) {
+					clockMu.Lock()
+					curTime = ts
+					clockMu.Unlock()
+				}
+
+				enrollRefreshTTL.Store(3600)
+
+				mockTTLGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.URL.Path == "/google/token":
+						_ = r.ParseForm()
+
+						w.Header().Set("Content-Type", "application/json")
+
+						if r.Form.Get("grant_type") == "refresh_token" {
+							resp := map[string]any{
+								"access_token": "at-ttl-1",
+								"token_type":   "Bearer",
+								"expires_in":   1800,
+								"scope":        "openid email https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.readonly",
+							}
+							if rotNext.Swap(false) {
+								resp["refresh_token"] = fmt.Sprintf("rt-ttl-rot-%d", emailMode.Add(1))
+							}
+
+							if v := rotRefreshTTL.Load(); v != 0 {
+								resp["refresh_token_expires_in"] = v
+							}
+
+							_ = json.NewEncoder(w).Encode(resp)
+
+							return
+						}
+
+						resp := map[string]any{
+							"access_token":             "at-ttl-0",
+							"refresh_token":            "rt-ttl-init-1111",
+							"token_type":               "Bearer",
+							"expires_in":               1800,
+							"refresh_token_expires_in": enrollRefreshTTL.Load(),
+							"scope":                    "openid email https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.readonly",
+						}
+						_ = json.NewEncoder(w).Encode(resp)
+
+					case r.URL.Path == "/google/userinfo":
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]any{"email": fmt.Sprintf("alice-ttl-%d@example.test", emailMode.Load())})
+
+					case strings.Contains(r.URL.Path, "/gmail/v1/users/me/messages"):
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"messages": []map[string]string{{"id": "msg-ttl-1", "threadId": "thr-ttl-1"}},
+						})
+
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				t.Cleanup(mockTTLGoogle.Close)
+
+				var (
+					ttlStore      ProviderTokenStore
+					ttlGrantStore GrantStore
+				)
+
+				if backend.isSQLite {
+					st, stErr := NewSQLiteTokenStore(ctx, filepath.Join(t.TempDir(), "ttl.db"), masterKey)
+					if stErr != nil {
+						t.Fatalf("NewSQLiteTokenStore: %v", stErr)
+					}
+					st.nowFn = nowFn
+
+					t.Cleanup(func() { _ = st.Close() })
+					ttlStore = st
+					ttlGrantStore = st
+				} else {
+					st, stErr := NewMemoryTokenStore(masterKey)
+					if stErr != nil {
+						t.Fatalf("NewMemoryTokenStore: %v", stErr)
+					}
+					st.nowFn = nowFn
+					ttlStore = st
+					ttlGrantStore = st
+				}
+
+				ttlSrv, srvErr := NewServer(Config{
+					BaseURL:             "https://workit.example.test",
+					ResourceURL:         "https://workit.example.test",
+					UpstreamIssuer:      aliceTenant.Issuer,
+					MasterKey:           masterKey,
+					TokenStore:          ttlStore,
+					BearerValidator:     validator,
+					BrokerSigningKey:    brokerKey,
+					EnableClientCustody: true,
+					Environment:         "staging",
+					GuestSignerKey:      guestPriv,
+					GuestSignerID:       guestID,
+					GoogleClientID:      "gid-ttl",
+					GoogleClientSecret:  "gcred-ttl",
+					GoogleAuthURL:       mockTTLGoogle.URL + "/google/auth",
+					GoogleTokenURL:      mockTTLGoogle.URL + "/google/token",
+					GoogleUserinfoURL:   mockTTLGoogle.URL + "/google/userinfo",
+					GoogleAPIEndpoint:   mockTTLGoogle.URL,
+					Now:                 nowFn,
+				})
+				if srvErr != nil {
+					t.Fatalf("NewServer(ttl): %v", srvErr)
+				}
+
+				t.Cleanup(func() { _ = ttlSrv.Close() })
+
+				ttlLocalStore, lsErr := grantclient.NewStore(t.TempDir(), newTestOSClientSeedStore())
+				if lsErr != nil {
+					t.Fatalf("NewStore(ttl): %v", lsErr)
+				}
+
+				ttlAPI := &inProcessCustodyAPI{srv: ttlSrv, bearer: "tok-alice-direct"}
+
+				ttlAdapter, adErr := grantclient.NewAdapter(grantclient.AdapterConfig{
+					Store:           ttlLocalStore,
+					API:             ttlAPI,
+					TrustSet:        trustSet,
+					Environment:     "staging",
+					ResourceURL:     "https://workit.example.test",
+					ExpectedIssuer:  aliceTenant.Issuer,
+					ExpectedSubject: aliceTenant.Subject,
+					PollInterval:    time.Millisecond,
+					Now:             nowFn,
+					ApproveFunc:     func(context.Context, grantclient.ApprovalPrompt) error { return nil },
+				})
+				if adErr != nil {
+					t.Fatalf("NewAdapter(ttl): %v", adErr)
+				}
+
+				// 11a. Synthetic Google refresh_token_expires_in = 3600 -> 1h lifetime (NOT 90d), pending_until = min(5m, 1h) = 5m.
+				want1hExpiry := now.Add(3600 * time.Second).Unix()
+				want5mPending := now.Add(defaultSealedPendingTTL).Unix()
+
+				var observedPendingUntil *int64
+				ttlAPI.onBeforeAck = func(ackReq grantclient.AckRequest) {
+					if ackReq.Generation == 1 {
+						h, hErr := ttlGrantStore.GetGrant(ctx, aliceTenant, ackReq.GrantID)
+						if hErr != nil {
+							t.Fatalf("GetGrant pending gen 1: %v", hErr)
+						}
+
+						preRec, rErr := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, ackReq.GrantID)
+						if rErr != nil {
+							t.Fatalf("LoadRecord staged gen 1 before ACK: %v", rErr)
+						}
+
+						if preRec.Generation != 1 || !preRec.PendingAck {
+							t.Fatalf("pre-ACK gen 1 local record = (gen=%d pending_ack=%v), want gen=1 pending_ack=true", preRec.Generation, preRec.PendingAck)
+						}
+
+						preBinding, _, iErr := grantseal.InspectGrant(preRec.Blob)
+						if iErr != nil || int64(preBinding.ExpiresAt) != want1hExpiry || int64(preBinding.ExpiresAt) != h.ExpiresAt {
+							t.Fatalf("pre-ACK gen 1 GrantBinding.ExpiresAt = %d (err=%v), want %d and head.ExpiresAt=%d", preBinding.ExpiresAt, iErr, want1hExpiry, h.ExpiresAt)
+						}
+
+						if h.PendingUntil != nil {
+							v := *h.PendingUntil
+							observedPendingUntil = &v
+						}
+					}
+				}
+
+				enrolled1h, err := ttlAdapter.Enroll(ctx, grantclient.EnrollRequest{
+					Provider: "google",
+					Services: []string{"gmail"},
+					Readonly: &roTrue,
+					OnAuthorizeURL: func(authURL string) error {
+						cbRec, _ := runConnectionConsentFlow(ctx, t, ttlSrv, ProviderGoogle, authURL, "code-ttl-1h")
+						if cbRec.Code != http.StatusOK {
+							return fmt.Errorf("%w: callback HTTP %d", errTestCustodyHTTP, cbRec.Code)
+						}
+
+						return nil
+					},
+				})
+				ttlAPI.onBeforeAck = nil
+
+				if err != nil {
+					t.Fatalf("Enroll with refresh_token_expires_in=3600: %v", err)
+				}
+
+				if observedPendingUntil == nil || *observedPendingUntil != want5mPending {
+					t.Fatalf("pending_until for 1h grant = %v, want %d", observedPendingUntil, want5mPending)
+				}
+
+				gid1h, _ := decodeCanonicalBase64URL(enrolled1h.GrantID, grantIDLen)
+
+				head1h, err := ttlGrantStore.GetGrant(ctx, aliceTenant, gid1h)
+				if err != nil {
+					t.Fatalf("GetGrant 1h: %v", err)
+				}
+
+				if head1h.ExpiresAt != want1hExpiry {
+					t.Fatalf("mcp_grant_heads.expires_at = %d, want %d (1h, not 90d)", head1h.ExpiresAt, want1hExpiry)
+				}
+
+				rec1h, err := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, gid1h)
+				if err != nil {
+					t.Fatalf("LoadRecord 1h: %v", err)
+				}
+
+				b1h, _, err := grantseal.InspectGrant(rec1h.Blob)
+				if err != nil || int64(b1h.ExpiresAt) != want1hExpiry {
+					t.Fatalf("GrantBinding.ExpiresAt = %d (err=%v), want %d", b1h.ExpiresAt, err, want1hExpiry)
+				}
+
+				// 11b. Advance clock by 10m and rotate (provider tries to send longer refresh_token_expires_in = 7200):
+				//      rotation MUST preserve the exact original absolute 1h deadline!
+				setTime(now.Add(10 * time.Minute))
+				rotNext.Store(true)
+				rotRefreshTTL.Store(7200)
+
+				rot1h, err := ttlAdapter.ExecuteRead(ctx, grantclient.ReadRequest{
+					GrantID:    gid1h,
+					ClientID:   "cli-direct",
+					ToolName:   "workit_read",
+					AllowedOps: []string{"gmail.users.messages.list"},
+					ToolArguments: map[string]any{
+						"account": "alice-ttl-0@example.test",
+						"calls":   []map[string]any{{"id": "ttl-r1", "op": "gmail.users.messages.list"}},
+					},
+				})
+				if err != nil || !rot1h.Rotated || rot1h.Generation != 2 {
+					t.Fatalf("rotation with 1h grant = (%+v, %v)", rot1h, err)
+				}
+
+				head1hGen2, err := ttlGrantStore.GetGrant(ctx, aliceTenant, gid1h)
+				if err != nil || head1hGen2.ExpiresAt != want1hExpiry {
+					t.Fatalf("gen 2 mcp_grant_heads.expires_at = %d (err=%v), want preserved %d", head1hGen2.ExpiresAt, err, want1hExpiry)
+				}
+
+				rec1hGen2, err := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, gid1h)
+				if err != nil {
+					t.Fatalf("LoadRecord 1h gen 2: %v", err)
+				}
+
+				b1hGen2, _, err := grantseal.InspectGrant(rec1hGen2.Blob)
+				if err != nil || int64(b1hGen2.ExpiresAt) != want1hExpiry {
+					t.Fatalf("gen 2 GrantBinding.ExpiresAt = %d (err=%v), want preserved %d", b1hGen2.ExpiresAt, err, want1hExpiry)
+				}
+
+				// 11c. Rotation where provider returns an EVEN SHORTER refresh_token_expires_in = 300s (< remaining 50m):
+				//      BOTH nextBinding.ExpiresAt AND mcp_grant_heads.expires_at MUST clamp earlier to now+300s
+				//      BEFORE and AFTER replacement ACK!
+				rotNext.Store(true)
+				rotRefreshTTL.Store(300)
+
+				wantClampedExp := nowFn().Add(300 * time.Second).Unix()
+				observedPreAckHead := GrantHead{}
+				sawPreAckGen3 := false
+
+				ttlAPI.onBeforeAck = func(ackReq grantclient.AckRequest) {
+					if ackReq.Generation == 3 {
+						h, hErr := ttlGrantStore.GetGrant(ctx, aliceTenant, ackReq.GrantID)
+						if hErr != nil {
+							t.Fatalf("GetGrant staged gen 3 before ACK: %v", hErr)
+						}
+
+						preRec, rErr := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, ackReq.GrantID)
+						if rErr != nil {
+							t.Fatalf("LoadRecord staged gen 3 before ACK: %v", rErr)
+						}
+
+						if preRec.Generation != 3 || !preRec.PendingAck {
+							t.Fatalf("pre-ACK gen 3 local record = (gen=%d pending_ack=%v), want gen=3 pending_ack=true", preRec.Generation, preRec.PendingAck)
+						}
+
+						preBinding, _, iErr := grantseal.InspectGrant(preRec.Blob)
+						if iErr != nil || int64(preBinding.ExpiresAt) != wantClampedExp || int64(preBinding.ExpiresAt) != h.ExpiresAt {
+							t.Fatalf("pre-ACK gen 3 GrantBinding.ExpiresAt = %d (err=%v), want %d and head.ExpiresAt=%d", preBinding.ExpiresAt, iErr, wantClampedExp, h.ExpiresAt)
+						}
+
+						observedPreAckHead = h
+						sawPreAckGen3 = true
+					}
+				}
+
+				rotClamped, err := ttlAdapter.ExecuteRead(ctx, grantclient.ReadRequest{
+					GrantID:    gid1h,
+					ClientID:   "cli-direct",
+					ToolName:   "workit_read",
+					AllowedOps: []string{"gmail.users.messages.list"},
+					ToolArguments: map[string]any{
+						"account": "alice-ttl-0@example.test",
+						"calls":   []map[string]any{{"id": "ttl-r2", "op": "gmail.users.messages.list"}},
+					},
+				})
+				ttlAPI.onBeforeAck = nil
+
+				if err != nil || !rotClamped.Rotated || rotClamped.Generation != 3 {
+					t.Fatalf("rotation clamping earlier = (%+v, %v)", rotClamped, err)
+				}
+
+				if !sawPreAckGen3 ||
+					observedPreAckHead.Generation != 3 ||
+					observedPreAckHead.State != GrantStatePending ||
+					observedPreAckHead.ExpiresAt != wantClampedExp ||
+					observedPreAckHead.PendingUntil == nil ||
+					*observedPreAckHead.PendingUntil != wantClampedExp {
+					t.Fatalf(
+						"pre-ACK gen 3 mcp_grant_heads = (saw=%v head=%+v), want gen=3 state=pending expires_at=%d pending_until=%d",
+						sawPreAckGen3,
+						observedPreAckHead,
+						wantClampedExp,
+						wantClampedExp,
+					)
+				}
+
+				head1hGen3, err := ttlGrantStore.GetGrant(ctx, aliceTenant, gid1h)
+				if err != nil || head1hGen3.Generation != 3 || head1hGen3.State != GrantStateCurrent || head1hGen3.ExpiresAt != wantClampedExp || head1hGen3.PendingUntil != nil {
+					t.Fatalf("post-ACK gen 3 mcp_grant_heads = (%+v, %v), want current gen=3 expires_at=%d nil pending_until", head1hGen3, err, wantClampedExp)
+				}
+
+				rec1hGen3, err := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, gid1h)
+				if err != nil {
+					t.Fatalf("LoadRecord 1h gen 3: %v", err)
+				}
+
+				b1hGen3, _, err := grantseal.InspectGrant(rec1hGen3.Blob)
+				if err != nil || int64(b1hGen3.ExpiresAt) != wantClampedExp {
+					t.Fatalf("gen 3 GrantBinding.ExpiresAt = %d (err=%v), want clamped %d", b1hGen3.ExpiresAt, err, wantClampedExp)
+				}
+
+				// 11c2. Strictly shorter refresh_token_expires_in = 180s with UNCHANGED refresh token and UNCHANGED scopes:
+				//       MUST still stage and ACK replacement gen 4 with shortened deadline on BOTH binding and server head!
+				rotNext.Store(false)
+				rotRefreshTTL.Store(180)
+
+				wantShortOnlyExp := nowFn().Add(180 * time.Second).Unix()
+				observedPreAckGen4 := GrantHead{}
+				sawPreAckGen4 := false
+
+				ttlAPI.onBeforeAck = func(ackReq grantclient.AckRequest) {
+					if ackReq.Generation == 4 {
+						h, hErr := ttlGrantStore.GetGrant(ctx, aliceTenant, ackReq.GrantID)
+						if hErr != nil {
+							t.Fatalf("GetGrant staged gen 4 before ACK: %v", hErr)
+						}
+
+						preRec, rErr := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, ackReq.GrantID)
+						if rErr != nil {
+							t.Fatalf("LoadRecord staged gen 4 before ACK: %v", rErr)
+						}
+
+						if preRec.Generation != 4 || !preRec.PendingAck {
+							t.Fatalf("pre-ACK gen 4 local record = (gen=%d pending_ack=%v), want gen=4 pending_ack=true", preRec.Generation, preRec.PendingAck)
+						}
+
+						preBinding, _, iErr := grantseal.InspectGrant(preRec.Blob)
+						if iErr != nil || int64(preBinding.ExpiresAt) != wantShortOnlyExp || int64(preBinding.ExpiresAt) != h.ExpiresAt {
+							t.Fatalf("pre-ACK gen 4 GrantBinding.ExpiresAt = %d (err=%v), want %d and head.ExpiresAt=%d", preBinding.ExpiresAt, iErr, wantShortOnlyExp, h.ExpiresAt)
+						}
+
+						observedPreAckGen4 = h
+						sawPreAckGen4 = true
+					}
+				}
+
+				rotShortOnly, err := ttlAdapter.ExecuteRead(ctx, grantclient.ReadRequest{
+					GrantID:    gid1h,
+					ClientID:   "cli-direct",
+					ToolName:   "workit_read",
+					AllowedOps: []string{"gmail.users.messages.list"},
+					ToolArguments: map[string]any{
+						"account": "alice-ttl-0@example.test",
+						"calls":   []map[string]any{{"id": "ttl-r3", "op": "gmail.users.messages.list"}},
+					},
+				})
+				ttlAPI.onBeforeAck = nil
+
+				if err != nil || !rotShortOnly.Rotated || rotShortOnly.Generation != 4 {
+					t.Fatalf("shorter-lifetime-only read = (%+v, %v), want rotated gen=4", rotShortOnly, err)
+				}
+
+				if !sawPreAckGen4 ||
+					observedPreAckGen4.Generation != 4 ||
+					observedPreAckGen4.State != GrantStatePending ||
+					observedPreAckGen4.ExpiresAt != wantShortOnlyExp ||
+					observedPreAckGen4.PendingUntil == nil ||
+					*observedPreAckGen4.PendingUntil != wantShortOnlyExp {
+					t.Fatalf(
+						"pre-ACK gen 4 mcp_grant_heads = (saw=%v head=%+v), want gen=4 state=pending expires_at=%d pending_until=%d",
+						sawPreAckGen4,
+						observedPreAckGen4,
+						wantShortOnlyExp,
+						wantShortOnlyExp,
+					)
+				}
+
+				head1hGen4, err := ttlGrantStore.GetGrant(ctx, aliceTenant, gid1h)
+				if err != nil || head1hGen4.Generation != 4 || head1hGen4.State != GrantStateCurrent || head1hGen4.ExpiresAt != wantShortOnlyExp || head1hGen4.PendingUntil != nil {
+					t.Fatalf("post-ACK gen 4 mcp_grant_heads = (%+v, %v), want current gen=4 expires_at=%d", head1hGen4, err, wantShortOnlyExp)
+				}
+
+				rec1hGen4, err := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, gid1h)
+				if err != nil {
+					t.Fatalf("LoadRecord 1h gen 4: %v", err)
+				}
+
+				b1hGen4, _, err := grantseal.InspectGrant(rec1hGen4.Blob)
+				if err != nil || int64(b1hGen4.ExpiresAt) != wantShortOnlyExp {
+					t.Fatalf("gen 4 GrantBinding.ExpiresAt = %d (err=%v), want shortened %d", b1hGen4.ExpiresAt, err, wantShortOnlyExp)
+				}
+
+				// Equal (180s), longer (7200s), and omitted (0 -> omitted in mock) refresh_token_expires_in with
+				// unchanged token and scopes MUST stay on the non-rotating FinishGrantExchange path (gen remains 4).
+				for _, keepCase := range []struct {
+					label string
+					ttl   int64
+				}{
+					{label: "equal", ttl: 180},
+					{label: "longer", ttl: 7200},
+					{label: "omitted", ttl: 0},
+				} {
+					rotNext.Store(false)
+					rotRefreshTTL.Store(keepCase.ttl)
+
+					nonRotRes, nonRotErr := ttlAdapter.ExecuteRead(ctx, grantclient.ReadRequest{
+						GrantID:    gid1h,
+						ClientID:   "cli-direct",
+						ToolName:   "workit_read",
+						AllowedOps: []string{"gmail.users.messages.list"},
+						ToolArguments: map[string]any{
+							"account": "alice-ttl-0@example.test",
+							"calls":   []map[string]any{{"id": "ttl-keep-" + keepCase.label, "op": "gmail.users.messages.list"}},
+						},
+					})
+					if nonRotErr != nil || nonRotRes.Rotated || nonRotRes.Generation != 4 {
+						t.Fatalf("non-rotating %s refresh = (%+v, %v), want rotated=false gen=4", keepCase.label, nonRotRes, nonRotErr)
+					}
+
+					keepHead, keepErr := ttlGrantStore.GetGrant(ctx, aliceTenant, gid1h)
+					if keepErr != nil || keepHead.Generation != 4 || keepHead.State != GrantStateCurrent || keepHead.ExpiresAt != wantShortOnlyExp {
+						t.Fatalf("head after %s non-rotating refresh = (%+v, %v), want gen=4 current expires_at=%d", keepCase.label, keepHead, keepErr, wantShortOnlyExp)
+					}
+				}
+
+				// 11d. Short refresh_token_expires_in = 120s (< 5m pending window): pending_until MUST be capped to grantExpiresAt!
+				emailMode.Store(2)
+				enrollRefreshTTL.Store(120)
+				wantShortExp := nowFn().Add(120 * time.Second).Unix()
+				observedPendingUntil = nil
+
+				ttlAPI.onBeforeAck = func(ackReq grantclient.AckRequest) {
+					h, hErr := ttlGrantStore.GetGrant(ctx, aliceTenant, ackReq.GrantID)
+					if hErr != nil {
+						t.Fatalf("GetGrant pending short grant: %v", hErr)
+					}
+
+					preRec, rErr := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, ackReq.GrantID)
+					if rErr != nil {
+						t.Fatalf("LoadRecord pending short grant before ACK: %v", rErr)
+					}
+
+					if preRec.Generation != 1 || !preRec.PendingAck {
+						t.Fatalf("pre-ACK short grant local record = (gen=%d pending_ack=%v), want gen=1 pending_ack=true", preRec.Generation, preRec.PendingAck)
+					}
+
+					preBinding, _, iErr := grantseal.InspectGrant(preRec.Blob)
+					if iErr != nil || int64(preBinding.ExpiresAt) != wantShortExp || int64(preBinding.ExpiresAt) != h.ExpiresAt {
+						t.Fatalf("pre-ACK short grant GrantBinding.ExpiresAt = %d (err=%v), want %d and head.ExpiresAt=%d", preBinding.ExpiresAt, iErr, wantShortExp, h.ExpiresAt)
+					}
+
+					if h.PendingUntil != nil {
+						v := *h.PendingUntil
+						observedPendingUntil = &v
+					}
+				}
+
+				enrolledShort, err := ttlAdapter.Enroll(ctx, grantclient.EnrollRequest{
+					Provider: "google",
+					Services: []string{"gmail"},
+					Readonly: &roTrue,
+					OnAuthorizeURL: func(authURL string) error {
+						cbRec, _ := runConnectionConsentFlow(ctx, t, ttlSrv, ProviderGoogle, authURL, "code-ttl-120s")
+						if cbRec.Code != http.StatusOK {
+							return fmt.Errorf("%w: callback HTTP %d", errTestCustodyHTTP, cbRec.Code)
+						}
+
+						return nil
+					},
+				})
+				ttlAPI.onBeforeAck = nil
+
+				if err != nil {
+					t.Fatalf("Enroll with refresh_token_expires_in=120: %v", err)
+				}
+
+				if observedPendingUntil == nil || *observedPendingUntil != wantShortExp {
+					t.Fatalf("pending_until for 120s grant = %v, want capped %d", observedPendingUntil, wantShortExp)
+				}
+
+				gidShort, _ := decodeCanonicalBase64URL(enrolledShort.GrantID, grantIDLen)
+
+				headShort, err := ttlGrantStore.GetGrant(ctx, aliceTenant, gidShort)
+				if err != nil || headShort.ExpiresAt != wantShortExp {
+					t.Fatalf("short grant head expires_at = %d (err=%v), want %d", headShort.ExpiresAt, err, wantShortExp)
+				}
+
+				// 11e. Non-positive refresh_token_expires_in = 0 MUST be rejected at enrollment!
+				emailMode.Store(3)
+				enrollRefreshTTL.Store(0)
+
+				if _, badTTLErr := ttlAdapter.Enroll(ctx, grantclient.EnrollRequest{
+					Provider: "google",
+					Services: []string{"gmail"},
+					Readonly: &roTrue,
+					OnAuthorizeURL: func(authURL string) error {
+						cbRec, _ := runConnectionConsentFlow(ctx, t, ttlSrv, ProviderGoogle, authURL, "code-ttl-0")
+						if cbRec.Code == http.StatusOK {
+							return fmt.Errorf("%w: expected non-200 callback for refresh_token_expires_in=0", errTestCustodyHTTP)
+						}
+
+						return errTestCustodyHTTP
+					},
+				}); badTTLErr == nil {
+					t.Fatal("expected enrollment with refresh_token_expires_in=0 to fail")
+				}
+			})
+		})
+	}
+}
+
+// TestSecurityMutation_24_M365ClientCustodyRotationAndReplacementAck implements
+// Blue-Team Case 24: exercises BOTH M365 refresh rotation paths (rotated refresh token
+// AND confirmed scope change) in Tier 1A client mode, verifying RAM outbox staging,
+// withholding Workit-Grant until local durable replacement + ACK, stale generation
+// rejection, late ACK rejection after DELETE /custody/v1/grants/{id}, and zero
+// M365 refresh token persistence in SQLite.
+func TestSecurityMutation_24_M365ClientCustodyRotationAndReplacementAck(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	masterKey := testFixedBytes(0x71, masterKeyLen)
+	brokerKey := ed25519.NewKeyFromSeed(testFixedBytes(0x72, ed25519.SeedSize))
+	guestPriv, guestPub, guestID := newTestGuestIdentity(0x73)
+
+	aliceTenant := TenantKey{Issuer: "https://id.example.test", Subject: "alice-m365-t1a"}
+	bobTenant := TenantKey{Issuer: "https://id.example.test", Subject: "bob-m365-shared"}
+	now := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+
+	const (
+		m365Tok1            = "rt-cccc-1111"
+		m365Tok2            = "rt-cccc-2222"
+		m365SharedControlRT = "rt-dddd-1111"
+	)
+
+	for _, isSQLite := range []bool{false, true} {
+		name := "memory"
+		if isSQLite {
+			name = "sqlite"
+		}
+
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				refreshStage atomic.Int32
+				graphCalls   atomic.Int64
+			)
+
+			mockM365 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/oauth2/v2.0/token"):
+					_ = r.ParseForm()
+					if r.Form.Get("grant_type") == "authorization_code" {
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"access_token":  "at-cccc-0",
+							"refresh_token": m365Tok1,
+							"token_type":    "Bearer",
+							"expires_in":    3600,
+							"scope":         "offline_access Mail.Read Calendars.Read",
+						})
+
+						return
+					}
+
+					stage := refreshStage.Add(1)
+					gotRT := r.Form.Get("refresh_token")
+
+					w.Header().Set("Content-Type", "application/json")
+
+					switch stage {
+					case 1:
+						if gotRT != m365Tok1 {
+							t.Errorf("stage 1 refresh_token = %q, want %q", gotRT, m365Tok1)
+						}
+
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"access_token":  "at-cccc-1",
+							"refresh_token": m365Tok2,
+							"token_type":    "Bearer",
+							"expires_in":    3600,
+							"scope":         "offline_access Mail.Read Calendars.Read",
+						})
+					case 2:
+						if gotRT != m365Tok2 {
+							t.Errorf("stage 2 refresh_token = %q, want %q", gotRT, m365Tok2)
+						}
+
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"access_token": "at-cccc-2",
+							"token_type":   "Bearer",
+							"expires_in":   3600,
+							"scope":        "offline_access Mail.Read Calendars.Read",
+						})
+					case 3:
+						if gotRT != m365Tok2 {
+							t.Errorf("stage 3 refresh_token = %q, want %q", gotRT, m365Tok2)
+						}
+
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"access_token": "at-cccc-3",
+							"token_type":   "Bearer",
+							"expires_in":   3600,
+							"scope":        "offline_access Mail.Read",
+						})
+					default:
+						if gotRT != m365Tok2 {
+							t.Errorf("stage %d refresh_token = %q, want %q", stage, gotRT, m365Tok2)
+						}
+
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"access_token": "at-cccc-4",
+							"token_type":   "Bearer",
+							"expires_in":   3600,
+							"scope":        "offline_access Mail.Read",
+						})
+					}
+
+				case r.URL.Path == "/m365/me":
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"mail": "alice-m365@example.test"})
+
+				case strings.HasPrefix(r.URL.Path, "/graph/me/messages"):
+					graphCalls.Add(1)
+
+					if r.Header.Get(headerWorkitGrant) != "" {
+						t.Error("Workit-Grant header leaked to outgoing Microsoft Graph request")
+					}
+
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"value": []map[string]any{
+							{"id": "m365-msg-1", "subject": "Quarterly Review"},
+						},
+					})
+
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(mockM365.Close)
+
+			var (
+				store       ProviderTokenStore
+				grantStore  GrantStore
+				sqliteStore *SQLiteTokenStore
+				dbPath      string
+			)
+
+			if isSQLite {
+				dbPath = filepath.Join(t.TempDir(), "case24.db")
+
+				st, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
+				if err != nil {
+					t.Fatalf("NewSQLiteTokenStore: %v", err)
+				}
+				st.nowFn = func() time.Time { return now }
+
+				t.Cleanup(func() { _ = st.Close() })
+				store = st
+				grantStore = st
+				sqliteStore = st
+			} else {
+				st, err := NewMemoryTokenStore(masterKey)
+				if err != nil {
+					t.Fatalf("NewMemoryTokenStore: %v", err)
+				}
+				st.nowFn = func() time.Time { return now }
+				store = st
+				grantStore = st
+			}
+
+			validator := &staticDirectValidator{
+				tokens: map[string]TokenClaims{
+					"tok-aaa-1": {
+						Issuer:   aliceTenant.Issuer,
+						Subject:  aliceTenant.Subject,
+						Scopes:   []string{scopeRead, scopeWrite},
+						ClientID: "cli-m365",
+						JTI:      "jti-m365-1",
+					},
+				},
+			}
+
+			srv, err := NewServer(Config{
+				BaseURL:             "https://workit.example.test",
+				ResourceURL:         "https://workit.example.test",
+				UpstreamIssuer:      aliceTenant.Issuer,
+				MasterKey:           masterKey,
+				TokenStore:          store,
+				BearerValidator:     validator,
+				BrokerSigningKey:    brokerKey,
+				EnableClientCustody: true,
+				Environment:         "staging",
+				GuestSignerKey:      guestPriv,
+				GuestSignerID:       guestID,
+				M365ClientID:        "mid-aaa",
+				M365TenantID:        "organizations",
+				M365AuthBaseURL:     mockM365.URL,
+				M365GraphMeURL:      mockM365.URL + "/m365/me",
+				M365GraphBaseURL:    mockM365.URL + "/graph",
+				Now:                 func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatalf("NewServer: %v", err)
+			}
+
+			t.Cleanup(func() { _ = srv.Close() })
+
+			localStore, err := grantclient.NewStore(t.TempDir(), newTestOSClientSeedStore())
+			if err != nil {
+				t.Fatalf("NewStore: %v", err)
+			}
+
+			api := &inProcessCustodyAPI{srv: srv, bearer: "tok-aaa-1"}
+			trustSet := map[string]ed25519.PublicKey{string(guestID): guestPub}
+
+			adapter, err := grantclient.NewAdapter(grantclient.AdapterConfig{
+				Store:           localStore,
+				API:             api,
+				TrustSet:        trustSet,
+				Environment:     "staging",
+				ResourceURL:     "https://workit.example.test",
+				ExpectedIssuer:  aliceTenant.Issuer,
+				ExpectedSubject: aliceTenant.Subject,
+				PollInterval:    time.Millisecond,
+				Now:             func() time.Time { return now },
+				ApproveFunc:     func(context.Context, grantclient.ApprovalPrompt) error { return nil },
+			})
+			if err != nil {
+				t.Fatalf("NewAdapter: %v", err)
+			}
+
+			// 1. Enroll M365 client-custody grant (gen 1).
+			roTrue := true
+
+			enrolled, err := adapter.Enroll(ctx, grantclient.EnrollRequest{
+				Provider: "m365",
+				Readonly: &roTrue,
+				OnAuthorizeURL: func(authURL string) error {
+					cbRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderM365, authURL, "code-m365-1")
+					if cbRec.Code != http.StatusOK {
+						return fmt.Errorf("%w: m365 callback HTTP %d", errTestCustodyHTTP, cbRec.Code)
+					}
+
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("M365 Enroll: %v", err)
+			}
+
+			grantID, _ := decodeCanonicalBase64URL(enrolled.GrantID, grantIDLen)
+
+			// 2. Rotation Path 1 (rotated refresh token): manually drive offer + use to verify
+			//    Workit-Grant is WITHHELD while gen 2 is staged in RAM outbox, claim redelivers
+			//    gen 2, and gen 1 offer is blocked until gen 2 ACK!
+			rec1, err := localStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID)
+			if err != nil {
+				t.Fatalf("LoadRecord gen 1: %v", err)
+			}
+
+			// Offline SQLite + KEK capture check WHILE M365 gen 1 is ACTIVE (current),
+			// with synthetic shared positive control verified through the exact same scanner!
+			wantM365DefaultExp := now.Add(defaultGrantMaxLifetime).Unix()
+			if isSQLite {
+				if putErr := sqliteStore.Put(ctx, StoredCredential{
+					Tenant:       bobTenant,
+					Provider:     ProviderM365,
+					Account:      "bob-m365-shared@example.test",
+					Scopes:       []string{"Mail.Read"},
+					RefreshToken: m365SharedControlRT,
+					UpdatedAt:    now,
+				}); putErr != nil {
+					t.Fatalf("Put M365 positive control: %v", putErr)
+				}
+
+				assertOfflineSQLiteCustodyClean(
+					ctx,
+					t,
+					dbPath,
+					masterKey,
+					"case24_active_gen1",
+					m365SharedControlRT,
+					1,
+					&offlineExpectedGrantHead{
+						GrantID:      grantID,
+						Generation:   1,
+						State:        GrantStateCurrent,
+						ExpiresAt:    wantM365DefaultExp,
+						PendingUntil: nil,
+					},
+					[]string{m365Tok1, m365Tok2},
+					[][]byte{rec1.Blob},
+				)
+			}
+
+			ownerPriv, err := localStore.LoadPrivateKey("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID)
+			if err != nil {
+				t.Fatalf("LoadPrivateKey: %v", err)
+			}
+
+			mcpBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"m365_outlook_search","arguments":{"account":"alice-m365@example.test","query":"Review","top":5}}}`)
+			mcpHash := sha256.Sum256(mcpBody)
+			prop := grantseal.OperationProposal{
+				Action:              custodyActionMCPRead,
+				ClientID:            "cli-m365",
+				AllowedOps:          []string{"m365_outlook_search"},
+				ResourceConstraints: map[string]string{"provider": "m365", "account": "alice-m365@example.test", "tool": "m365_outlook_search"},
+				MaxCalls:            1,
+				Deadline:            uint64(now.Add(30 * time.Second).Unix()),
+				RequestHash:         mcpHash,
+			}
+
+			offer1, err := api.OfferClientCustody(ctx, grantclient.OfferRequest{
+				Blob:           rec1.Blob,
+				SignerID:       rec1.SignerID,
+				Receipt:        rec1.Receipt,
+				OwnerPublicKey: ownerPriv.PublicKeyBytes(),
+				Proposal:       prop,
+			})
+			if err != nil {
+				t.Fatalf("Offer gen 1: %v", err)
+			}
+
+			gPub1, _ := grantseal.ParsePublicKey(offer1.GuestPublicKey)
+			b1, bd1, _ := grantseal.InspectGrant(rec1.Blob)
+			t1Bytes, _ := (grantseal.GuestOfferTranscript{
+				Binding: b1, BlobDigest: bd1, Proposal: prop,
+				BootID: offer1.BootID, Challenge: offer1.Challenge, GuestPublicKey: gPub1, OfferExpiry: offer1.OfferExpiry,
+			}).MarshalBinary()
+			dek1, _, _ := grantseal.OpenGrantDEK(ownerPriv, rec1.Blob)
+			frame1, _ := grantseal.SealGuestUse(gPub1, dek1, t1Bytes)
+			clear(dek1)
+
+			use1, err := api.UseClientCustody(ctx, grantclient.UseRequest{OfferID: offer1.OfferID, GuestFrame: frame1})
+			if err != nil {
+				t.Fatalf("Use gen 1 (rotation path 1): %v", err)
+			}
+
+			if !use1.ReplacementRequired || use1.WorkitGrant != "" || use1.Generation != 2 {
+				t.Fatalf("expected replacement_required=true gen=2 and withheld workit_grant, got %+v", use1)
+			}
+
+			// Offline SQLite + KEK capture check WHILE M365 gen 2 replacement is STAGED (pending)!
+			if isSQLite {
+				wantM365PendingUntil := now.Add(defaultSealedPendingTTL).Unix()
+				assertOfflineSQLiteCustodyClean(
+					ctx,
+					t,
+					dbPath,
+					masterKey,
+					"case24_staged_gen2",
+					m365SharedControlRT,
+					1,
+					&offlineExpectedGrantHead{
+						GrantID:      grantID,
+						Generation:   2,
+						State:        GrantStatePending,
+						ExpiresAt:    wantM365DefaultExp,
+						PendingUntil: &wantM365PendingUntil,
+					},
+					[]string{m365Tok1, m365Tok2},
+					[][]byte{rec1.Blob, use1.Blob},
+				)
+			}
+
+			// Verify RAM outbox redelivers identical gen 2 blob via POST /custody/v1/claim with replacement_claim_secret.
+			reclaimed, pending, err := api.ClaimClientCustody(ctx, grantclient.ClaimRequest{
+				GrantID:     grantID,
+				ClaimSecret: offer1.ReplacementClaimSecret,
+			})
+			if err != nil || pending || !bytes.Equal(reclaimed.Blob, use1.Blob) {
+				t.Fatalf("claim replacement outbox = (pending=%v, match=%v, err=%v)", pending, bytes.Equal(reclaimed.Blob, use1.Blob), err)
+			}
+
+			// Stale gen 1 offer MUST be rejected while gen 2 is pending!
+			if _, staleOfferErr := api.OfferClientCustody(ctx, grantclient.OfferRequest{
+				Blob:           rec1.Blob,
+				SignerID:       rec1.SignerID,
+				Receipt:        rec1.Receipt,
+				OwnerPublicKey: ownerPriv.PublicKeyBytes(),
+				Proposal:       prop,
+			}); staleOfferErr == nil {
+				t.Fatal("expected stale gen 1 offer to be rejected while gen 2 is pending")
+			}
+
+			// Verify receipt + open W + fsync gen 2 locally + ACK gen 2.
+			if verifyErr := grantseal.VerifyReceipt(trustSet, grantseal.Receipt{SignerID: use1.SignerID, Signature: use1.Receipt}, use1.Blob); verifyErr != nil {
+				t.Fatalf("verify gen 2 receipt: %v", verifyErr)
+			}
+
+			b2, bd2, err := grantseal.InspectGrant(use1.Blob)
+			if err != nil || b2.Generation != 2 {
+				t.Fatalf("inspect gen 2: (%+v, %v)", b2, err)
+			}
+
+			bindHash2, _ := b2.BindingDigest()
+
+			lock, err := localStore.LockGrant(ctx, "https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID)
+			if err != nil {
+				t.Fatalf("LockGrant: %v", err)
+			}
+
+			if saveErr := localStore.SaveRecordLocked(lock, grantclient.GrantRecord{
+				Version: 1, Environment: b2.Environment, ResourceURL: b2.ResourceURL,
+				Issuer: b2.Issuer, Subject: b2.Subject, GrantID: grantID, Generation: 2,
+				Provider: b2.Provider, Account: b2.Account, Blob: use1.Blob,
+				SignerID: use1.SignerID, Receipt: use1.Receipt,
+				BlobHash: bd2[:], BindingHash: bindHash2[:], ExpiresAt: b2.ExpiresAt, PendingAck: false,
+			}); saveErr != nil {
+				t.Fatalf("SaveRecordLocked gen 2: %v", saveErr)
+			}
+			_ = lock.Unlock()
+
+			// Stale generation 1 ACK MUST be rejected!
+			if _, staleAckErr := api.AckClientCustody(ctx, grantclient.AckRequest{
+				GrantID: grantID, Generation: 1, BlobHash: rec1.BlobHash, BindingHash: rec1.BindingHash, ClaimSecret: offer1.ReplacementClaimSecret,
+			}); staleAckErr == nil {
+				t.Fatal("expected stale generation 1 ACK to be rejected")
+			}
+
+			if _, gen2AckErr := api.AckClientCustody(ctx, grantclient.AckRequest{
+				GrantID: grantID, Generation: 2, BlobHash: bd2[:], BindingHash: bindHash2[:], ClaimSecret: offer1.ReplacementClaimSecret,
+			}); gen2AckErr != nil {
+				t.Fatalf("ACK gen 2: %v", gen2AckErr)
+			}
+
+			// Stage 2: Execute M365 read on gen 2 through POST /mcp with Workit-Grant!
+			readGen2, err := adapter.ExecuteRead(ctx, grantclient.ReadRequest{
+				GrantID:    grantID,
+				ClientID:   "cli-m365",
+				ToolName:   "m365_outlook_search",
+				AllowedOps: []string{"m365_outlook_search"},
+				ToolArguments: map[string]any{
+					"account": "alice-m365@example.test",
+					"query":   "Review",
+					"top":     5,
+				},
+			})
+			if err != nil {
+				t.Fatalf("M365 ExecuteRead gen 2: %v", err)
+			}
+
+			if readGen2.Generation != 2 || !strings.Contains(string(readGen2.Body), "Quarterly Review") {
+				t.Fatalf("unexpected M365 gen 2 read result: %+v", readGen2)
+			}
+
+			// 3. Rotation Path 2 (confirmed scope change without refresh token change):
+			//    adapter transparently handles replacement_required (gen 2 -> gen 3), verifies
+			//    receipt & opens W, fsyncs gen 3, ACKs gen 3 (receiving withheld Workit-Grant),
+			//    and executes gen 3 read with EXACTLY 1 refresh and 1 Graph call!
+			refreshesBeforeGen3 := refreshStage.Load()
+			graphBeforeGen3 := graphCalls.Load()
+
+			readGen3, err := adapter.ExecuteRead(ctx, grantclient.ReadRequest{
+				GrantID:    grantID,
+				ClientID:   "cli-m365",
+				ToolName:   "m365_outlook_search",
+				AllowedOps: []string{"m365_outlook_search"},
+				ToolArguments: map[string]any{
+					"account": "alice-m365@example.test",
+					"query":   "Review",
+					"top":     5,
+				},
+			})
+			if err != nil {
+				t.Fatalf("M365 ExecuteRead gen 3 (scope change rotation): %v", err)
+			}
+
+			if !readGen3.Rotated || readGen3.Generation != 3 || !strings.Contains(string(readGen3.Body), "Quarterly Review") {
+				t.Fatalf("unexpected M365 scope-change rotation result: %+v", readGen3)
+			}
+
+			if gotRefreshes := refreshStage.Load() - refreshesBeforeGen3; gotRefreshes != 1 {
+				t.Fatalf("scope-change rotation refreshes = %d, want 1", gotRefreshes)
+			}
+
+			if gotGraph := graphCalls.Load() - graphBeforeGen3; gotGraph != 1 {
+				t.Fatalf("scope-change rotation Graph calls = %d, want 1", gotGraph)
+			}
+
+			// Verify confirmed scopes in gen 3 blob reflect narrowed Mail.Read only.
+			rec3, err := localStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID)
+			if err != nil {
+				t.Fatalf("LoadRecord gen 3: %v", err)
+			}
+
+			b3, _, err := grantseal.InspectGrant(rec3.Blob)
+			if err != nil || len(b3.ConfirmedScopes) != 1 || b3.ConfirmedScopes[0] != "Mail.Read" {
+				t.Fatalf("gen 3 ConfirmedScopes = %v (err=%v), want [Mail.Read]", b3.ConfirmedScopes, err)
+			}
+
+			// Offline SQLite + KEK capture check WHILE gen 3 is ACTIVE (current)!
+			if isSQLite {
+				assertOfflineSQLiteCustodyClean(
+					ctx,
+					t,
+					dbPath,
+					masterKey,
+					"case24_active_gen3",
+					m365SharedControlRT,
+					1,
+					&offlineExpectedGrantHead{
+						GrantID:      grantID,
+						Generation:   3,
+						State:        GrantStateCurrent,
+						ExpiresAt:    wantM365DefaultExp,
+						PendingUntil: nil,
+					},
+					[]string{m365Tok1, m365Tok2},
+					[][]byte{rec1.Blob, use1.Blob, rec3.Blob},
+				)
+			}
+
+			// 4. DELETE /custody/v1/grants/{id} removes authoritative head and rejects late ACK & offer!
+			if err := adapter.DeleteGrant(ctx, grantID); err != nil {
+				t.Fatalf("DeleteGrant: %v", err)
+			}
+
+			if _, err := grantStore.GetGrant(ctx, aliceTenant, grantID); !errors.Is(err, errGrantNotFound) {
+				t.Fatalf("GetGrant after DELETE = %v, want errGrantNotFound", err)
+			}
+
+			// Late ACK after deletion MUST be rejected (410 Gone)!
+			if _, err := api.AckClientCustody(ctx, grantclient.AckRequest{
+				GrantID: grantID, Generation: 3, BlobHash: rec3.BlobHash, BindingHash: rec3.BindingHash, ClaimSecret: testFixedBytes(0x88, claimSecretBytes),
+			}); err == nil {
+				t.Fatal("expected late ACK after DELETE to be rejected")
+			}
+
+			// Offline SQLite + KEK capture check AFTER deletion as well.
+			if isSQLite {
+				assertOfflineSQLiteCustodyClean(
+					ctx,
+					t,
+					dbPath,
+					masterKey,
+					"case24_after_delete",
+					m365SharedControlRT,
+					0,
+					nil,
+					[]string{m365Tok1, m365Tok2},
+					[][]byte{rec1.Blob, use1.Blob, rec3.Blob},
+				)
+			}
+
+			// 5. M365 refresh_token_expires_in propagation & validation across M365 refresh paths:
+			//    omitted, shorter positive (both rotating and scope/non-token-change), zero, and negative!
+			t.Run("m365_refresh_lifetime", func(t *testing.T) {
+				var (
+					ttlModeMu   sync.Mutex
+					includeTTL  bool
+					nextTTL     int64
+					nextRT      string
+					nextScope   = "offline_access Mail.Read Calendars.Read"
+					profileMail = "alice-m365-ttl-a@example.test"
+				)
+
+				setRefreshBehavior := func(withTTL bool, ttlSec int64, rt string, scope string) {
+					ttlModeMu.Lock()
+					includeTTL = withTTL
+					nextTTL = ttlSec
+					nextRT = rt
+					nextScope = scope
+					ttlModeMu.Unlock()
+				}
+
+				setProfileMail := func(mail string) {
+					ttlModeMu.Lock()
+					profileMail = mail
+					ttlModeMu.Unlock()
+				}
+
+				mockM365TTL := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					ttlModeMu.Lock()
+					withTTL := includeTTL
+					ttlVal := nextTTL
+					rtVal := nextRT
+					scVal := nextScope
+					mailVal := profileMail
+					ttlModeMu.Unlock()
+
+					switch {
+					case strings.HasSuffix(r.URL.Path, "/oauth2/v2.0/token"):
+						_ = r.ParseForm()
+
+						w.Header().Set("Content-Type", "application/json")
+
+						if r.Form.Get("grant_type") == "authorization_code" {
+							_ = json.NewEncoder(w).Encode(map[string]any{
+								"access_token":  "at-m365-ttl-0",
+								"refresh_token": "rt-m365-ttl-1111",
+								"token_type":    "Bearer",
+								"expires_in":    3600,
+								"scope":         "offline_access Mail.Read Calendars.Read",
+							})
+
+							return
+						}
+
+						resp := map[string]any{
+							"access_token": "at-m365-ttl-1",
+							"token_type":   "Bearer",
+							"expires_in":   3600,
+							"scope":        scVal,
+						}
+						if rtVal != "" {
+							resp["refresh_token"] = rtVal
+						}
+
+						if withTTL {
+							resp["refresh_token_expires_in"] = ttlVal
+						}
+
+						_ = json.NewEncoder(w).Encode(resp)
+
+					case r.URL.Path == "/m365/me":
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]any{"mail": mailVal})
+
+					case strings.HasPrefix(r.URL.Path, "/graph/me/messages"):
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"value": []map[string]any{{"id": "m365-ttl-msg-1", "subject": "TTL Check"}},
+						})
+
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				t.Cleanup(mockM365TTL.Close)
+
+				var (
+					ttlStore      ProviderTokenStore
+					ttlGrantStore GrantStore
+				)
+
+				if isSQLite {
+					st, stErr := NewSQLiteTokenStore(ctx, filepath.Join(t.TempDir(), "case24-ttl.db"), masterKey)
+					if stErr != nil {
+						t.Fatalf("NewSQLiteTokenStore(m365-ttl): %v", stErr)
+					}
+					st.nowFn = func() time.Time { return now }
+
+					t.Cleanup(func() { _ = st.Close() })
+					ttlStore = st
+					ttlGrantStore = st
+				} else {
+					st, stErr := NewMemoryTokenStore(masterKey)
+					if stErr != nil {
+						t.Fatalf("NewMemoryTokenStore(m365-ttl): %v", stErr)
+					}
+					st.nowFn = func() time.Time { return now }
+					ttlStore = st
+					ttlGrantStore = st
+				}
+
+				ttlSrv, srvErr := NewServer(Config{
+					BaseURL:             "https://workit.example.test",
+					ResourceURL:         "https://workit.example.test",
+					UpstreamIssuer:      aliceTenant.Issuer,
+					MasterKey:           masterKey,
+					TokenStore:          ttlStore,
+					BearerValidator:     validator,
+					BrokerSigningKey:    brokerKey,
+					EnableClientCustody: true,
+					Environment:         "staging",
+					GuestSignerKey:      guestPriv,
+					GuestSignerID:       guestID,
+					M365ClientID:        "m365-ttl-cid",
+					M365TenantID:        "common",
+					M365AuthBaseURL:     mockM365TTL.URL,
+					M365GraphBaseURL:    mockM365TTL.URL + "/graph",
+					M365GraphMeURL:      mockM365TTL.URL + "/m365/me",
+					Now:                 func() time.Time { return now },
+				})
+				if srvErr != nil {
+					t.Fatalf("NewServer(m365-ttl): %v", srvErr)
+				}
+
+				t.Cleanup(func() { _ = ttlSrv.Close() })
+
+				ttlLocalStore, lsErr := grantclient.NewStore(t.TempDir(), newTestOSClientSeedStore())
+				if lsErr != nil {
+					t.Fatalf("NewStore(m365-ttl): %v", lsErr)
+				}
+
+				ttlAPI := &inProcessCustodyAPI{srv: ttlSrv, bearer: "tok-aaa-1"}
+
+				ttlAdapter, adErr := grantclient.NewAdapter(grantclient.AdapterConfig{
+					Store:           ttlLocalStore,
+					API:             ttlAPI,
+					TrustSet:        trustSet,
+					Environment:     "staging",
+					ResourceURL:     "https://workit.example.test",
+					ExpectedIssuer:  aliceTenant.Issuer,
+					ExpectedSubject: aliceTenant.Subject,
+					PollInterval:    time.Millisecond,
+					Now:             func() time.Time { return now },
+					ApproveFunc:     func(context.Context, grantclient.ApprovalPrompt) error { return nil },
+				})
+				if adErr != nil {
+					t.Fatalf("NewAdapter(m365-ttl): %v", adErr)
+				}
+
+				enrollM365 := func(code string) []byte {
+					enr, enrErr := ttlAdapter.Enroll(ctx, grantclient.EnrollRequest{
+						Provider: "m365",
+						Services: []string{"outlook", "calendar"},
+						Readonly: &roTrue,
+						OnAuthorizeURL: func(authURL string) error {
+							cbRec, _ := runConnectionConsentFlow(ctx, t, ttlSrv, ProviderM365, authURL, code)
+							if cbRec.Code != http.StatusOK {
+								return fmt.Errorf("%w: m365 ttl callback HTTP %d", errTestCustodyHTTP, cbRec.Code)
+							}
+
+							return nil
+						},
+					})
+					if enrErr != nil {
+						t.Fatalf("Enroll M365 (%s): %v", code, enrErr)
+					}
+
+					gid, decErr := decodeCanonicalBase64URL(enr.GrantID, grantIDLen)
+					if decErr != nil {
+						t.Fatalf("decode grant id: %v", decErr)
+					}
+
+					return gid
+				}
+
+				gidA := enrollM365("code-m365-ttl-a")
+
+				// 5a. Omitted refresh_token_expires_in with unchanged token & scopes:
+				//     preserves 90d default deadline (does NOT mistake access expires_in=3600) and stays non-rotating.
+				setRefreshBehavior(false, 0, "", "offline_access Mail.Read Calendars.Read")
+
+				resOmitted, err := ttlAdapter.ExecuteRead(ctx, grantclient.ReadRequest{
+					GrantID:    gidA,
+					ClientID:   "cli-m365",
+					ToolName:   "m365_outlook_search",
+					AllowedOps: []string{"m365_outlook_search"},
+					ToolArguments: map[string]any{
+						"account": "alice-m365-ttl-a@example.test",
+						"query":   "TTL",
+						"top":     5,
+					},
+				})
+				if err != nil || resOmitted.Rotated || resOmitted.Generation != 1 {
+					t.Fatalf("m365 omitted refresh_token_expires_in = (%+v, %v), want non-rotating gen=1", resOmitted, err)
+				}
+
+				headOmitted, err := ttlGrantStore.GetGrant(ctx, aliceTenant, gidA)
+				if err != nil || headOmitted.ExpiresAt != wantM365DefaultExp {
+					t.Fatalf("m365 omitted head expires_at = %d (err=%v), want %d", headOmitted.ExpiresAt, err, wantM365DefaultExp)
+				}
+
+				// 5b. Shorter positive M365 refresh_token_expires_in = 240s on rotating refresh (new RT, expires_in=3600):
+				//     BOTH GrantBinding.ExpiresAt AND mcp_grant_heads.expires_at clamp to now+240s before and after ACK!
+				setRefreshBehavior(true, 240, "rt-m365-ttl-2222", "offline_access Mail.Read Calendars.Read")
+
+				want240Exp := now.Add(240 * time.Second).Unix()
+				var preAckGen2 GrantHead
+				sawPreAckGen2 := false
+
+				ttlAPI.onBeforeAck = func(ackReq grantclient.AckRequest) {
+					if ackReq.Generation == 2 {
+						h, hErr := ttlGrantStore.GetGrant(ctx, aliceTenant, ackReq.GrantID)
+						if hErr != nil {
+							t.Fatalf("GetGrant m365 staged gen 2: %v", hErr)
+						}
+
+						preRec, rErr := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, ackReq.GrantID)
+						if rErr != nil {
+							t.Fatalf("LoadRecord m365 staged gen 2 before ACK: %v", rErr)
+						}
+
+						if preRec.Generation != 2 || !preRec.PendingAck {
+							t.Fatalf("m365 pre-ACK gen 2 local record = (gen=%d pending_ack=%v), want gen=2 pending_ack=true", preRec.Generation, preRec.PendingAck)
+						}
+
+						preBinding, _, iErr := grantseal.InspectGrant(preRec.Blob)
+						if iErr != nil || int64(preBinding.ExpiresAt) != want240Exp || int64(preBinding.ExpiresAt) != h.ExpiresAt {
+							t.Fatalf("m365 pre-ACK gen 2 GrantBinding.ExpiresAt = %d (err=%v), want %d and head.ExpiresAt=%d", preBinding.ExpiresAt, iErr, want240Exp, h.ExpiresAt)
+						}
+
+						preAckGen2 = h
+						sawPreAckGen2 = true
+					}
+				}
+
+				resShortRot, err := ttlAdapter.ExecuteRead(ctx, grantclient.ReadRequest{
+					GrantID:    gidA,
+					ClientID:   "cli-m365",
+					ToolName:   "m365_outlook_search",
+					AllowedOps: []string{"m365_outlook_search"},
+					ToolArguments: map[string]any{
+						"account": "alice-m365-ttl-a@example.test",
+						"query":   "TTL",
+						"top":     5,
+					},
+				})
+				ttlAPI.onBeforeAck = nil
+
+				if err != nil || !resShortRot.Rotated || resShortRot.Generation != 2 {
+					t.Fatalf("m365 shorter rotating refresh = (%+v, %v), want rotated gen=2", resShortRot, err)
+				}
+
+				if !sawPreAckGen2 || preAckGen2.State != GrantStatePending || preAckGen2.ExpiresAt != want240Exp || preAckGen2.PendingUntil == nil || *preAckGen2.PendingUntil != want240Exp {
+					t.Fatalf("m365 pre-ACK gen 2 head = (saw=%v %+v), want pending expires_at=%d pending_until=%d", sawPreAckGen2, preAckGen2, want240Exp, want240Exp)
+				}
+
+				head240, err := ttlGrantStore.GetGrant(ctx, aliceTenant, gidA)
+				if err != nil || head240.State != GrantStateCurrent || head240.Generation != 2 || head240.ExpiresAt != want240Exp {
+					t.Fatalf("m365 post-ACK gen 2 head = (%+v, %v), want current gen=2 expires_at=%d", head240, err, want240Exp)
+				}
+
+				rec240, err := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, gidA)
+				if err != nil {
+					t.Fatalf("LoadRecord m365 gen 2: %v", err)
+				}
+
+				b240, _, err := grantseal.InspectGrant(rec240.Blob)
+				if err != nil || int64(b240.ExpiresAt) != want240Exp {
+					t.Fatalf("m365 gen 2 binding expires_at = %d (err=%v), want %d", b240.ExpiresAt, err, want240Exp)
+				}
+
+				// 5c. Shorter positive M365 refresh_token_expires_in = 120s WITHOUT refresh token rotation
+				//     (same RT omitted, scopes narrowed): clamps BOTH binding and server head to now+120s!
+				setRefreshBehavior(true, 120, "", "offline_access Mail.Read")
+
+				want120Exp := now.Add(120 * time.Second).Unix()
+				var preAckGen3 GrantHead
+				sawPreAckGen3 := false
+
+				ttlAPI.onBeforeAck = func(ackReq grantclient.AckRequest) {
+					if ackReq.Generation == 3 {
+						h, hErr := ttlGrantStore.GetGrant(ctx, aliceTenant, ackReq.GrantID)
+						if hErr != nil {
+							t.Fatalf("GetGrant m365 staged gen 3: %v", hErr)
+						}
+
+						preRec, rErr := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, ackReq.GrantID)
+						if rErr != nil {
+							t.Fatalf("LoadRecord m365 staged gen 3 before ACK: %v", rErr)
+						}
+
+						if preRec.Generation != 3 || !preRec.PendingAck {
+							t.Fatalf("m365 pre-ACK gen 3 local record = (gen=%d pending_ack=%v), want gen=3 pending_ack=true", preRec.Generation, preRec.PendingAck)
+						}
+
+						preBinding, _, iErr := grantseal.InspectGrant(preRec.Blob)
+						if iErr != nil || int64(preBinding.ExpiresAt) != want120Exp || int64(preBinding.ExpiresAt) != h.ExpiresAt {
+							t.Fatalf("m365 pre-ACK gen 3 GrantBinding.ExpiresAt = %d (err=%v), want %d and head.ExpiresAt=%d", preBinding.ExpiresAt, iErr, want120Exp, h.ExpiresAt)
+						}
+
+						preAckGen3 = h
+						sawPreAckGen3 = true
+					}
+				}
+
+				resShortScope, err := ttlAdapter.ExecuteRead(ctx, grantclient.ReadRequest{
+					GrantID:    gidA,
+					ClientID:   "cli-m365",
+					ToolName:   "m365_outlook_search",
+					AllowedOps: []string{"m365_outlook_search"},
+					ToolArguments: map[string]any{
+						"account": "alice-m365-ttl-a@example.test",
+						"query":   "TTL",
+						"top":     5,
+					},
+				})
+				ttlAPI.onBeforeAck = nil
+
+				if err != nil || !resShortScope.Rotated || resShortScope.Generation != 3 {
+					t.Fatalf("m365 shorter scope-change refresh = (%+v, %v), want rotated gen=3", resShortScope, err)
+				}
+
+				if !sawPreAckGen3 || preAckGen3.State != GrantStatePending || preAckGen3.ExpiresAt != want120Exp || preAckGen3.PendingUntil == nil || *preAckGen3.PendingUntil != want120Exp {
+					t.Fatalf("m365 pre-ACK gen 3 head = (saw=%v %+v), want pending expires_at=%d pending_until=%d", sawPreAckGen3, preAckGen3, want120Exp, want120Exp)
+				}
+
+				head120, err := ttlGrantStore.GetGrant(ctx, aliceTenant, gidA)
+				if err != nil || head120.State != GrantStateCurrent || head120.Generation != 3 || head120.ExpiresAt != want120Exp {
+					t.Fatalf("m365 gen 3 head = (%+v, %v), want current gen=3 expires_at=%d", head120, err, want120Exp)
+				}
+
+				rec120, err := ttlLocalStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, gidA)
+				if err != nil {
+					t.Fatalf("LoadRecord m365 gen 3: %v", err)
+				}
+
+				b120, _, err := grantseal.InspectGrant(rec120.Blob)
+				if err != nil || int64(b120.ExpiresAt) != want120Exp {
+					t.Fatalf("m365 gen 3 binding expires_at = %d (err=%v), want %d", b120.ExpiresAt, err, want120Exp)
+				}
+
+				// 5d. M365 refresh_token_expires_in = 0 (with access expires_in = 3600) MUST fail exchange & lock grant!
+				setRefreshBehavior(true, 0, "rt-m365-ttl-3333", "offline_access Mail.Read")
+
+				if _, zeroErr := ttlAdapter.ExecuteRead(ctx, grantclient.ReadRequest{
+					GrantID:    gidA,
+					ClientID:   "cli-m365",
+					ToolName:   "m365_outlook_search",
+					AllowedOps: []string{"m365_outlook_search"},
+					ToolArguments: map[string]any{
+						"account": "alice-m365-ttl-a@example.test",
+						"query":   "TTL",
+						"top":     5,
+					},
+				}); zeroErr == nil {
+					t.Fatal("expected M365 refresh with refresh_token_expires_in=0 to fail")
+				}
+
+				headAfterZero, err := ttlGrantStore.GetGrant(ctx, aliceTenant, gidA)
+				if err != nil || headAfterZero.State != GrantStateLocked || headAfterZero.PendingUntil != nil {
+					t.Fatalf("m365 head after refresh_token_expires_in=0 = (%+v, %v), want state=locked", headAfterZero, err)
+				}
+
+				// 5e. Fresh M365 grant with negative refresh_token_expires_in = -60 (access expires_in = 3600)
+				//     MUST fail exchange & lock grant cleanly!
+				setProfileMail("alice-m365-ttl-b@example.test")
+				gidB := enrollM365("code-m365-ttl-b")
+
+				setRefreshBehavior(true, -60, "", "offline_access Mail.Read Calendars.Read")
+
+				if _, negErr := ttlAdapter.ExecuteRead(ctx, grantclient.ReadRequest{
+					GrantID:    gidB,
+					ClientID:   "cli-m365",
+					ToolName:   "m365_outlook_search",
+					AllowedOps: []string{"m365_outlook_search"},
+					ToolArguments: map[string]any{
+						"account": "alice-m365-ttl-b@example.test",
+						"query":   "TTL",
+						"top":     5,
+					},
+				}); negErr == nil {
+					t.Fatal("expected M365 refresh with negative refresh_token_expires_in=-60 to fail")
+				}
+
+				headAfterNeg, err := ttlGrantStore.GetGrant(ctx, aliceTenant, gidB)
+				if err != nil || headAfterNeg.State != GrantStateLocked || headAfterNeg.PendingUntil != nil {
+					t.Fatalf("m365 head after refresh_token_expires_in=-60 = (%+v, %v), want state=locked", headAfterNeg, err)
+				}
+			})
+		})
+	}
+}
+
+type offlineCaptureNeedle struct {
+	label string
+	raw   []byte
+}
+
+type offlineGrantHeadSnapshot struct {
+	GrantID      []byte
+	Generation   int64
+	State        GrantState
+	ExpiresAt    int64
+	PendingUntil *int64
+}
+
+type offlineExpectedGrantHead struct {
+	GrantID      []byte
+	Generation   int64
+	State        GrantState
+	ExpiresAt    int64
+	PendingUntil *int64
+}
+
+type offlineCaptureReport struct {
+	matchedRaw       map[string]bool
+	matchedDecrypted map[string]bool
+	grantHeadCount   int
+	grantHeads       []offlineGrantHeadSnapshot
+	walPresent       bool
+}
+
+func matchNeedleInBytes(haystack, needle []byte) bool {
+	if len(needle) == 0 || len(haystack) == 0 {
+		return false
+	}
+
+	if bytes.Contains(haystack, needle) {
+		return true
+	}
+
+	b64RawURL := []byte(base64.RawURLEncoding.EncodeToString(needle))
+	if bytes.Contains(haystack, b64RawURL) {
+		return true
+	}
+
+	b64Std := []byte(base64.StdEncoding.EncodeToString(needle))
+
+	return bytes.Contains(haystack, b64Std)
+}
+
+func inspectOfflineSQLiteCapture(
+	ctx context.Context,
+	t *testing.T,
+	dbPath string,
+	masterKey []byte,
+	needles []offlineCaptureNeedle,
+) offlineCaptureReport {
+	t.Helper()
+
+	dbRaw, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatalf("offline capture read sqlite db %s: %v", dbPath, err)
+	}
+
+	if len(dbRaw) == 0 {
+		t.Fatalf("offline capture sqlite db %s is empty", dbPath)
+	}
+
+	snapDir := t.TempDir()
+	snapDB := filepath.Join(snapDir, "capture.db")
+
+	if writeErr := os.WriteFile(snapDB, dbRaw, 0o600); writeErr != nil {
+		t.Fatalf("write offline snapshot db: %v", writeErr)
+	}
+
+	var (
+		walRaw     []byte
+		walPresent bool
+	)
+
+	walPath := dbPath + "-wal"
+
+	walData, walErr := os.ReadFile(walPath)
+	switch {
+	case walErr == nil:
+		walRaw = walData
+		walPresent = true
+
+		if writeErr := os.WriteFile(snapDB+"-wal", walRaw, 0o600); writeErr != nil {
+			t.Fatalf("write offline snapshot wal: %v", writeErr)
+		}
+	case errors.Is(walErr, os.ErrNotExist):
+		// WAL file may legitimately not exist if no uncommitted/uncheckpointed WAL exists.
+	default:
+		t.Fatalf("offline capture read sqlite wal %s: %v", walPath, walErr)
+	}
+
+	report := offlineCaptureReport{
+		matchedRaw:       make(map[string]bool, len(needles)),
+		matchedDecrypted: make(map[string]bool, len(needles)),
+		walPresent:       walPresent,
+	}
+
+	for _, n := range needles {
+		if matchNeedleInBytes(dbRaw, n.raw) || matchNeedleInBytes(walRaw, n.raw) {
+			report.matchedRaw[n.label] = true
+		}
+	}
+
+	offlineDB, err := sql.Open("sqlite", snapDB)
+	if err != nil {
+		t.Fatalf("open offline sqlite snapshot: %v", err)
+	}
+	defer func() { _ = offlineDB.Close() }()
+
+	headRows, headErr := offlineDB.QueryContext(ctx, `SELECT grant_id, generation, state, expires_at, pending_until FROM mcp_grant_heads`)
+	if headErr != nil {
+		t.Fatalf("offline snapshot query mcp_grant_heads: %v", headErr)
+	}
+	defer func() { _ = headRows.Close() }()
+
+	for headRows.Next() {
+		var (
+			gid          []byte
+			gen          int64
+			stateStr     string
+			expiresAt    int64
+			pendingUntil sql.NullInt64
+		)
+		if scanErr := headRows.Scan(&gid, &gen, &stateStr, &expiresAt, &pendingUntil); scanErr != nil {
+			t.Fatalf("offline snapshot scan mcp_grant_heads: %v", scanErr)
+		}
+
+		var pendingPtr *int64
+
+		if pendingUntil.Valid {
+			v := pendingUntil.Int64
+			pendingPtr = &v
+		}
+
+		report.grantHeads = append(report.grantHeads, offlineGrantHeadSnapshot{
+			GrantID:      bytes.Clone(gid),
+			Generation:   gen,
+			State:        GrantState(stateStr),
+			ExpiresAt:    expiresAt,
+			PendingUntil: pendingPtr,
+		})
+	}
+
+	if headRowsErr := headRows.Err(); headRowsErr != nil {
+		t.Fatalf("offline snapshot iterate mcp_grant_heads: %v", headRowsErr)
+	}
+
+	report.grantHeadCount = len(report.grantHeads)
+
+	tokenStoreKey, err := deriveSubkey(masterKey, "workit-mcp:tokenstore")
+	if err != nil {
+		t.Fatalf("offline snapshot derive tokenstore subkey: %v", err)
+	}
+
+	rows, err := offlineDB.QueryContext(ctx, `SELECT issuer, subject, provider, account, refresh_token_ct FROM mcp_provider_tokens`)
+	if err != nil {
+		t.Fatalf("offline snapshot query mcp_provider_tokens: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var (
+			issuer   string
+			subject  string
+			provider string
+			account  string
+			ct       []byte
+		)
+		if scanErr := rows.Scan(&issuer, &subject, &provider, &account, &ct); scanErr != nil {
+			t.Fatalf("offline snapshot scan mcp_provider_tokens: %v", scanErr)
+		}
+
+		aad := credentialAAD(TenantKey{Issuer: issuer, Subject: subject}, Provider(provider), account)
+
+		plain, decErr := decryptWithAAD(tokenStoreKey, aad, ct)
+		if decErr != nil {
+			t.Fatalf("offline snapshot decrypt mcp_provider_tokens row (%s/%s/%s): %v", subject, provider, account, decErr)
+		}
+
+		for _, n := range needles {
+			if matchNeedleInBytes(plain, n.raw) {
+				report.matchedDecrypted[n.label] = true
+			}
+		}
+	}
+
+	if rowsErr := rows.Err(); rowsErr != nil {
+		t.Fatalf("offline snapshot iterate mcp_provider_tokens: %v", rowsErr)
+	}
+
+	return report
+}
+
+func assertOfflineSQLiteCustodyClean(
+	ctx context.Context,
+	t *testing.T,
+	dbPath string,
+	masterKey []byte,
+	phase string,
+	sharedPositiveToken string,
+	wantGrantHeads int,
+	wantHead *offlineExpectedGrantHead,
+	forbiddenRefreshTokens []string,
+	forbiddenBlobs [][]byte,
+) {
+	t.Helper()
+
+	if sharedPositiveToken == "" {
+		t.Fatalf("[%s] offline capture requires non-empty shared positive control token", phase)
+	}
+
+	if len(forbiddenRefreshTokens) == 0 {
+		t.Fatalf("[%s] offline capture requires at least one expected forbidden refresh token", phase)
+	}
+
+	if len(forbiddenBlobs) == 0 {
+		t.Fatalf("[%s] offline capture requires at least one expected forbidden blob", phase)
+	}
+
+	const posLabel = "shared_positive_control"
+
+	needles := make([]offlineCaptureNeedle, 0, 1+len(forbiddenRefreshTokens)+len(forbiddenBlobs)*4)
+	needles = append(needles, offlineCaptureNeedle{label: posLabel, raw: []byte(sharedPositiveToken)})
+
+	var forbiddenLabels []string
+
+	for i, rt := range forbiddenRefreshTokens {
+		if rt == "" {
+			t.Fatalf("[%s] offline capture forbidden refresh token[%d] is empty", phase, i)
+		}
+
+		lbl := fmt.Sprintf("refresh_%d", i)
+		needles = append(needles, offlineCaptureNeedle{label: lbl, raw: []byte(rt)})
+		forbiddenLabels = append(forbiddenLabels, lbl)
+	}
+
+	for i, blob := range forbiddenBlobs {
+		if len(blob) == 0 {
+			t.Fatalf("[%s] offline capture expected forbidden blob[%d] is empty", phase, i)
+		}
+
+		fullLbl := fmt.Sprintf("blob_%d_full", i)
+		needles = append(needles, offlineCaptureNeedle{label: fullLbl, raw: blob})
+		forbiddenLabels = append(forbiddenLabels, fullLbl)
+
+		const fragLen = 32
+		if len(blob) >= fragLen*3 {
+			mid := len(blob) / 2
+			frags := []struct {
+				suffix string
+				slice  []byte
+			}{
+				{"head", blob[:fragLen]},
+				{"mid", blob[mid : mid+fragLen]},
+				{"tail", blob[len(blob)-fragLen:]},
+			}
+
+			for _, f := range frags {
+				lbl := fmt.Sprintf("blob_%d_%s", i, f.suffix)
+				needles = append(needles, offlineCaptureNeedle{label: lbl, raw: f.slice})
+				forbiddenLabels = append(forbiddenLabels, lbl)
+			}
+		}
+	}
+
+	report := inspectOfflineSQLiteCapture(ctx, t, dbPath, masterKey, needles)
+
+	if !report.matchedDecrypted[posLabel] {
+		t.Fatalf("[%s] offline SQLite+WAL+KEK positive control FAILED to recover shared credential token", phase)
+	}
+
+	if report.grantHeadCount != wantGrantHeads {
+		t.Fatalf("[%s] offline snapshot grant head count = %d, want exact %d", phase, report.grantHeadCount, wantGrantHeads)
+	}
+
+	if wantHead != nil {
+		matched := false
+
+		for _, got := range report.grantHeads {
+			if bytes.Equal(got.GrantID, wantHead.GrantID) {
+				pendingMatch := (got.PendingUntil == nil && wantHead.PendingUntil == nil) ||
+					(got.PendingUntil != nil && wantHead.PendingUntil != nil && *got.PendingUntil == *wantHead.PendingUntil)
+
+				if got.Generation != wantHead.Generation ||
+					got.State != wantHead.State ||
+					got.ExpiresAt != wantHead.ExpiresAt ||
+					!pendingMatch {
+					t.Fatalf(
+						"[%s] offline snapshot mcp_grant_heads row = (gen=%d state=%q expires_at=%d pending_until=%v), want (gen=%d state=%q expires_at=%d pending_until=%v)",
+						phase,
+						got.Generation,
+						got.State,
+						got.ExpiresAt,
+						formatOptionalInt64(got.PendingUntil),
+						wantHead.Generation,
+						wantHead.State,
+						wantHead.ExpiresAt,
+						formatOptionalInt64(wantHead.PendingUntil),
+					)
+				}
+
+				matched = true
+
+				break
+			}
+		}
+
+		if !matched {
+			t.Fatalf("[%s] offline snapshot mcp_grant_heads missing expected grant_id row (rows=%+v)", phase, report.grantHeads)
+		}
+	}
+
+	for _, lbl := range forbiddenLabels {
+		if report.matchedRaw[lbl] || report.matchedDecrypted[lbl] {
+			t.Fatalf("[%s] offline SQLite+WAL+KEK capture leaked forbidden sealed material %q (raw=%v decrypted=%v)", phase, lbl, report.matchedRaw[lbl], report.matchedDecrypted[lbl])
+		}
+	}
+}
+
+func formatOptionalInt64(v *int64) string {
+	if v == nil {
+		return "<nil>"
+	}
+
+	return fmt.Sprintf("%d", *v)
+}
+
+type faultInjectingGrantStore struct {
+	ProviderTokenStore
+	oauthStateStore
+	GrantStore
+	failFinishErr error
+	failStageErr  error
+}
+
+func (f *faultInjectingGrantStore) FinishGrantExchange(ctx context.Context, expected GrantExpected) (GrantHead, error) {
+	if f.failFinishErr != nil {
+		return GrantHead{}, f.failFinishErr
+	}
+
+	head, err := f.GrantStore.FinishGrantExchange(ctx, expected)
+	if err != nil {
+		return GrantHead{}, fmt.Errorf("fault store finish grant exchange: %w", err)
+	}
+
+	return head, nil
+}
+
+func (f *faultInjectingGrantStore) StageGrantReplacement(
+	ctx context.Context,
+	expected GrantExpected,
+	nextGeneration int64,
+	nextBlobHash []byte,
+	nextBindingHash []byte,
+	nextExpiresAt int64,
+	pendingUntil int64,
+) (GrantHead, error) {
+	if f.failStageErr != nil {
+		return GrantHead{}, f.failStageErr
+	}
+
+	head, err := f.GrantStore.StageGrantReplacement(ctx, expected, nextGeneration, nextBlobHash, nextBindingHash, nextExpiresAt, pendingUntil)
+	if err != nil {
+		return GrantHead{}, fmt.Errorf("fault store stage grant replacement: %w", err)
+	}
+
+	return head, nil
+}
+
+func TestClientCustodyFinding1_CommittedAckLostResponseAndFinalSaveRecovery(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	masterKey := testFixedBytes(0x81, masterKeyLen)
+	brokerKey := ed25519.NewKeyFromSeed(testFixedBytes(0x82, ed25519.SeedSize))
+	guestPriv, guestPub, guestID := newTestGuestIdentity(0x83)
+
+	aliceTenant := TenantKey{Issuer: "https://id.example.test", Subject: "alice-f1"}
+	bobTenant := TenantKey{Issuer: "https://id.example.test", Subject: "bob-f1"}
+	now := time.Date(2026, 12, 15, 17, 0, 0, 0, time.UTC)
+
+	for _, isSQLite := range []bool{false, true} {
+		name := "memory"
+		if isSQLite {
+			name = "sqlite"
+		}
+
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var rotateNext atomic.Bool
+
+			mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/google/token":
+					_ = r.ParseForm()
+					if r.Form.Get("grant_type") == "refresh_token" {
+						resp := map[string]any{
+							"access_token": "at-f1-1",
+							"token_type":   "Bearer",
+							"expires_in":   3600,
+							"scope":        "openid email https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.readonly",
+						}
+						if rotateNext.Swap(false) {
+							resp["refresh_token"] = "rt-f1-2222"
+						}
+
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(resp)
+
+						return
+					}
+
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"access_token":  "at-f1-0",
+						"refresh_token": "rt-f1-1111",
+						"token_type":    "Bearer",
+						"expires_in":    3600,
+						"scope":         "openid email https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.readonly",
+					})
+
+				case r.URL.Path == "/google/userinfo":
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"email": "alice-f1@example.test"})
+
+				case strings.Contains(r.URL.Path, "/gmail/v1/users/me/messages"):
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"messages": []map[string]string{{"id": "msg-f1-1", "threadId": "thr-f1-1"}},
+					})
+
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(mockGoogle.Close)
+
+			var (
+				store      ProviderTokenStore
+				grantStore GrantStore
+			)
+
+			if isSQLite {
+				st, err := NewSQLiteTokenStore(ctx, filepath.Join(t.TempDir(), "f1.db"), masterKey)
+				if err != nil {
+					t.Fatalf("NewSQLiteTokenStore: %v", err)
+				}
+				st.nowFn = func() time.Time { return now }
+
+				t.Cleanup(func() { _ = st.Close() })
+				store = st
+				grantStore = st
+			} else {
+				st, err := NewMemoryTokenStore(masterKey)
+				if err != nil {
+					t.Fatalf("NewMemoryTokenStore: %v", err)
+				}
+				st.nowFn = func() time.Time { return now }
+				store = st
+				grantStore = st
+			}
+
+			validator := &staticDirectValidator{
+				tokens: map[string]TokenClaims{
+					"tok-alice-f1": {
+						Issuer:   aliceTenant.Issuer,
+						Subject:  aliceTenant.Subject,
+						Scopes:   []string{scopeRead, scopeWrite},
+						ClientID: "cli-f1",
+						JTI:      "jti-alice-f1",
+					},
+					"tok-bob-f1": {
+						Issuer:   bobTenant.Issuer,
+						Subject:  bobTenant.Subject,
+						Scopes:   []string{scopeRead, scopeWrite},
+						ClientID: "cli-f1",
+						JTI:      "jti-bob-f1",
+					},
+				},
+			}
+
+			srv, err := NewServer(Config{
+				BaseURL:             "https://workit.example.test",
+				ResourceURL:         "https://workit.example.test",
+				UpstreamIssuer:      aliceTenant.Issuer,
+				MasterKey:           masterKey,
+				TokenStore:          store,
+				BearerValidator:     validator,
+				BrokerSigningKey:    brokerKey,
+				EnableClientCustody: true,
+				Environment:         "staging",
+				GuestSignerKey:      guestPriv,
+				GuestSignerID:       guestID,
+				GoogleClientID:      "gid-f1",
+				GoogleClientSecret:  "gcred-f1",
+				GoogleAuthURL:       mockGoogle.URL + "/google/auth",
+				GoogleTokenURL:      mockGoogle.URL + "/google/token",
+				GoogleUserinfoURL:   mockGoogle.URL + "/google/userinfo",
+				GoogleAPIEndpoint:   mockGoogle.URL,
+				Now:                 func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatalf("NewServer: %v", err)
+			}
+
+			t.Cleanup(func() { _ = srv.Close() })
+
+			localStore, err := grantclient.NewStore(t.TempDir(), newTestOSClientSeedStore())
+			if err != nil {
+				t.Fatalf("NewStore: %v", err)
+			}
+
+			api := &inProcessCustodyAPI{srv: srv, bearer: "tok-alice-f1"}
+			trustSet := map[string]ed25519.PublicKey{string(guestID): guestPub}
+
+			adapter, err := grantclient.NewAdapter(grantclient.AdapterConfig{
+				Store:           localStore,
+				API:             api,
+				TrustSet:        trustSet,
+				Environment:     "staging",
+				ResourceURL:     "https://workit.example.test",
+				ExpectedIssuer:  aliceTenant.Issuer,
+				ExpectedSubject: aliceTenant.Subject,
+				PollInterval:    time.Millisecond,
+				Now:             func() time.Time { return now },
+				ApproveFunc:     func(context.Context, grantclient.ApprovalPrompt) error { return nil },
+			})
+			if err != nil {
+				t.Fatalf("NewAdapter: %v", err)
+			}
+
+			// 1. Initial enrollment (gen 1): server commits ACK -> HTTP 200 lost!
+			api.onAfterAck = func(req grantclient.AckRequest) error {
+				if req.Generation == 1 && len(req.ClaimSecret) > 0 {
+					return errTestAckDropped
+				}
+
+				return nil
+			}
+
+			roTrue := true
+			if _, enrollErr := adapter.Enroll(ctx, grantclient.EnrollRequest{
+				Provider: "google",
+				Services: []string{"gmail"},
+				Readonly: &roTrue,
+				OnAuthorizeURL: func(authURL string) error {
+					cbRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderGoogle, authURL, "code-f1-1")
+					if cbRec.Code != http.StatusOK {
+						return fmt.Errorf("%w: callback HTTP %d", errTestCustodyHTTP, cbRec.Code)
+					}
+
+					return nil
+				},
+			}); !errors.Is(enrollErr, errTestAckDropped) {
+				t.Fatalf("Enroll with lost HTTP 200 = %v, want errTestAckDropped", enrollErr)
+			}
+			api.onAfterAck = nil
+
+			recs, err := localStore.ListRecords("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject)
+			if err != nil || len(recs) != 1 || !recs[0].PendingAck || recs[0].Generation != 1 {
+				t.Fatalf("local records after lost gen 1 ACK = (%+v, %v), want 1 pending gen 1 record", recs, err)
+			}
+
+			grantID := recs[0].GrantID
+			recGen1 := recs[0]
+
+			head1, err := grantStore.GetGrant(ctx, aliceTenant, grantID)
+			if err != nil || head1.State != GrantStateCurrent || head1.Generation != 1 {
+				t.Fatalf("server head after lost gen 1 ACK = (%+v, %v), want current gen 1", head1, err)
+			}
+
+			// RecoverPendingAck reconciles already-committed gen 1 head and clears PendingAck durably!
+			recovered1, err := adapter.RecoverPendingAck(ctx, grantID, "cli-f1")
+			if err != nil || recovered1.PendingAck || recovered1.Generation != 1 {
+				t.Fatalf("RecoverPendingAck gen 1 = (%+v, %v), want PendingAck=false gen=1", recovered1, err)
+			}
+
+			reloaded1, err := localStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID)
+			if err != nil || reloaded1.PendingAck {
+				t.Fatalf("reloaded gen 1 after RecoverPendingAck = (pending=%v, err=%v), want pending=false", reloaded1.PendingAck, err)
+			}
+
+			// 2. Gen 1 interrupted local final save (PendingAck=true on disk while server is current):
+			//    ExecuteRead reconciles cleanly, clears PendingAck durably, and completes the read!
+			lock, err := localStore.LockGrant(ctx, "https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID)
+			if err != nil {
+				t.Fatalf("LockGrant gen 1: %v", err)
+			}
+
+			reloaded1.PendingAck = true
+			if saveErr := localStore.SaveRecordLocked(lock, reloaded1); saveErr != nil {
+				t.Fatalf("SaveRecordLocked pending gen 1: %v", saveErr)
+			}
+			_ = lock.Unlock()
+
+			read1, err := adapter.ExecuteRead(ctx, grantclient.ReadRequest{
+				GrantID:    grantID,
+				ClientID:   "cli-f1",
+				ToolName:   "workit_read",
+				AllowedOps: []string{"gmail.users.messages.list"},
+				ToolArguments: map[string]any{
+					"account": "alice-f1@example.test",
+					"calls":   []map[string]any{{"id": "r1", "op": "gmail.users.messages.list"}},
+				},
+			})
+			if err != nil || !strings.Contains(string(read1.Body), "msg-f1-1") {
+				t.Fatalf("ExecuteRead reconciling pending gen 1 = (%+v, %v)", read1, err)
+			}
+
+			reloaded1, err = localStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID)
+			if err != nil || reloaded1.PendingAck {
+				t.Fatalf("reloaded gen 1 after ExecuteRead = (pending=%v, err=%v), want pending=false", reloaded1.PendingAck, err)
+			}
+
+			// 3. Replacement (gen 2): server commits replacement ACK -> HTTP 200 lost!
+			rotateNext.Store(true)
+			api.onAfterAck = func(req grantclient.AckRequest) error {
+				if req.Generation == 2 && len(req.ClaimSecret) > 0 {
+					return errTestAckDropped
+				}
+
+				return nil
+			}
+
+			if _, rotErr := adapter.ExecuteRead(ctx, grantclient.ReadRequest{
+				GrantID:    grantID,
+				ClientID:   "cli-f1",
+				ToolName:   "workit_read",
+				AllowedOps: []string{"gmail.users.messages.list"},
+				ToolArguments: map[string]any{
+					"account": "alice-f1@example.test",
+					"calls":   []map[string]any{{"id": "r2", "op": "gmail.users.messages.list"}},
+				},
+			}); !errors.Is(rotErr, errTestAckDropped) {
+				t.Fatalf("ExecuteRead with lost gen 2 ACK = %v, want errTestAckDropped", rotErr)
+			}
+			api.onAfterAck = nil
+
+			recGen2, err := localStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID)
+			if err != nil || !recGen2.PendingAck || recGen2.Generation != 2 {
+				t.Fatalf("local record after lost gen 2 ACK = (gen=%d pending=%v err=%v), want gen=2 pending=true", recGen2.Generation, recGen2.PendingAck, err)
+			}
+
+			head2, err := grantStore.GetGrant(ctx, aliceTenant, grantID)
+			if err != nil || head2.State != GrantStateCurrent || head2.Generation != 2 {
+				t.Fatalf("server head after lost gen 2 ACK = (%+v, %v), want current gen 2", head2, err)
+			}
+
+			// RecoverPendingAck reconciles already-committed gen 2 head!
+			recovered2, err := adapter.RecoverPendingAck(ctx, grantID, "cli-f1")
+			if err != nil || recovered2.PendingAck || recovered2.Generation != 2 {
+				t.Fatalf("RecoverPendingAck gen 2 = (%+v, %v), want PendingAck=false gen=2", recovered2, err)
+			}
+
+			// 4. Gen 2 interrupted local final save -> ExecuteRead reconciles cleanly and succeeds!
+			lock2, err := localStore.LockGrant(ctx, "https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID)
+			if err != nil {
+				t.Fatalf("LockGrant gen 2: %v", err)
+			}
+
+			recovered2.PendingAck = true
+			if saveErr := localStore.SaveRecordLocked(lock2, recovered2); saveErr != nil {
+				t.Fatalf("SaveRecordLocked pending gen 2: %v", saveErr)
+			}
+			_ = lock2.Unlock()
+
+			read2, err := adapter.ExecuteRead(ctx, grantclient.ReadRequest{
+				GrantID:    grantID,
+				ClientID:   "cli-f1",
+				ToolName:   "workit_read",
+				AllowedOps: []string{"gmail.users.messages.list"},
+				ToolArguments: map[string]any{
+					"account": "alice-f1@example.test",
+					"calls":   []map[string]any{{"id": "r2b", "op": "gmail.users.messages.list"}},
+				},
+			})
+			if err != nil || read2.Generation != 2 || !strings.Contains(string(read2.Body), "msg-f1-1") {
+				t.Fatalf("ExecuteRead reconciling pending gen 2 = (%+v, %v)", read2, err)
+			}
+
+			reloaded2, err := localStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID)
+			if err != nil || reloaded2.PendingAck {
+				t.Fatalf("reloaded gen 2 after ExecuteRead = (pending=%v, err=%v), want pending=false", reloaded2.PendingAck, err)
+			}
+
+			// 5. Negative security checks: stale gen 1, mismatched digests, wrong owner, locked, deleted MUST ALL fail!
+			ownerPriv, err := localStore.LoadPrivateKey("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID)
+			if err != nil {
+				t.Fatalf("LoadPrivateKey: %v", err)
+			}
+
+			var gen1Digest [grantseal.DigestSize]byte
+			copy(gen1Digest[:], recGen1.BlobHash)
+
+			// 5a. Stale gen 1 recovery offer against current gen 2 MUST be rejected.
+			if _, staleErr := api.OfferClientCustody(ctx, grantclient.OfferRequest{
+				Blob:           recGen1.Blob,
+				SignerID:       recGen1.SignerID,
+				Receipt:        recGen1.Receipt,
+				OwnerPublicKey: ownerPriv.PublicKeyBytes(),
+				Proposal: grantseal.OperationProposal{
+					Action:              custodyActionAckReplace,
+					ClientID:            "cli-f1",
+					AllowedOps:          []string{custodyOpAck},
+					ResourceConstraints: map[string]string{"provider": "google", "account": "alice-f1@example.test"},
+					MaxCalls:            1,
+					Deadline:            uint64(now.Add(30 * time.Second).Unix()),
+					RequestHash:         gen1Digest,
+				},
+			}); staleErr == nil {
+				t.Fatal("expected stale gen 1 recovery offer against current gen 2 to fail")
+			}
+
+			// 5b. Mismatched blob_hash on recovery ACK MUST fail.
+			var gen2Digest [grantseal.DigestSize]byte
+			copy(gen2Digest[:], reloaded2.BlobHash)
+
+			badDigest := gen2Digest
+			badDigest[0] ^= 0xff
+
+			if _, badOfferErr := api.OfferClientCustody(ctx, grantclient.OfferRequest{
+				Blob:           reloaded2.Blob,
+				SignerID:       reloaded2.SignerID,
+				Receipt:        reloaded2.Receipt,
+				OwnerPublicKey: ownerPriv.PublicKeyBytes(),
+				Proposal: grantseal.OperationProposal{
+					Action:              custodyActionAckReplace,
+					ClientID:            "cli-f1",
+					AllowedOps:          []string{custodyOpAck},
+					ResourceConstraints: map[string]string{"provider": "google", "account": "alice-f1@example.test"},
+					MaxCalls:            1,
+					Deadline:            uint64(now.Add(30 * time.Second).Unix()),
+					RequestHash:         badDigest,
+				},
+			}); badOfferErr == nil {
+				t.Fatal("expected mismatched request_hash on recovery offer to fail")
+			}
+
+			// 5c. Wrong owner MUST fail.
+			bobAPI := &inProcessCustodyAPI{srv: srv, bearer: "tok-bob-f1"}
+			if _, wrongOwnerErr := bobAPI.OfferClientCustody(ctx, grantclient.OfferRequest{
+				Blob:           reloaded2.Blob,
+				SignerID:       reloaded2.SignerID,
+				Receipt:        reloaded2.Receipt,
+				OwnerPublicKey: ownerPriv.PublicKeyBytes(),
+				Proposal: grantseal.OperationProposal{
+					Action:              custodyActionAckReplace,
+					ClientID:            "cli-f1",
+					AllowedOps:          []string{custodyOpAck},
+					ResourceConstraints: map[string]string{"provider": "google", "account": "alice-f1@example.test"},
+					MaxCalls:            1,
+					Deadline:            uint64(now.Add(30 * time.Second).Unix()),
+					RequestHash:         gen2Digest,
+				},
+			}); wrongOwnerErr == nil {
+				t.Fatal("expected wrong owner recovery offer to fail")
+			}
+
+			// 5d. Locked grant MUST reject recovery!
+			curHead, err := grantStore.GetGrant(ctx, aliceTenant, grantID)
+			if err != nil {
+				t.Fatalf("GetGrant before lock: %v", err)
+			}
+
+			if _, lockErr := grantStore.LockGrant(ctx, grantExpectedFromHead(aliceTenant, curHead)); lockErr != nil {
+				t.Fatalf("LockGrant: %v", lockErr)
+			}
+
+			if _, lockedRecErr := adapter.RecoverPendingAck(ctx, grantID, "cli-f1"); lockedRecErr == nil {
+				t.Fatal("expected RecoverPendingAck on locked grant to fail")
+			}
+
+			// 5e. Deleted grant MUST reject recovery!
+			if err := api.DeleteClientCustodyGrant(ctx, grantID); err != nil {
+				t.Fatalf("DeleteClientCustodyGrant: %v", err)
+			}
+
+			if _, deletedRecErr := adapter.RecoverPendingAck(ctx, grantID, "cli-f1"); deletedRecErr == nil {
+				t.Fatal("expected RecoverPendingAck on deleted grant to fail")
+			}
+		})
+	}
+}
+
+func TestClientCustodyFinding2_AlwaysRotatingM365SingleRefreshAndWithheldGuards(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	masterKey := testFixedBytes(0x84, masterKeyLen)
+	brokerKey := ed25519.NewKeyFromSeed(testFixedBytes(0x85, ed25519.SeedSize))
+	guestPriv, guestPub, guestID := newTestGuestIdentity(0x86)
+
+	aliceTenant := TenantKey{Issuer: "https://id.example.test", Subject: "alice-f2"}
+	now := time.Date(2026, 12, 15, 18, 0, 0, 0, time.UTC)
+
+	for _, isSQLite := range []bool{false, true} {
+		name := "memory"
+		if isSQLite {
+			name = "sqlite"
+		}
+
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				refreshCalls atomic.Int64
+				graphCalls   atomic.Int64
+			)
+
+			// Always-rotating mock M365 provider: EVERY refresh returns a brand-new refresh token!
+			mockM365 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/oauth2/v2.0/token"):
+					_ = r.ParseForm()
+
+					w.Header().Set("Content-Type", "application/json")
+
+					if r.Form.Get("grant_type") == "authorization_code" {
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"access_token":  "at-rot-0",
+							"refresh_token": "rt-rot-0000",
+							"token_type":    "Bearer",
+							"expires_in":    3600,
+							"scope":         "offline_access Mail.Read Calendars.Read",
+						})
+
+						return
+					}
+
+					n := refreshCalls.Add(1)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"access_token":  fmt.Sprintf("at-rot-%d", n),
+						"refresh_token": fmt.Sprintf("rt-rot-%04d", n),
+						"token_type":    "Bearer",
+						"expires_in":    3600,
+						"scope":         "offline_access Mail.Read Calendars.Read",
+					})
+
+				case r.URL.Path == "/m365/me":
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"mail": "alice-rot@example.test"})
+
+				case strings.HasPrefix(r.URL.Path, "/graph/me/messages"):
+					graphCalls.Add(1)
+
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"value": []map[string]any{
+							{"id": "m365-rot-msg-1", "subject": "Always Rotating Read"},
+						},
+					})
+
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(mockM365.Close)
+
+			var store ProviderTokenStore
+
+			if isSQLite {
+				st, err := NewSQLiteTokenStore(ctx, filepath.Join(t.TempDir(), "f2.db"), masterKey)
+				if err != nil {
+					t.Fatalf("NewSQLiteTokenStore: %v", err)
+				}
+				st.nowFn = func() time.Time { return now }
+
+				t.Cleanup(func() { _ = st.Close() })
+				store = st
+			} else {
+				st, err := NewMemoryTokenStore(masterKey)
+				if err != nil {
+					t.Fatalf("NewMemoryTokenStore: %v", err)
+				}
+				st.nowFn = func() time.Time { return now }
+				store = st
+			}
+
+			validator := &staticDirectValidator{
+				tokens: map[string]TokenClaims{
+					"tok-alice-f2": {
+						Issuer:   aliceTenant.Issuer,
+						Subject:  aliceTenant.Subject,
+						Scopes:   []string{scopeRead, scopeWrite},
+						ClientID: "cli-f2",
+						JTI:      "jti-alice-f2",
+					},
+					"tok-alice-f2-other": {
+						Issuer:   aliceTenant.Issuer,
+						Subject:  aliceTenant.Subject,
+						Scopes:   []string{scopeRead, scopeWrite},
+						ClientID: "cli-f2",
+						JTI:      "jti-alice-f2-other",
+					},
+				},
+			}
+
+			srv, err := NewServer(Config{
+				BaseURL:             "https://workit.example.test",
+				ResourceURL:         "https://workit.example.test",
+				UpstreamIssuer:      aliceTenant.Issuer,
+				MasterKey:           masterKey,
+				TokenStore:          store,
+				BearerValidator:     validator,
+				BrokerSigningKey:    brokerKey,
+				EnableClientCustody: true,
+				Environment:         "staging",
+				GuestSignerKey:      guestPriv,
+				GuestSignerID:       guestID,
+				M365ClientID:        "mid-f2",
+				M365TenantID:        "organizations",
+				M365AuthBaseURL:     mockM365.URL,
+				M365GraphMeURL:      mockM365.URL + "/m365/me",
+				M365GraphBaseURL:    mockM365.URL + "/graph",
+				Now:                 func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatalf("NewServer: %v", err)
+			}
+
+			t.Cleanup(func() { _ = srv.Close() })
+
+			localStore, err := grantclient.NewStore(t.TempDir(), newTestOSClientSeedStore())
+			if err != nil {
+				t.Fatalf("NewStore: %v", err)
+			}
+
+			api := &inProcessCustodyAPI{srv: srv, bearer: "tok-alice-f2"}
+
+			adapter, err := grantclient.NewAdapter(grantclient.AdapterConfig{
+				Store:           localStore,
+				API:             api,
+				TrustSet:        map[string]ed25519.PublicKey{string(guestID): guestPub},
+				Environment:     "staging",
+				ResourceURL:     "https://workit.example.test",
+				ExpectedIssuer:  aliceTenant.Issuer,
+				ExpectedSubject: aliceTenant.Subject,
+				PollInterval:    time.Millisecond,
+				Now:             func() time.Time { return now },
+				ApproveFunc:     func(context.Context, grantclient.ApprovalPrompt) error { return nil },
+			})
+			if err != nil {
+				t.Fatalf("NewAdapter: %v", err)
+			}
+
+			roTrue := true
+
+			enrolled, err := adapter.Enroll(ctx, grantclient.EnrollRequest{
+				Provider: "m365",
+				Readonly: &roTrue,
+				OnAuthorizeURL: func(authURL string) error {
+					cbRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderM365, authURL, "code-f2-1")
+					if cbRec.Code != http.StatusOK {
+						return fmt.Errorf("%w: m365 callback HTTP %d", errTestCustodyHTTP, cbRec.Code)
+					}
+
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("Enroll M365: %v", err)
+			}
+
+			grantID, _ := decodeCanonicalBase64URL(enrolled.GrantID, grantIDLen)
+
+			// 1. First always-rotating approved read: EXACTLY 1 refresh and EXACTLY 1 Graph call!
+			res1, err := adapter.ExecuteRead(ctx, grantclient.ReadRequest{
+				GrantID:    grantID,
+				ClientID:   "cli-f2",
+				ToolName:   "m365_outlook_search",
+				AllowedOps: []string{"m365_outlook_search"},
+				ToolArguments: map[string]any{
+					"account": "alice-rot@example.test",
+					"query":   "Rotating",
+					"top":     5,
+				},
+			})
+			if err != nil {
+				t.Fatalf("always-rotating read 1 failed: %v", err)
+			}
+
+			if !res1.Rotated || res1.Generation != 2 || !strings.Contains(string(res1.Body), "Always Rotating Read") {
+				t.Fatalf("always-rotating read 1 unexpected result: %+v", res1)
+			}
+
+			if refreshCalls.Load() != 1 || graphCalls.Load() != 1 {
+				t.Fatalf("after read 1: refreshCalls=%d graphCalls=%d, want 1 and 1", refreshCalls.Load(), graphCalls.Load())
+			}
+
+			// 2. Second consecutive always-rotating approved read: EXACTLY 1 more refresh and 1 more Graph call!
+			res2, err := adapter.ExecuteRead(ctx, grantclient.ReadRequest{
+				GrantID:    grantID,
+				ClientID:   "cli-f2",
+				ToolName:   "m365_outlook_search",
+				AllowedOps: []string{"m365_outlook_search"},
+				ToolArguments: map[string]any{
+					"account": "alice-rot@example.test",
+					"query":   "Rotating",
+					"top":     5,
+				},
+			})
+			if err != nil {
+				t.Fatalf("always-rotating read 2 failed: %v", err)
+			}
+
+			if !res2.Rotated || res2.Generation != 3 || !strings.Contains(string(res2.Body), "Always Rotating Read") {
+				t.Fatalf("always-rotating read 2 unexpected result: %+v", res2)
+			}
+
+			if refreshCalls.Load() != 2 || graphCalls.Load() != 2 {
+				t.Fatalf("after read 2: refreshCalls=%d graphCalls=%d, want 2 and 2", refreshCalls.Load(), graphCalls.Load())
+			}
+
+			// 3. Verify withheld handle is NEVER released before ACK, NEVER re-issued on replayed ACK,
+			//    TTL <= 60s, and strictly bound to exact POST body SHA-256 and single-use!
+			rec3, err := localStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID)
+			if err != nil {
+				t.Fatalf("LoadRecord gen 3: %v", err)
+			}
+
+			ownerPriv, err := localStore.LoadPrivateKey("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID)
+			if err != nil {
+				t.Fatalf("LoadPrivateKey: %v", err)
+			}
+
+			exactBody := []byte(`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"m365_outlook_search","arguments":{"account":"alice-rot@example.test","query":"Check","top":1}}}`)
+			exactHash := sha256.Sum256(exactBody)
+			prop := grantseal.OperationProposal{
+				Action:              custodyActionMCPRead,
+				ClientID:            "cli-f2",
+				AllowedOps:          []string{"m365_outlook_search"},
+				ResourceConstraints: map[string]string{"provider": "m365", "account": "alice-rot@example.test", "tool": "m365_outlook_search"},
+				MaxCalls:            1,
+				Deadline:            uint64(now.Add(45 * time.Second).Unix()),
+				RequestHash:         exactHash,
+			}
+
+			offerResp, err := api.OfferClientCustody(ctx, grantclient.OfferRequest{
+				Blob:           rec3.Blob,
+				SignerID:       rec3.SignerID,
+				Receipt:        rec3.Receipt,
+				OwnerPublicKey: ownerPriv.PublicKeyBytes(),
+				Proposal:       prop,
+			})
+			if err != nil {
+				t.Fatalf("Offer gen 3: %v", err)
+			}
+
+			gPub, _ := grantseal.ParsePublicKey(offerResp.GuestPublicKey)
+			b3, bd3, _ := grantseal.InspectGrant(rec3.Blob)
+			trBytes, _ := (grantseal.GuestOfferTranscript{
+				Binding: b3, BlobDigest: bd3, Proposal: prop,
+				BootID: offerResp.BootID, Challenge: offerResp.Challenge, GuestPublicKey: gPub, OfferExpiry: offerResp.OfferExpiry,
+			}).MarshalBinary()
+			dek3, _, _ := grantseal.OpenGrantDEK(ownerPriv, rec3.Blob)
+			frame3, _ := grantseal.SealGuestUse(gPub, dek3, trBytes)
+			clear(dek3)
+
+			useResp, err := api.UseClientCustody(ctx, grantclient.UseRequest{OfferID: offerResp.OfferID, GuestFrame: frame3})
+			if err != nil {
+				t.Fatalf("Use gen 3: %v", err)
+			}
+
+			if !useResp.ReplacementRequired || useResp.WorkitGrant != "" || useResp.Generation != 4 {
+				t.Fatalf("use gen 3 = %+v, want replacement_required=true gen=4 empty workit_grant", useResp)
+			}
+
+			b4, bd4, _ := grantseal.InspectGrant(useResp.Blob)
+			bind4, _ := b4.BindingDigest()
+
+			ackResp, err := api.AckClientCustody(ctx, grantclient.AckRequest{
+				GrantID:     grantID,
+				Generation:  4,
+				BlobHash:    bd4[:],
+				BindingHash: bind4[:],
+				ClaimSecret: offerResp.ReplacementClaimSecret,
+			})
+			if err != nil {
+				t.Fatalf("Ack gen 4: %v", err)
+			}
+
+			if ackResp.WorkitGrant == "" || ackResp.WorkitGrantExpiresAt.IsZero() || ackResp.WorkitGrantExpiresAt.Sub(now) > defaultExecHandleTTL {
+				t.Fatalf("ACK gen 4 withheld handle = (%q, %v), want non-empty handle with TTL <= 60s", ackResp.WorkitGrant, ackResp.WorkitGrantExpiresAt)
+			}
+
+			// Replayed ACK MUST NOT return a Workit-Grant handle!
+			replayAck, err := api.AckClientCustody(ctx, grantclient.AckRequest{
+				GrantID:     grantID,
+				Generation:  4,
+				BlobHash:    bd4[:],
+				BindingHash: bind4[:],
+				ClaimSecret: offerResp.ReplacementClaimSecret,
+			})
+			if err != nil || replayAck.WorkitGrant != "" {
+				t.Fatalf("replayed ACK = (handle=%q, err=%v), want empty handle and nil err", replayAck.WorkitGrant, err)
+			}
+
+			// 1-byte mutated POST body MUST reject ACK-released handle with 0 Graph calls and consume it atomically!
+			graphBeforeMut := graphCalls.Load()
+
+			mutBody := bytes.Replace(exactBody, []byte(`"id":9`), []byte(`"id":8`), 1)
+			if _, mutErr := api.ExecuteMCPWithGrant(ctx, res2.SessionID, mutBody, ackResp.WorkitGrant); mutErr == nil {
+				t.Fatal("expected mutated POST body to reject ACK-released Workit-Grant")
+			}
+
+			if graphCalls.Load() != graphBeforeMut {
+				t.Fatal("Graph API was called despite mutated POST body on ACK-released Workit-Grant")
+			}
+
+			// Replaying the consumed handle on the exact body MUST also fail!
+			if _, repErr := api.ExecuteMCPWithGrant(ctx, res2.SessionID, exactBody, ackResp.WorkitGrant); repErr == nil {
+				t.Fatal("expected consumed ACK-released Workit-Grant replay to fail")
+			}
+		})
+	}
+}
+
+func TestClientCustodyFinding3_ProviderTimeoutAndFailedTransitionsLockGrant(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	masterKey := testFixedBytes(0x87, masterKeyLen)
+	brokerKey := ed25519.NewKeyFromSeed(testFixedBytes(0x88, ed25519.SeedSize))
+	guestPriv, guestPub, guestID := newTestGuestIdentity(0x89)
+
+	aliceTenant := TenantKey{Issuer: "https://id.example.test", Subject: "alice-f3"}
+	now := time.Date(2026, 12, 15, 19, 0, 0, 0, time.UTC)
+
+	scenarios := []struct {
+		name string
+		mode string // "timeout", "fail_stage", "fail_finish"
+	}{
+		{name: "provider_timeout", mode: "timeout"},
+		{name: "failed_stage_replacement", mode: "fail_stage"},
+		{name: "failed_finish_exchange", mode: "fail_finish"},
+	}
+
+	for _, isSQLite := range []bool{false, true} {
+		backendName := "memory"
+		if isSQLite {
+			backendName = "sqlite"
+		}
+
+		for _, sc := range scenarios {
+			t.Run(backendName+"/"+sc.name, func(t *testing.T) {
+				t.Parallel()
+
+				var (
+					delayRefresh  atomic.Bool
+					rotateRefresh atomic.Bool
+				)
+
+				mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/google/token":
+						_ = r.ParseForm()
+						if r.Form.Get("grant_type") == "refresh_token" {
+							if delayRefresh.Load() {
+								select {
+								case <-time.After(300 * time.Millisecond):
+								case <-r.Context().Done():
+									return
+								}
+							}
+
+							resp := map[string]any{
+								"access_token": "at-f3-1",
+								"token_type":   "Bearer",
+								"expires_in":   3600,
+								"scope":        "openid email https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.readonly",
+							}
+							if rotateRefresh.Load() {
+								resp["refresh_token"] = "rt-f3-2222"
+							}
+
+							w.Header().Set("Content-Type", "application/json")
+							_ = json.NewEncoder(w).Encode(resp)
+
+							return
+						}
+
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"access_token":  "at-f3-0",
+							"refresh_token": "rt-f3-1111",
+							"token_type":    "Bearer",
+							"expires_in":    3600,
+							"scope":         "openid email https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.readonly",
+						})
+
+					case "/google/userinfo":
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]any{"email": "alice-f3@example.test"})
+
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				t.Cleanup(mockGoogle.Close)
+
+				var (
+					baseStore  ProviderTokenStore
+					baseOAuth  oauthStateStore
+					grantStore GrantStore
+				)
+
+				if isSQLite {
+					st, err := NewSQLiteTokenStore(ctx, filepath.Join(t.TempDir(), "f3.db"), masterKey)
+					if err != nil {
+						t.Fatalf("NewSQLiteTokenStore: %v", err)
+					}
+					st.nowFn = func() time.Time { return now }
+
+					t.Cleanup(func() { _ = st.Close() })
+					baseStore = st
+					baseOAuth = st
+					grantStore = st
+				} else {
+					st, err := NewMemoryTokenStore(masterKey)
+					if err != nil {
+						t.Fatalf("NewMemoryTokenStore: %v", err)
+					}
+					st.nowFn = func() time.Time { return now }
+					baseStore = st
+					baseOAuth = st
+					grantStore = st
+				}
+
+				faultStore := &faultInjectingGrantStore{
+					ProviderTokenStore: baseStore,
+					oauthStateStore:    baseOAuth,
+					GrantStore:         grantStore,
+				}
+
+				validator := &staticDirectValidator{
+					tokens: map[string]TokenClaims{
+						"tok-alice-f3": {
+							Issuer:   aliceTenant.Issuer,
+							Subject:  aliceTenant.Subject,
+							Scopes:   []string{scopeRead, scopeWrite},
+							ClientID: "cli-f3",
+							JTI:      "jti-alice-f3",
+						},
+					},
+				}
+
+				srv, err := NewServer(Config{
+					BaseURL:                "https://workit.example.test",
+					ResourceURL:            "https://workit.example.test",
+					UpstreamIssuer:         aliceTenant.Issuer,
+					MasterKey:              masterKey,
+					TokenStore:             faultStore,
+					BearerValidator:        validator,
+					BrokerSigningKey:       brokerKey,
+					EnableClientCustody:    true,
+					Environment:            "staging",
+					GuestSignerKey:         guestPriv,
+					GuestSignerID:          guestID,
+					CustodyExchangeTimeout: 80 * time.Millisecond,
+					GoogleClientID:         "gid-f3",
+					GoogleClientSecret:     "gcred-f3",
+					GoogleAuthURL:          mockGoogle.URL + "/google/auth",
+					GoogleTokenURL:         mockGoogle.URL + "/google/token",
+					GoogleUserinfoURL:      mockGoogle.URL + "/google/userinfo",
+					GoogleAPIEndpoint:      mockGoogle.URL,
+					Now:                    func() time.Time { return now },
+				})
+				if err != nil {
+					t.Fatalf("NewServer: %v", err)
+				}
+
+				t.Cleanup(func() { _ = srv.Close() })
+
+				localStore, err := grantclient.NewStore(t.TempDir(), newTestOSClientSeedStore())
+				if err != nil {
+					t.Fatalf("NewStore: %v", err)
+				}
+
+				api := &inProcessCustodyAPI{srv: srv, bearer: "tok-alice-f3"}
+
+				adapter, err := grantclient.NewAdapter(grantclient.AdapterConfig{
+					Store:           localStore,
+					API:             api,
+					TrustSet:        map[string]ed25519.PublicKey{string(guestID): guestPub},
+					Environment:     "staging",
+					ResourceURL:     "https://workit.example.test",
+					ExpectedIssuer:  aliceTenant.Issuer,
+					ExpectedSubject: aliceTenant.Subject,
+					PollInterval:    time.Millisecond,
+					Now:             func() time.Time { return now },
+					ApproveFunc:     func(context.Context, grantclient.ApprovalPrompt) error { return nil },
+				})
+				if err != nil {
+					t.Fatalf("NewAdapter: %v", err)
+				}
+
+				roTrue := true
+
+				enrolled, err := adapter.Enroll(ctx, grantclient.EnrollRequest{
+					Provider: "google",
+					Services: []string{"gmail"},
+					Readonly: &roTrue,
+					OnAuthorizeURL: func(authURL string) error {
+						cbRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderGoogle, authURL, "code-f3-1")
+						if cbRec.Code != http.StatusOK {
+							return fmt.Errorf("%w: callback HTTP %d", errTestCustodyHTTP, cbRec.Code)
+						}
+
+						return nil
+					},
+				})
+				if err != nil {
+					t.Fatalf("Enroll: %v", err)
+				}
+
+				grantID, _ := decodeCanonicalBase64URL(enrolled.GrantID, grantIDLen)
+
+				switch sc.mode {
+				case "timeout":
+					delayRefresh.Store(true)
+				case "fail_stage":
+					rotateRefresh.Store(true)
+					faultStore.failStageErr = errTestStoreFault
+				case "fail_finish":
+					faultStore.failFinishErr = errTestStoreFault
+				}
+
+				if _, readErr := adapter.ExecuteRead(ctx, grantclient.ReadRequest{
+					GrantID:    grantID,
+					ClientID:   "cli-f3",
+					ToolName:   "workit_read",
+					AllowedOps: []string{"gmail.users.messages.list"},
+					ToolArguments: map[string]any{
+						"account": "alice-f3@example.test",
+						"calls":   []map[string]any{{"id": "m1", "op": "gmail.users.messages.list"}},
+					},
+				}); readErr == nil {
+					t.Fatalf("scenario %s: expected ExecuteRead to fail", sc.name)
+				}
+
+				// CRITICAL: Assert durable state == locked BEFORE any server restart!
+				head, err := grantStore.GetGrant(ctx, aliceTenant, grantID)
+				if err != nil {
+					t.Fatalf("GetGrant after %s: %v", sc.name, err)
+				}
+
+				if head.State != GrantStateLocked {
+					t.Fatalf("grant state after %s BEFORE restart = %q, want %q", sc.name, head.State, GrantStateLocked)
+				}
+			})
+		}
+	}
+}
+
+func TestClientCustodyFinding4_IdempotentDeleteAndDisabledEndpointGuard(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	masterKey := testFixedBytes(0x8a, masterKeyLen)
+	brokerKey := ed25519.NewKeyFromSeed(testFixedBytes(0x8b, ed25519.SeedSize))
+	guestPriv, guestPub, guestID := newTestGuestIdentity(0x8c)
+
+	aliceTenant := TenantKey{Issuer: "https://id.example.test", Subject: "alice-f4"}
+	now := time.Date(2026, 12, 15, 20, 0, 0, 0, time.UTC)
+
+	for _, isSQLite := range []bool{false, true} {
+		name := "memory"
+		if isSQLite {
+			name = "sqlite"
+		}
+
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/google/token":
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"access_token":  "at-f4-0",
+						"refresh_token": "rt-f4-1111",
+						"token_type":    "Bearer",
+						"expires_in":    3600,
+						"scope":         "openid email https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.readonly",
+					})
+				case "/google/userinfo":
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"email": "alice-f4@example.test"})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(mockGoogle.Close)
+
+			var store ProviderTokenStore
+
+			if isSQLite {
+				st, err := NewSQLiteTokenStore(ctx, filepath.Join(t.TempDir(), "f4.db"), masterKey)
+				if err != nil {
+					t.Fatalf("NewSQLiteTokenStore: %v", err)
+				}
+				st.nowFn = func() time.Time { return now }
+
+				t.Cleanup(func() { _ = st.Close() })
+				store = st
+			} else {
+				st, err := NewMemoryTokenStore(masterKey)
+				if err != nil {
+					t.Fatalf("NewMemoryTokenStore: %v", err)
+				}
+				st.nowFn = func() time.Time { return now }
+				store = st
+			}
+
+			validator := &staticDirectValidator{
+				tokens: map[string]TokenClaims{
+					"tok-alice-f4": {
+						Issuer:   aliceTenant.Issuer,
+						Subject:  aliceTenant.Subject,
+						Scopes:   []string{scopeRead, scopeWrite},
+						ClientID: "cli-f4",
+						JTI:      "jti-alice-f4",
+					},
+				},
+			}
+
+			srvEnabled, err := NewServer(Config{
+				BaseURL:             "https://workit.example.test",
+				ResourceURL:         "https://workit.example.test",
+				UpstreamIssuer:      aliceTenant.Issuer,
+				MasterKey:           masterKey,
+				TokenStore:          store,
+				BearerValidator:     validator,
+				BrokerSigningKey:    brokerKey,
+				EnableClientCustody: true,
+				Environment:         "staging",
+				GuestSignerKey:      guestPriv,
+				GuestSignerID:       guestID,
+				GoogleClientID:      "gid-f4",
+				GoogleClientSecret:  "gcred-f4",
+				GoogleAuthURL:       mockGoogle.URL + "/google/auth",
+				GoogleTokenURL:      mockGoogle.URL + "/google/token",
+				GoogleUserinfoURL:   mockGoogle.URL + "/google/userinfo",
+				GoogleAPIEndpoint:   mockGoogle.URL,
+				Now:                 func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatalf("NewServer(enabled): %v", err)
+			}
+
+			t.Cleanup(func() { _ = srvEnabled.Close() })
+
+			srvDisabled, err := NewServer(Config{
+				BaseURL:             "https://workit.example.test",
+				ResourceURL:         "https://workit.example.test",
+				UpstreamIssuer:      aliceTenant.Issuer,
+				MasterKey:           masterKey,
+				TokenStore:          store,
+				BearerValidator:     validator,
+				BrokerSigningKey:    brokerKey,
+				EnableClientCustody: false,
+				Now:                 func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatalf("NewServer(disabled): %v", err)
+			}
+
+			t.Cleanup(func() { _ = srvDisabled.Close() })
+
+			localStore, err := grantclient.NewStore(t.TempDir(), newTestOSClientSeedStore())
+			if err != nil {
+				t.Fatalf("NewStore: %v", err)
+			}
+
+			api := &inProcessCustodyAPI{srv: srvEnabled, bearer: "tok-alice-f4"}
+
+			adapter, err := grantclient.NewAdapter(grantclient.AdapterConfig{
+				Store:           localStore,
+				API:             api,
+				TrustSet:        map[string]ed25519.PublicKey{string(guestID): guestPub},
+				Environment:     "staging",
+				ResourceURL:     "https://workit.example.test",
+				ExpectedIssuer:  aliceTenant.Issuer,
+				ExpectedSubject: aliceTenant.Subject,
+				PollInterval:    time.Millisecond,
+				Now:             func() time.Time { return now },
+				ApproveFunc:     func(context.Context, grantclient.ApprovalPrompt) error { return nil },
+			})
+			if err != nil {
+				t.Fatalf("NewAdapter: %v", err)
+			}
+
+			roTrue := true
+
+			enrolled, err := adapter.Enroll(ctx, grantclient.EnrollRequest{
+				Provider: "google",
+				Services: []string{"gmail"},
+				Readonly: &roTrue,
+				OnAuthorizeURL: func(authURL string) error {
+					cbRec, _ := runConnectionConsentFlow(ctx, t, srvEnabled, ProviderGoogle, authURL, "code-f4-1")
+					if cbRec.Code != http.StatusOK {
+						return fmt.Errorf("%w: callback HTTP %d", errTestCustodyHTTP, cbRec.Code)
+					}
+
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("Enroll: %v", err)
+			}
+
+			grantID, _ := decodeCanonicalBase64URL(enrolled.GrantID, grantIDLen)
+
+			// 1. Disabled custody endpoint (plain 404, NOT structured grant_not_found) MUST fail
+			//    and MUST NOT delete local record or keyring seed!
+			api.setServer(srvDisabled)
+
+			if delErr := adapter.DeleteGrant(ctx, grantID); delErr == nil {
+				t.Fatal("expected DeleteGrant against disabled custody endpoint to fail")
+			}
+
+			if _, loadErr := localStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID); loadErr != nil {
+				t.Fatalf("local record should survive disabled endpoint error: %v", loadErr)
+			}
+
+			if _, keyErr := localStore.LoadPrivateKey("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID); keyErr != nil {
+				t.Fatalf("keyring seed should survive disabled endpoint error: %v", keyErr)
+			}
+
+			// 2. Complete server deletion directly first (simulating lost 204 / interrupted local cleanup).
+			api.setServer(srvEnabled)
+
+			if err := api.DeleteClientCustodyGrant(ctx, grantID); err != nil {
+				t.Fatalf("direct remote delete: %v", err)
+			}
+
+			// Retry DeleteGrant via adapter: receives structured 404 grant_not_found -> finishes local cleanup!
+			if err := adapter.DeleteGrant(ctx, grantID); err != nil {
+				t.Fatalf("adapter.DeleteGrant retry after lost 204: %v", err)
+			}
+
+			if _, loadErr := localStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID); !errors.Is(loadErr, grantclient.ErrRecordNotFound) {
+				t.Fatalf("local record after retry DeleteGrant = %v, want ErrRecordNotFound", loadErr)
+			}
+
+			if _, keyErr := localStore.LoadPrivateKey("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID); keyErr == nil {
+				t.Fatal("expected OS-keyring seed to be removed after retry DeleteGrant")
+			}
+		})
+	}
+}
+
+func TestClientCustodyR2_Finding1_InitialGrantUndeliveredAckRecovery(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	masterKey := testFixedBytes(0x91, masterKeyLen)
+	brokerKey := ed25519.NewKeyFromSeed(testFixedBytes(0x92, ed25519.SeedSize))
+	guestPriv, guestPub, guestID := newTestGuestIdentity(0x93)
+
+	aliceTenant := TenantKey{Issuer: "https://id.example.test", Subject: "alice-r2f1"}
+	bobTenant := TenantKey{Issuer: "https://id.example.test", Subject: "bob-r2f1"}
+	baseNow := time.Date(2026, 12, 15, 21, 0, 0, 0, time.UTC)
+
+	for _, isSQLite := range []bool{false, true} {
+		backendName := "memory"
+		if isSQLite {
+			backendName = "sqlite"
+		}
+
+		t.Run(backendName, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				clockMu    sync.Mutex
+				curTime    = baseNow
+				accountSeq atomic.Int64
+				refreshTTL atomic.Int64
+			)
+
+			nowFn := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+
+				return curTime
+			}
+			setTime := func(ts time.Time) {
+				clockMu.Lock()
+				curTime = ts
+				clockMu.Unlock()
+			}
+
+			mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/google/token":
+					_ = r.ParseForm()
+
+					w.Header().Set("Content-Type", "application/json")
+
+					if r.Form.Get("grant_type") == "refresh_token" {
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"access_token": "at-r2f1-1",
+							"token_type":   "Bearer",
+							"expires_in":   3600,
+							"scope":        "openid email https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.readonly",
+						})
+
+						return
+					}
+
+					resp := map[string]any{
+						"access_token":  "at-r2f1-0",
+						"refresh_token": "rt-r2f1-1111",
+						"token_type":    "Bearer",
+						"expires_in":    3600,
+						"scope":         "openid email https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.readonly",
+					}
+					if ttl := refreshTTL.Load(); ttl > 0 {
+						resp["refresh_token_expires_in"] = ttl
+					}
+
+					_ = json.NewEncoder(w).Encode(resp)
+
+				case r.URL.Path == "/google/userinfo":
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"email": fmt.Sprintf("alice-r2f1-%d@example.test", accountSeq.Load()),
+					})
+
+				case strings.Contains(r.URL.Path, "/gmail/v1/users/me/messages"):
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"messages": []map[string]string{{"id": "msg-r2f1-1", "threadId": "thr-r2f1-1"}},
+					})
+
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(mockGoogle.Close)
+
+			var (
+				store      ProviderTokenStore
+				grantStore GrantStore
+			)
+
+			if isSQLite {
+				st, err := NewSQLiteTokenStore(ctx, filepath.Join(t.TempDir(), "r2f1.db"), masterKey)
+				if err != nil {
+					t.Fatalf("NewSQLiteTokenStore: %v", err)
+				}
+				st.nowFn = nowFn
+
+				t.Cleanup(func() { _ = st.Close() })
+				store = st
+				grantStore = st
+			} else {
+				st, err := NewMemoryTokenStore(masterKey)
+				if err != nil {
+					t.Fatalf("NewMemoryTokenStore: %v", err)
+				}
+				st.nowFn = nowFn
+				store = st
+				grantStore = st
+			}
+
+			validator := &staticDirectValidator{
+				tokens: map[string]TokenClaims{
+					"tok-alice-r2f1": {
+						Issuer:   aliceTenant.Issuer,
+						Subject:  aliceTenant.Subject,
+						Scopes:   []string{scopeRead, scopeWrite},
+						ClientID: "cli-r2f1",
+						JTI:      "jti-alice-r2f1",
+					},
+					"tok-bob-r2f1": {
+						Issuer:   bobTenant.Issuer,
+						Subject:  bobTenant.Subject,
+						Scopes:   []string{scopeRead, scopeWrite},
+						ClientID: "cli-r2f1",
+						JTI:      "jti-bob-r2f1",
+					},
+				},
+			}
+
+			newSrv := func() *Server {
+				s, err := NewServer(Config{
+					BaseURL:             "https://workit.example.test",
+					ResourceURL:         "https://workit.example.test",
+					UpstreamIssuer:      aliceTenant.Issuer,
+					MasterKey:           masterKey,
+					TokenStore:          store,
+					BearerValidator:     validator,
+					BrokerSigningKey:    brokerKey,
+					EnableClientCustody: true,
+					Environment:         "staging",
+					GuestSignerKey:      guestPriv,
+					GuestSignerID:       guestID,
+					GoogleClientID:      "gid-r2f1",
+					GoogleClientSecret:  "gcred-r2f1",
+					GoogleAuthURL:       mockGoogle.URL + "/google/auth",
+					GoogleTokenURL:      mockGoogle.URL + "/google/token",
+					GoogleUserinfoURL:   mockGoogle.URL + "/google/userinfo",
+					GoogleAPIEndpoint:   mockGoogle.URL,
+					Now:                 nowFn,
+				})
+				if err != nil {
+					t.Fatalf("NewServer: %v", err)
+				}
+
+				t.Cleanup(func() { _ = s.Close() })
+
+				return s
+			}
+
+			srv := newSrv()
+
+			localStore, err := grantclient.NewStore(t.TempDir(), newTestOSClientSeedStore())
+			if err != nil {
+				t.Fatalf("NewStore: %v", err)
+			}
+
+			api := &inProcessCustodyAPI{srv: srv, bearer: "tok-alice-r2f1"}
+			trustSet := map[string]ed25519.PublicKey{string(guestID): guestPub}
+
+			adapter, err := grantclient.NewAdapter(grantclient.AdapterConfig{
+				Store:           localStore,
+				API:             api,
+				TrustSet:        trustSet,
+				Environment:     "staging",
+				ResourceURL:     "https://workit.example.test",
+				ExpectedIssuer:  aliceTenant.Issuer,
+				ExpectedSubject: aliceTenant.Subject,
+				PollInterval:    time.Millisecond,
+				Now:             nowFn,
+				ApproveFunc:     func(context.Context, grantclient.ApprovalPrompt) error { return nil },
+			})
+			if err != nil {
+				t.Fatalf("NewAdapter: %v", err)
+			}
+
+			roTrue := true
+
+			// Case A: Pre-dispatch HTTP loss BEFORE server receives initial ACK (server stays pending at gen 1).
+			accountSeq.Store(1)
+			api.onBeforeAckErr = func(req grantclient.AckRequest) error {
+				if req.Generation == 1 && len(req.ClaimSecret) > 0 {
+					return errTestPreDispatchAckLoss
+				}
+
+				return nil
+			}
+
+			if _, enrollErr := adapter.Enroll(ctx, grantclient.EnrollRequest{
+				Provider: "google",
+				Services: []string{"gmail"},
+				Readonly: &roTrue,
+				OnAuthorizeURL: func(authURL string) error {
+					cbRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderGoogle, authURL, "code-r2f1-a")
+					if cbRec.Code != http.StatusOK {
+						return fmt.Errorf("%w: callback HTTP %d", errTestCustodyHTTP, cbRec.Code)
+					}
+
+					return nil
+				},
+			}); !errors.Is(enrollErr, errTestPreDispatchAckLoss) {
+				t.Fatalf("Enroll pre-dispatch loss = %v, want errTestPreDispatchAckLoss", enrollErr)
+			}
+			api.onBeforeAckErr = nil
+
+			recs, err := localStore.ListRecords("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject)
+			if err != nil || len(recs) != 1 || !recs[0].PendingAck || recs[0].Generation != 1 {
+				t.Fatalf("local records after pre-dispatch loss = (%+v, %v), want 1 pending gen 1 record", recs, err)
+			}
+
+			grantA := recs[0].GrantID
+
+			headA, err := grantStore.GetGrant(ctx, aliceTenant, grantA)
+			if err != nil || headA.State != GrantStatePending || headA.Generation != 1 {
+				t.Fatalf("server head after pre-dispatch loss = (%+v, %v), want pending gen 1", headA, err)
+			}
+
+			// Negative checks while headA is pending gen 1:
+			ownerPrivA, err := localStore.LoadPrivateKey("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantA)
+			if err != nil {
+				t.Fatalf("LoadPrivateKey A: %v", err)
+			}
+
+			var digestA [grantseal.DigestSize]byte
+			copy(digestA[:], recs[0].BlobHash)
+
+			// Wrong owner MUST be rejected on pending gen 1 recovery offer.
+			bobAPI := &inProcessCustodyAPI{srv: srv, bearer: "tok-bob-r2f1"}
+			if _, bobErr := bobAPI.OfferClientCustody(ctx, grantclient.OfferRequest{
+				Blob:           recs[0].Blob,
+				SignerID:       recs[0].SignerID,
+				Receipt:        recs[0].Receipt,
+				OwnerPublicKey: ownerPrivA.PublicKeyBytes(),
+				Proposal: grantseal.OperationProposal{
+					Action:              custodyActionAckReplace,
+					ClientID:            "cli-r2f1",
+					AllowedOps:          []string{custodyOpAck},
+					ResourceConstraints: map[string]string{"provider": "google", "account": "alice-r2f1-1@example.test"},
+					MaxCalls:            1,
+					Deadline:            uint64(nowFn().Add(30 * time.Second).Unix()),
+					RequestHash:         digestA,
+				},
+			}); bobErr == nil {
+				t.Fatal("expected wrong owner recovery offer on pending gen 1 to fail")
+			}
+
+			// Mismatched request_hash MUST be rejected on pending gen 1 recovery offer.
+			badDigestA := digestA
+			badDigestA[0] ^= 0xff
+
+			if _, badDigErr := api.OfferClientCustody(ctx, grantclient.OfferRequest{
+				Blob:           recs[0].Blob,
+				SignerID:       recs[0].SignerID,
+				Receipt:        recs[0].Receipt,
+				OwnerPublicKey: ownerPrivA.PublicKeyBytes(),
+				Proposal: grantseal.OperationProposal{
+					Action:              custodyActionAckReplace,
+					ClientID:            "cli-r2f1",
+					AllowedOps:          []string{custodyOpAck},
+					ResourceConstraints: map[string]string{"provider": "google", "account": "alice-r2f1-1@example.test"},
+					MaxCalls:            1,
+					Deadline:            uint64(nowFn().Add(30 * time.Second).Unix()),
+					RequestHash:         badDigestA,
+				},
+			}); badDigErr == nil {
+				t.Fatal("expected mismatched digest recovery offer on pending gen 1 to fail")
+			}
+
+			// Wrong generation (2 instead of 1) on recovery ACK MUST be rejected.
+			if _, badGenErr := api.AckClientCustody(ctx, grantclient.AckRequest{
+				GrantID:     grantA,
+				Generation:  2,
+				BlobHash:    recs[0].BlobHash,
+				BindingHash: recs[0].BindingHash,
+				OfferID:     "nonexistent-offer",
+				GuestFrame:  testFixedBytes(0x11, grantseal.Frame32Size),
+			}); badGenErr == nil {
+				t.Fatal("expected wrong generation on pending gen 1 recovery ACK to fail")
+			}
+
+			// RecoverPendingAck succeeds for unexpired pending gen 1 head, commits to current, and clears PendingAck durably!
+			recA, err := adapter.RecoverPendingAck(ctx, grantA, "cli-r2f1")
+			if err != nil || recA.PendingAck || recA.Generation != 1 {
+				t.Fatalf("RecoverPendingAck pending gen 1 = (%+v, %v), want PendingAck=false gen=1", recA, err)
+			}
+
+			reloadedA, err := localStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantA)
+			if err != nil || reloadedA.PendingAck {
+				t.Fatalf("reloaded local record A = (pending=%v, err=%v), want pending=false", reloadedA.PendingAck, err)
+			}
+
+			headACommitted, err := grantStore.GetGrant(ctx, aliceTenant, grantA)
+			if err != nil || headACommitted.State != GrantStateCurrent || headACommitted.Generation != 1 || headACommitted.PendingUntil != nil {
+				t.Fatalf("server head A after recovery = (%+v, %v), want current gen 1 nil pending_until", headACommitted, err)
+			}
+
+			// Case B: Server RESTART BEFORE initial gen 1 commit (drops RAM claims while DB head is pending gen 1).
+			accountSeq.Store(2)
+			var restartedSrv *Server
+			api.onBeforeAck = func(req grantclient.AckRequest) {
+				if req.Generation == 1 && len(req.ClaimSecret) > 0 {
+					_ = srv.Close()
+					restartedSrv = newSrv()
+					api.setServer(restartedSrv)
+				}
+			}
+
+			if _, enrollErr := adapter.Enroll(ctx, grantclient.EnrollRequest{
+				Provider: "google",
+				Services: []string{"gmail"},
+				Readonly: &roTrue,
+				OnAuthorizeURL: func(authURL string) error {
+					cbRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderGoogle, authURL, "code-r2f1-b")
+					if cbRec.Code != http.StatusOK {
+						return fmt.Errorf("%w: callback HTTP %d", errTestCustodyHTTP, cbRec.Code)
+					}
+
+					return nil
+				},
+			}); !errors.Is(enrollErr, grantclient.ErrRecoveryOfferRequired) {
+				t.Fatalf("Enroll with server restart before gen 1 commit = %v, want ErrRecoveryOfferRequired", enrollErr)
+			}
+			api.onBeforeAck = nil
+			srv = restartedSrv
+
+			recsB, err := localStore.ListRecords("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject)
+			if err != nil || len(recsB) != 2 {
+				t.Fatalf("ListRecords after case B = (%d, %v), want 2", len(recsB), err)
+			}
+
+			var grantB []byte
+
+			for _, r := range recsB {
+				if !bytes.Equal(r.GrantID, grantA) {
+					grantB = r.GrantID
+					if !r.PendingAck || r.Generation != 1 {
+						t.Fatalf("local record B = (pending=%v gen=%d), want pending=true gen=1", r.PendingAck, r.Generation)
+					}
+				}
+			}
+
+			headB, err := grantStore.GetGrant(ctx, aliceTenant, grantB)
+			if err != nil || headB.State != GrantStatePending || headB.Generation != 1 {
+				t.Fatalf("server head B after restart = (%+v, %v), want pending gen 1", headB, err)
+			}
+
+			// ExecuteRead automatically recovers pending gen 1 after server restart, clears PendingAck durably, and executes read!
+			readB, err := adapter.ExecuteRead(ctx, grantclient.ReadRequest{
+				GrantID:    grantB,
+				ClientID:   "cli-r2f1",
+				ToolName:   "workit_read",
+				AllowedOps: []string{"gmail.users.messages.list"},
+				ToolArguments: map[string]any{
+					"account": "alice-r2f1-2@example.test",
+					"calls":   []map[string]any{{"id": "b1", "op": "gmail.users.messages.list"}},
+				},
+			})
+			if err != nil || readB.Generation != 1 || !strings.Contains(string(readB.Body), "msg-r2f1-1") {
+				t.Fatalf("ExecuteRead recovering pending gen 1 after restart = (%+v, %v)", readB, err)
+			}
+
+			reloadedB, err := localStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantB)
+			if err != nil || reloadedB.PendingAck {
+				t.Fatalf("reloaded local record B = (pending=%v, err=%v), want pending=false", reloadedB.PendingAck, err)
+			}
+
+			// Case C: Expired pending_until MUST reject recovery on pending gen 1!
+			accountSeq.Store(3)
+
+			api.onBeforeAckErr = func(req grantclient.AckRequest) error { return errTestPreDispatchAckLoss }
+
+			if _, enrollErr := adapter.Enroll(ctx, grantclient.EnrollRequest{
+				Provider: "google",
+				Services: []string{"gmail"},
+				Readonly: &roTrue,
+				OnAuthorizeURL: func(authURL string) error {
+					cbRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderGoogle, authURL, "code-r2f1-c")
+					if cbRec.Code != http.StatusOK {
+						return fmt.Errorf("%w: callback HTTP %d", errTestCustodyHTTP, cbRec.Code)
+					}
+
+					return nil
+				},
+			}); !errors.Is(enrollErr, errTestPreDispatchAckLoss) {
+				t.Fatalf("Enroll case C = %v, want errTestPreDispatchAckLoss", enrollErr)
+			}
+			api.onBeforeAckErr = nil
+
+			headC, err := grantStore.GetGrantByAccount(ctx, aliceTenant, ProviderGoogle, "alice-r2f1-3@example.test")
+			if err != nil {
+				t.Fatalf("GetGrantByAccount C: %v", err)
+			}
+
+			// Advance past pending_until (5m + 1s): recovery MUST fail!
+			setTime(baseNow.Add(defaultSealedPendingTTL + time.Second))
+
+			if _, expPendErr := adapter.RecoverPendingAck(ctx, headC.GrantID, "cli-r2f1"); expPendErr == nil {
+				t.Fatal("expected RecoverPendingAck with expired pending_until on gen 1 to fail")
+			}
+
+			// Case D: Expired expires_at (short refresh_token_expires_in = 120s) MUST reject recovery!
+			setTime(baseNow)
+			accountSeq.Store(4)
+			refreshTTL.Store(120)
+
+			api.onBeforeAckErr = func(req grantclient.AckRequest) error { return errTestPreDispatchAckLoss }
+
+			if _, enrollErr := adapter.Enroll(ctx, grantclient.EnrollRequest{
+				Provider: "google",
+				Services: []string{"gmail"},
+				Readonly: &roTrue,
+				OnAuthorizeURL: func(authURL string) error {
+					cbRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderGoogle, authURL, "code-r2f1-d")
+					if cbRec.Code != http.StatusOK {
+						return fmt.Errorf("%w: callback HTTP %d", errTestCustodyHTTP, cbRec.Code)
+					}
+
+					return nil
+				},
+			}); !errors.Is(enrollErr, errTestPreDispatchAckLoss) {
+				t.Fatalf("Enroll case D = %v, want errTestPreDispatchAckLoss", enrollErr)
+			}
+
+			api.onBeforeAckErr = nil
+
+			refreshTTL.Store(0)
+
+			headD, err := grantStore.GetGrantByAccount(ctx, aliceTenant, ProviderGoogle, "alice-r2f1-4@example.test")
+			if err != nil {
+				t.Fatalf("GetGrantByAccount D: %v", err)
+			}
+
+			setTime(baseNow.Add(121 * time.Second))
+
+			if _, expGrantErr := adapter.RecoverPendingAck(ctx, headD.GrantID, "cli-r2f1"); expGrantErr == nil {
+				t.Fatal("expected RecoverPendingAck with expired expires_at on gen 1 to fail")
+			}
+
+			// Case E: Locked and deleted pending gen 1 MUST reject recovery!
+			setTime(baseNow)
+			accountSeq.Store(5)
+
+			api.onBeforeAckErr = func(req grantclient.AckRequest) error { return errTestPreDispatchAckLoss }
+
+			if _, enrollErr := adapter.Enroll(ctx, grantclient.EnrollRequest{
+				Provider: "google",
+				Services: []string{"gmail"},
+				Readonly: &roTrue,
+				OnAuthorizeURL: func(authURL string) error {
+					cbRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderGoogle, authURL, "code-r2f1-e")
+					if cbRec.Code != http.StatusOK {
+						return fmt.Errorf("%w: callback HTTP %d", errTestCustodyHTTP, cbRec.Code)
+					}
+
+					return nil
+				},
+			}); !errors.Is(enrollErr, errTestPreDispatchAckLoss) {
+				t.Fatalf("Enroll case E = %v, want errTestPreDispatchAckLoss", enrollErr)
+			}
+			api.onBeforeAckErr = nil
+
+			headE, err := grantStore.GetGrantByAccount(ctx, aliceTenant, ProviderGoogle, "alice-r2f1-5@example.test")
+			if err != nil {
+				t.Fatalf("GetGrantByAccount E: %v", err)
+			}
+
+			if _, lockErr := grantStore.LockGrant(ctx, grantExpectedFromHead(aliceTenant, headE)); lockErr != nil {
+				t.Fatalf("LockGrant E: %v", lockErr)
+			}
+
+			if _, lockedErr := adapter.RecoverPendingAck(ctx, headE.GrantID, "cli-r2f1"); lockedErr == nil {
+				t.Fatal("expected RecoverPendingAck on locked pending gen 1 to fail")
+			}
+
+			if delErr := api.DeleteClientCustodyGrant(ctx, headE.GrantID); delErr != nil {
+				t.Fatalf("DeleteClientCustodyGrant E: %v", delErr)
+			}
+
+			if _, delRecErr := adapter.RecoverPendingAck(ctx, headE.GrantID, "cli-r2f1"); delRecErr == nil {
+				t.Fatal("expected RecoverPendingAck on deleted gen 1 to fail")
+			}
+		})
+	}
+}
+
+func TestClientCustodyR2_Finding2_ScheduledExpirySweepsRAMState(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	masterKey := testFixedBytes(0x94, masterKeyLen)
+	brokerKey := ed25519.NewKeyFromSeed(testFixedBytes(0x95, ed25519.SeedSize))
+	guestPriv, guestPub, guestID := newTestGuestIdentity(0x96)
+
+	aliceTenant := TenantKey{Issuer: "https://id.example.test", Subject: "alice-r2f2"}
+	baseNow := time.Date(2026, 12, 15, 22, 0, 0, 0, time.UTC)
+
+	for _, isSQLite := range []bool{false, true} {
+		backendName := "memory"
+		if isSQLite {
+			backendName = "sqlite"
+		}
+
+		t.Run(backendName, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				clockMu      sync.Mutex
+				curTime      = baseNow
+				refreshCalls atomic.Int64
+				rotateM365   atomic.Bool
+				acctSeq      atomic.Int64
+			)
+
+			nowFn := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+
+				return curTime
+			}
+			setTime := func(ts time.Time) {
+				clockMu.Lock()
+				curTime = ts
+				clockMu.Unlock()
+			}
+
+			mockM365 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/oauth2/v2.0/token"):
+					_ = r.ParseForm()
+
+					w.Header().Set("Content-Type", "application/json")
+
+					if r.Form.Get("grant_type") == "authorization_code" {
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"access_token":  "at-swp-0",
+							"refresh_token": fmt.Sprintf("rt-swp-init-%d", acctSeq.Load()),
+							"token_type":    "Bearer",
+							"expires_in":    3600,
+							"scope":         "offline_access Mail.Read Calendars.Read",
+						})
+
+						return
+					}
+
+					n := refreshCalls.Add(1)
+
+					resp := map[string]any{
+						"access_token": fmt.Sprintf("at-swp-%d", n),
+						"token_type":   "Bearer",
+						"expires_in":   3600,
+						"scope":        "offline_access Mail.Read Calendars.Read",
+					}
+					if rotateM365.Load() {
+						resp["refresh_token"] = fmt.Sprintf("rt-swp-rot-%d", n)
+					}
+
+					_ = json.NewEncoder(w).Encode(resp)
+
+				case r.URL.Path == "/v1.0/me":
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"mail": fmt.Sprintf("alice-swp-%d@example.test", acctSeq.Load()),
+					})
+
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(mockM365.Close)
+
+			var (
+				store      ProviderTokenStore
+				grantStore GrantStore
+			)
+
+			if isSQLite {
+				st, err := NewSQLiteTokenStore(ctx, filepath.Join(t.TempDir(), "r2f2.db"), masterKey)
+				if err != nil {
+					t.Fatalf("NewSQLiteTokenStore: %v", err)
+				}
+				st.nowFn = nowFn
+
+				t.Cleanup(func() { _ = st.Close() })
+				store = st
+				grantStore = st
+			} else {
+				st, err := NewMemoryTokenStore(masterKey)
+				if err != nil {
+					t.Fatalf("NewMemoryTokenStore: %v", err)
+				}
+				st.nowFn = nowFn
+				store = st
+				grantStore = st
+			}
+
+			validator := &staticDirectValidator{
+				tokens: map[string]TokenClaims{
+					"tok-alice-r2f2": {
+						Issuer:   aliceTenant.Issuer,
+						Subject:  aliceTenant.Subject,
+						Scopes:   []string{scopeRead, scopeWrite},
+						ClientID: "cli-r2f2",
+						JTI:      "jti-alice-r2f2",
+					},
+				},
+			}
+
+			srv, err := NewServer(Config{
+				BaseURL:             "https://workit.example.test",
+				ResourceURL:         "https://workit.example.test",
+				UpstreamIssuer:      aliceTenant.Issuer,
+				MasterKey:           masterKey,
+				TokenStore:          store,
+				BearerValidator:     validator,
+				BrokerSigningKey:    brokerKey,
+				EnableClientCustody: true,
+				Environment:         "staging",
+				GuestSignerKey:      guestPriv,
+				GuestSignerID:       guestID,
+				M365ClientID:        "mid-r2f2",
+				M365TenantID:        "common",
+				M365AuthBaseURL:     mockM365.URL,
+				M365GraphMeURL:      mockM365.URL + "/v1.0/me",
+				M365GraphBaseURL:    mockM365.URL,
+				GrantPurgeInterval:  10 * time.Millisecond,
+				Now:                 nowFn,
+			})
+			if err != nil {
+				t.Fatalf("NewServer: %v", err)
+			}
+
+			t.Cleanup(func() { _ = srv.Close() })
+
+			localStore, err := grantclient.NewStore(t.TempDir(), newTestOSClientSeedStore())
+			if err != nil {
+				t.Fatalf("NewStore: %v", err)
+			}
+
+			api := &inProcessCustodyAPI{srv: srv, bearer: "tok-alice-r2f2"}
+			trustSet := map[string]ed25519.PublicKey{string(guestID): guestPub}
+
+			adapter, err := grantclient.NewAdapter(grantclient.AdapterConfig{
+				Store:           localStore,
+				API:             api,
+				TrustSet:        trustSet,
+				Environment:     "staging",
+				ResourceURL:     "https://workit.example.test",
+				ExpectedIssuer:  aliceTenant.Issuer,
+				ExpectedSubject: aliceTenant.Subject,
+				PollInterval:    time.Millisecond,
+				Now:             nowFn,
+				ApproveFunc:     func(context.Context, grantclient.ApprovalPrompt) error { return nil },
+			})
+			if err != nil {
+				t.Fatalf("NewAdapter: %v", err)
+			}
+
+			roTrue := true
+
+			// Enroll Grant 1 (always-rotating: paused before replacement ACK so RAM holds claim + withheld op).
+			acctSeq.Store(1)
+
+			enr1, err := adapter.Enroll(ctx, grantclient.EnrollRequest{
+				Provider: "m365",
+				Readonly: &roTrue,
+				OnAuthorizeURL: func(authURL string) error {
+					cbRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderM365, authURL, "code-swp-1")
+					if cbRec.Code != http.StatusOK {
+						return fmt.Errorf("%w: m365 callback HTTP %d", errTestCustodyHTTP, cbRec.Code)
+					}
+
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("Enroll grant 1: %v", err)
+			}
+
+			gid1, _ := decodeCanonicalBase64URL(enr1.GrantID, grantIDLen)
+
+			// Enroll Grant 2 (non-rotating: used to populate an unused offer AND an unused handle in RAM).
+			acctSeq.Store(2)
+
+			enr2, err := adapter.Enroll(ctx, grantclient.EnrollRequest{
+				Provider: "m365",
+				Readonly: &roTrue,
+				OnAuthorizeURL: func(authURL string) error {
+					cbRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderM365, authURL, "code-swp-2")
+					if cbRec.Code != http.StatusOK {
+						return fmt.Errorf("%w: m365 callback HTTP %d", errTestCustodyHTTP, cbRec.Code)
+					}
+
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("Enroll grant 2: %v", err)
+			}
+
+			gid2, _ := decodeCanonicalBase64URL(enr2.GrantID, grantIDLen)
+
+			makeOfferAndUse := func(gid []byte, acct string, doUse bool) {
+				rec, rErr := localStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, gid)
+				if rErr != nil {
+					t.Fatalf("LoadRecord: %v", rErr)
+				}
+
+				priv, pErr := localStore.LoadPrivateKey("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, gid)
+				if pErr != nil {
+					t.Fatalf("LoadPrivateKey: %v", pErr)
+				}
+
+				body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"m365_outlook_search","arguments":{"account":"` + acct + `","query":"Q","top":1}}}`)
+				prop := grantseal.OperationProposal{
+					Action:              custodyActionMCPRead,
+					ClientID:            "cli-r2f2",
+					AllowedOps:          []string{"m365_outlook_search"},
+					ResourceConstraints: map[string]string{"provider": "m365", "account": acct, "tool": "m365_outlook_search"},
+					MaxCalls:            1,
+					Deadline:            uint64(nowFn().Add(defaultGuestOfferTTL).Unix()),
+					RequestHash:         sha256.Sum256(body),
+				}
+
+				off, oErr := api.OfferClientCustody(ctx, grantclient.OfferRequest{
+					Blob:           rec.Blob,
+					SignerID:       rec.SignerID,
+					Receipt:        rec.Receipt,
+					OwnerPublicKey: priv.PublicKeyBytes(),
+					Proposal:       prop,
+				})
+				if oErr != nil {
+					t.Fatalf("Offer: %v", oErr)
+				}
+
+				if !doUse {
+					return
+				}
+
+				gPub, _ := grantseal.ParsePublicKey(off.GuestPublicKey)
+				b, bd, _ := grantseal.InspectGrant(rec.Blob)
+				trBytes, _ := (grantseal.GuestOfferTranscript{
+					Binding: b, BlobDigest: bd, Proposal: prop,
+					BootID: off.BootID, Challenge: off.Challenge, GuestPublicKey: gPub, OfferExpiry: off.OfferExpiry,
+				}).MarshalBinary()
+				dek, _, _ := grantseal.OpenGrantDEK(priv, rec.Blob)
+				frame, _ := grantseal.SealGuestUse(gPub, dek, trBytes)
+				clear(dek)
+
+				if _, uErr := api.UseClientCustody(ctx, grantclient.UseRequest{OfferID: off.OfferID, GuestFrame: frame}); uErr != nil {
+					t.Fatalf("Use: %v", uErr)
+				}
+			}
+
+			// Populate RAM:
+			// 1. Always-rotating Use on grant 1 -> pauses before ACK -> 1 pending claim + 1 withheld op in RAM.
+			rotateM365.Store(true)
+			makeOfferAndUse(gid1, "alice-swp-1@example.test", true)
+
+			// 2. Non-rotating Use on grant 2 -> 1 unused handle in RAM.
+			rotateM365.Store(false)
+			makeOfferAndUse(gid2, "alice-swp-2@example.test", true)
+
+			// 3. Unused Offer on grant 2 -> 1 unused offer in RAM.
+			makeOfferAndUse(gid2, "alice-swp-2@example.test", false)
+
+			// 4. Two pending client starts: one awaiting browser consent (sealedBeginTxs) and one
+			//    approved to provider redirect (sealedCallbackTxs).
+			startPendingConsent := func(advanceToCallback bool) {
+				pendingPriv, _, kErr := grantseal.GenerateKeyPair()
+				if kErr != nil {
+					t.Fatalf("GenerateKeyPair: %v", kErr)
+				}
+
+				started, sErr := api.StartClientCustody(ctx, grantclient.StartRequest{
+					Mode:           string(CustodyClient),
+					Provider:       "m365",
+					Readonly:       &roTrue,
+					OwnerPublicKey: pendingPriv.PublicKeyBytes(),
+				})
+				if sErr != nil {
+					t.Fatalf("StartClientCustody: %v", sErr)
+				}
+
+				if !advanceToCallback {
+					return
+				}
+
+				postReq := prepareConnectionBeginPost(ctx, t, srv, ProviderM365, started.AuthorizeURL)
+				postRec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(postRec, postReq)
+
+				if postRec.Code != http.StatusSeeOther && postRec.Code != http.StatusFound {
+					t.Fatalf("begin POST HTTP %d, want redirect", postRec.Code)
+				}
+			}
+
+			startPendingConsent(false)
+			startPendingConsent(true)
+
+			// Inspect RAM before advancing clock.
+			inspectRAM := func() (claims, withheld, offers, handles, startTxs, callbackTxs int) {
+				srv.custody.mu.Lock()
+
+				claims = len(srv.custody.claims)
+				for _, c := range srv.custody.claims {
+					if c.withheld != nil {
+						withheld++
+					}
+				}
+
+				offers = len(srv.custody.offers)
+				handles = len(srv.custody.handles)
+				srv.custody.mu.Unlock()
+
+				srv.connections.mu.Lock()
+				startTxs = len(srv.connections.sealedBeginTxs)
+				callbackTxs = len(srv.connections.sealedCallbackTxs)
+				srv.connections.mu.Unlock()
+
+				return claims, withheld, offers, handles, startTxs, callbackTxs
+			}
+
+			c0, w0, o0, h0, s0, cb0 := inspectRAM()
+			if c0 != 3 || w0 != 1 || o0 != 1 || h0 != 1 || s0 != 1 || cb0 != 1 {
+				t.Fatalf("initial RAM counts = (claims=%d withheld=%d offers=%d handles=%d start=%d callback=%d), want (3,1,1,1,1,1)", c0, w0, o0, h0, s0, cb0)
+			}
+
+			// Advance clock +61s WITHOUT sending ANY further custody or connection request and run server sweep!
+			setTime(baseNow.Add(61 * time.Second))
+			srv.sweepExpiredGrants(grantStore) //nolint:contextcheck // Server sweep uses server-lifetime grantPurgeContext.
+
+			c1, w1, o1, h1, s1, cb1 := inspectRAM()
+			if w1 != 0 || o1 != 0 || h1 != 0 || c1 != 3 || s1 != 1 || cb1 != 1 {
+				t.Fatalf("after +61s sweep RAM counts = (claims=%d withheld=%d offers=%d handles=%d start=%d callback=%d), want (3,0,0,0,1,1)", c1, w1, o1, h1, s1, cb1)
+			}
+
+			// Advance clock +301s WITHOUT sending ANY further custody or connection request and run server sweep!
+			setTime(baseNow.Add(301 * time.Second))
+			srv.sweepExpiredGrants(grantStore) //nolint:contextcheck // Server sweep uses server-lifetime grantPurgeContext.
+
+			c2, w2, o2, h2, s2, cb2 := inspectRAM()
+			if c2 != 0 || w2 != 0 || o2 != 0 || h2 != 0 || s2 != 0 || cb2 != 0 {
+				t.Fatalf("after +301s sweep RAM counts = (claims=%d withheld=%d offers=%d handles=%d start=%d callback=%d), want (0,0,0,0,0,0)", c2, w2, o2, h2, s2, cb2)
+			}
+
+			// Also verify idle periodic background sweep evicts expired offer AND pending start/callback
+			// entries automatically with ZERO manual Sweep calls and ZERO further requests!
+			setTime(baseNow.Add(400 * time.Second))
+			makeOfferAndUse(gid2, "alice-swp-2@example.test", false)
+			startPendingConsent(false)
+			startPendingConsent(true)
+
+			if _, _, oBefore, _, sBefore, cbBefore := inspectRAM(); oBefore != 1 || sBefore != 1 || cbBefore != 1 {
+				t.Fatalf("before idle ticker sweep (offers=%d start=%d callback=%d), want (1,1,1)", oBefore, sBefore, cbBefore)
+			}
+
+			setTime(baseNow.Add(701 * time.Second))
+
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				cNow, _, oNow, _, sNow, cbNow := inspectRAM()
+				if cNow == 0 && oNow == 0 && sNow == 0 && cbNow == 0 {
+					break
+				}
+
+				time.Sleep(5 * time.Millisecond)
+			}
+
+			if cAfter, _, oAfter, _, sAfter, cbAfter := inspectRAM(); cAfter != 0 || oAfter != 0 || sAfter != 0 || cbAfter != 0 {
+				t.Fatalf("idle background ticker did not evict expired state (claims=%d offers=%d start=%d callback=%d)", cAfter, oAfter, sAfter, cbAfter)
+			}
+
+			// Verify Close() stops background purge worker & sweep timer cleanly with no leaks.
+			if closeErr := srv.Close(); closeErr != nil {
+				t.Fatalf("srv.Close(): %v", closeErr)
+			}
+
+			select {
+			case <-srv.grantPurgeDone:
+			default:
+				t.Fatal("expected grantPurgeDone channel to be closed after Server.Close")
+			}
+
+			srv.custody.mu.Lock()
+			closed := srv.custody.closed
+			timerNil := srv.custody.sweepTimer == nil
+			srv.custody.mu.Unlock()
+
+			srv.connections.mu.Lock()
+			connClosed := srv.connections.closed
+			connStarts := len(srv.connections.sealedBeginTxs)
+			connCallbacks := len(srv.connections.sealedCallbackTxs)
+			srv.connections.mu.Unlock()
+
+			if !closed || !timerNil || !connClosed || connStarts != 0 || connCallbacks != 0 {
+				t.Fatalf("after Close(): custody closed=%v timerNil=%v connClosed=%v start=%d callback=%d", closed, timerNil, connClosed, connStarts, connCallbacks)
+			}
+		})
+	}
+}
+
+func (m *connectionManager) sealedGrantLockCount() int {
+	m.sealedGrantLocksMu.Lock()
+	defer m.sealedGrantLocksMu.Unlock()
+
+	return len(m.sealedGrantLocks)
+}
+
+func TestClientCustodyR2_Finding5_RefCountedGrantLockRegistryAndSerialization(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	masterKey := testFixedBytes(0x97, masterKeyLen)
+	brokerKey := ed25519.NewKeyFromSeed(testFixedBytes(0x98, ed25519.SeedSize))
+	guestPriv, guestPub, guestID := newTestGuestIdentity(0x99)
+
+	aliceTenant := TenantKey{Issuer: "https://id.example.test", Subject: "alice-r2f5"}
+	now := time.Date(2026, 12, 15, 23, 0, 0, 0, time.UTC)
+
+	for _, isSQLite := range []bool{false, true} {
+		backendName := "memory"
+		if isSQLite {
+			backendName = "sqlite"
+		}
+
+		t.Run(backendName, func(t *testing.T) {
+			t.Parallel()
+
+			var acctSeq atomic.Int64
+
+			mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/google/token":
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"access_token":  "at-r2f5-0",
+						"refresh_token": "rt-r2f5-1111",
+						"token_type":    "Bearer",
+						"expires_in":    3600,
+						"scope":         "openid email https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.readonly",
+					})
+				case r.URL.Path == "/google/userinfo":
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"email": fmt.Sprintf("alice-r2f5-%d@example.test", acctSeq.Load()),
+					})
+				case strings.Contains(r.URL.Path, "/gmail/v1/users/me/messages"):
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"messages": []map[string]string{{"id": "msg-r2f5-1", "threadId": "thr-r2f5-1"}},
+					})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(mockGoogle.Close)
+
+			var store ProviderTokenStore
+
+			if isSQLite {
+				st, err := NewSQLiteTokenStore(ctx, filepath.Join(t.TempDir(), "r2f5.db"), masterKey)
+				if err != nil {
+					t.Fatalf("NewSQLiteTokenStore: %v", err)
+				}
+				st.nowFn = func() time.Time { return now }
+
+				t.Cleanup(func() { _ = st.Close() })
+				store = st
+			} else {
+				st, err := NewMemoryTokenStore(masterKey)
+				if err != nil {
+					t.Fatalf("NewMemoryTokenStore: %v", err)
+				}
+				st.nowFn = func() time.Time { return now }
+				store = st
+			}
+
+			validator := &staticDirectValidator{
+				tokens: map[string]TokenClaims{
+					"tok-alice-r2f5": {
+						Issuer:   aliceTenant.Issuer,
+						Subject:  aliceTenant.Subject,
+						Scopes:   []string{scopeRead, scopeWrite},
+						ClientID: "cli-r2f5",
+						JTI:      "jti-alice-r2f5",
+					},
+				},
+			}
+
+			srv, err := NewServer(Config{
+				BaseURL:             "https://workit.example.test",
+				ResourceURL:         "https://workit.example.test",
+				UpstreamIssuer:      aliceTenant.Issuer,
+				MasterKey:           masterKey,
+				TokenStore:          store,
+				BearerValidator:     validator,
+				BrokerSigningKey:    brokerKey,
+				EnableClientCustody: true,
+				Environment:         "staging",
+				GuestSignerKey:      guestPriv,
+				GuestSignerID:       guestID,
+				GoogleClientID:      "gid-r2f5",
+				GoogleClientSecret:  "gcred-r2f5",
+				GoogleAuthURL:       mockGoogle.URL + "/google/auth",
+				GoogleTokenURL:      mockGoogle.URL + "/google/token",
+				GoogleUserinfoURL:   mockGoogle.URL + "/google/userinfo",
+				GoogleAPIEndpoint:   mockGoogle.URL,
+				Now:                 func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatalf("NewServer: %v", err)
+			}
+
+			t.Cleanup(func() { _ = srv.Close() })
+
+			localStore, err := grantclient.NewStore(t.TempDir(), newTestOSClientSeedStore())
+			if err != nil {
+				t.Fatalf("NewStore: %v", err)
+			}
+
+			api := &inProcessCustodyAPI{srv: srv, bearer: "tok-alice-r2f5"}
+			trustSet := map[string]ed25519.PublicKey{string(guestID): guestPub}
+
+			adapter, err := grantclient.NewAdapter(grantclient.AdapterConfig{
+				Store:           localStore,
+				API:             api,
+				TrustSet:        trustSet,
+				Environment:     "staging",
+				ResourceURL:     "https://workit.example.test",
+				ExpectedIssuer:  aliceTenant.Issuer,
+				ExpectedSubject: aliceTenant.Subject,
+				PollInterval:    time.Millisecond,
+				Now:             func() time.Time { return now },
+				ApproveFunc:     func(context.Context, grantclient.ApprovalPrompt) error { return nil },
+			})
+			if err != nil {
+				t.Fatalf("NewAdapter: %v", err)
+			}
+
+			roTrue := true
+
+			// 1. Repeated create -> use -> delete cycles MUST leave 0 retained entries in grant lock registry!
+			for i := range 10 {
+				acctSeq.Store(int64(i + 1))
+
+				enrolled, enrollErr := adapter.Enroll(ctx, grantclient.EnrollRequest{
+					Provider: "google",
+					Services: []string{"gmail"},
+					Readonly: &roTrue,
+					OnAuthorizeURL: func(authURL string) error {
+						cbRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderGoogle, authURL, fmt.Sprintf("code-r2f5-%d", i))
+						if cbRec.Code != http.StatusOK {
+							return fmt.Errorf("%w: callback HTTP %d", errTestCustodyHTTP, cbRec.Code)
+						}
+
+						return nil
+					},
+				})
+				if enrollErr != nil {
+					t.Fatalf("cycle %d Enroll: %v", i, enrollErr)
+				}
+
+				gid, _ := decodeCanonicalBase64URL(enrolled.GrantID, grantIDLen)
+
+				if _, readErr := adapter.ExecuteRead(ctx, grantclient.ReadRequest{
+					GrantID:    gid,
+					ClientID:   "cli-r2f5",
+					ToolName:   "workit_read",
+					AllowedOps: []string{"gmail.users.messages.list"},
+					ToolArguments: map[string]any{
+						"account": fmt.Sprintf("alice-r2f5-%d@example.test", i+1),
+						"calls":   []map[string]any{{"id": "c1", "op": "gmail.users.messages.list"}},
+					},
+				}); readErr != nil {
+					t.Fatalf("cycle %d ExecuteRead: %v", i, readErr)
+				}
+
+				if delErr := adapter.DeleteGrant(ctx, gid); delErr != nil {
+					t.Fatalf("cycle %d DeleteGrant: %v", i, delErr)
+				}
+
+				if gotLocks := srv.connections.sealedGrantLockCount(); gotLocks != 0 {
+					t.Fatalf("cycle %d: sealedGrantLockCount() = %d, want 0", i, gotLocks)
+				}
+			}
+
+			// 2. Concurrent goroutines contending on the SAME grant ID MUST serialize strictly without overlap
+			//    and leave 0 retained entries once all waiters finish!
+			contendedGrantID := testFixedBytes(0x55, grantIDLen)
+
+			var (
+				wg        sync.WaitGroup
+				active    atomic.Int32
+				overlaps  atomic.Int32
+				totalRuns atomic.Int32
+			)
+
+			const (
+				workers    = 16
+				iterations = 25
+			)
+
+			for range workers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+
+					for range iterations {
+						unlock := srv.connections.lockSealedGrant(contendedGrantID)
+
+						cur := active.Add(1)
+						if cur != 1 {
+							overlaps.Add(1)
+						}
+
+						totalRuns.Add(1)
+						active.Add(-1)
+						unlock()
+					}
+				}()
+			}
+
+			wg.Wait()
+
+			if overlaps.Load() != 0 {
+				t.Fatalf("concurrent lockSealedGrant had %d overlapping critical sections, want 0", overlaps.Load())
+			}
+
+			if totalRuns.Load() != workers*iterations {
+				t.Fatalf("totalRuns = %d, want %d", totalRuns.Load(), workers*iterations)
+			}
+
+			if gotLocks := srv.connections.sealedGrantLockCount(); gotLocks != 0 {
+				t.Fatalf("sealedGrantLockCount() after concurrent contention = %d, want 0", gotLocks)
+			}
+		})
+	}
+}
+
+func TestClientCustodyFinding4_ShutdownDuringInFlightRefreshLeavesRAMEmpty(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	masterKey := testFixedBytes(0x91, masterKeyLen)
+	brokerKey := ed25519.NewKeyFromSeed(testFixedBytes(0x92, ed25519.SeedSize))
+	guestPriv, guestPub, guestID := newTestGuestIdentity(0x93)
+	trustSet := map[string]ed25519.PublicKey{string(guestID): guestPub}
+
+	aliceTenant := TenantKey{Issuer: "https://id.example.test", Subject: "alice-shutdown-f4"}
+	now := time.Date(2026, 12, 15, 19, 0, 0, 0, time.UTC)
+
+	validator := &staticDirectValidator{
+		tokens: map[string]TokenClaims{
+			"tok-alice-f4": {
+				Issuer:   aliceTenant.Issuer,
+				Subject:  aliceTenant.Subject,
+				ClientID: "cli-f4",
+				JTI:      "jti-f4-1",
+				Scopes:   []string{scopeRead, scopeWrite},
+			},
+		},
+	}
+
+	roTrue := true
+
+	for _, isSQLite := range []bool{false, true} {
+		storeName := "memory"
+		if isSQLite {
+			storeName = "sqlite"
+		}
+
+		for _, rotating := range []bool{true, false} {
+			modeName := "non_rotating"
+			if rotating {
+				modeName = "rotating"
+			}
+
+			t.Run(storeName+"/"+modeName, func(t *testing.T) {
+				t.Parallel()
+
+				refreshEntered := make(chan struct{})
+				releaseRefresh := make(chan struct{})
+
+				mockM365 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case strings.HasSuffix(r.URL.Path, "/oauth2/v2.0/token"):
+						_ = r.ParseForm()
+
+						w.Header().Set("Content-Type", "application/json")
+
+						if r.Form.Get("grant_type") == "authorization_code" {
+							_ = json.NewEncoder(w).Encode(map[string]any{
+								"access_token":  "at-f4-0",
+								"refresh_token": "rt-f4-1111",
+								"token_type":    "Bearer",
+								"expires_in":    3600,
+								"scope":         "offline_access Mail.Read",
+							})
+
+							return
+						}
+
+						close(refreshEntered)
+						<-releaseRefresh
+
+						resp := map[string]any{
+							"access_token": "at-f4-1",
+							"token_type":   "Bearer",
+							"expires_in":   3600,
+							"scope":        "offline_access Mail.Read",
+						}
+						if rotating {
+							resp["refresh_token"] = "rt-f4-2222"
+						}
+
+						_ = json.NewEncoder(w).Encode(resp)
+
+					case r.URL.Path == "/m365/me":
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]any{"mail": "alice-f4@example.test"})
+
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				t.Cleanup(mockM365.Close)
+
+				var (
+					store      ProviderTokenStore
+					grantStore GrantStore
+				)
+
+				if isSQLite {
+					st, stErr := NewSQLiteTokenStore(ctx, filepath.Join(t.TempDir(), "f4.db"), masterKey)
+					if stErr != nil {
+						t.Fatalf("NewSQLiteTokenStore: %v", stErr)
+					}
+					st.nowFn = func() time.Time { return now }
+
+					t.Cleanup(func() { _ = st.Close() })
+					store = st
+					grantStore = st
+				} else {
+					st, stErr := NewMemoryTokenStore(masterKey)
+					if stErr != nil {
+						t.Fatalf("NewMemoryTokenStore: %v", stErr)
+					}
+					st.nowFn = func() time.Time { return now }
+					store = st
+					grantStore = st
+				}
+
+				srv, err := NewServer(Config{
+					BaseURL:             "https://workit.example.test",
+					ResourceURL:         "https://workit.example.test",
+					UpstreamIssuer:      aliceTenant.Issuer,
+					MasterKey:           masterKey,
+					TokenStore:          store,
+					BearerValidator:     validator,
+					BrokerSigningKey:    brokerKey,
+					EnableClientCustody: true,
+					Environment:         "staging",
+					GuestSignerKey:      guestPriv,
+					GuestSignerID:       guestID,
+					M365ClientID:        "m365-f4-cid",
+					M365TenantID:        "common",
+					M365AuthBaseURL:     mockM365.URL,
+					M365GraphBaseURL:    mockM365.URL + "/graph",
+					M365GraphMeURL:      mockM365.URL + "/m365/me",
+					Now:                 func() time.Time { return now },
+				})
+				if err != nil {
+					t.Fatalf("NewServer: %v", err)
+				}
+
+				t.Cleanup(func() { _ = srv.Close() })
+
+				localStore, err := grantclient.NewStore(t.TempDir(), newTestOSClientSeedStore())
+				if err != nil {
+					t.Fatalf("NewStore: %v", err)
+				}
+
+				api := &inProcessCustodyAPI{srv: srv, bearer: "tok-alice-f4"}
+
+				adapter, err := grantclient.NewAdapter(grantclient.AdapterConfig{
+					Store:           localStore,
+					API:             api,
+					TrustSet:        trustSet,
+					Environment:     "staging",
+					ResourceURL:     "https://workit.example.test",
+					ExpectedIssuer:  aliceTenant.Issuer,
+					ExpectedSubject: aliceTenant.Subject,
+					PollInterval:    time.Millisecond,
+					Now:             func() time.Time { return now },
+					ApproveFunc:     func(context.Context, grantclient.ApprovalPrompt) error { return nil },
+				})
+				if err != nil {
+					t.Fatalf("NewAdapter: %v", err)
+				}
+
+				enrolled, err := adapter.Enroll(ctx, grantclient.EnrollRequest{
+					Provider: "m365",
+					Services: []string{"outlook"},
+					Readonly: &roTrue,
+					OnAuthorizeURL: func(authURL string) error {
+						cbRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderM365, authURL, "code-f4-1")
+						if cbRec.Code != http.StatusOK {
+							return fmt.Errorf("%w: callback HTTP %d", errTestCustodyHTTP, cbRec.Code)
+						}
+
+						return nil
+					},
+				})
+				if err != nil {
+					t.Fatalf("Enroll: %v", err)
+				}
+
+				grantID, _ := decodeCanonicalBase64URL(enrolled.GrantID, grantIDLen)
+
+				rec1, err := localStore.LoadRecord("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID)
+				if err != nil {
+					t.Fatalf("LoadRecord: %v", err)
+				}
+
+				ownerPriv, err := localStore.LoadPrivateKey("https://workit.example.test", aliceTenant.Issuer, aliceTenant.Subject, grantID)
+				if err != nil {
+					t.Fatalf("LoadPrivateKey: %v", err)
+				}
+
+				mcpBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"m365_outlook_search","arguments":{"account":"alice-f4@example.test","query":"Hi","top":5}}}`)
+				prop := grantseal.OperationProposal{
+					Action:              custodyActionMCPRead,
+					ClientID:            "cli-f4",
+					AllowedOps:          []string{"m365_outlook_search"},
+					ResourceConstraints: map[string]string{"provider": "m365", "account": "alice-f4@example.test", "tool": "m365_outlook_search"},
+					MaxCalls:            1,
+					Deadline:            uint64(now.Add(30 * time.Second).Unix()),
+					RequestHash:         sha256.Sum256(mcpBody),
+				}
+
+				offerResp, err := api.OfferClientCustody(ctx, grantclient.OfferRequest{
+					Blob:           rec1.Blob,
+					SignerID:       rec1.SignerID,
+					Receipt:        rec1.Receipt,
+					OwnerPublicKey: ownerPriv.PublicKeyBytes(),
+					Proposal:       prop,
+				})
+				if err != nil {
+					t.Fatalf("OfferClientCustody: %v", err)
+				}
+
+				gPub, _ := grantseal.ParsePublicKey(offerResp.GuestPublicKey)
+				binding, blobDigest, _ := grantseal.InspectGrant(rec1.Blob)
+				transcriptBytes, _ := (grantseal.GuestOfferTranscript{
+					Binding:        binding,
+					BlobDigest:     blobDigest,
+					Proposal:       prop,
+					BootID:         offerResp.BootID,
+					Challenge:      offerResp.Challenge,
+					GuestPublicKey: gPub,
+					OfferExpiry:    offerResp.OfferExpiry,
+				}).MarshalBinary()
+				dek, _, _ := grantseal.OpenGrantDEK(ownerPriv, rec1.Blob)
+				frame, _ := grantseal.SealGuestUse(gPub, dek, transcriptBytes)
+				clear(dek)
+
+				type useResult struct {
+					resp grantclient.UseResponse
+					err  error
+				}
+
+				useDone := make(chan useResult, 1)
+
+				go func() {
+					resp, useErr := api.UseClientCustody(ctx, grantclient.UseRequest{
+						OfferID:    offerResp.OfferID,
+						GuestFrame: frame,
+					})
+					useDone <- useResult{resp: resp, err: useErr}
+				}()
+
+				// Wait deterministically until the in-flight provider refresh request is inside the mock server.
+				<-refreshEntered
+
+				// Populate additional pending browser consent state before Close():
+				// 1. One pending start awaiting consent (sealedBeginTxs).
+				// 2. One approved consent awaiting provider callback (sealedCallbackTxs).
+				// 3. One racing begin-to-callback transition parked right before callback map insertion.
+				startExtra := func() grantclient.StartResponse {
+					extraPriv, _, kErr := grantseal.GenerateKeyPair()
+					if kErr != nil {
+						t.Fatalf("GenerateKeyPair: %v", kErr)
+					}
+
+					started, sErr := api.StartClientCustody(ctx, grantclient.StartRequest{
+						Mode:           string(CustodyClient),
+						Provider:       "m365",
+						Services:       []string{"outlook"},
+						Readonly:       &roTrue,
+						OwnerPublicKey: extraPriv.PublicKeyBytes(),
+					})
+					if sErr != nil {
+						t.Fatalf("StartClientCustody before Close(): %v", sErr)
+					}
+
+					return started
+				}
+
+				_ = startExtra()
+
+				cbStart := startExtra()
+				cbPostReq := prepareConnectionBeginPost(ctx, t, srv, ProviderM365, cbStart.AuthorizeURL)
+				cbPostRec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(cbPostRec, cbPostReq)
+
+				if cbPostRec.Code != http.StatusSeeOther && cbPostRec.Code != http.StatusFound {
+					t.Fatalf("callback-pending begin POST HTTP %d, want redirect", cbPostRec.Code)
+				}
+
+				raceStart := startExtra()
+				racePostReq := prepareConnectionBeginPost(ctx, t, srv, ProviderM365, raceStart.AuthorizeURL)
+
+				beginTransitionEntered := make(chan struct{})
+				releaseBeginTransition := make(chan struct{})
+				srv.connections.onBeforeStoreSealedCallback = func() {
+					close(beginTransitionEntered)
+					<-releaseBeginTransition
+				}
+
+				racePostDone := make(chan int, 1)
+
+				go func() {
+					raceRec := httptest.NewRecorder()
+					srv.Handler().ServeHTTP(raceRec, racePostReq)
+
+					racePostDone <- raceRec.Code
+				}()
+
+				<-beginTransitionEntered
+
+				srv.connections.mu.Lock()
+				preCloseStarts := len(srv.connections.sealedBeginTxs)
+				preCloseCallbacks := len(srv.connections.sealedCallbackTxs)
+				srv.connections.mu.Unlock()
+
+				if preCloseStarts != 1 || preCloseCallbacks != 1 {
+					t.Fatalf("pre-Close() connection maps = (start=%d callback=%d), want (1,1)", preCloseStarts, preCloseCallbacks)
+				}
+
+				// Close the server mid-exchange & mid-consent-transition, then release both blocked operations.
+				if closeErr := srv.Close(); closeErr != nil {
+					t.Fatalf("srv.Close: %v", closeErr)
+				}
+
+				close(releaseRefresh)
+				close(releaseBeginTransition)
+
+				res := <-useDone
+				if res.err == nil {
+					t.Fatalf("expected UseClientCustody to fail after mid-exchange Close(), got %+v", res.resp)
+				}
+
+				if raceCode := <-racePostDone; raceCode != http.StatusServiceUnavailable {
+					t.Fatalf("racing begin-to-callback POST HTTP %d, want 503 after Close()", raceCode)
+				}
+
+				// Post-close OfferClientCustody and StartClientCustody MUST fail and never repopulate RAM.
+				if _, postOfferErr := api.OfferClientCustody(ctx, grantclient.OfferRequest{
+					Blob:           rec1.Blob,
+					SignerID:       rec1.SignerID,
+					Receipt:        rec1.Receipt,
+					OwnerPublicKey: ownerPriv.PublicKeyBytes(),
+					Proposal:       prop,
+				}); postOfferErr == nil {
+					t.Fatal("expected OfferClientCustody after Close() to fail")
+				}
+
+				if _, postStartErr := api.StartClientCustody(ctx, grantclient.StartRequest{
+					Mode:           string(CustodyClient),
+					Provider:       "m365",
+					Services:       []string{"outlook"},
+					Readonly:       &roTrue,
+					OwnerPublicKey: ownerPriv.PublicKeyBytes(),
+				}); postStartErr == nil {
+					t.Fatal("expected StartClientCustody after Close() to fail")
+				}
+
+				if _, directStartErr := srv.connections.startSealedConnection(SealedStartRequest{
+					Mode:          CustodyClient,
+					Tenant:        aliceTenant,
+					Provider:      ProviderM365,
+					RecipientHash: make([]byte, grantHashLen),
+					Services:      []string{"outlook"},
+					Readonly:      &roTrue,
+					Sink:          &clientCustodyGrantSink{engine: srv.custody},
+				}); !errors.Is(directStartErr, errCustodyEngineClosed) {
+					t.Fatalf("direct startSealedConnection after Close() = %v, want errCustodyEngineClosed", directStartErr)
+				}
+
+				// Assert ZERO entries across ALL custody RAM maps, nil sweep timer, AND empty connection maps!
+				srv.custody.mu.Lock()
+				gotClaims := len(srv.custody.claims)
+				gotOffers := len(srv.custody.offers)
+				gotHandles := len(srv.custody.handles)
+				gotGrantAccounts := len(srv.custody.grantAccounts)
+				gotTimerNil := srv.custody.sweepTimer == nil
+				gotClosed := srv.custody.closed
+				srv.custody.mu.Unlock()
+
+				srv.connections.mu.Lock()
+				gotConnClosed := srv.connections.closed
+				gotStartTxs := len(srv.connections.sealedBeginTxs)
+				gotCallbackTxs := len(srv.connections.sealedCallbackTxs)
+				srv.connections.mu.Unlock()
+
+				if !gotClosed || gotClaims != 0 || gotOffers != 0 || gotHandles != 0 || gotGrantAccounts != 0 || !gotTimerNil ||
+					!gotConnClosed || gotStartTxs != 0 || gotCallbackTxs != 0 {
+					t.Fatalf(
+						"closed server RAM not clean: closed=%v claims=%d offers=%d handles=%d grantAccounts=%d timerNil=%v connClosed=%v start=%d callback=%d",
+						gotClosed,
+						gotClaims,
+						gotOffers,
+						gotHandles,
+						gotGrantAccounts,
+						gotTimerNil,
+						gotConnClosed,
+						gotStartTxs,
+						gotCallbackTxs,
+					)
+				}
+
+				// Assert durable grant head was cleanly transitioned (NEVER left in exchanging)!
+				head, err := grantStore.GetGrant(ctx, aliceTenant, grantID)
+				if err != nil {
+					t.Fatalf("GetGrant after mid-exchange Close(): %v", err)
+				}
+
+				wantState := GrantStateCurrent
+				if rotating {
+					wantState = GrantStateLocked
+				}
+
+				if head.State != wantState || head.PendingUntil != nil {
+					t.Fatalf("durable grant head after %s mid-exchange Close() = %+v, want state=%q nil pending_until", modeName, head, wantState)
+				}
+			})
+		}
 	}
 }

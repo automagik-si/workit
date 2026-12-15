@@ -1130,6 +1130,7 @@ func (s *SQLiteTokenStore) StageGrantReplacement(
 	nextGeneration int64,
 	nextBlobHash []byte,
 	nextBindingHash []byte,
+	nextExpiresAt int64,
 	pendingUntil int64,
 ) (GrantHead, error) {
 	if s == nil || s.db == nil {
@@ -1150,6 +1151,10 @@ func (s *SQLiteTokenStore) StageGrantReplacement(
 
 	if len(nextBlobHash) != grantHashLen || len(nextBindingHash) != grantHashLen {
 		return GrantHead{}, fmt.Errorf("%w: replacement requires 32-byte blob_hash and binding_hash", errInvalidGrantHead)
+	}
+
+	if nextExpiresAt <= 0 {
+		return GrantHead{}, fmt.Errorf("%w: stage replacement requires positive expires_at", errInvalidGrantHead)
 	}
 
 	if pendingUntil <= 0 {
@@ -1184,14 +1189,31 @@ func (s *SQLiteTokenStore) StageGrantReplacement(
 			return errGrantExpired
 		}
 
+		if nextExpiresAt > cur.ExpiresAt {
+			return fmt.Errorf("%w: replacement expires_at cannot extend existing grant", errInvalidGrantHead)
+		}
+
+		if nextExpiresAt <= nowSec {
+			return errGrantExpired
+		}
+
+		effectivePendingUntil := pendingUntil
+		if effectivePendingUntil > nextExpiresAt {
+			effectivePendingUntil = nextExpiresAt
+		}
+
+		if winErr := validateGrantPendingWindow(now, effectivePendingUntil); winErr != nil {
+			return winErr
+		}
+
 		const updateSQL = `
 		UPDATE mcp_grant_heads
-		SET generation = ?, blob_hash = ?, binding_hash = ?, state = 'pending',
-		    pending_until = ?, revision = revision + 1
+		SET generation = ?, blob_hash = ?, binding_hash = ?, expires_at = ?,
+		    state = 'pending', pending_until = ?, revision = revision + 1
 		WHERE grant_id = ? AND owner_tag = ? AND provider = ? AND mode = ?
 		  AND vault_id IS ? AND epoch = ? AND recipient_hash = ?
 		  AND generation = ? AND state = 'exchanging' AND revision = ?
-		  AND expires_at > ?`
+		  AND expires_at > ? AND expires_at >= ?`
 
 		res, execErr := conn.ExecContext(
 			txCtx,
@@ -1199,7 +1221,8 @@ func (s *SQLiteTokenStore) StageGrantReplacement(
 			nextGeneration,
 			nextBlobHash,
 			nextBindingHash,
-			pendingUntil,
+			nextExpiresAt,
+			effectivePendingUntil,
 			expected.GrantID,
 			ownerTag,
 			string(expected.Provider),
@@ -1210,6 +1233,7 @@ func (s *SQLiteTokenStore) StageGrantReplacement(
 			expected.Generation,
 			expected.Revision,
 			nowSec,
+			nextExpiresAt,
 		)
 		if execErr != nil {
 			return fmt.Errorf("stage grant replacement: %w", execErr)
@@ -2048,6 +2072,7 @@ func (m *MemoryTokenStore) StageGrantReplacement(
 	nextGeneration int64,
 	nextBlobHash []byte,
 	nextBindingHash []byte,
+	nextExpiresAt int64,
 	pendingUntil int64,
 ) (GrantHead, error) {
 	if err := ctx.Err(); err != nil {
@@ -2068,6 +2093,10 @@ func (m *MemoryTokenStore) StageGrantReplacement(
 
 	if len(nextBlobHash) != grantHashLen || len(nextBindingHash) != grantHashLen {
 		return GrantHead{}, fmt.Errorf("%w: replacement requires 32-byte blob_hash and binding_hash", errInvalidGrantHead)
+	}
+
+	if nextExpiresAt <= 0 {
+		return GrantHead{}, fmt.Errorf("%w: stage replacement requires positive expires_at", errInvalidGrantHead)
 	}
 
 	if pendingUntil <= 0 {
@@ -2104,10 +2133,28 @@ func (m *MemoryTokenStore) StageGrantReplacement(
 		return GrantHead{}, errGrantExpired
 	}
 
-	pu := pendingUntil
+	if nextExpiresAt > cur.ExpiresAt {
+		return GrantHead{}, fmt.Errorf("%w: replacement expires_at cannot extend existing grant", errInvalidGrantHead)
+	}
+
+	if nextExpiresAt <= nowSec {
+		return GrantHead{}, errGrantExpired
+	}
+
+	effectivePendingUntil := pendingUntil
+	if effectivePendingUntil > nextExpiresAt {
+		effectivePendingUntil = nextExpiresAt
+	}
+
+	if winErr := validateGrantPendingWindow(now, effectivePendingUntil); winErr != nil {
+		return GrantHead{}, winErr
+	}
+
+	pu := effectivePendingUntil
 	cur.Generation = nextGeneration
 	cur.BlobHash = cloneBytes(nextBlobHash)
 	cur.BindingHash = cloneBytes(nextBindingHash)
+	cur.ExpiresAt = nextExpiresAt
 	cur.State = GrantStatePending
 	cur.PendingUntil = &pu
 	cur.Revision++

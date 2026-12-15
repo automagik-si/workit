@@ -99,6 +99,11 @@ type disconnectWatermark struct {
 	seq uint64
 }
 
+type refCountedMutex struct {
+	mu   sync.Mutex
+	refs int
+}
+
 type connectionManager struct {
 	baseURL            string
 	masterKey          []byte
@@ -119,13 +124,17 @@ type connectionManager struct {
 	nowFn              func() time.Time
 
 	mu                sync.Mutex
+	closed            bool
 	usedNonces        map[string]time.Time
 	sealedBeginTxs    map[string]SealedPendingTx
 	sealedCallbackTxs map[string]SealedPendingTx
-	sealedGrantLocks  map[string]*sync.Mutex
 	canceledGrants    map[string]time.Time
 	disconnectSeq     uint64
 	disconnectedAt    map[memoryCredKey]disconnectWatermark
+
+	sealedGrantLocksMu          sync.Mutex
+	sealedGrantLocks            map[string]*refCountedMutex
+	onBeforeStoreSealedCallback func()
 }
 
 type connectionStartTicket struct {
@@ -203,7 +212,7 @@ type SealedStartResponse struct {
 }
 
 func newConnectionManager(cfg connectionManagerConfig) (*connectionManager, error) {
-	connKey, err := deriveSubkey(cfg.MasterKey, "workit-mcp:connections")
+	connKey, err := deriveSubkey(cfg.MasterKey, subkeyDomainConnections)
 	if err != nil {
 		return nil, err
 	}
@@ -268,7 +277,7 @@ func newConnectionManager(cfg connectionManagerConfig) (*connectionManager, erro
 		usedNonces:         make(map[string]time.Time),
 		sealedBeginTxs:     make(map[string]SealedPendingTx),
 		sealedCallbackTxs:  make(map[string]SealedPendingTx),
-		sealedGrantLocks:   make(map[string]*sync.Mutex),
+		sealedGrantLocks:   make(map[string]*refCountedMutex),
 		canceledGrants:     make(map[string]time.Time),
 		disconnectedAt:     make(map[memoryCredKey]disconnectWatermark),
 	}, nil
@@ -454,6 +463,13 @@ func (m *connectionManager) startSealedConnection(req SealedStartRequest) (Seale
 	}
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		wipeSealedPendingTx(&tx)
+
+		return SealedStartResponse{}, errCustodyEngineClosed
+	}
+
 	m.pruneSealedMapsLocked(now)
 	tx.StartSeq = m.disconnectSeq
 	m.sealedBeginTxs[beginHandle] = cloneSealedPendingTx(tx)
@@ -475,23 +491,40 @@ func (m *connectionManager) startSealedConnection(req SealedStartRequest) (Seale
 	}, nil
 }
 
-func (m *connectionManager) sealedGrantLock(grantID []byte) *sync.Mutex {
+func (m *connectionManager) lockSealedGrant(grantID []byte) func() {
 	grantHex := hex.EncodeToString(grantID)
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
+	m.sealedGrantLocksMu.Lock()
 	if m.sealedGrantLocks == nil {
-		m.sealedGrantLocks = make(map[string]*sync.Mutex)
+		m.sealedGrantLocks = make(map[string]*refCountedMutex)
 	}
 
-	lock, ok := m.sealedGrantLocks[grantHex]
+	entry, ok := m.sealedGrantLocks[grantHex]
 	if !ok {
-		lock = &sync.Mutex{}
-		m.sealedGrantLocks[grantHex] = lock
+		entry = &refCountedMutex{}
+		m.sealedGrantLocks[grantHex] = entry
 	}
 
-	return lock
+	entry.refs++
+	m.sealedGrantLocksMu.Unlock()
+
+	entry.mu.Lock()
+
+	var once sync.Once
+
+	return func() {
+		once.Do(func() {
+			entry.mu.Unlock()
+
+			m.sealedGrantLocksMu.Lock()
+
+			entry.refs--
+			if entry.refs == 0 && m.sealedGrantLocks[grantHex] == entry {
+				delete(m.sealedGrantLocks, grantHex)
+			}
+			m.sealedGrantLocksMu.Unlock()
+		})
+	}
 }
 
 func (m *connectionManager) cancelSealedGrant(tenant TenantKey, grantID []byte) {
@@ -499,9 +532,8 @@ func (m *connectionManager) cancelSealedGrant(tenant TenantKey, grantID []byte) 
 		return
 	}
 
-	grantLock := m.sealedGrantLock(grantID)
-	grantLock.Lock()
-	defer grantLock.Unlock()
+	unlockGrant := m.lockSealedGrant(grantID)
+	defer unlockGrant()
 
 	normTenant := tenant.normalized()
 	grantHex := hex.EncodeToString(grantID)
@@ -510,21 +542,86 @@ func (m *connectionManager) cancelSealedGrant(tenant TenantKey, grantID []byte) 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.closed {
+		return
+	}
+
 	m.pruneSealedMapsLocked(now)
 
 	for handle, tx := range m.sealedBeginTxs {
 		if tx.Tenant == normTenant && hex.EncodeToString(tx.GrantID) == grantHex {
+			wipeSealedPendingTx(&tx)
 			delete(m.sealedBeginTxs, handle)
 		}
 	}
 
 	for handle, tx := range m.sealedCallbackTxs {
 		if tx.Tenant == normTenant && hex.EncodeToString(tx.GrantID) == grantHex {
+			wipeSealedPendingTx(&tx)
 			delete(m.sealedCallbackTxs, handle)
 		}
 	}
 
 	m.canceledGrants[grantHex] = now.Add(defaultConnStateTTL)
+}
+
+func (m *connectionManager) Close() {
+	if m == nil {
+		return
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.closed = true
+
+	for h, tx := range m.sealedBeginTxs {
+		wipeSealedPendingTx(&tx)
+		delete(m.sealedBeginTxs, h)
+	}
+
+	for h, tx := range m.sealedCallbackTxs {
+		wipeSealedPendingTx(&tx)
+		delete(m.sealedCallbackTxs, h)
+	}
+
+	clear(m.canceledGrants)
+	clear(m.usedNonces)
+}
+
+func (m *connectionManager) Sweep(now time.Time) {
+	if m == nil {
+		return
+	}
+
+	if now.IsZero() {
+		now = m.nowFn()
+	}
+
+	nowUTC := now.UTC()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.closed {
+		return
+	}
+
+	m.pruneSealedMapsLocked(nowUTC)
+}
+
+func wipeSealedPendingTx(tx *SealedPendingTx) {
+	if tx == nil {
+		return
+	}
+
+	clear(tx.GrantID)
+	clear(tx.VaultID)
+	clear(tx.RecipientHash)
+	clear(tx.Services)
+	clear(tx.RequestedScopes)
+
+	*tx = SealedPendingTx{}
 }
 
 func (m *connectionManager) recordDisconnect(tenant TenantKey, provider Provider, account string) {
@@ -556,12 +653,14 @@ func (m *connectionManager) recordDisconnect(tenant TenantKey, provider Provider
 func (m *connectionManager) pruneSealedMapsLocked(now time.Time) {
 	for h, tx := range m.sealedBeginTxs {
 		if now.After(tx.ExpiresAt) {
+			wipeSealedPendingTx(&tx)
 			delete(m.sealedBeginTxs, h)
 		}
 	}
 
 	for h, tx := range m.sealedCallbackTxs {
 		if now.After(tx.ExpiresAt) {
+			wipeSealedPendingTx(&tx)
 			delete(m.sealedCallbackTxs, h)
 		}
 	}
@@ -627,6 +726,10 @@ func (m *connectionManager) isSealedTxAborted(tx SealedPendingTx, provider Provi
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if m.closed {
+		return true
+	}
 
 	if exp, canceled := m.canceledGrants[grantHex]; canceled && !now.After(exp) {
 		return true
@@ -942,7 +1045,13 @@ func (m *connectionManager) handleBeginGet(w http.ResponseWriter, r *http.Reques
 func (m *connectionManager) handleSealedBeginGet(w http.ResponseWriter, provider Provider, rawHandle string) {
 	tx, err := m.peekSealedBeginTx(provider, rawHandle)
 	if err != nil {
+		if errors.Is(err, errCustodyEngineClosed) {
+			writeConnectionHTML(w, http.StatusServiceUnavailable, "Service Unavailable", "Server is shutting down; please restart your connection.")
+			return
+		}
+
 		writeConnectionHTML(w, http.StatusBadRequest, "Expired Connection Link", "This connection link has expired or was already used.")
+
 		return
 	}
 
@@ -1111,7 +1220,13 @@ func (m *connectionManager) handleSealedBeginPost(
 ) {
 	tx, err := m.consumeSealedBeginTx(provider, rawHandle)
 	if err != nil {
+		if errors.Is(err, errCustodyEngineClosed) {
+			writeConnectionHTML(w, http.StatusServiceUnavailable, "Service Unavailable", "Server is shutting down; please restart your connection.")
+			return
+		}
+
 		writeConnectionHTML(w, http.StatusBadRequest, "Expired Connection Link", "This connection link has expired or was already used.")
+
 		return
 	}
 
@@ -1171,7 +1286,19 @@ func (m *connectionManager) handleSealedBeginPost(
 
 	callbackHandle := sealedCallbackPrefix + rawCallbackHandle
 
+	if m.onBeforeStoreSealedCallback != nil {
+		m.onBeforeStoreSealedCallback()
+	}
+
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		wipeSealedPendingTx(&cbTx)
+		writeConnectionHTML(w, http.StatusServiceUnavailable, "Service Unavailable", "Server is shutting down; please restart your connection.")
+
+		return
+	}
+
 	m.pruneSealedMapsLocked(now)
 	m.sealedCallbackTxs[callbackHandle] = cloneSealedPendingTx(cbTx)
 	m.mu.Unlock()
@@ -1354,7 +1481,13 @@ func (m *connectionManager) handleSealedCallback(
 ) {
 	tx, err := m.consumeSealedCallbackTx(provider, rawHandle, bindCookieValue)
 	if err != nil {
+		if errors.Is(err, errCustodyEngineClosed) {
+			writeConnectionHTML(w, http.StatusServiceUnavailable, "Service Unavailable", "Server is shutting down; please restart your connection.")
+			return
+		}
+
 		writeConnectionHTML(w, http.StatusBadRequest, "Invalid or Expired State", "The authorization session expired, mismatched browser binding, or was already used.")
+
 		return
 	}
 
@@ -1370,7 +1503,7 @@ func (m *connectionManager) handleSealedCallback(
 		SameSite: http.SameSiteLaxMode,
 	})
 
-	accountEmail, refreshToken, confirmedScopes, err := m.exchangeProviderCode(
+	codeRes, err := m.exchangeSealedProviderCode(
 		r.Context(),
 		provider,
 		code,
@@ -1382,13 +1515,12 @@ func (m *connectionManager) handleSealedCallback(
 		return
 	}
 
-	normAccount := normalizeAccount(accountEmail)
+	normAccount := normalizeAccount(codeRes.email)
 
 	lock := m.providers.credentialLock(tx.Tenant, provider, normAccount)
 	lock.Lock()
 
-	grantLock := m.sealedGrantLock(tx.GrantID)
-	grantLock.Lock()
+	unlockGrant := m.lockSealedGrant(tx.GrantID)
 
 	var deliveryErr error
 
@@ -1403,18 +1535,19 @@ func (m *connectionManager) handleSealedCallback(
 			deliveryErr = errCustodyModeConflict
 		default:
 			deliveryErr = tx.Sink.HandleSealedCallback(r.Context(), SealedCallbackResult{
-				Transaction:     cloneSealedPendingTx(tx),
-				Provider:        provider,
-				Account:         normAccount,
-				RefreshToken:    refreshToken,
-				RequestedScopes: cloneStringSlice(tx.RequestedScopes),
-				ConfirmedScopes: cloneStringSlice(confirmedScopes),
-				CompletedAt:     m.nowFn().UTC(),
+				Transaction:           cloneSealedPendingTx(tx),
+				Provider:              provider,
+				Account:               normAccount,
+				RefreshToken:          codeRes.refreshToken,
+				RefreshTokenExpiresAt: codeRes.refreshTokenExpiresAt,
+				RequestedScopes:       cloneStringSlice(tx.RequestedScopes),
+				ConfirmedScopes:       cloneStringSlice(codeRes.confirmedScopes),
+				CompletedAt:           m.nowFn().UTC(),
 			})
 		}
 	}
 
-	grantLock.Unlock()
+	unlockGrant()
 	lock.Unlock()
 
 	if deliveryErr != nil {
@@ -1837,6 +1970,10 @@ func (m *connectionManager) peekSealedBeginTx(provider Provider, rawHandle strin
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.closed {
+		return SealedPendingTx{}, errCustodyEngineClosed
+	}
+
 	m.pruneSealedMapsLocked(now)
 
 	tx, ok := m.sealedBeginTxs[rawHandle]
@@ -1845,7 +1982,9 @@ func (m *connectionManager) peekSealedBeginTx(provider Provider, rawHandle strin
 	}
 
 	if exp, canceled := m.canceledGrants[hex.EncodeToString(tx.GrantID)]; canceled && !now.After(exp) {
+		wipeSealedPendingTx(&tx)
 		delete(m.sealedBeginTxs, rawHandle)
+
 		return SealedPendingTx{}, errSealedTxCanceled
 	}
 
@@ -1862,6 +2001,10 @@ func (m *connectionManager) consumeSealedBeginTx(provider Provider, rawHandle st
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.closed {
+		return SealedPendingTx{}, errCustodyEngineClosed
+	}
+
 	m.pruneSealedMapsLocked(now)
 
 	tx, ok := m.sealedBeginTxs[rawHandle]
@@ -1873,13 +2016,16 @@ func (m *connectionManager) consumeSealedBeginTx(provider Provider, rawHandle st
 		return SealedPendingTx{}, errSealedTxNotFound
 	}
 
+	cloned := cloneSealedPendingTx(tx)
+	wipeSealedPendingTx(&tx)
 	delete(m.sealedBeginTxs, rawHandle)
 
-	if exp, canceled := m.canceledGrants[hex.EncodeToString(tx.GrantID)]; canceled && !now.After(exp) {
+	if exp, canceled := m.canceledGrants[hex.EncodeToString(cloned.GrantID)]; canceled && !now.After(exp) {
+		wipeSealedPendingTx(&cloned)
 		return SealedPendingTx{}, errSealedTxCanceled
 	}
 
-	return cloneSealedPendingTx(tx), nil
+	return cloned, nil
 }
 
 func (m *connectionManager) consumeSealedCallbackTx(
@@ -1897,6 +2043,10 @@ func (m *connectionManager) consumeSealedCallbackTx(
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.closed {
+		return SealedPendingTx{}, errCustodyEngineClosed
+	}
+
 	m.pruneSealedMapsLocked(now)
 
 	tx, ok := m.sealedCallbackTxs[rawHandle]
@@ -1909,19 +2059,48 @@ func (m *connectionManager) consumeSealedCallbackTx(
 		return SealedPendingTx{}, errSealedTxNotFound
 	}
 
+	cloned := cloneSealedPendingTx(tx)
+	wipeSealedPendingTx(&tx)
 	delete(m.sealedCallbackTxs, rawHandle)
 
-	if exp, canceled := m.canceledGrants[hex.EncodeToString(tx.GrantID)]; canceled && !now.After(exp) {
+	if exp, canceled := m.canceledGrants[hex.EncodeToString(cloned.GrantID)]; canceled && !now.After(exp) {
+		wipeSealedPendingTx(&cloned)
 		return SealedPendingTx{}, errSealedTxCanceled
 	}
 
-	return cloneSealedPendingTx(tx), nil
+	return cloned, nil
 }
 
 type googleCodeExchangeResult struct {
-	Email        string
-	RefreshToken string
-	Scopes       []string
+	Email                 string
+	RefreshToken          string
+	RefreshTokenExpiresAt time.Time
+	Scopes                []string
+}
+
+type sealedProviderCodeResult struct {
+	email                 string
+	refreshToken          string
+	refreshTokenExpiresAt time.Time
+	confirmedScopes       []string
+}
+
+func parseProviderRefreshExpiry(now time.Time, rawSec *int64) (time.Time, error) {
+	if rawSec == nil {
+		return time.Time{}, nil
+	}
+
+	secs := *rawSec
+	if secs <= 0 {
+		return time.Time{}, fmt.Errorf("%w: provider refresh_token_expires_in must be positive", errGrantExpired)
+	}
+
+	const maxGrantLifetimeSec = int64(defaultGrantMaxLifetime / time.Second)
+	if secs > maxGrantLifetimeSec {
+		secs = maxGrantLifetimeSec
+	}
+
+	return now.UTC().Add(time.Duration(secs) * time.Second), nil
 }
 
 func intersectConfirmedScopes(requested, returned []string) []string {
@@ -1959,10 +2138,56 @@ func intersectConfirmedScopes(requested, returned []string) []string {
 	return normalizeConfirmedScopes(confirmed)
 }
 
+func (m *connectionManager) exchangeSealedProviderCode(
+	ctx context.Context,
+	provider Provider,
+	code string,
+	pkceVerifier string,
+	requestedScopes []string,
+) (sealedProviderCodeResult, error) {
+	switch provider {
+	case ProviderGoogle:
+		res, err := m.exchangeGoogleCodeWithUserinfo(ctx, code, pkceVerifier, true)
+		if err != nil {
+			return sealedProviderCodeResult{}, err
+		}
+
+		return sealedProviderCodeResult{
+			email:                 res.Email,
+			refreshToken:          res.RefreshToken,
+			refreshTokenExpiresAt: res.RefreshTokenExpiresAt,
+			confirmedScopes:       intersectConfirmedScopes(requestedScopes, res.Scopes),
+		}, nil
+	case ProviderM365:
+		accountEmail, refreshToken, confirmedScopes, refreshExpiresAt, err := m.exchangeM365CodeWithScopes(ctx, code, pkceVerifier)
+		if err != nil {
+			return sealedProviderCodeResult{}, err
+		}
+
+		return sealedProviderCodeResult{
+			email:                 accountEmail,
+			refreshToken:          refreshToken,
+			refreshTokenExpiresAt: refreshExpiresAt,
+			confirmedScopes:       confirmedScopes,
+		}, nil
+	default:
+		return sealedProviderCodeResult{}, fmt.Errorf("%w: %q", ErrInvalidProvider, string(provider))
+	}
+}
+
 func (m *connectionManager) exchangeGoogleCode(
 	ctx context.Context,
 	code string,
 	verifier string,
+) (googleCodeExchangeResult, error) {
+	return m.exchangeGoogleCodeWithUserinfo(ctx, code, verifier, false)
+}
+
+func (m *connectionManager) exchangeGoogleCodeWithUserinfo(
+	ctx context.Context,
+	code string,
+	verifier string,
+	requireAuthenticatedUserinfo bool,
 ) (googleCodeExchangeResult, error) {
 	if !m.providerConfigured(ProviderGoogle) {
 		return googleCodeExchangeResult{}, providerNotConfiguredErr(ProviderGoogle)
@@ -2001,10 +2226,11 @@ func (m *connectionManager) exchangeGoogleCode(
 	}
 
 	var tokResp struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		IDToken      string `json:"id_token"`
-		Scope        string `json:"scope"`
+		AccessToken           string `json:"access_token"`
+		RefreshToken          string `json:"refresh_token"`
+		IDToken               string `json:"id_token"`
+		Scope                 string `json:"scope"`
+		RefreshTokenExpiresIn *int64 `json:"refresh_token_expires_in"`
 	}
 
 	if unmarshalErr := json.Unmarshal(body, &tokResp); unmarshalErr != nil {
@@ -2015,14 +2241,20 @@ func (m *connectionManager) exchangeGoogleCode(
 		return googleCodeExchangeResult{}, errConnMissingRefreshToken
 	}
 
+	refreshExpiresAt, expErr := parseProviderRefreshExpiry(m.nowFn().UTC(), tokResp.RefreshTokenExpiresIn)
+	if expErr != nil {
+		return googleCodeExchangeResult{}, fmt.Errorf("%w: %w", errConnExchangeFailed, expErr)
+	}
+
 	returnedScopes := strings.Fields(tokResp.Scope)
 
-	if strings.TrimSpace(tokResp.IDToken) != "" {
+	if !requireAuthenticatedUserinfo && strings.TrimSpace(tokResp.IDToken) != "" {
 		if idEmail, idErr := unverifiedEmailFromIDToken(tokResp.IDToken); idErr == nil && idEmail != "" {
 			return googleCodeExchangeResult{
-				Email:        idEmail,
-				RefreshToken: tokResp.RefreshToken,
-				Scopes:       returnedScopes,
+				Email:                 idEmail,
+				RefreshToken:          tokResp.RefreshToken,
+				RefreshTokenExpiresAt: refreshExpiresAt,
+				Scopes:                returnedScopes,
 			}, nil
 		}
 	}
@@ -2037,9 +2269,10 @@ func (m *connectionManager) exchangeGoogleCode(
 	}
 
 	return googleCodeExchangeResult{
-		Email:        email,
-		RefreshToken: tokResp.RefreshToken,
-		Scopes:       returnedScopes,
+		Email:                 email,
+		RefreshToken:          tokResp.RefreshToken,
+		RefreshTokenExpiresAt: refreshExpiresAt,
+		Scopes:                returnedScopes,
 	}, nil
 }
 
@@ -2083,8 +2316,17 @@ func (m *connectionManager) exchangeM365Code(
 	code string,
 	verifier string,
 ) (email string, refreshToken string, err error) {
+	email, refreshToken, _, _, err = m.exchangeM365CodeWithScopes(ctx, code, verifier)
+	return email, refreshToken, err
+}
+
+func (m *connectionManager) exchangeM365CodeWithScopes(
+	ctx context.Context,
+	code string,
+	verifier string,
+) (email string, refreshToken string, confirmedScopes []string, refreshExpiresAt time.Time, err error) {
 	if !m.providerConfigured(ProviderM365) {
-		return "", "", providerNotConfiguredErr(ProviderM365)
+		return "", "", nil, time.Time{}, providerNotConfiguredErr(ProviderM365)
 	}
 
 	tokenURL := m.m365AuthBaseURL + "/" + url.PathEscape(m.m365TenantID) + "/oauth2/v2.0/token"
@@ -2098,7 +2340,7 @@ func (m *connectionManager) exchangeM365Code(
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", "", fmt.Errorf("%w: %w", errConnExchangeFailed, err)
+		return "", "", nil, time.Time{}, fmt.Errorf("%w: %w", errConnExchangeFailed, err)
 	}
 
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -2106,39 +2348,55 @@ func (m *connectionManager) exchangeM365Code(
 
 	resp, err := m.httpClient.Do(req)
 	if err != nil {
-		return "", "", fmt.Errorf("%w: %w", errConnExchangeFailed, err)
+		return "", "", nil, time.Time{}, fmt.Errorf("%w: %w", errConnExchangeFailed, err)
 	}
 
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := readLimitedBody(resp.Body)
 	if err != nil {
-		return "", "", fmt.Errorf("%w: %w", errConnExchangeFailed, err)
+		return "", "", nil, time.Time{}, fmt.Errorf("%w: %w", errConnExchangeFailed, err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return "", "", fmt.Errorf("%w: status %d", errConnExchangeFailed, resp.StatusCode)
+		return "", "", nil, time.Time{}, fmt.Errorf("%w: status %d", errConnExchangeFailed, resp.StatusCode)
 	}
 
 	var tokResp struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
+		AccessToken           string `json:"access_token"`
+		RefreshToken          string `json:"refresh_token"`
+		Scope                 string `json:"scope"`
+		RefreshTokenExpiresIn *int64 `json:"refresh_token_expires_in"`
 	}
 
 	if unmarshalErr := json.Unmarshal(body, &tokResp); unmarshalErr != nil {
-		return "", "", fmt.Errorf("%w: decode response: %w", errConnExchangeFailed, unmarshalErr)
+		return "", "", nil, time.Time{}, fmt.Errorf("%w: decode response: %w", errConnExchangeFailed, unmarshalErr)
 	}
 
 	if strings.TrimSpace(tokResp.RefreshToken) == "" {
-		return "", "", errConnMissingRefreshToken
+		return "", "", nil, time.Time{}, errConnMissingRefreshToken
+	}
+
+	refreshExpiresAt, expErr := parseProviderRefreshExpiry(m.nowFn().UTC(), tokResp.RefreshTokenExpiresIn)
+	if expErr != nil {
+		return "", "", nil, time.Time{}, fmt.Errorf("%w: %w", errConnExchangeFailed, expErr)
+	}
+
+	if rawScope := strings.TrimSpace(tokResp.Scope); rawScope != "" {
+		guarded, guardErr := m365GrantScopes(strings.Fields(rawScope))
+		if guardErr != nil {
+			return "", "", nil, time.Time{}, guardErr
+		}
+
+		confirmedScopes = canonicalSortedUniqueScopes(guarded)
 	}
 
 	email, err = m.fetchM365ProfileEmail(ctx, tokResp.AccessToken)
 	if err != nil {
-		return "", "", err
+		return "", "", nil, time.Time{}, err
 	}
 
-	return email, tokResp.RefreshToken, nil
+	return email, tokResp.RefreshToken, confirmedScopes, refreshExpiresAt, nil
 }
 
 func (m *connectionManager) fetchM365ProfileEmail(ctx context.Context, accessToken string) (string, error) {

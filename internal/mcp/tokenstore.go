@@ -151,6 +151,34 @@ func ParseMasterKey(raw string) ([]byte, error) {
 	return nil, ErrInvalidMasterKey
 }
 
+const (
+	subkeyDomainBrokerEd25519      = "workit-mcp:broker-ed25519"
+	subkeyDomainOAuthState         = "workit-mcp:oauth-state"
+	subkeyDomainConnections        = "workit-mcp:connections"
+	subkeyDomainTokenStore         = "workit-mcp:tokenstore" //nolint:gosec // Subkey domain label, not a credential.
+	subkeyDomainOAuthClients       = "workit-mcp:oauth-clients"
+	subkeyDomainOAuthAuthCodes     = "workit-mcp:oauth-auth-codes"
+	subkeyDomainOAuthRefreshTokens = "workit-mcp:oauth-refresh-tokens" //nolint:gosec // Subkey domain label, not a credential.
+	subkeyDomainOAuthOwnerIndex    = "workit-mcp:oauth-owner-index"
+	subkeyDomainGrantOwnerTag      = grantOwnerTagDomain
+	subkeyDomainGrantAccountTag    = grantAccountTagDomain
+	subkeyDomainCursor             = cursorDomainLabel
+)
+
+var serviceMasterSubkeyDomains = []string{
+	subkeyDomainBrokerEd25519,
+	subkeyDomainOAuthState,
+	subkeyDomainConnections,
+	subkeyDomainTokenStore,
+	subkeyDomainOAuthClients,
+	subkeyDomainOAuthAuthCodes,
+	subkeyDomainOAuthRefreshTokens,
+	subkeyDomainOAuthOwnerIndex,
+	subkeyDomainGrantOwnerTag,
+	subkeyDomainGrantAccountTag,
+	subkeyDomainCursor,
+}
+
 func deriveSubkey(masterKey []byte, domain string) ([]byte, error) {
 	if len(masterKey) != masterKeyLen {
 		return nil, ErrInvalidMasterKey
@@ -264,37 +292,37 @@ func NewSQLiteTokenStore(ctx context.Context, dbPath string, masterKey []byte) (
 		return nil, errEmptyDBPath
 	}
 
-	subkey, err := deriveSubkey(masterKey, "workit-mcp:tokenstore")
+	subkey, err := deriveSubkey(masterKey, subkeyDomainTokenStore)
 	if err != nil {
 		return nil, err
 	}
 
-	oauthClientsKey, err := deriveSubkey(masterKey, "workit-mcp:oauth-clients")
+	oauthClientsKey, err := deriveSubkey(masterKey, subkeyDomainOAuthClients)
 	if err != nil {
 		return nil, err
 	}
 
-	oauthAuthCodesKey, err := deriveSubkey(masterKey, "workit-mcp:oauth-auth-codes")
+	oauthAuthCodesKey, err := deriveSubkey(masterKey, subkeyDomainOAuthAuthCodes)
 	if err != nil {
 		return nil, err
 	}
 
-	oauthRefreshKey, err := deriveSubkey(masterKey, "workit-mcp:oauth-refresh-tokens")
+	oauthRefreshKey, err := deriveSubkey(masterKey, subkeyDomainOAuthRefreshTokens)
 	if err != nil {
 		return nil, err
 	}
 
-	oauthOwnerIndexKey, err := deriveSubkey(masterKey, "workit-mcp:oauth-owner-index")
+	oauthOwnerIndexKey, err := deriveSubkey(masterKey, subkeyDomainOAuthOwnerIndex)
 	if err != nil {
 		return nil, err
 	}
 
-	grantOwnerTagKey, err := deriveSubkey(masterKey, grantOwnerTagDomain)
+	grantOwnerTagKey, err := deriveSubkey(masterKey, subkeyDomainGrantOwnerTag)
 	if err != nil {
 		return nil, err
 	}
 
-	grantAccountTagKey, err := deriveSubkey(masterKey, grantAccountTagDomain)
+	grantAccountTagKey, err := deriveSubkey(masterKey, subkeyDomainGrantAccountTag)
 	if err != nil {
 		return nil, err
 	}
@@ -1508,17 +1536,17 @@ func NewMemoryTokenStore(masterKey []byte) (*MemoryTokenStore, error) {
 		return nil, ErrInvalidMasterKey
 	}
 
-	subkey, err := deriveSubkey(rawKey, "workit-mcp:tokenstore")
+	subkey, err := deriveSubkey(rawKey, subkeyDomainTokenStore)
 	if err != nil {
 		return nil, err
 	}
 
-	grantOwnerTagKey, err := deriveSubkey(rawKey, grantOwnerTagDomain)
+	grantOwnerTagKey, err := deriveSubkey(rawKey, subkeyDomainGrantOwnerTag)
 	if err != nil {
 		return nil, err
 	}
 
-	grantAccountTagKey, err := deriveSubkey(rawKey, grantAccountTagDomain)
+	grantAccountTagKey, err := deriveSubkey(rawKey, subkeyDomainGrantAccountTag)
 	if err != nil {
 		return nil, err
 	}

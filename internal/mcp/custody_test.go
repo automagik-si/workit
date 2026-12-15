@@ -335,6 +335,7 @@ func TestGrantStoreParityMemoryAndSQLite(t *testing.T) {
 				2,
 				testFixedBytes(0xb2, grantHashLen),
 				testFixedBytes(0xc2, grantHashLen),
+				exchanging2.ExpiresAt,
 				now.Add(5*time.Minute).Unix(),
 			)
 			if err != nil {
@@ -923,21 +924,55 @@ func TestGrantDeadlinesAndRuntimePurge(t *testing.T) {
 				2,
 				testFixedBytes(0x41, grantHashLen),
 				testFixedBytes(0x42, grantHashLen),
+				exch2.ExpiresAt,
 				baseNow.Add(maxGrantPendingTTL+time.Second).Unix(),
 			); !errors.Is(badStage, errInvalidGrantHead) {
 				t.Fatalf("StageGrantReplacement >5m = %v, want errInvalidGrantHead", badStage)
 			}
 
+			// Extending expires_at during StageGrantReplacement MUST be rejected!
+			if _, extStage := gs.StageGrantReplacement(
+				ctx,
+				expectedFromHead(alice, exch2),
+				2,
+				testFixedBytes(0x41, grantHashLen),
+				testFixedBytes(0x42, grantHashLen),
+				exch2.ExpiresAt+60,
+				baseNow.Add(3*time.Minute).Unix(),
+			); !errors.Is(extStage, errInvalidGrantHead) {
+				t.Fatalf("StageGrantReplacement extend expires_at = %v, want errInvalidGrantHead", extStage)
+			}
+
+			// Already-expired nextExpiresAt (<= now) MUST be rejected!
+			if _, expStage := gs.StageGrantReplacement(
+				ctx,
+				expectedFromHead(alice, exch2),
+				2,
+				testFixedBytes(0x41, grantHashLen),
+				testFixedBytes(0x42, grantHashLen),
+				baseNow.Unix(),
+				baseNow.Add(3*time.Minute).Unix(),
+			); !errors.Is(expStage, errGrantExpired) {
+				t.Fatalf("StageGrantReplacement expired nextExpiresAt = %v, want errGrantExpired", expStage)
+			}
+
+			// Shortening expires_at atomically updates expires_at and clamps pending_until <= nextExpiresAt.
+			shortenedExp := baseNow.Add(10 * time.Minute).Unix()
 			staged2, err := gs.StageGrantReplacement(
 				ctx,
 				expectedFromHead(alice, exch2),
 				2,
 				testFixedBytes(0x41, grantHashLen),
 				testFixedBytes(0x42, grantHashLen),
+				shortenedExp,
 				baseNow.Add(3*time.Minute).Unix(),
 			)
 			if err != nil {
 				t.Fatalf("StageGrantReplacement valid: %v", err)
+			}
+
+			if staged2.ExpiresAt != shortenedExp {
+				t.Fatalf("StageGrantReplacement shortened expires_at = %d, want %d", staged2.ExpiresAt, shortenedExp)
 			}
 
 			clockUnix.Store(baseNow.Add(3*time.Minute + time.Second).Unix())
@@ -947,8 +982,8 @@ func TestGrantDeadlinesAndRuntimePurge(t *testing.T) {
 			}
 
 			gotLocked2, err := gs.GetGrant(ctx, alice, staged2.GrantID)
-			if err != nil || gotLocked2.State != GrantStateLocked || gotLocked2.PendingUntil != nil || gotLocked2.Revision != staged2.Revision+1 {
-				t.Fatalf("gen2 after late ACK = (%+v, %v), want locked rev=%d", gotLocked2, err, staged2.Revision+1)
+			if err != nil || gotLocked2.State != GrantStateLocked || gotLocked2.PendingUntil != nil || gotLocked2.ExpiresAt != shortenedExp || gotLocked2.Revision != staged2.Revision+1 {
+				t.Fatalf("gen2 after late ACK = (%+v, %v), want locked expires_at=%d rev=%d", gotLocked2, err, shortenedExp, staged2.Revision+1)
 			}
 
 			// 5b. Gen > 1 replacement: expires_at elapsing BEFORE pending_until (T+61s when expires_at=T+60s,
@@ -978,10 +1013,15 @@ func TestGrantDeadlinesAndRuntimePurge(t *testing.T) {
 				2,
 				testFixedBytes(0x43, grantHashLen),
 				testFixedBytes(0x44, grantHashLen),
+				exchExpBeforePend.ExpiresAt,
 				baseNow.Add(120*time.Second).Unix(),
 			)
 			if err != nil {
 				t.Fatalf("StageGrantReplacement gen2-exp-before-pend: %v", err)
+			}
+
+			if stagedExpBeforePend.PendingUntil == nil || *stagedExpBeforePend.PendingUntil != exchExpBeforePend.ExpiresAt {
+				t.Fatalf("StageGrantReplacement clamped pending_until = %v, want %d", stagedExpBeforePend.PendingUntil, exchExpBeforePend.ExpiresAt)
 			}
 
 			clockUnix.Store(baseNow.Add(61 * time.Second).Unix())
@@ -1035,6 +1075,7 @@ func TestGrantDeadlinesAndRuntimePurge(t *testing.T) {
 				2,
 				testFixedBytes(0x45, grantHashLen),
 				testFixedBytes(0x46, grantHashLen),
+				exchExpBoth.ExpiresAt,
 				baseNow.Add(120*time.Second).Unix(),
 			)
 			if err != nil {
@@ -1093,6 +1134,7 @@ func TestGrantDeadlinesAndRuntimePurge(t *testing.T) {
 				2,
 				testFixedBytes(0x47, grantHashLen),
 				testFixedBytes(0x48, grantHashLen),
+				exchStageEq.ExpiresAt,
 				baseNow.Add(120*time.Second).Unix(),
 			); !errors.Is(stageEqErr, errGrantExpired) {
 				t.Fatalf("StageGrantReplacement at expires_at == now = %v, want errGrantExpired", stageEqErr)

@@ -865,6 +865,16 @@ func (r *toolRegistry) call(
 		return mcpToolResult{}, -32003, errServerReadOnly
 	}
 
+	if exec, hasGrant := resolvedGrantFromContext(ctx); hasGrant {
+		if def.IsWrite {
+			return mcpToolResult{}, -32003, errCustodyUnsupportedWriteOp
+		}
+
+		if !exec.allowsToolName(name) {
+			return mcpToolResult{}, -32003, fmt.Errorf("%w: %s", errCustodyOperationDenied, name)
+		}
+	}
+
 	if def.IsWrite || def.Requires == scopeWrite {
 		if !claims.HasScope(scopeWrite) {
 			return mcpToolResult{}, -32003, fmt.Errorf("%w: %s requires %s", errInsufficientScope, name, scopeWrite)

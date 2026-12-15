@@ -918,10 +918,46 @@ func (r *toolRegistry) toolWorkitRead(ctx context.Context, claims TokenClaims, r
 		}
 	}
 
-	// Resolve caller's Google connection ONCE per envelope.
-	cred, err := r.providers.resolveCredential(ctx, claims.TenantKey(), ProviderGoogle, env.Account)
-	if err != nil {
-		return nil, err
+	// Resolve caller's Google connection ONCE per envelope (or use consumed sealed grant).
+	var (
+		cred             StoredCredential
+		sealedHTTPClient *http.Client
+	)
+
+	if exec, hasSealedGrant := resolvedGrantFromContext(ctx); hasSealedGrant {
+		for _, call := range env.Calls {
+			if !exec.allowsOperation(call.Op) {
+				return nil, fmt.Errorf("%w: %q", errCustodyOperationDenied, call.Op)
+			}
+		}
+
+		useRes, useErr := r.providers.useGrant(ctx, GrantUseRequest{
+			Tenant:        claims.TenantKey(),
+			Provider:      ProviderGoogle,
+			Account:       env.Account,
+			OperationID:   env.Calls[0].Op,
+			ReadOnly:      true,
+			CheckRedirect: r.checkReadRedirect,
+		})
+		if useErr != nil {
+			return nil, useErr
+		}
+
+		sealedHTTPClient = useRes.HTTPClient
+		cred = StoredCredential{
+			Tenant:          claims.TenantKey().normalized(),
+			Provider:        ProviderGoogle,
+			Account:         useRes.Account,
+			Scopes:          cloneStringSlice(useRes.Scopes),
+			ConfirmedScopes: cloneStringSlice(exec.confirmedScopes),
+		}
+	} else {
+		var err error
+
+		cred, err = r.providers.resolveCredential(ctx, claims.TenantKey(), ProviderGoogle, env.Account)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	now := r.nowFn().UTC()
@@ -951,9 +987,14 @@ func (r *toolRegistry) toolWorkitRead(ctx context.Context, claims TokenClaims, r
 	}
 
 	if len(dispatchList) > 0 {
-		httpClient, clientErr := r.providers.googleReadHTTPClient(ctx, cred, r.checkReadRedirect)
-		if clientErr != nil {
-			return nil, clientErr
+		httpClient := sealedHTTPClient
+		if httpClient == nil {
+			var clientErr error
+
+			httpClient, clientErr = r.providers.googleReadHTTPClient(ctx, cred, r.checkReadRedirect)
+			if clientErr != nil {
+				return nil, clientErr
+			}
 		}
 
 		sem := make(chan struct{}, maxConcurrentReads)

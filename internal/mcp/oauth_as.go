@@ -140,14 +140,14 @@ type refreshTokenRecord struct {
 }
 
 func newOAuthAS(cfg oauthASConfig) (*oauthAS, error) {
-	stateKey, err := deriveSubkey(cfg.MasterKey, "workit-mcp:oauth-state")
+	stateKey, err := deriveSubkey(cfg.MasterKey, subkeyDomainOAuthState)
 	if err != nil {
 		return nil, err
 	}
 
 	priv := cfg.SigningKey
 	if len(priv) == 0 {
-		seed, seedErr := deriveSubkey(cfg.MasterKey, "workit-mcp:broker-ed25519")
+		seed, seedErr := deriveSubkey(cfg.MasterKey, subkeyDomainBrokerEd25519)
 		if seedErr != nil {
 			return nil, seedErr
 		}

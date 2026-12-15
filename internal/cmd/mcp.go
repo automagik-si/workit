@@ -2,6 +2,10 @@ package cmd
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -48,6 +52,9 @@ const (
 	mcpEnvGoogleClientSecret   = "WK_CLIENT_SECRET"
 	mcpEnvM365ClientID         = "WK_M365_CLIENT_ID"
 	mcpEnvM365TenantID         = "WK_M365_TENANT_ID"
+	mcpEnvGuestSignerKey       = "WK_MCP_GUEST_SIGNER_KEY"
+	mcpEnvGuestSignerID        = "WK_MCP_GUEST_SIGNER_ID"
+	mcpEnvGuestTrustKeys       = "WK_MCP_GUEST_TRUST_KEYS"
 )
 
 var (
@@ -113,6 +120,8 @@ type MCPServeCmd struct {
 	ArtifactDir               string          `name:"artifact-dir" env:"WK_ARTIFACT_DIR" help:"Directory for ephemeral MCP artifacts (default: sibling artifacts dir of --db-path, or temp dir for in-memory DB)"`
 	ArtifactMaxTotalBytes     decimalByteSize `name:"artifact-max-total-bytes" env:"WK_ARTIFACT_MAX_TOTAL_BYTES" help:"Global artifact store capacity budget in bytes across all tenants (0 uses default 96 MiB)" default:"0"`
 	RequireEphemeralArtifacts bool            `name:"require-ephemeral-artifacts" env:"WK_MCP_REQUIRE_EPHEMERAL_ARTIFACTS" help:"Require --artifact-dir/WK_ARTIFACT_DIR to be a pre-existing 0700 dedicated tmpfs mount with nodev,nosuid,noexec (Linux only)"`
+	EnableClientCustody       bool            `name:"enable-client-custody" env:"WK_MCP_ENABLE_CLIENT_CUSTODY" help:"Enable Tier 1A /custody/v1/* client-custody endpoints (requires dedicated guest signer identity)"`
+	CustodyEnvironment        string          `name:"custody-environment" env:"WK_MCP_CUSTODY_ENVIRONMENT" help:"Environment label bound into sealed client grants" default:"production"`
 
 	parsedByKong        bool
 	artifactDirFromFlag bool
@@ -193,6 +202,43 @@ func (c *MCPServeCmd) buildConfig(flags *RootFlags) (mcp.Config, string, error) 
 		}
 	}
 
+	enableClientCustody := c.EnableClientCustody
+	if !c.parsedByKong && !enableClientCustody {
+		if raw := strings.TrimSpace(os.Getenv("WK_MCP_ENABLE_CLIENT_CUSTODY")); raw != "" {
+			parsed, parseErr := strconv.ParseBool(raw)
+			if parseErr != nil {
+				return mcp.Config{}, "", usagef("invalid WK_MCP_ENABLE_CLIENT_CUSTODY %q: %w", raw, parseErr)
+			}
+
+			enableClientCustody = parsed
+		}
+	}
+
+	var (
+		guestSignerKey ed25519.PrivateKey
+		guestSignerID  []byte
+		guestTrustSet  map[string]ed25519.PublicKey
+	)
+
+	if enableClientCustody {
+		guestSignerKey, err = parseGuestSignerPrivateKey(secrets[mcpEnvGuestSignerKey])
+		if err != nil {
+			return mcp.Config{}, "", usagef("WK_MCP_GUEST_SIGNER_KEY is required when client custody is enabled: %w", err)
+		}
+
+		guestSignerID = []byte(strings.TrimSpace(secrets[mcpEnvGuestSignerID]))
+		if len(guestSignerID) == 0 {
+			return mcp.Config{}, "", usage("WK_MCP_GUEST_SIGNER_ID is required when client custody is enabled")
+		}
+
+		if rawTrust := strings.TrimSpace(secrets[mcpEnvGuestTrustKeys]); rawTrust != "" {
+			guestTrustSet, err = parseTrustSetSpec(rawTrust)
+			if err != nil {
+				return mcp.Config{}, "", usagef("invalid WK_MCP_GUEST_TRUST_KEYS: %w", err)
+			}
+		}
+	}
+
 	readOnly := flags != nil && flags.ReadOnly
 
 	cfg := mcp.Config{
@@ -207,6 +253,11 @@ func (c *MCPServeCmd) buildConfig(flags *RootFlags) (mcp.Config, string, error) 
 		M365ClientID:              secrets[mcpEnvM365ClientID],
 		M365TenantID:              secrets[mcpEnvM365TenantID],
 		MasterKey:                 masterKey,
+		EnableClientCustody:       enableClientCustody,
+		Environment:               mcpFirstNonEmpty(c.CustodyEnvironment, os.Getenv("WK_MCP_CUSTODY_ENVIRONMENT"), "production"),
+		GuestSignerKey:            guestSignerKey,
+		GuestSignerID:             guestSignerID,
+		GuestTrustSet:             guestTrustSet,
 		AllowedOrigins:            splitCommaList(allowedOriginsRaw),
 		ReadOnly:                  readOnly,
 		AppName:                   appName,
@@ -560,6 +611,9 @@ func loadMCPSecrets(secretsDir string) (map[string]string, error) {
 		mcpEnvGoogleClientSecret,
 		mcpEnvM365ClientID,
 		mcpEnvM365TenantID,
+		mcpEnvGuestSignerKey,
+		mcpEnvGuestSignerID,
+		mcpEnvGuestTrustKeys,
 	}
 
 	out := make(map[string]string, len(keys))
@@ -775,4 +829,87 @@ func mcpFirstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func parseGuestSignerPrivateKey(raw string) (ed25519.PrivateKey, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, errors.New("empty guest signer key")
+	}
+
+	if len(trimmed) == ed25519.SeedSize*2 || len(trimmed) == ed25519.PrivateKeySize*2 {
+		if decoded, err := hex.DecodeString(trimmed); err == nil {
+			return ed25519PrivateKeyFromBytes(decoded)
+		}
+	}
+
+	var (
+		decoded    []byte
+		decodedAny bool
+	)
+
+	for _, decodeFn := range []func(string) ([]byte, error){
+		base64.RawURLEncoding.Strict().DecodeString,
+		base64.StdEncoding.DecodeString,
+		hex.DecodeString,
+	} {
+		candidate, err := decodeFn(trimmed)
+		if err != nil {
+			continue
+		}
+
+		decodedAny = true
+		if len(candidate) == ed25519.SeedSize || len(candidate) == ed25519.PrivateKeySize {
+			return ed25519PrivateKeyFromBytes(candidate)
+		}
+
+		if len(decoded) == 0 {
+			decoded = candidate
+		}
+	}
+
+	if !decodedAny {
+		return nil, errors.New("guest signer key must be base64url, base64, or hex encoded")
+	}
+
+	return nil, fmt.Errorf("guest signer key must be 32-byte seed or 64-byte Ed25519 private key (got %d bytes)", len(decoded))
+}
+
+func ed25519PrivateKeyFromBytes(decoded []byte) (ed25519.PrivateKey, error) {
+	switch len(decoded) {
+	case ed25519.SeedSize:
+		if isAllZeroSeed(decoded) {
+			return nil, errors.New("guest signer key seed must not be all zeros")
+		}
+
+		return ed25519.NewKeyFromSeed(decoded), nil
+	case ed25519.PrivateKeySize:
+		seed := decoded[:ed25519.SeedSize]
+		if isAllZeroSeed(seed) {
+			return nil, errors.New("guest signer key seed must not be all zeros")
+		}
+
+		derived := ed25519.NewKeyFromSeed(seed)
+		defer clear(derived)
+
+		if subtle.ConstantTimeCompare(decoded[ed25519.SeedSize:], derived[ed25519.SeedSize:]) != 1 {
+			return nil, errors.New("guest signer 64-byte Ed25519 private key is internally inconsistent")
+		}
+
+		priv := make(ed25519.PrivateKey, ed25519.PrivateKeySize)
+		copy(priv, decoded)
+
+		return priv, nil
+	default:
+		return nil, fmt.Errorf("guest signer key must be 32-byte seed or 64-byte Ed25519 private key (got %d bytes)", len(decoded))
+	}
+}
+
+func isAllZeroSeed(b []byte) bool {
+	var acc byte
+	for _, v := range b {
+		acc |= v
+	}
+
+	return acc == 0
 }
