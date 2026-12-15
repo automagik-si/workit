@@ -243,6 +243,7 @@ export function createVaultClient(shell, config) {
   let cachedManifest = null;
   let cachedUnlockedGrants = [];
   let manifestRequestSeq = 0;
+  let manifestAppliedSeq = 0;
 
   const pinnedTrustSet =
     cfg.pinnedTrustSet !== undefined
@@ -262,7 +263,7 @@ export function createVaultClient(shell, config) {
     return Math.floor(defaultNowSec());
   }
 
-  function wipeUnlockedMaterial() {
+  function wipeUnlockedCryptoOnly() {
     if (unlockedVMK) {
       wipeBytes(unlockedVMK);
       unlockedVMK = null;
@@ -281,9 +282,26 @@ export function createVaultClient(shell, config) {
     }
     unlockedEpoch = 0;
     unlockedRevision = 0;
-    manifestRequestSeq += 1;
-    cachedManifest = null;
     cachedUnlockedGrants = [];
+  }
+
+  function wipeUnlockedMaterial() {
+    wipeUnlockedCryptoOnly();
+    manifestRequestSeq += 1;
+    manifestAppliedSeq = manifestRequestSeq;
+    cachedManifest = null;
+  }
+
+  function clearStaleCachedManifestForVault(vaultIdB64, epoch) {
+    if (
+      cachedManifest &&
+      (!cachedManifest.has_vault ||
+        !cachedManifest.vault ||
+        cachedManifest.vault.vault_id !== vaultIdB64 ||
+        Number(cachedManifest.vault.epoch) !== Number(epoch))
+    ) {
+      cachedManifest = null;
+    }
   }
 
   if (typeof shell.onClear === "function") {
@@ -304,7 +322,7 @@ export function createVaultClient(shell, config) {
 
   function setUnlockedMaterial(gen, vmk, seed, vaultId, epoch, revision, recipientPk, grants) {
     assertOpCurrent(gen);
-    wipeUnlockedMaterial();
+    wipeUnlockedCryptoOnly();
     unlockedVMK = shell.trackBuffer(new Uint8Array(vmk));
     unlockedSeed = shell.trackBuffer(new Uint8Array(seed));
     unlockedVaultId = shell.trackBuffer(new Uint8Array(vaultId));
@@ -312,6 +330,72 @@ export function createVaultClient(shell, config) {
     unlockedEpoch = Number(epoch);
     unlockedRevision = Number(revision || 0);
     cachedUnlockedGrants = Array.isArray(grants) ? grants.slice() : [];
+  }
+
+  function publishUnlockedVault(gen, manifest, unlockBaselineAppliedSeq, vmk, seed, ctx, unlockedData) {
+    assertOpCurrent(gen);
+    const liveManifest = cachedManifest;
+    const newerManifestApplied = manifestAppliedSeq > unlockBaselineAppliedSeq;
+    if (newerManifestApplied) {
+      const compatible =
+        Boolean(liveManifest && liveManifest.has_vault && liveManifest.vault) &&
+        liveManifest.vault.vault_id === unlockedData.vault_id &&
+        liveManifest.vault.epoch === unlockedData.epoch &&
+        Number(liveManifest.vault.revision) >= Number(unlockedData.revision);
+      if (!compatible) {
+        throw new Error("vault state changed during unlock; retry");
+      }
+      setUnlockedMaterial(
+        gen,
+        vmk,
+        seed,
+        ctx.vaultId,
+        unlockedData.epoch,
+        liveManifest.vault.revision,
+        ctx.recipientPk,
+        unlockedData.grants || [],
+      );
+      reconcileUnlockedGrantsWithManifest(liveManifest);
+      return Number(liveManifest.vault.revision);
+    }
+    if (liveManifest && liveManifest !== manifest) {
+      const sameEpoch =
+        Boolean(liveManifest.has_vault && liveManifest.vault) &&
+        liveManifest.vault.vault_id === unlockedData.vault_id &&
+        liveManifest.vault.epoch === unlockedData.epoch;
+      if (!sameEpoch) {
+        throw new Error("vault state changed during unlock; retry");
+      }
+      if (Number(liveManifest.vault.revision) >= Number(unlockedData.revision)) {
+        setUnlockedMaterial(
+          gen,
+          vmk,
+          seed,
+          ctx.vaultId,
+          unlockedData.epoch,
+          liveManifest.vault.revision,
+          ctx.recipientPk,
+          unlockedData.grants || [],
+        );
+        reconcileUnlockedGrantsWithManifest(liveManifest);
+        return Number(liveManifest.vault.revision);
+      }
+    }
+    setUnlockedMaterial(
+      gen,
+      vmk,
+      seed,
+      ctx.vaultId,
+      unlockedData.epoch,
+      unlockedData.revision,
+      ctx.recipientPk,
+      unlockedData.grants || [],
+    );
+    if (!cachedManifest || cachedManifest === manifest) {
+      cachedManifest = manifest;
+    }
+    reconcileUnlockedGrantsWithManifest(cachedManifest);
+    return Number(unlockedData.revision);
   }
 
   function resolveTrustSet(explicitTrustSet) {
@@ -379,11 +463,21 @@ export function createVaultClient(shell, config) {
     const reqSeq = ++manifestRequestSeq;
     const res = await shell.fetchVaultAPI("/vault/v1/manifest", "GET", undefined, gen);
     assertOpCurrent(gen);
-    if (reqSeq !== manifestRequestSeq) {
+    if (reqSeq !== manifestRequestSeq || reqSeq < manifestAppliedSeq) {
       return null;
     }
+    manifestAppliedSeq = reqSeq;
     cachedManifest = res.data;
     reconcileUnlockedGrantsWithManifest(cachedManifest);
+    if (
+      cachedManifest &&
+      cachedManifest.has_vault &&
+      cachedManifest.vault &&
+      unlockedEpoch > 0 &&
+      cachedManifest.vault.epoch === unlockedEpoch
+    ) {
+      unlockedRevision = Number(cachedManifest.vault.revision || 0);
+    }
     if (cachedManifest && cachedManifest.has_vault && cachedManifest.vault) {
       shell.setText(
         "vault-meta",
@@ -636,6 +730,7 @@ export function createVaultClient(shell, config) {
         built.recipientPk,
         [],
       );
+      clearStaleCachedManifestForVault(built.payload.vault_id, res.data.epoch);
       shell.setText("vault-error", "");
       shell.setText("vault-status", "Vault created and unlocked");
       return res.data;
@@ -651,6 +746,7 @@ export function createVaultClient(shell, config) {
   async function unlockWithPasskey(opts) {
     const gen = currentGen();
     const manifest = await resolveManifest(opts, false);
+    const unlockBaselineAppliedSeq = manifestAppliedSeq;
     assertOpCurrent(gen);
     if (!manifest || !manifest.has_vault || !manifest.vault) {
       throw new Error("no vault enrolled for this account");
@@ -719,7 +815,7 @@ export function createVaultClient(shell, config) {
       prfOut = extractPRFFirst32(ceremony.assertion);
     } catch (err) {
       assertOpCurrent(gen);
-      wipeUnlockedMaterial();
+      wipeUnlockedCryptoOnly();
       shell.setText("vault-error", err.message);
       shell.setText("vault-status", "Vault locked (WebAuthn PRF unavailable on this passkey/browser)");
       throw err;
@@ -775,6 +871,7 @@ export function createVaultClient(shell, config) {
         prfOut,
       );
       let seed = null;
+      let publishedRevision = Number(unlockedData.revision);
       try {
         assertOpCurrent(gen);
         seed = await unwrapSeedAndVerify(
@@ -784,16 +881,14 @@ export function createVaultClient(shell, config) {
           vmk,
           ctx.recipientPk,
         );
-        assertOpCurrent(gen);
-        setUnlockedMaterial(
+        publishedRevision = publishUnlockedVault(
           gen,
+          manifest,
+          unlockBaselineAppliedSeq,
           vmk,
           seed,
-          ctx.vaultId,
-          unlockedData.epoch,
-          unlockedData.revision,
-          ctx.recipientPk,
-          unlockedData.grants || [],
+          ctx,
+          unlockedData,
         );
       } finally {
         wipeBytes(vmk);
@@ -803,13 +898,12 @@ export function createVaultClient(shell, config) {
       }
 
       assertOpCurrent(gen);
-      cachedManifest = manifest;
       shell.setText("vault-error", "");
       shell.setText("vault-status", "Vault unlocked (epoch " + String(unlockedData.epoch) + ")");
       return {
         vaultId: unlockedData.vault_id,
         epoch: unlockedData.epoch,
-        revision: unlockedData.revision,
+        revision: publishedRevision,
         credentialId: ceremony.rawIdB64Url,
         permit: ceremony.permit,
         grants: cachedUnlockedGrants.slice(),
@@ -822,6 +916,7 @@ export function createVaultClient(shell, config) {
   async function unlockWithRecoveryCode(opts) {
     const gen = currentGen();
     const manifest = await resolveManifest(opts, false);
+    const unlockBaselineAppliedSeq = manifestAppliedSeq;
     assertOpCurrent(gen);
     if (!manifest || !manifest.has_vault || !manifest.vault) {
       throw new Error("no vault enrolled for this account");
@@ -888,6 +983,7 @@ export function createVaultClient(shell, config) {
         recoveryBytes,
       );
       let seed = null;
+      let publishedRevision = Number(unlockedData.revision);
       try {
         assertOpCurrent(gen);
         seed = await unwrapSeedAndVerify(
@@ -897,16 +993,14 @@ export function createVaultClient(shell, config) {
           vmk,
           ctx.recipientPk,
         );
-        assertOpCurrent(gen);
-        setUnlockedMaterial(
+        publishedRevision = publishUnlockedVault(
           gen,
+          manifest,
+          unlockBaselineAppliedSeq,
           vmk,
           seed,
-          ctx.vaultId,
-          unlockedData.epoch,
-          unlockedData.revision,
-          ctx.recipientPk,
-          unlockedData.grants || [],
+          ctx,
+          unlockedData,
         );
       } finally {
         wipeBytes(vmk);
@@ -916,13 +1010,12 @@ export function createVaultClient(shell, config) {
       }
 
       assertOpCurrent(gen);
-      cachedManifest = manifest;
       shell.setText("vault-error", "");
       shell.setText("vault-status", "Vault unlocked locally with recovery code");
       return {
         vaultId: unlockedData.vault_id,
         epoch: unlockedData.epoch,
-        revision: unlockedData.revision,
+        revision: publishedRevision,
         grants: cachedUnlockedGrants.slice(),
       };
     } finally {
@@ -1170,6 +1263,7 @@ export function createVaultClient(shell, config) {
         built.recipientPk,
         [],
       );
+      clearStaleCachedManifestForVault(built.payload.vault_id, res.data.epoch);
       shell.setText("vault-error", "");
       shell.setText("vault-status", "Vault recovered to epoch " + String(res.data.epoch));
       shell.setText("vault-guidance", PROVIDER_REAUTH_GUIDANCE);
@@ -1257,6 +1351,7 @@ export function createVaultClient(shell, config) {
         built.recipientPk,
         [],
       );
+      clearStaleCachedManifestForVault(built.payload.vault_id, res.data.epoch);
       shell.setText("vault-error", "");
       shell.setText("vault-status", "Vault reset to epoch " + String(res.data.epoch));
       shell.setText("vault-guidance", PROVIDER_REAUTH_GUIDANCE);
