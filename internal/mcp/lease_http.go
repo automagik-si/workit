@@ -27,7 +27,7 @@ const (
 	errCodeLeaseUnlockRequired   = "unlock_required"
 	errCodeLeaseWritesDisabled   = "lease_writes_disabled"
 	errCodeLeaseReadOnly         = "server_read_only"
-	maxLeaseWriteProposalBodyCap = maxMCPRequestBodySize + 64*1024
+	maxLeaseWriteProposalBodyCap = leaseMaxWriteBodyBytes + 32*1024
 )
 
 type leaseWriteRequestInput struct {
@@ -47,7 +47,7 @@ type leaseWritePreviewHTTP struct {
 	TargetSHA256   string            `json:"target_sha256"`
 	BodySHA256     string            `json:"body_sha256"`
 	PreviewSHA256  string            `json:"preview_sha256"`
-	BodySummary    string            `json:"body_summary"`
+	CanonicalBody  string            `json:"canonical_body"`
 }
 
 type leaseProposalCreateHTTPRequest struct {

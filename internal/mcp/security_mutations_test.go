@@ -16884,6 +16884,17 @@ func TestSecurityMutation29_DelegatedLeaseSingleWrite(t *testing.T) {
 						t.Fatalf("op %s unexpected proposal response: %+v", tc.op, propResp)
 					}
 
+					if !strings.HasPrefix(propResp.WritePreview.URLTemplate, "https://") ||
+						propResp.WritePreview.CanonicalBody == "" ||
+						propResp.WritePreview.BodyBytes != len(propResp.WritePreview.CanonicalBody) {
+						t.Fatalf("op %s incomplete write_preview: %+v", tc.op, propResp.WritePreview)
+					}
+
+					wantBodySum := sha256.Sum256([]byte(propResp.WritePreview.CanonicalBody))
+					if propResp.WritePreview.BodySHA256 != hex.EncodeToString(wantBodySum[:]) {
+						t.Fatalf("op %s write_preview canonical_body digest mismatch", tc.op)
+					}
+
 					if !strings.Contains(propResp.DisclosureSummary, "Explicit one-write approval only") ||
 						!strings.Contains(propResp.DisclosureSummary, "App op constraints may be narrower than provider OAuth permissions.") {
 						t.Fatalf("op %s disclosure_summary missing required wording: %q", tc.op, propResp.DisclosureSummary)
@@ -17945,6 +17956,447 @@ func TestSecurityMutation29_DelegatedLeaseSingleWrite(t *testing.T) {
 					if rowCount < 4 {
 						t.Fatalf("raw SQLite mcp_lease_events rows = %d, want >= 4", rowCount)
 					}
+				}
+			})
+
+			t.Run("29_9_complete_review_canonical_body_and_size_boundaries", func(t *testing.T) {
+				t.Parallel()
+
+				h := newLeaseWriteTestHarness(ctx, t, backend, true, false)
+				h.enrollGoogleVaultGrant(ctx, []string{"drive_file"}, false)
+
+				lookupProposal := func(pairingRef string) leaseProposalLookupHTTPResponse {
+					t.Helper()
+
+					raw, _ := json.Marshal(leaseProposalLookupHTTPRequest{PairingRef: pairingRef})
+					req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals/lookup", bytes.NewReader(raw))
+					req.Header.Set("Origin", h.resourceURL)
+					req.Header.Set(vaultCSRFHeader, h.csrf)
+					req.AddCookie(h.cookie)
+
+					rec := httptest.NewRecorder()
+					h.srv.Handler().ServeHTTP(rec, req)
+
+					if rec.Code != http.StatusOK {
+						t.Fatalf("POST /leases/v1/proposals/lookup = %d (%s)", rec.Code, rec.Body.String())
+					}
+
+					var out leaseProposalLookupHTTPResponse
+					if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+						t.Fatalf("decode lookup response: %v", err)
+					}
+
+					return out
+				}
+
+				// 1. Exact 2,048-byte boundary multi-row Sheets update:
+				// Sheet1!A1:A2, valueInputOption=RAW, A1=2050 'q's, A2="January" vs "October" (both 2,079 bytes).
+				a1Pad := strings.Repeat("q", 2050)
+				makeMonthProposal := func(month string) (string, string, leaseProposalCreateHTTPResponse, leaseProposalLookupHTTPResponse) {
+					jwt, _, famID := h.issueBrokerFamily(ctx, "cli-29-9-"+month, []string{scopeRead, scopeWrite}, 24*time.Hour)
+					sessID := h.mcpInit(ctx, jwt)
+
+					bodyObj := map[string]any{
+						"values": []any{
+							[]any{a1Pad},
+							[]any{month},
+						},
+					}
+					rawProp, _ := json.Marshal(map[string]any{
+						"provider":    "google",
+						"account":     "lease-write-alice@example.test",
+						"allowed_ops": []string{"sheets.spreadsheets.values.update"},
+						"duration_s":  600,
+						"write_request": map[string]any{
+							"op": "sheets.spreadsheets.values.update",
+							"args": map[string]any{
+								"spreadsheetId":    "sheet-29-9-id",
+								"range":            "Sheet1!A1:A2",
+								"valueInputOption": "RAW",
+							},
+							"body": bodyObj,
+						},
+					})
+
+					req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals", bytes.NewReader(rawProp))
+					req.Header.Set("Authorization", "Bearer "+jwt)
+
+					rec := httptest.NewRecorder()
+					h.srv.Handler().ServeHTTP(rec, req)
+
+					if rec.Code != http.StatusCreated {
+						t.Fatalf("month %s proposal = %d (%s)", month, rec.Code, rec.Body.String())
+					}
+
+					var propResp leaseProposalCreateHTTPResponse
+					if err := json.Unmarshal(rec.Body.Bytes(), &propResp); err != nil {
+						t.Fatalf("decode month %s proposal: %v", month, err)
+					}
+
+					lookupResp := lookupProposal(propResp.PairingRef)
+					_ = famID
+
+					return jwt, sessID, propResp, lookupResp
+				}
+
+				janJWT, janSess, janProp, janLookup := makeMonthProposal("January")
+				_, _, octProp, octLookup := makeMonthProposal("October")
+
+				for _, tc := range []struct {
+					month  string
+					prop   leaseProposalCreateHTTPResponse
+					lookup leaseProposalLookupHTTPResponse
+				}{
+					{"January", janProp, janLookup},
+					{"October", octProp, octLookup},
+				} {
+					if tc.prop.WritePreview == nil || tc.lookup.WritePreview == nil {
+						t.Fatalf("month %s missing write_preview", tc.month)
+					}
+
+					for _, wp := range []*leaseWritePreviewHTTP{tc.prop.WritePreview, tc.lookup.WritePreview} {
+						if wp.BodyBytes != 2079 {
+							t.Fatalf("month %s body_bytes = %d, want 2079", tc.month, wp.BodyBytes)
+						}
+
+						if len(wp.CanonicalBody) != 2079 {
+							t.Fatalf("month %s len(canonical_body) = %d, want 2079", tc.month, len(wp.CanonicalBody))
+						}
+
+						if !strings.Contains(wp.CanonicalBody, tc.month) {
+							t.Fatalf("month %s canonical_body missing %q", tc.month, tc.month)
+						}
+
+						if wp.URLTemplate != "https://sheets.googleapis.com/v4/spreadsheets/{spreadsheetId}/values/{range}" {
+							t.Fatalf("month %s url_template = %q", tc.month, wp.URLTemplate)
+						}
+
+						wantTarget := "sheets.googleapis.com/v4/spreadsheets/sheet-29-9-id/values/Sheet1%21A1:A2?valueInputOption=RAW"
+						if wp.Target != wantTarget {
+							t.Fatalf("month %s target = %q, want %q", tc.month, wp.Target, wantTarget)
+						}
+
+						sum := sha256.Sum256([]byte(wp.CanonicalBody))
+						if wp.BodySHA256 != hex.EncodeToString(sum[:]) {
+							t.Fatalf("month %s body_sha256 mismatch", tc.month)
+						}
+					}
+				}
+
+				if janProp.WritePreview.CanonicalBody == octProp.WritePreview.CanonicalBody ||
+					janProp.WritePreview.BodySHA256 == octProp.WritePreview.BodySHA256 ||
+					janProp.WritePreview.PreviewSHA256 == octProp.WritePreview.PreviewSHA256 {
+					t.Fatalf("January and October canonical bodies and digests must differ")
+				}
+
+				// Verify pending RAM write-body accounting tracks both live proposals (2079 + 2079).
+				h.srv.leases.mu.Lock()
+				pendingTwo := h.srv.leases.pendingWriteBodyBytes
+				h.srv.leases.mu.Unlock()
+
+				if pendingTwo != 4158 {
+					t.Fatalf("pendingWriteBodyBytes = %d, want 4158", pendingTwo)
+				}
+
+				// Approve & execute January; verify audit rows contain ZERO bytes of canonical_body.
+				if _, c, b := h.approveProposalEndToEnd(ctx, janProp.PairingRef, 1, 1); c != http.StatusCreated {
+					t.Fatalf("approve January = %d (%s)", c, b)
+				}
+
+				_, janRPC := h.mcpCall(ctx, janJWT, janSess, toolNameWorkitApply, map[string]any{
+					"op": "sheets.spreadsheets.values.update",
+					"args": map[string]any{
+						"spreadsheetId":    "sheet-29-9-id",
+						"range":            "Sheet1!A1:A2",
+						"valueInputOption": "RAW",
+					},
+					"body": map[string]any{
+						"values": []any{
+							[]any{a1Pad},
+							[]any{"January"},
+						},
+					},
+					"dry_run": false,
+				})
+				janTR, janPayload := decodeApplyToolResult(t, janRPC)
+
+				if janTR.IsError || janPayload["outcome"] != outcomeApplied {
+					t.Fatalf("January execute failed: isError=%v payload=%v", janTR.IsError, janPayload)
+				}
+
+				evs := waitForLeaseEventKind(ctx, t, h.leaseStore, LeaseEventExhausted)
+				for _, ev := range evs {
+					rawRow := fmt.Sprintf("%+v", ev)
+					for _, forbidden := range []string{"qqqqqqqqqq", "January", "October", "sheet-29-9-id"} {
+						if strings.Contains(rawRow, forbidden) {
+							t.Fatalf("audit row leaked %q: %s", forbidden, rawRow)
+						}
+					}
+				}
+
+				if backend == "sqlite" && h.sqliteStore != nil {
+					rows, qErr := h.sqliteStore.db.QueryContext(ctx, `SELECT provider, ops, event, reason, hex(lease_tag), hex(owner_tag), hex(family_tag), hex(client_tag) FROM mcp_lease_events`)
+					if qErr != nil {
+						t.Fatalf("query raw mcp_lease_events: %v", qErr)
+					}
+					defer func() { _ = rows.Close() }()
+
+					for rows.Next() {
+						var p, o, e, r, lt, ot, ft, ct string
+						if scanErr := rows.Scan(&p, &o, &e, &r, &lt, &ot, &ft, &ct); scanErr != nil {
+							t.Fatalf("scan mcp_lease_events: %v", scanErr)
+						}
+
+						combined := strings.Join([]string{p, o, e, r, lt, ot, ft, ct}, "|")
+						for _, forbidden := range []string{"qqqqqqqqqq", "January", "October", "sheet-29-9-id"} {
+							if strings.Contains(combined, forbidden) {
+								t.Fatalf("raw SQLite mcp_lease_events row leaked %q: %s", forbidden, combined)
+							}
+						}
+					}
+
+					if rowsErr := rows.Err(); rowsErr != nil {
+						t.Fatalf("iterate mcp_lease_events: %v", rowsErr)
+					}
+				}
+
+				// Expire October proposal via Sweep and confirm pendingWriteBodyBytes returns to 0.
+				h.srv.leases.Sweep(h.currentTime().Add(leaseProposalTTL + time.Second))
+
+				h.srv.leases.mu.Lock()
+				pendingAfterSweep := h.srv.leases.pendingWriteBodyBytes
+				h.srv.leases.mu.Unlock()
+
+				if pendingAfterSweep != 0 {
+					t.Fatalf("pendingWriteBodyBytes after approve+sweep = %d, want 0", pendingAfterSweep)
+				}
+
+				// 2. Exact largest executable write body: 65,536 bytes (= leaseMaxWriteBodyBytes).
+				// Compact JSON is `{"values":[["<pad>"]]}` -> 17 bytes overhead.
+				makeExactSizeSheetsBody := func(totalBytes int) (map[string]any, []byte) {
+					t.Helper()
+
+					const overhead = len(`{"values":[["` + `"]]}`)
+					padLen := totalBytes - overhead
+					bodyObj := map[string]any{
+						"values": []any{
+							[]any{strings.Repeat("x", padLen)},
+						},
+					}
+
+					compacted, err := compactStrictJSON(bodyObj)
+					if err != nil {
+						t.Fatalf("compactStrictJSON: %v", err)
+					}
+
+					if len(compacted) != totalBytes {
+						t.Fatalf("compacted len = %d, want %d", len(compacted), totalBytes)
+					}
+
+					return bodyObj, compacted
+				}
+
+				maxBodyObj, maxCompacted := makeExactSizeSheetsBody(leaseMaxWriteBodyBytes)
+				maxArgs := map[string]any{
+					"spreadsheetId":    "sheet-29-9-max",
+					"range":            "Sheet1!A1",
+					"valueInputOption": "RAW",
+				}
+				maxJWT, _, _ := h.issueBrokerFamily(ctx, "cli-29-9-max64k", []string{scopeRead, scopeWrite}, 24*time.Hour)
+				maxSess := h.mcpInit(ctx, maxJWT)
+
+				rawMaxProp, _ := json.Marshal(map[string]any{
+					"provider":    "google",
+					"account":     "lease-write-alice@example.test",
+					"allowed_ops": []string{"sheets.spreadsheets.values.update"},
+					"duration_s":  600,
+					"write_request": map[string]any{
+						"op":   "sheets.spreadsheets.values.update",
+						"args": maxArgs,
+						"body": maxBodyObj,
+					},
+				})
+				maxPropReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals", bytes.NewReader(rawMaxProp))
+				maxPropReq.Header.Set("Authorization", "Bearer "+maxJWT)
+
+				maxPropRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(maxPropRec, maxPropReq)
+
+				if maxPropRec.Code != http.StatusCreated {
+					t.Fatalf("65536-byte proposal = %d (%s), want 201", maxPropRec.Code, maxPropRec.Body.String())
+				}
+
+				var maxPropResp leaseProposalCreateHTTPResponse
+				if err := json.Unmarshal(maxPropRec.Body.Bytes(), &maxPropResp); err != nil {
+					t.Fatalf("decode 65536-byte proposal: %v", err)
+				}
+
+				maxLookup := lookupProposal(maxPropResp.PairingRef)
+				if maxLookup.WritePreview == nil ||
+					maxLookup.WritePreview.BodyBytes != leaseMaxWriteBodyBytes ||
+					len(maxLookup.WritePreview.CanonicalBody) != leaseMaxWriteBodyBytes ||
+					maxLookup.WritePreview.CanonicalBody != string(maxCompacted) {
+					t.Fatalf("65536-byte lookup write_preview mismatch: bytes=%d len=%d", maxLookup.WritePreview.BodyBytes, len(maxLookup.WritePreview.CanonicalBody))
+				}
+
+				if _, c, b := h.approveProposalEndToEnd(ctx, maxPropResp.PairingRef, 1, 1); c != http.StatusCreated {
+					t.Fatalf("approve 65536-byte proposal = %d (%s)", c, b)
+				}
+
+				writesBefore := h.writeCalls.Load()
+
+				// Real handleMCPPost dry_run: true -> HTTP 200, 0 upstream calls.
+				dryCode, dryRPC := h.mcpCall(ctx, maxJWT, maxSess, toolNameWorkitApply, map[string]any{
+					"op":      "sheets.spreadsheets.values.update",
+					"args":    maxArgs,
+					"body":    maxBodyObj,
+					"account": "lease-write-alice@example.test",
+					"dry_run": true,
+				})
+				if dryCode != http.StatusOK || dryRPC.Error != nil {
+					t.Fatalf("65536-byte dry_run = %d err=%+v, want 200", dryCode, dryRPC.Error)
+				}
+
+				dryTR, _ := decodeApplyToolResult(t, dryRPC)
+				if dryTR.IsError {
+					t.Fatalf("65536-byte dry_run isError: %s", dryTR.Content[0].Text)
+				}
+
+				if h.writeCalls.Load() != writesBefore {
+					t.Fatalf("65536-byte dry_run dispatched upstream write")
+				}
+
+				// Real handleMCPPost dry_run: false -> HTTP 200, exactly 1 upstream call with exact 65,536-byte body!
+				liveCode, liveRPC := h.mcpCall(ctx, maxJWT, maxSess, toolNameWorkitApply, map[string]any{
+					"op":      "sheets.spreadsheets.values.update",
+					"args":    maxArgs,
+					"body":    maxBodyObj,
+					"account": "lease-write-alice@example.test",
+					"dry_run": false,
+				})
+				if liveCode != http.StatusOK || liveRPC.Error != nil {
+					t.Fatalf("65536-byte live apply = %d err=%+v, want 200", liveCode, liveRPC.Error)
+				}
+
+				liveTR, livePayload := decodeApplyToolResult(t, liveRPC)
+				if liveTR.IsError || livePayload["outcome"] != outcomeApplied {
+					t.Fatalf("65536-byte live apply failed: isError=%v payload=%v", liveTR.IsError, livePayload)
+				}
+
+				if h.writeCalls.Load() != writesBefore+1 {
+					t.Fatalf("65536-byte live apply writeCalls = %d, want %d", h.writeCalls.Load(), writesBefore+1)
+				}
+
+				h.writeMu.Lock()
+				gotUpstreamBody := h.lastWriteReq.Body
+				h.writeMu.Unlock()
+
+				if len(gotUpstreamBody) != leaseMaxWriteBodyBytes || gotUpstreamBody != string(maxCompacted) {
+					t.Fatalf("upstream received %d bytes, want exact %d-byte canonical body", len(gotUpstreamBody), leaseMaxWriteBodyBytes)
+				}
+
+				// 3. Next byte over (65,537 bytes): rejected by BOTH POST /leases/v1/proposals AND workit_lease_request!
+				overBodyObj, _ := makeExactSizeSheetsBody(leaseMaxWriteBodyBytes + 1)
+				overJWT, _, _ := h.issueBrokerFamily(ctx, "cli-29-9-over64k", []string{scopeRead, scopeWrite}, 24*time.Hour)
+				overSess := h.mcpInit(ctx, overJWT)
+
+				overPropPayload := map[string]any{
+					"provider":    "google",
+					"account":     "lease-write-alice@example.test",
+					"allowed_ops": []string{"sheets.spreadsheets.values.update"},
+					"duration_s":  600,
+					"write_request": map[string]any{
+						"op":   "sheets.spreadsheets.values.update",
+						"args": maxArgs,
+						"body": overBodyObj,
+					},
+				}
+
+				rawOverProp, _ := json.Marshal(overPropPayload)
+				overHTTPReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals", bytes.NewReader(rawOverProp))
+				overHTTPReq.Header.Set("Authorization", "Bearer "+overJWT)
+
+				overHTTPRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(overHTTPRec, overHTTPReq)
+
+				if overHTTPRec.Code != http.StatusBadRequest || !strings.Contains(overHTTPRec.Body.String(), "64 KiB") {
+					t.Fatalf("65537-byte HTTP proposal = %d (%s), want 400 mentioning 64 KiB", overHTTPRec.Code, overHTTPRec.Body.String())
+				}
+
+				if strings.Contains(overHTTPRec.Body.String(), "pairing_ref") {
+					t.Fatalf("65537-byte HTTP proposal must NOT issue pairing_ref: %s", overHTTPRec.Body.String())
+				}
+
+				overToolCode, overToolRPC := h.mcpCall(ctx, overJWT, overSess, toolNameWorkitLeaseRequest, overPropPayload)
+				if overToolCode != http.StatusOK || overToolRPC.Error != nil {
+					t.Fatalf("65537-byte workit_lease_request RPC = %d err=%+v", overToolCode, overToolRPC.Error)
+				}
+
+				overToolTR, overToolPayload := decodeApplyToolResult(t, overToolRPC)
+				if !overToolTR.IsError || overToolPayload[leaseFieldError] != errCodeLeaseProposalInvalid {
+					t.Fatalf("65537-byte workit_lease_request = isError:%v payload:%+v, want invalid_lease_proposal", overToolTR.IsError, overToolPayload)
+				}
+
+				// 4. Exact 1 MiB (1,048,576-byte) repro: rejected cleanly by POST /leases/v1/proposals!
+				oneMiBBodyObj, oneMiBCompacted := makeExactSizeSheetsBody(maxMCPRequestBodySize)
+				rawOneMiBProp, _ := json.Marshal(map[string]any{
+					"provider":    "google",
+					"account":     "lease-write-alice@example.test",
+					"allowed_ops": []string{"sheets.spreadsheets.values.update"},
+					"duration_s":  600,
+					"write_request": map[string]any{
+						"op":   "sheets.spreadsheets.values.update",
+						"args": maxArgs,
+						"body": oneMiBBodyObj,
+					},
+				})
+				oneMiBReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals", bytes.NewReader(rawOneMiBProp))
+				oneMiBReq.Header.Set("Authorization", "Bearer "+overJWT)
+
+				oneMiBRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(oneMiBRec, oneMiBReq)
+
+				if oneMiBRec.Code != http.StatusRequestEntityTooLarge {
+					t.Fatalf("1 MiB HTTP proposal = %d (%s), want 413", oneMiBRec.Code, oneMiBRec.Body.String())
+				}
+
+				if strings.Contains(oneMiBRec.Body.String(), "pairing_ref") {
+					t.Fatalf("1 MiB HTTP proposal must NOT issue pairing_ref")
+				}
+
+				// 5. Direct estimateCompactApplyMCPRequestBytes envelope-cap helper check.
+				validatedParams := map[string]string{
+					"spreadsheetId":    "sheet-29-9-max",
+					"range":            "Sheet1!A1",
+					"valueInputOption": "RAW",
+				}
+
+				est64K, err := estimateCompactApplyMCPRequestBytes(
+					"sheets.spreadsheets.values.update",
+					validatedParams,
+					maxCompacted,
+					"lease-write-alice@example.test",
+				)
+				if err != nil {
+					t.Fatalf("estimateCompactApplyMCPRequestBytes(64K): %v", err)
+				}
+
+				if est64K >= maxMCPRequestBodySize || est64K <= leaseMaxWriteBodyBytes {
+					t.Fatalf("estimateCompactApplyMCPRequestBytes(64K) = %d, want (%d, %d)", est64K, leaseMaxWriteBodyBytes, maxMCPRequestBodySize)
+				}
+
+				est1MiB, err := estimateCompactApplyMCPRequestBytes(
+					"sheets.spreadsheets.values.update",
+					validatedParams,
+					oneMiBCompacted,
+					"lease-write-alice@example.test",
+				)
+				if err != nil {
+					t.Fatalf("estimateCompactApplyMCPRequestBytes(1MiB): %v", err)
+				}
+
+				if est1MiB <= maxMCPRequestBodySize {
+					t.Fatalf("estimateCompactApplyMCPRequestBytes(1MiB) = %d, want > %d", est1MiB, maxMCPRequestBodySize)
 				}
 			})
 		})

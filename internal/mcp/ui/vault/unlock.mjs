@@ -1802,6 +1802,7 @@ export function createVaultClient(shell, config) {
   }
 
   const LOWER_HEX_64_RE = /^[0-9a-f]{64}$/;
+  const MAX_WRITE_LEASE_BODY_BYTES = 65536;
   const WRITE_LEASE_CONSTRAINT_KEYS = [
     "account",
     "provider",
@@ -1810,6 +1811,18 @@ export function createVaultClient(shell, config) {
     "write_preview_sha256",
     "write_target_sha256",
   ];
+  const GO_PATH_UNESCAPED = new Set(
+    Array.from("$&+-.0123456789:=@ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~").map((c) =>
+      c.charCodeAt(0),
+    ),
+  );
+  const GO_QUERY_UNESCAPED = new Set(
+    Array.from("-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~").map((c) =>
+      c.charCodeAt(0),
+    ),
+  );
+  const UPPER_HEX_DIGITS = "0123456789ABCDEF";
+  const FORBIDDEN_PARAM_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
   function isLowerHex64(val) {
     return typeof val === "string" && LOWER_HEX_64_RE.test(val);
@@ -1823,12 +1836,175 @@ export function createVaultClient(shell, config) {
     return out;
   }
 
-  function hex64ToBytes32(hexStr) {
-    const out = new Uint8Array(32);
-    for (let i = 0; i < 32; i += 1) {
-      out[i] = Number.parseInt(hexStr.slice(i * 2, i * 2 + 2), 16);
+  function hasControlChar(str) {
+    for (let i = 0; i < str.length; i += 1) {
+      const code = str.charCodeAt(i);
+      if (code < 0x20 || code === 0x7f) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function containsPercentEscape(str) {
+    for (let i = 0; i + 2 < str.length; i += 1) {
+      if (str[i] === "%") {
+        const c1 = str.charCodeAt(i + 1);
+        const c2 = str.charCodeAt(i + 2);
+        const h1 = (c1 >= 48 && c1 <= 57) || (c1 >= 65 && c1 <= 70) || (c1 >= 97 && c1 <= 102);
+        const h2 = (c2 >= 48 && c2 <= 57) || (c2 >= 65 && c2 <= 70) || (c2 >= 97 && c2 <= 102);
+        if (h1 && h2) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function goPathEscape(str) {
+    const bytes = utf8Bytes(str);
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 1) {
+      const b = bytes[i];
+      if (GO_PATH_UNESCAPED.has(b)) {
+        out += String.fromCharCode(b);
+      } else {
+        out += "%" + UPPER_HEX_DIGITS[(b >> 4) & 0x0f] + UPPER_HEX_DIGITS[b & 0x0f];
+      }
     }
     return out;
+  }
+
+  function goQueryEscape(str) {
+    const bytes = utf8Bytes(str);
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 1) {
+      const b = bytes[i];
+      if (b === 0x20) {
+        out += "+";
+      } else if (GO_QUERY_UNESCAPED.has(b)) {
+        out += String.fromCharCode(b);
+      } else {
+        out += "%" + UPPER_HEX_DIGITS[(b >> 4) & 0x0f] + UPPER_HEX_DIGITS[b & 0x0f];
+      }
+    }
+    return out;
+  }
+
+  function validateWritePreviewParams(rawParams) {
+    if (rawParams === undefined) {
+      return Object.create(null);
+    }
+    if (rawParams === null || typeof rawParams !== "object" || Array.isArray(rawParams)) {
+      throw new Error("write_preview params must be a plain object");
+    }
+    const proto = Object.getPrototypeOf(rawParams);
+    if (
+      (proto !== null && Object.getPrototypeOf(proto) !== null) ||
+      Object.prototype.toString.call(rawParams) !== "[object Object]"
+    ) {
+      throw new Error("write_preview params must be a plain object");
+    }
+    const clean = Object.create(null);
+    for (const key of Object.keys(rawParams)) {
+      if (
+        typeof key !== "string" ||
+        key.length === 0 ||
+        key !== key.trim() ||
+        hasControlChar(key) ||
+        FORBIDDEN_PARAM_KEYS.has(key)
+      ) {
+        throw new Error("write_preview params contains disallowed key");
+      }
+      const val = rawParams[key];
+      if (typeof val !== "string" || val.trim().length === 0 || hasControlChar(val)) {
+        throw new Error("write_preview params values must be non-empty strings without control characters");
+      }
+      clean[key] = val;
+    }
+    return clean;
+  }
+
+  function reconstructWriteTargetFromTemplate(urlTemplate, paramsMap) {
+    if (
+      typeof urlTemplate !== "string" ||
+      !urlTemplate.startsWith("https://") ||
+      urlTemplate !== urlTemplate.trim() ||
+      hasControlChar(urlTemplate) ||
+      urlTemplate.includes("?") ||
+      urlTemplate.includes("#")
+    ) {
+      throw new Error("write_preview url_template must be a valid https URL template without query or fragment");
+    }
+    const templateRest = urlTemplate.slice("https://".length);
+    if (
+      templateRest.length === 0 ||
+      templateRest.includes("://") ||
+      /\s/.test(templateRest) ||
+      templateRest.indexOf("/") <= 0
+    ) {
+      throw new Error("write_preview url_template has invalid host or path");
+    }
+
+    let expandedTemplate = "";
+    const usedPathParams = new Set();
+    let cursor = 0;
+    while (cursor < templateRest.length) {
+      const openIdx = templateRest.indexOf("{", cursor);
+      const closeBeforeOpen = templateRest.indexOf("}", cursor);
+      if (closeBeforeOpen !== -1 && (openIdx === -1 || closeBeforeOpen < openIdx)) {
+        throw new Error("write_preview url_template has malformed closing brace");
+      }
+      if (openIdx === -1) {
+        expandedTemplate += templateRest.slice(cursor);
+        break;
+      }
+      expandedTemplate += templateRest.slice(cursor, openIdx);
+      const closeIdx = templateRest.indexOf("}", openIdx + 1);
+      if (closeIdx === -1) {
+        throw new Error("write_preview url_template has unclosed placeholder");
+      }
+      const paramName = templateRest.slice(openIdx + 1, closeIdx);
+      if (
+        paramName.length === 0 ||
+        paramName.includes("{") ||
+        paramName.includes("}") ||
+        paramName !== paramName.trim() ||
+        hasControlChar(paramName) ||
+        FORBIDDEN_PARAM_KEYS.has(paramName)
+      ) {
+        throw new Error("write_preview url_template has invalid placeholder name");
+      }
+      if (usedPathParams.has(paramName)) {
+        throw new Error("write_preview url_template has duplicate placeholder");
+      }
+      if (!(paramName in paramsMap)) {
+        throw new Error("write_preview params missing required path parameter: " + paramName);
+      }
+      const rawVal = paramsMap[paramName];
+      if (
+        rawVal.trim().length === 0 ||
+        hasControlChar(rawVal) ||
+        rawVal === "." ||
+        rawVal === ".." ||
+        /[\\/?#]/.test(rawVal) ||
+        containsPercentEscape(rawVal)
+      ) {
+        throw new Error("write_preview path parameter has disallowed value: " + paramName);
+      }
+      usedPathParams.add(paramName);
+      expandedTemplate += goPathEscape(rawVal);
+      cursor = closeIdx + 1;
+    }
+
+    const queryKeys = Object.keys(paramsMap)
+      .filter((k) => !usedPathParams.has(k))
+      .sort();
+    const encodedQuery = queryKeys
+      .map((k) => goQueryEscape(k) + "=" + goQueryEscape(paramsMap[k]))
+      .join("&");
+
+    return expandedTemplate + (encodedQuery ? "?" + encodedQuery : "");
   }
 
   function validateReviewedWriteProposal(proposal, reviewedConstraints) {
@@ -1896,15 +2072,33 @@ export function createVaultClient(shell, config) {
       throw new Error("write_preview digests do not match reviewed write_* resource_constraints");
     }
 
+    if (typeof wp.canonical_body !== "string" || wp.canonical_body.length === 0) {
+      throw new Error("write_preview canonical_body must be a non-empty string");
+    }
+    const canonicalBodyBytes = utf8Bytes(wp.canonical_body);
+    if (canonicalBodyBytes.length > MAX_WRITE_LEASE_BODY_BYTES) {
+      throw new Error("write_preview canonical_body exceeds 64 KiB complete-review limit");
+    }
+    if (!Number.isSafeInteger(wp.body_bytes) || wp.body_bytes !== canonicalBodyBytes.length) {
+      throw new Error("write_preview body_bytes does not match canonical_body UTF-8 byte length");
+    }
+    const computedBodyBytes = sha256Digest(canonicalBodyBytes);
+    const computedBodyHex = bytesToLowerHex(computedBodyBytes);
+    if (computedBodyHex !== wp.body_sha256 || computedBodyHex !== reviewedConstraints.map.write_body_sha256) {
+      throw new Error("write_preview canonical_body does not match body_sha256 digest");
+    }
+
     const fullURL = "https://" + wp.target;
     const computedTargetHex = bytesToLowerHex(
       sha256Digest(utf8Bytes(wp.http_method + " " + fullURL)),
     );
-    if (computedTargetHex !== wp.target_sha256) {
+    if (
+      computedTargetHex !== wp.target_sha256 ||
+      computedTargetHex !== reviewedConstraints.map.write_target_sha256
+    ) {
       throw new Error("write_preview target does not match target_sha256 digest");
     }
 
-    const bodyShaBytes = hex64ToBytes32(wp.body_sha256);
     const previewFramed = encodeFields(
       utf8Bytes("workit/lease-write-preview/v1"),
       utf8Bytes("google"),
@@ -1912,14 +2106,41 @@ export function createVaultClient(shell, config) {
       utf8Bytes(wp.op),
       utf8Bytes(wp.http_method),
       utf8Bytes(fullURL),
-      bodyShaBytes,
+      computedBodyBytes,
     );
     const computedPreviewHex = bytesToLowerHex(sha256Digest(previewFramed));
-    if (computedPreviewHex !== wp.preview_sha256) {
+    if (
+      computedPreviewHex !== wp.preview_sha256 ||
+      computedPreviewHex !== reviewedConstraints.map.write_preview_sha256
+    ) {
       throw new Error("write_preview metadata does not match preview_sha256 digest");
     }
 
+    const paramsMap = validateWritePreviewParams(wp.params);
+    const expectedTarget = reconstructWriteTargetFromTemplate(wp.url_template, paramsMap);
+    if (expectedTarget !== wp.target) {
+      throw new Error("write_preview url_template and params do not reconstruct target");
+    }
+
     return true;
+  }
+
+  async function validateLeaseProposalPreview(proposal) {
+    if (!proposal || typeof proposal !== "object" || Array.isArray(proposal)) {
+      throw new Error("lease proposal must be an object");
+    }
+    const reviewedConstraints = canonicalizeStringMap(
+      proposal.resource_constraints,
+      "reviewed resource_constraints",
+    );
+    if (
+      reviewedConstraints.map.provider !== proposal.provider ||
+      String(reviewedConstraints.map.account || "").toLowerCase() !==
+        String(proposal.account || "").toLowerCase()
+    ) {
+      throw new Error("reviewed lease proposal constraints do not match provider or account");
+    }
+    return validateReviewedWriteProposal(proposal, reviewedConstraints);
   }
 
   async function approveLeaseProposal(opts) {
@@ -2193,6 +2414,7 @@ export function createVaultClient(shell, config) {
     executeInteractiveRead,
     deleteVaultGrant,
     lookupLeaseProposal,
+    validateLeaseProposalPreview,
     approveLeaseProposal,
     listActiveLeases,
     revokeLease,

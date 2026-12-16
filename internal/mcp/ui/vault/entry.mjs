@@ -933,7 +933,7 @@ export function bootstrapVaultBrowserUI(win, doc) {
           "Body SHA-256: " + String(wp.body_sha256 || ""),
           "Target SHA-256: " + String(wp.target_sha256 || ""),
           "Preview SHA-256: " + String(wp.preview_sha256 || ""),
-          "Body Summary: " + String(wp.body_summary || ""),
+          "Body (complete canonical JSON): " + String(wp.canonical_body || ""),
           "Allowed ops: " + ops,
           "Constraints: " + constraints,
           "Max duration: " + String(p.requested_duration_s || 0) + "s",
@@ -1048,6 +1048,18 @@ export function bootstrapVaultBrowserUI(win, doc) {
         const proposal = await client.lookupLeaseProposal({ pairingRef });
         if (reqSeq !== leaseLookupSeq) {
           return;
+        }
+        const hasWriteField =
+          (proposal && proposal.write_preview !== undefined && proposal.write_preview !== null) ||
+          (proposal &&
+            proposal.resource_constraints &&
+            typeof proposal.resource_constraints === "object" &&
+            Object.keys(proposal.resource_constraints).some((k) => k.startsWith("write_")));
+        if (hasWriteField) {
+          await client.validateLeaseProposalPreview(proposal);
+          if (reqSeq !== leaseLookupSeq) {
+            return;
+          }
         }
         if (readInputValue(doc, "lease-pairing-ref-input").trim() !== pairingRef) {
           return;

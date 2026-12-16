@@ -21,7 +21,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/automagik-si/workit/internal/grantseal"
 )
@@ -76,8 +75,9 @@ const (
 	leaseConstraintWritePreviewSHA256 = "write_preview_sha256"
 	leaseParamSpreadsheetID           = "spreadsheetId"
 	leaseWritePreviewDigestDomain     = "workit/lease-write-preview/v1"
-	maxLeaseWriteBodySummaryBytes     = 2048
-	leaseWriteSummaryTruncatedSuffix  = "... (truncated)"
+	leaseMaxWriteBodyBytes            = 64 * 1024
+	leaseMaxRAMWriteBodyBytes         = 16 * 1024 * 1024
+	leaseJSONRPCVersion               = "2.0"
 )
 
 var (
@@ -180,7 +180,7 @@ type leaseProposalWriteBinding struct {
 	targetSHA256   [sha256.Size]byte
 	bodySHA256     [sha256.Size]byte
 	previewSHA256  [sha256.Size]byte
-	bodySummary    string
+	canonicalBody  []byte
 }
 
 func (wb *leaseProposalWriteBinding) clone() *leaseProposalWriteBinding {
@@ -191,6 +191,7 @@ func (wb *leaseProposalWriteBinding) clone() *leaseProposalWriteBinding {
 	cp := *wb
 	cp.params = cloneStringMap(wb.params)
 	cp.requiredScopes = cloneStringSlice(wb.requiredScopes)
+	cp.canonicalBody = bytes.Clone(wb.canonicalBody)
 
 	return &cp
 }
@@ -204,13 +205,14 @@ func (wb *leaseProposalWriteBinding) wipe() {
 	clear(wb.bodySHA256[:])
 	clear(wb.previewSHA256[:])
 	clear(wb.params)
+	clear(wb.canonicalBody)
 	wb.op = ""
 	wb.service = ""
 	wb.httpMethod = ""
 	wb.urlTemplate = ""
 	wb.finalURL = ""
 	wb.targetDisplay = ""
-	wb.bodySummary = ""
+	wb.canonicalBody = nil
 	wb.params = nil
 	wb.requiredScopes = nil
 	wb.bodyBytes = 0
@@ -254,7 +256,7 @@ func (wb *leaseProposalWriteBinding) toHTTPPreview() *leaseWritePreviewHTTP {
 		TargetSHA256:   hex.EncodeToString(wb.targetSHA256[:]),
 		BodySHA256:     hex.EncodeToString(wb.bodySHA256[:]),
 		PreviewSHA256:  hex.EncodeToString(wb.previewSHA256[:]),
-		BodySummary:    wb.bodySummary,
+		CanonicalBody:  string(wb.canonicalBody),
 	}
 }
 
@@ -329,6 +331,14 @@ func (p *leaseProposal) writePreviewHTTP() *leaseWritePreviewHTTP {
 	}
 
 	return p.writeBinding.toHTTPPreview()
+}
+
+func (p *leaseProposal) writeBodyBytes() int64 {
+	if p == nil || p.writeBinding == nil {
+		return 0
+	}
+
+	return int64(len(p.writeBinding.canonicalBody))
 }
 
 func (p *leaseProposal) wipe() {
@@ -555,10 +565,11 @@ type leaseManager struct {
 	readOnly     bool
 	nowFn        func() time.Time
 
-	mu                 sync.Mutex
-	closed             bool
-	nextSeq            uint64
-	proposalsByRef     map[string]*leaseProposal
+	mu                    sync.Mutex
+	closed                bool
+	nextSeq               uint64
+	pendingWriteBodyBytes int64
+	proposalsByRef        map[string]*leaseProposal
 	proposalByFamily   map[string]string // familyID -> refHashHex
 	activatingByFamily map[string]*inFlightLeaseActivation
 	offersByID         map[string]*ephemeralLeaseOffer
@@ -696,9 +707,10 @@ func (m *leaseManager) Close() {
 	m.closed = true
 
 	for refHash, prop := range m.proposalsByRef {
-		prop.wipe()
-		delete(m.proposalsByRef, refHash)
+		m.deleteProposalLocked(refHash, prop)
 	}
+
+	m.pendingWriteBodyBytes = 0
 
 	clear(m.proposalByFamily)
 	clear(m.activatingByFamily)
@@ -783,15 +795,27 @@ func (m *leaseManager) Sweep(now time.Time) {
 	}
 }
 
+func (m *leaseManager) deleteProposalLocked(refHash string, prop *leaseProposal) {
+	if prop != nil {
+		m.pendingWriteBodyBytes -= prop.writeBodyBytes()
+		if m.pendingWriteBodyBytes < 0 {
+			m.pendingWriteBodyBytes = 0
+		}
+
+		if m.proposalByFamily[prop.sid] == refHash {
+			delete(m.proposalByFamily, prop.sid)
+		}
+
+		prop.wipe()
+	}
+
+	delete(m.proposalsByRef, refHash)
+}
+
 func (m *leaseManager) pruneLocked(now time.Time) []LeaseEventInput {
 	for refHash, prop := range m.proposalsByRef {
 		if !prop.activating && !now.Before(prop.expiresAt) {
-			if m.proposalByFamily[prop.sid] == refHash {
-				delete(m.proposalByFamily, prop.sid)
-			}
-
-			prop.wipe()
-			delete(m.proposalsByRef, refHash)
+			m.deleteProposalLocked(refHash, prop)
 		}
 	}
 
@@ -1131,8 +1155,21 @@ func (m *leaseManager) CreateProposal(
 		return nil, "", errLeaseCapacityExceeded
 	}
 
+	propWriteBodyBytes := prop.writeBodyBytes()
+	if propWriteBodyBytes > 0 && m.pendingWriteBodyBytes+propWriteBodyBytes > leaseMaxRAMWriteBodyBytes {
+		m.mu.Unlock()
+		prop.wipe()
+
+		for _, ev := range expiredEvents {
+			m.recordBestEffortAudit(ev)
+		}
+
+		return nil, "", errLeaseCapacityExceeded
+	}
+
 	m.proposalsByRef[refHashHex] = prop
 	m.proposalByFamily[claims.SessionID] = refHashHex
+	m.pendingWriteBodyBytes += propWriteBodyBytes
 	snapshot := cloneLeaseProposal(prop)
 	m.mu.Unlock()
 
@@ -1530,6 +1567,24 @@ func (m *leaseManager) validateWriteProposalInput(
 		return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: %s", errLeaseProposalInvalid, msg)
 	}
 
+	if len(prepared.compactedBody) > leaseMaxWriteBodyBytes {
+		return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: delegated lease write body exceeds 64 KiB complete-review limit", errLeaseProposalInvalid)
+	}
+
+	mcpReqBytes, envErr := estimateCompactApplyMCPRequestBytes(
+		prepared.op.ID,
+		prepared.validatedArgs,
+		prepared.compactedBody,
+		normAccount,
+	)
+	if envErr != nil {
+		return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: estimate apply request size: %w", errLeaseProposalInvalid, envErr)
+	}
+
+	if mcpReqBytes > maxMCPRequestBodySize {
+		return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: matching workit_apply MCP request exceeds 1 MiB request limit", errLeaseProposalInvalid)
+	}
+
 	if len(in.AllowedOps) != 1 || in.AllowedOps[0] != prepared.op.ID {
 		return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: allowed_ops must contain only the single matching write_request.op %q", errLeaseProposalInvalid, prepared.op.ID)
 	}
@@ -1586,10 +1641,57 @@ func (m *leaseManager) validateWriteProposalInput(
 		targetSHA256:   targetSHA256,
 		bodySHA256:     bodySHA256,
 		previewSHA256:  previewSHA256,
-		bodySummary:    buildSanitizedBodySummary(prepared.compactedBody),
+		canonicalBody:  bytes.Clone(prepared.compactedBody),
 	}
 
 	return normAccount, []string{prepared.op.ID}, constraints, time.Duration(durationSec) * time.Second, 1, writeBinding, nil
+}
+
+func estimateCompactApplyMCPRequestBytes(
+	opID string,
+	validatedParams map[string]string,
+	compactedBody []byte,
+	normAccount string,
+) (int, error) {
+	applyArgs := struct {
+		Op      string            `json:"op"`
+		Args    map[string]string `json:"args,omitempty"`
+		Body    json.RawMessage   `json:"body"`
+		Account string            `json:"account,omitempty"`
+		DryRun  bool              `json:"dry_run"`
+	}{
+		Op:      opID,
+		Args:    validatedParams,
+		Body:    json.RawMessage(compactedBody),
+		Account: normAccount,
+		DryRun:  false,
+	}
+
+	req := struct {
+		JSONRPC string `json:"jsonrpc"`
+		ID      int    `json:"id"`
+		Method  string `json:"method"`
+		Params  struct {
+			Name      string `json:"name"`
+			Arguments any    `json:"arguments"`
+		} `json:"params"`
+	}{
+		JSONRPC: leaseJSONRPCVersion,
+		ID:      1,
+		Method:  "tools/call",
+	}
+	req.Params.Name = toolNameWorkitApply
+	req.Params.Arguments = applyArgs
+
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+
+	if err := enc.Encode(req); err != nil {
+		return 0, fmt.Errorf("encode compact apply mcp envelope: %w", err)
+	}
+
+	return len(bytes.TrimSuffix(buf.Bytes(), []byte("\n"))), nil
 }
 
 func computeLeaseWriteHashes(
@@ -1615,25 +1717,6 @@ func computeLeaseWriteHashes(
 	previewSHA := sha256.Sum256(framed)
 
 	return targetSHA, bodySHA, previewSHA, nil
-}
-
-func buildSanitizedBodySummary(compacted []byte) string {
-	s := strings.ToValidUTF8(string(compacted), "\uFFFD")
-	if len(s) <= maxLeaseWriteBodySummaryBytes {
-		return s
-	}
-
-	limit := maxLeaseWriteBodySummaryBytes - len(leaseWriteSummaryTruncatedSuffix)
-	if limit <= 0 {
-		return leaseWriteSummaryTruncatedSuffix
-	}
-
-	cut := limit
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-
-	return s[:cut] + leaseWriteSummaryTruncatedSuffix
 }
 
 func buildLeaseWriteDisclosureSummary(
@@ -3068,13 +3151,7 @@ func (m *leaseManager) consumeProposalAndOffer(
 
 	// Atomically consume the pairing proposal ONCE and retain an activation reservation
 	// for prop.sid until publication or error release.
-	delete(m.proposalsByRef, refHashHex)
-
-	if m.proposalByFamily[prop.sid] == refHashHex {
-		delete(m.proposalByFamily, prop.sid)
-	}
-
-	prop.wipe()
+	m.deleteProposalLocked(refHashHex, prop)
 
 	// Wipe any other pending offers referencing the consumed proposal.
 	for otherID, otherOffer := range m.offersByID {
@@ -3400,12 +3477,7 @@ func (m *leaseManager) revokeMatching(
 
 	for refHash, prop := range m.proposalsByRef {
 		if match(prop.tenant, prop.sid, nil, nil, prop.provider, prop.account) {
-			if m.proposalByFamily[prop.sid] == refHash {
-				delete(m.proposalByFamily, prop.sid)
-			}
-
-			prop.wipe()
-			delete(m.proposalsByRef, refHash)
+			m.deleteProposalLocked(refHash, prop)
 		}
 	}
 

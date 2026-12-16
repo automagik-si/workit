@@ -5171,13 +5171,14 @@ test("Phase 2B-8: real vault.js IIFE renders textContent-only single-write appro
   const writePreview = {
     op,
     http_method: httpMethod,
+    url_template: "https://docs.googleapis.com/v1/documents/{documentId}:batchUpdate",
     target,
     params: { documentId: "doc-2b8-1" },
     body_bytes: bodyBytes.length,
     body_sha256: bodyShaHex,
     target_sha256: targetShaHex,
     preview_sha256: previewShaHex,
-    body_summary: JSON.stringify(bodyObj),
+    canonical_body: JSON.stringify(bodyObj),
   };
 
   const qBytes = vault.marshalOperationProposal({
@@ -5428,6 +5429,7 @@ test("Phase 2B-8: real vault.js IIFE renders textContent-only single-write appro
   assert.equal(text.includes("Body SHA-256: " + bodyShaHex), true);
   assert.equal(text.includes("Target SHA-256: " + targetShaHex), true);
   assert.equal(text.includes("Preview SHA-256: " + previewShaHex), true);
+  assert.equal(text.includes("Body (complete canonical JSON): " + JSON.stringify(bodyObj)), true);
   assert.equal(text.includes("<img src=x onerror=alert(1)><script>evil()</script>"), true, "XSS payload rendered literally via textContent only");
   assert.equal(text.includes("EXPLICIT ONE-WRITE APPROVAL ONLY"), true);
 
@@ -5563,13 +5565,14 @@ test("Phase 2B-8: approveLeaseProposal fails closed BEFORE opening W on tampered
   const baseWritePreview = {
     op,
     http_method: httpMethod,
+    url_template: "https://docs.googleapis.com/v1/documents",
     target,
     params: {},
     body_bytes: bodyBytes.length,
     body_sha256: bodyShaHex,
     target_sha256: targetShaHex,
     preview_sha256: previewShaHex,
-    body_summary: '{"title":"Immutable Title"}',
+    canonical_body: '{"title":"Immutable Title"}',
   };
 
   function makeReviewedProposal(overrides = {}) {
@@ -5785,10 +5788,18 @@ test("Phase 2B-8: approveLeaseProposal fails closed BEFORE opening W on tampered
       errRe: /target does not match target_sha256/,
     },
     {
-      name: "tampered body_sha256 breaks preview_sha256",
+      name: "tampered body_sha256 breaks canonical_body check",
       proposal: makeReviewedProposal({
         write_preview: Object.assign({}, baseWritePreview, { body_sha256: fakeHash }),
         resource_constraints: Object.assign({}, baseWriteConstraints, { write_body_sha256: fakeHash }),
+      }),
+      errRe: /canonical_body does not match body_sha256/,
+    },
+    {
+      name: "tampered preview_sha256 matching constraints still fails preview recomputation",
+      proposal: makeReviewedProposal({
+        write_preview: Object.assign({}, baseWritePreview, { preview_sha256: fakeHash }),
+        resource_constraints: Object.assign({}, baseWriteConstraints, { write_preview_sha256: fakeHash }),
       }),
       errRe: /does not match preview_sha256/,
     },
@@ -5868,4 +5879,624 @@ test("Phase 2B-8: approveLeaseProposal fails closed BEFORE opening W on tampered
     /allowed_ops mismatch/,
   );
   assert.equal(approveCount, 0, "post-offer tampering must send ZERO /leases/v1/approve calls");
+});
+
+test("Phase 2B-8 R1: Go-parity 2079-byte Sheets multi-row fixture renders untruncated and all display tampering fails closed before W", async () => {
+  const { window, document, elements } = makeTemplateDOM();
+  const code = readFileSync(bundlePath, "utf8");
+  const nodeCrypto = await import("node:crypto");
+  const vecs = JSON.parse(readFileSync(vectorsPath, "utf8"));
+  const vCase = vecs.cases[1];
+  const signerIdBytes = fromHex(vCase.signer_id_hex);
+  const signerSeed = fromHex(vCase.signer_seed_hex);
+  const pkcs8Prefix = Buffer.from("302e020100300506032b657004220420", "hex");
+  const signerPriv = nodeCrypto.createPrivateKey({
+    key: Buffer.concat([pkcs8Prefix, Buffer.from(signerSeed)]),
+    format: "der",
+    type: "pkcs8",
+  });
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const vaultIdBytes = new Uint8Array(16).fill(0x71);
+  const grantIdBytes = new Uint8Array(16).fill(0x72);
+  const credBytes = new Uint8Array(16).fill(0x73);
+  const credId = vault.encodeBase64URL(credBytes);
+  const prfInput = new Uint8Array(32).fill(0x74);
+  const prfOut = new Uint8Array(32).fill(0x75);
+  const salt = new Uint8Array(32).fill(0x76);
+  const seedSalt = new Uint8Array(32).fill(0x77);
+  const vmk = new Uint8Array(32).fill(0x78);
+
+  const kp = await vault.generateXWingKeyPair();
+  const guestKP = await vault.generateXWingKeyPair();
+  const vBytes = vault.buildVaultContextV({
+    environment: "production",
+    resourceURL: "https://workit.automagik.si",
+    issuer: "https://id.automagik.si",
+    subject: "user-lease-2b8-r1",
+    rpId: "automagik.si",
+    vaultId: vaultIdBytes,
+    epoch: 1n,
+    vaultPublicKey: kp.publicKey,
+  });
+  const pkSlot = { kind: "passkey", slotId: credBytes, prfInput, salt, wrappedVMK: null };
+  pkSlot.wrappedVMK = await vault.wrapVMK(vBytes, pkSlot, prfOut, vmk);
+  const wrappedSeed = await vault.wrapSeed(vBytes, seedSalt, vmk, kp.seed);
+
+  const account = "lease-write-r1@example.test";
+  const signedGrant = await makePinnedSignedVaultGrant({
+    environment: "production",
+    resourceURL: "https://workit.automagik.si",
+    issuer: "https://id.automagik.si",
+    subject: "user-lease-2b8-r1",
+    vaultIdBytes,
+    epoch: 1,
+    grantIdBytes,
+    generation: 1,
+    provider: "google",
+    account,
+    recipientPk: kp.publicKey,
+    issuedAt: nowSec - 60,
+    expiresAt: nowSec + 86400,
+    state: "current",
+    revision: 1,
+  });
+
+  const op = "sheets.spreadsheets.values.update";
+  const httpMethod = "PUT";
+  const urlTemplate = "https://sheets.googleapis.com/v4/spreadsheets/{spreadsheetId}/values/{range}";
+  const params = {
+    spreadsheetId: "sheet-r1-01",
+    range: "Sheet1!A1:A2",
+    valueInputOption: "RAW",
+  };
+  // Exact Go url.PathEscape("Sheet1!A1:A2") === "Sheet1%21A1:A2" and url.Values.Encode() === "valueInputOption=RAW".
+  const target = "sheets.googleapis.com/v4/spreadsheets/sheet-r1-01/values/Sheet1%21A1:A2?valueInputOption=RAW";
+  const fullURL = "https://" + target;
+  const deadline = nowSec + 600;
+  const offerExpiry = nowSec + 55;
+  const bootId = new Uint8Array(16).fill(0x7c);
+  const challenge = new Uint8Array(32).fill(0x7d);
+
+  function buildSheetsFixture(month, fillByte) {
+    const bodyStr = JSON.stringify({ values: [["q".repeat(2050)], [month]] });
+    const bodyBytes = vault.utf8Bytes(bodyStr);
+    assert.equal(bodyBytes.length, 2079, "2079-byte multi-row Sheets fixture must be exact");
+    const bodyShaBytes = vault.sha256Digest(bodyBytes);
+    const bodyShaHex = toHex(bodyShaBytes);
+    const targetShaHex = toHex(vault.sha256Digest(vault.utf8Bytes(httpMethod + " " + fullURL)));
+    const previewShaHex = toHex(
+      vault.sha256Digest(
+        vault.encodeFields(
+          vault.utf8Bytes("workit/lease-write-preview/v1"),
+          vault.utf8Bytes("google"),
+          vault.utf8Bytes(account),
+          vault.utf8Bytes(op),
+          vault.utf8Bytes(httpMethod),
+          vault.utf8Bytes(fullURL),
+          bodyShaBytes,
+        ),
+      ),
+    );
+    const pairingRef = vault.encodeBase64URL(new Uint8Array(32).fill(fillByte));
+    const proposalDigestBytes = vault.sha256Digest(vault.utf8Bytes("sheets-r1-" + month));
+    const proposalDigest = vault.encodeBase64URL(proposalDigestBytes);
+    const sid = vault.encodeBase64URL(new Uint8Array(16).fill(fillByte + 1));
+    const offerId = vault.encodeBase64URL(new Uint8Array(32).fill(fillByte + 2));
+    const constraints = {
+      account,
+      provider: "google",
+      write_body_sha256: bodyShaHex,
+      write_op: op,
+      write_preview_sha256: previewShaHex,
+      write_target_sha256: targetShaHex,
+    };
+    const writePreview = {
+      op,
+      http_method: httpMethod,
+      url_template: urlTemplate,
+      target,
+      params: Object.assign({}, params),
+      body_bytes: bodyBytes.length,
+      body_sha256: bodyShaHex,
+      target_sha256: targetShaHex,
+      preview_sha256: previewShaHex,
+      canonical_body: bodyStr,
+    };
+    const proposal = {
+      pairing_ref: pairingRef,
+      proposal_digest: proposalDigest,
+      client_id: "broker-client-r1-" + month,
+      sid,
+      provider: "google",
+      account,
+      allowed_ops: [op],
+      resource_constraints: constraints,
+      requested_duration_s: 600,
+      max_calls: 1,
+      data_categories: ["Explicit single Google Workspace write: " + op + " (PUT)"],
+      disclosure_summary: "Explicit one-write approval only (max 1 call). App op constraints may be narrower than provider OAuth permissions.",
+      write_preview: writePreview,
+      expires_at: new Date((nowSec + 300) * 1000).toISOString(),
+      max_expires_at: new Date(deadline * 1000).toISOString(),
+      grant: signedGrant.grantRow,
+    };
+    const qBytes = vault.marshalOperationProposal({
+      action: "lease_approve",
+      clientId: proposal.client_id,
+      sid,
+      allowedOps: [op],
+      resourceConstraints: constraints,
+      maxCalls: 1n,
+      deadline: BigInt(deadline),
+      requestHash: proposalDigestBytes,
+    });
+    const tBytes = vault.marshalGuestOfferTranscript({
+      bindingBytes: signedGrant.outerB,
+      blobDigest: signedGrant.blobDigest,
+      proposalBytes: qBytes,
+      bootId,
+      challenge,
+      guestPublicKey: guestKP.publicKey,
+      offerExpiry: BigInt(offerExpiry),
+    });
+    const offerMsg = vault.encodeFields(vault.utf8Bytes("workit/offer/v1"), tBytes);
+    const offerSig = new Uint8Array(nodeCrypto.sign(null, Buffer.from(offerMsg), signerPriv));
+    const offer = {
+      offer_id: offerId,
+      grant_id: signedGrant.grantRow.grant_id,
+      generation: 1,
+      boot_id: vault.encodeBase64URL(bootId),
+      challenge: vault.encodeBase64URL(challenge),
+      guest_public_key: vault.encodeBase64URL(guestKP.publicKey),
+      offer_expiry: offerExpiry,
+      signer_id: vault.encodeBase64URL(signerIdBytes),
+      offer_signature: vault.encodeBase64URL(offerSig),
+      proposal: {
+        action: "lease_approve",
+        client_id: proposal.client_id,
+        sid,
+        allowed_ops: [op],
+        resource_constraints: constraints,
+        max_calls: 1,
+        deadline,
+        request_hash: proposalDigest,
+      },
+    };
+    return { pairingRef, proposal, offer, tBytes, bodyStr, bodyShaHex, previewShaHex };
+  }
+
+  const jan = buildSheetsFixture("January", 0x81);
+  const oct = buildSheetsFixture("October", 0x91);
+  assert.notEqual(jan.bodyShaHex, oct.bodyShaHex);
+  assert.notEqual(jan.previewShaHex, oct.previewShaHex);
+
+  const badLookupRef = vault.encodeBase64URL(new Uint8Array(32).fill(0xa1));
+  const badLookupProposal = Object.assign({}, jan.proposal, {
+    pairing_ref: badLookupRef,
+    write_preview: Object.assign({}, jan.proposal.write_preview, {
+      canonical_body: oct.bodyStr, // 1-row mismatch against jan's body_sha256!
+    }),
+  });
+
+  const proposalsByRef = new Map([
+    [jan.pairingRef, jan.proposal],
+    [oct.pairingRef, oct.proposal],
+    [badLookupRef, badLookupProposal],
+  ]);
+  const offersByRef = new Map([
+    [jan.pairingRef, jan.offer],
+    [oct.pairingRef, oct.offer],
+  ]);
+
+  let permitSeq = 0;
+  let iifeCeremonies = 0;
+  let iifeOffers = 0;
+  const iifeApproves = [];
+
+  window.fetch = async (url, init) => {
+    const method = (init && init.method) || "GET";
+    if (url === "/vault/v1/session") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          authenticated: true,
+          subject: "user-lease-2b8-r1",
+          csrf_token: "csrf-2b8-r1",
+          scopes: ["workit:read", "workit:write"],
+        }),
+      };
+    }
+    if (url === "/vault/v1/manifest") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          environment: "production",
+          resource_url: "https://workit.automagik.si",
+          issuer: "https://id.automagik.si",
+          subject: "user-lease-2b8-r1",
+          rp_id: "automagik.si",
+          has_vault: true,
+          delegated_leases_enabled: true,
+          vault: {
+            vault_id: vault.encodeBase64URL(vaultIdBytes),
+            epoch: 1,
+            revision: 1,
+            slots: [{ kind: "passkey", slot_id: credId, epoch: 1, prf_input: vault.encodeBase64URL(prfInput) }],
+          },
+          credentials: [{ credential_id: credId, active: true }],
+          grants: [signedGrant.grantRow],
+        }),
+      };
+    }
+    if (url === "/vault/v1/challenge") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          challenge_id: vault.encodeBase64URL(new Uint8Array(32).fill(5)),
+          challenge: vault.encodeBase64URL(new Uint8Array(32).fill(6)),
+          rp_id: "automagik.si",
+        }),
+      };
+    }
+    if (url === "/vault/v1/verify") {
+      permitSeq += 1;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          permit_id: vault.encodeBase64URL(new Uint8Array(32).fill(80 + permitSeq)),
+        }),
+      };
+    }
+    if (url === "/vault/v1/unlock") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          vault_id: vault.encodeBase64URL(vaultIdBytes),
+          epoch: 1,
+          revision: 1,
+          recipient_pk: vault.encodeBase64URL(kp.publicKey),
+          seed_salt: vault.encodeBase64URL(seedSalt),
+          wrapped_seed: vault.encodeBase64URL(wrappedSeed),
+          slots: [
+            {
+              kind: "passkey",
+              slot_id: credId,
+              epoch: 1,
+              prf_input: vault.encodeBase64URL(prfInput),
+              salt: vault.encodeBase64URL(salt),
+              wrapped_vmk: vault.encodeBase64URL(pkSlot.wrappedVMK),
+            },
+          ],
+          grants: [signedGrant.grantRow],
+        }),
+      };
+    }
+    if (url === "/leases/v1/proposals/lookup" && method === "POST") {
+      const req = JSON.parse(init.body);
+      const found = proposalsByRef.get(req.pairing_ref);
+      return { ok: true, status: 200, json: async () => found };
+    }
+    if (url === "/leases/v1/proposals/offer" && method === "POST") {
+      iifeOffers += 1;
+      const req = JSON.parse(init.body);
+      return { ok: true, status: 200, json: async () => offersByRef.get(req.pairing_ref) };
+    }
+    if (url === "/leases/v1/approve" && method === "POST") {
+      const req = JSON.parse(init.body);
+      iifeApproves.push(req);
+      return { ok: true, status: 201, json: async () => ({ lease_id: "lease-r1-" + String(iifeApproves.length) }) };
+    }
+    if (url === "/leases/v1" && method === "GET") {
+      return { ok: true, status: 200, json: async () => ({ leases: [] }) };
+    }
+    throw new Error("unexpected fetch " + method + " " + url);
+  };
+  window.navigator = {
+    credentials: {
+      get: async () => {
+        iifeCeremonies += 1;
+        return {
+          rawId: credBytes.buffer,
+          response: {
+            clientDataJSON: vault.utf8Bytes("{}").buffer,
+            authenticatorData: new Uint8Array(37).buffer,
+            signature: new Uint8Array(64).buffer,
+          },
+          getClientExtensionResults: () => ({ prf: { results: { first: prfOut.buffer } } }),
+        };
+      },
+    },
+  };
+  window.setTimeout = () => 1;
+  window.clearTimeout = () => {};
+
+  const sandbox = {
+    window,
+    document,
+    crypto: globalThis.crypto,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+    DataView,
+    BigInt,
+    btoa,
+    atob,
+    Buffer,
+    URL,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+  };
+  vm.runInNewContext(code, sandbox);
+
+  await waitForCondition(
+    () => elements.get("vault-meta").textContent === "Vault epoch 1 (rev 1)",
+    "R1 bootstrap loaded",
+    elements,
+  );
+
+  const refInput = elements.get("lease-pairing-ref-input");
+  const summaryEl = elements.get("lease-proposal-summary");
+  const confirmBox = elements.get("lease-approve-confirm");
+  const errorEl = elements.get("vault-error");
+
+  // 1. Lookup January -> complete untruncated 2,079-byte body including "January" MUST be visible!
+  refInput.value = jan.pairingRef;
+  elements.get("lease-lookup-btn").click();
+  await waitForCondition(
+    () => summaryEl.textContent.includes('"January"'),
+    "January untruncated body rendered",
+    elements,
+  );
+  assert.equal(summaryEl.textContent.includes("Body Size: 2079 bytes"), true);
+  assert.equal(summaryEl.textContent.includes("Body (complete canonical JSON): " + jan.bodyStr), true);
+  assert.equal(summaryEl.textContent.includes('"October"'), false);
+
+  // Approve January and verify distinct guest frame opens under January Q.
+  confirmBox.checked = true;
+  elements.get("lease-approve-btn").click();
+  await waitForCondition(() => iifeApproves.length === 1, "January lease approved", elements);
+  const janDek = await vault.openKey32(
+    guestKP.seed,
+    vault.decodeBase64URL(iifeApproves[0].guest_frame),
+    vault.PURPOSE_GUEST_USE,
+    jan.tBytes,
+  );
+  assert.equal(toHex(janDek), toHex(signedGrant.dek));
+
+  // 2. Lookup October -> complete untruncated 2,079-byte body including "October" MUST be visible!
+  refInput.value = oct.pairingRef;
+  elements.get("lease-lookup-btn").click();
+  await waitForCondition(
+    () => summaryEl.textContent.includes('"October"'),
+    "October untruncated body rendered",
+    elements,
+  );
+  assert.equal(summaryEl.textContent.includes("Body Size: 2079 bytes"), true);
+  assert.equal(summaryEl.textContent.includes("Body (complete canonical JSON): " + oct.bodyStr), true);
+  assert.equal(summaryEl.textContent.includes('"January"'), false);
+
+  confirmBox.checked = true;
+  elements.get("lease-approve-btn").click();
+  await waitForCondition(() => iifeApproves.length === 2, "October lease approved", elements);
+  const octDek = await vault.openKey32(
+    guestKP.seed,
+    vault.decodeBase64URL(iifeApproves[1].guest_frame),
+    vault.PURPOSE_GUEST_USE,
+    oct.tBytes,
+  );
+  assert.equal(toHex(octDek), toHex(signedGrant.dek));
+
+  // 3. Lookup-time rejection in real vault.js IIFE when server returns inconsistent write_preview!
+  const ceremoniesBeforeBadLookup = iifeCeremonies;
+  const offersBeforeBadLookup = iifeOffers;
+  const approvesBeforeBadLookup = iifeApproves.length;
+  refInput.value = badLookupRef;
+  elements.get("lease-lookup-btn").click();
+  await waitForCondition(
+    () => errorEl.textContent.includes("canonical_body does not match body_sha256"),
+    "inconsistent write_preview rejected at lookup time",
+    elements,
+  );
+  assert.equal(summaryEl.textContent, "", "rejected lookup must leave proposal summary empty");
+  assert.equal(confirmBox.checked, false, "rejected lookup must leave confirm unchecked");
+  // Even if someone forces confirm checked and clicks approve, displayedLeaseProposal is null -> 0 ceremonies/POSTs!
+  confirmBox.checked = true;
+  elements.get("lease-approve-btn").click();
+  await waitForCondition(
+    () => errorEl.textContent.includes("look up a valid lease pairing reference before approving"),
+    "approve refused after rejected lookup",
+    elements,
+  );
+  assert.equal(iifeCeremonies, ceremoniesBeforeBadLookup);
+  assert.equal(iifeOffers, offersBeforeBadLookup);
+  assert.equal(iifeApproves.length, approvesBeforeBadLookup);
+
+  // 4. Exhaustive pre-open display-consistency checks via createVaultClient (0 ceremonies, 0 offers, 0 approves).
+  let directCeremonies = 0;
+  let directOffers = 0;
+  let directApproves = 0;
+  const directShell = vault.createVaultShell({
+    window: makeTemplateDOM().window,
+    document: makeTemplateDOM().document,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    navigator: {
+      credentials: {
+        get: async () => {
+          directCeremonies += 1;
+          return {
+            rawId: credBytes.buffer,
+            response: {
+              clientDataJSON: vault.utf8Bytes("{}").buffer,
+              authenticatorData: new Uint8Array(37).buffer,
+              signature: new Uint8Array(64).buffer,
+            },
+            getClientExtensionResults: () => ({ prf: { results: { first: prfOut.buffer } } }),
+          };
+        },
+      },
+    },
+    fetch: async (url, init) => {
+      const method = (init && init.method) || "GET";
+      if (url === "/leases/v1/proposals/offer" && method === "POST") {
+        directOffers += 1;
+        throw new Error("offer must not be called");
+      }
+      if (url === "/leases/v1/approve" && method === "POST") {
+        directApproves += 1;
+        throw new Error("approve must not be called");
+      }
+      return window.fetch(url, init);
+    },
+  });
+  const directClient = vault.createVaultClient(directShell);
+  await directShell.loadSession();
+  const directManifest = await directClient.loadManifest();
+  await directClient.unlockWithPasskey({ manifest: directManifest });
+  const directGrant = directClient.getUnlockedGrants()[0];
+  const baseDirectCeremonies = directCeremonies;
+
+  // Build an oversized (65,537-byte) self-consistent proposal to verify the 64 KiB cap is enforced client-side too.
+  const overBodyStr = JSON.stringify({ values: [["x".repeat(65537 - 17)]] });
+  const overBodyBytes = vault.utf8Bytes(overBodyStr);
+  assert.equal(overBodyBytes.length, 65537);
+  const overBodyShaBytes = vault.sha256Digest(overBodyBytes);
+  const overBodyShaHex = toHex(overBodyShaBytes);
+  const overPreviewShaHex = toHex(
+    vault.sha256Digest(
+      vault.encodeFields(
+        vault.utf8Bytes("workit/lease-write-preview/v1"),
+        vault.utf8Bytes("google"),
+        vault.utf8Bytes(account),
+        vault.utf8Bytes(op),
+        vault.utf8Bytes(httpMethod),
+        vault.utf8Bytes(fullURL),
+        overBodyShaBytes,
+      ),
+    ),
+  );
+
+  const protoPollutedParams = JSON.parse(
+    '{"spreadsheetId":"sheet-r1-01","range":"Sheet1!A1:A2","valueInputOption":"RAW","__proto__":"evil"}',
+  );
+
+  const tamperCases = [
+    {
+      name: "1-byte altered canonical_body",
+      proposal: Object.assign({}, jan.proposal, {
+        write_preview: Object.assign({}, jan.proposal.write_preview, {
+          canonical_body: jan.bodyStr.replace("January", "Januarz"),
+        }),
+      }),
+      errRe: /canonical_body does not match body_sha256/,
+    },
+    {
+      name: "off-by-1 body_bytes",
+      proposal: Object.assign({}, jan.proposal, {
+        write_preview: Object.assign({}, jan.proposal.write_preview, {
+          body_bytes: 2078,
+        }),
+      }),
+      errRe: /body_bytes does not match canonical_body UTF-8 byte length/,
+    },
+    {
+      name: "forged path param spreadsheetId",
+      proposal: Object.assign({}, jan.proposal, {
+        write_preview: Object.assign({}, jan.proposal.write_preview, {
+          params: Object.assign({}, params, { spreadsheetId: "sheet-forged" }),
+        }),
+      }),
+      errRe: /url_template and params do not reconstruct target/,
+    },
+    {
+      name: "forged query param valueInputOption",
+      proposal: Object.assign({}, jan.proposal, {
+        write_preview: Object.assign({}, jan.proposal.write_preview, {
+          params: Object.assign({}, params, { valueInputOption: "USER_ENTERED" }),
+        }),
+      }),
+      errRe: /url_template and params do not reconstruct target/,
+    },
+    {
+      name: "extra unexpected param",
+      proposal: Object.assign({}, jan.proposal, {
+        write_preview: Object.assign({}, jan.proposal.write_preview, {
+          params: Object.assign({}, params, { extraParam: "1" }),
+        }),
+      }),
+      errRe: /url_template and params do not reconstruct target/,
+    },
+    {
+      name: "missing required path param",
+      proposal: Object.assign({}, jan.proposal, {
+        write_preview: Object.assign({}, jan.proposal.write_preview, {
+          params: { spreadsheetId: "sheet-r1-01", valueInputOption: "RAW" },
+        }),
+      }),
+      errRe: /missing required path parameter/,
+    },
+    {
+      name: "prototype pollution key in params",
+      proposal: Object.assign({}, jan.proposal, {
+        write_preview: Object.assign({}, jan.proposal.write_preview, {
+          params: protoPollutedParams,
+        }),
+      }),
+      errRe: /params contains disallowed key/,
+    },
+    {
+      name: "non-string param value",
+      proposal: Object.assign({}, jan.proposal, {
+        write_preview: Object.assign({}, jan.proposal.write_preview, {
+          params: Object.assign({}, params, { valueInputOption: 123 }),
+        }),
+      }),
+      errRe: /params values must be non-empty strings/,
+    },
+    {
+      name: "altered url_template",
+      proposal: Object.assign({}, jan.proposal, {
+        write_preview: Object.assign({}, jan.proposal.write_preview, {
+          url_template: "https://sheets.googleapis.com/v4/spreadsheets/{spreadsheetId}/other/{range}",
+        }),
+      }),
+      errRe: /url_template and params do not reconstruct target/,
+    },
+    {
+      name: "oversized 65,537-byte canonical_body",
+      proposal: Object.assign({}, jan.proposal, {
+        resource_constraints: Object.assign({}, jan.proposal.resource_constraints, {
+          write_body_sha256: overBodyShaHex,
+          write_preview_sha256: overPreviewShaHex,
+        }),
+        write_preview: Object.assign({}, jan.proposal.write_preview, {
+          canonical_body: overBodyStr,
+          body_bytes: overBodyBytes.length,
+          body_sha256: overBodyShaHex,
+          preview_sha256: overPreviewShaHex,
+        }),
+      }),
+      errRe: /canonical_body exceeds 64 KiB/,
+    },
+  ];
+
+  for (const tc of tamperCases) {
+    await assert.rejects(() => directClient.validateLeaseProposalPreview(tc.proposal), tc.errRe, "lookup validate: " + tc.name);
+    await assert.rejects(
+      () => directClient.approveLeaseProposal({ manifest: directManifest, proposal: tc.proposal, grant: directGrant }),
+      tc.errRe,
+      "approve pre-open: " + tc.name,
+    );
+  }
+  assert.equal(directCeremonies, baseDirectCeremonies, "all display tampering must run ZERO WebAuthn ceremonies");
+  assert.equal(directOffers, 0, "all display tampering must send ZERO offer POSTs");
+  assert.equal(directApproves, 0, "all display tampering must send ZERO approve POSTs");
 });
