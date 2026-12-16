@@ -570,19 +570,19 @@ type leaseManager struct {
 	nextSeq               uint64
 	pendingWriteBodyBytes int64
 	proposalsByRef        map[string]*leaseProposal
-	proposalByFamily   map[string]string // familyID -> refHashHex
-	activatingByFamily map[string]*inFlightLeaseActivation
-	offersByID         map[string]*ephemeralLeaseOffer
-	leasesByFamily     map[string]*activeLease
-	leasesByID         map[string]*activeLease
-	inFlightAct        map[uint64]*inFlightLeaseActivation
-	latestGrantGen     map[leaseGrantGenKey]int64
-	auditCh            chan LeaseEventInput
-	auditStop          chan struct{}
-	auditDone          chan struct{}
-	auditCancel        context.CancelFunc
-	auditDrainTimeout  time.Duration
-	testHookAfterExch  func(ctx context.Context)
+	proposalByFamily      map[string]string // familyID -> refHashHex
+	activatingByFamily    map[string]*inFlightLeaseActivation
+	offersByID            map[string]*ephemeralLeaseOffer
+	leasesByFamily        map[string]*activeLease
+	leasesByID            map[string]*activeLease
+	inFlightAct           map[uint64]*inFlightLeaseActivation
+	latestGrantGen        map[leaseGrantGenKey]int64
+	auditCh               chan LeaseEventInput
+	auditStop             chan struct{}
+	auditDone             chan struct{}
+	auditCancel           context.CancelFunc
+	auditDrainTimeout     time.Duration
+	testHookAfterExch     func(ctx context.Context)
 }
 
 func newLeaseManager(cfg leaseManagerConfig) *leaseManager {

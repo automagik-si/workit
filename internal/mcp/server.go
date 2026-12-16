@@ -47,61 +47,61 @@ var (
 
 // Config configures the Streamable HTTP MCP server and OAuth 2.1 AS/broker.
 type Config struct {
-	Addr                      string
-	BaseURL                   string
-	ResourceURL               string
-	UpstreamIssuer            string
-	UpstreamAuthURL           string
-	UpstreamTokenURL          string
-	UpstreamJWKSURL           string
-	UpstreamClientID          string
-	UpstreamClientSecret      string
-	GoogleClientID            string
-	GoogleClientSecret        string
-	GoogleAuthURL             string
-	GoogleTokenURL            string
-	GoogleUserinfoURL         string
-	GoogleAPIEndpoint         string
-	M365ClientID              string
-	M365TenantID              string
-	M365AuthBaseURL           string
-	M365GraphMeURL            string
-	M365GraphBaseURL          string
-	MasterKey                 []byte
-	TokenStore                ProviderTokenStore
-	GrantUseResolver          GrantUseResolver
-	CustodyPolicy             CustodyPolicy
+	Addr                       string
+	BaseURL                    string
+	ResourceURL                string
+	UpstreamIssuer             string
+	UpstreamAuthURL            string
+	UpstreamTokenURL           string
+	UpstreamJWKSURL            string
+	UpstreamClientID           string
+	UpstreamClientSecret       string
+	GoogleClientID             string
+	GoogleClientSecret         string
+	GoogleAuthURL              string
+	GoogleTokenURL             string
+	GoogleUserinfoURL          string
+	GoogleAPIEndpoint          string
+	M365ClientID               string
+	M365TenantID               string
+	M365AuthBaseURL            string
+	M365GraphMeURL             string
+	M365GraphBaseURL           string
+	MasterKey                  []byte
+	TokenStore                 ProviderTokenStore
+	GrantUseResolver           GrantUseResolver
+	CustodyPolicy              CustodyPolicy
 	EnableClientCustody        bool
 	EnableBrowserVault         bool
 	EnableDelegatedLeases      bool
 	EnableDelegatedLeaseWrites bool
-	VaultRPID                 string
-	UpstreamPasskeyLookupURL  string
-	UpstreamPasskeyCounterURL string
-	Environment               string
-	GuestSignerKey            ed25519.PrivateKey
-	GuestSignerID             []byte
-	GuestTrustSet             map[string]ed25519.PublicKey
-	BootID                    []byte
-	CustodyExchangeTimeout    time.Duration
-	BearerValidator           BearerValidator
-	UpstreamJWKS              *EdDSAJWKSValidator
-	BrokerSigningKey          ed25519.PrivateKey
-	HTTPClient                *http.Client
-	CIMDClient                *http.Client
-	AllowedOrigins            []string
-	ReadOnly                  bool
-	AppName                   string
-	ServerVersion             string
-	SupportEmail              string
-	OperatorName              string
-	SessionTTL                time.Duration
-	HeartbeatInterval         time.Duration
-	GrantPurgeInterval        time.Duration
-	ArtifactDir               string
-	ArtifactMaxTotalBytes     int64
-	RequireEphemeralArtifacts bool
-	Now                       func() time.Time
+	VaultRPID                  string
+	UpstreamPasskeyLookupURL   string
+	UpstreamPasskeyCounterURL  string
+	Environment                string
+	GuestSignerKey             ed25519.PrivateKey
+	GuestSignerID              []byte
+	GuestTrustSet              map[string]ed25519.PublicKey
+	BootID                     []byte
+	CustodyExchangeTimeout     time.Duration
+	BearerValidator            BearerValidator
+	UpstreamJWKS               *EdDSAJWKSValidator
+	BrokerSigningKey           ed25519.PrivateKey
+	HTTPClient                 *http.Client
+	CIMDClient                 *http.Client
+	AllowedOrigins             []string
+	ReadOnly                   bool
+	AppName                    string
+	ServerVersion              string
+	SupportEmail               string
+	OperatorName               string
+	SessionTTL                 time.Duration
+	HeartbeatInterval          time.Duration
+	GrantPurgeInterval         time.Duration
+	ArtifactDir                string
+	ArtifactMaxTotalBytes      int64
+	RequireEphemeralArtifacts  bool
+	Now                        func() time.Time
 }
 
 type mcpSession struct {
