@@ -39,9 +39,9 @@ internal/mcp/lease_store.go:1288:28: unreachable func: MemoryTokenStore.DeleteOA
 internal/mcp/lease_store.go:1302:33: unreachable func: memoryOAuthStateStore.bindLeaseFamily
 internal/mcp/lease_store.go:1318:33: unreachable func: memoryOAuthStateStore.isLeaseFamilyBound
 internal/mcp/lease_store.go:1327:33: unreachable func: memoryOAuthStateStore.deleteFamily
-internal/mcp/server.go:643:18: unreachable func: Server.BrokerJWKSURL
-internal/mcp/server.go:648:18: unreachable func: Server.ListenAndServe
-internal/mcp/server.go:667:18: unreachable func: Server.Shutdown
+internal/mcp/server.go:647:18: unreachable func: Server.BrokerJWKSURL
+internal/mcp/server.go:652:18: unreachable func: Server.ListenAndServe
+internal/mcp/server.go:671:18: unreachable func: Server.Shutdown
 internal/mcp/tokenstore.go:1546:28: unreachable func: MemoryTokenStore.now
 internal/mcp/tokenstore.go:1556:6: unreachable func: NewMemoryTokenStore
 internal/mcp/tokenstore.go:1605:28: unreachable func: MemoryTokenStore.saveOAuthClient

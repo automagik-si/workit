@@ -787,6 +787,7 @@ func (r *toolRegistry) canAccessWriteCatalog(claims TokenClaims) bool {
 
 func (r *toolRegistry) list(profile string) []mcpToolDefinition {
 	includeWrites := r.writeCatalog != nil && !r.readOnly && r.providerConfigured(ProviderGoogle)
+	includeLeaseWrites := r.leases != nil && r.leases.writesEnabled() && !r.readOnly
 	out := make([]mcpToolDefinition, 0, len(r.defs))
 
 	for _, def := range r.defs {
@@ -802,8 +803,11 @@ func (r *toolRegistry) list(profile string) []mcpToolDefinition {
 			continue
 		}
 
-		if def.Name == "workit_describe" {
+		switch def.Name {
+		case toolNameWorkitDescribe:
 			def = workitDescribeToolDefinition(includeWrites)
+		case toolNameWorkitLeaseRequest:
+			def = workitLeaseRequestToolDefinition(includeLeaseWrites)
 		}
 
 		out = append(out, def)
@@ -815,6 +819,7 @@ func (r *toolRegistry) list(profile string) []mcpToolDefinition {
 func (r *toolRegistry) listForClaims(profile string, claims TokenClaims) []mcpToolDefinition {
 	canWrite := claims.HasScope(scopeWrite)
 	includeWrites := r.canAccessWriteCatalog(claims)
+	includeLeaseWrites := r.leases != nil && r.leases.writesEnabled() && !r.readOnly && canWrite
 	out := make([]mcpToolDefinition, 0, len(r.defs))
 
 	for _, def := range r.defs {
@@ -830,14 +835,77 @@ func (r *toolRegistry) listForClaims(profile string, claims TokenClaims) []mcpTo
 			continue
 		}
 
-		if def.Name == "workit_describe" {
+		switch def.Name {
+		case toolNameWorkitDescribe:
 			def = workitDescribeToolDefinition(includeWrites)
+		case toolNameWorkitLeaseRequest:
+			def = workitLeaseRequestToolDefinition(includeLeaseWrites)
 		}
 
 		out = append(out, def)
 	}
 
 	return out
+}
+
+func workitLeaseRequestToolDefinition(includeWrites bool) mcpToolDefinition {
+	props := map[string]any{
+		"provider": map[string]any{
+			"type":        paramTypeString,
+			"enum":        []string{string(ProviderGoogle), string(ProviderM365)},
+			"description": "Workspace provider for the delegated read-only lease (\"google\" or \"m365\"). Explicit single-write leases allow \"google\" only.",
+		},
+		"account": map[string]any{
+			"type":        paramTypeString,
+			"description": "Single connected workspace account email to scope the lease to.",
+		},
+		"allowed_ops": map[string]any{
+			"type":        "array",
+			"items":       map[string]any{"type": paramTypeString},
+			"description": "Allowlisted read-only compiled catalog op IDs or dedicated read tools permitted by this lease (or the single matching compiled Google write op ID when write_request is set).",
+		},
+		"resource_constraints": map[string]any{
+			"type":                 "object",
+			"additionalProperties": map[string]any{"type": paramTypeString},
+			"description":          "Optional closed-schema resource constraints (label, folder, query, calendar_id, target, max_limit for read-only leases; omitted or provider/account only for single-write leases).",
+		},
+		"duration_s": map[string]any{
+			"type":        paramTypeInteger,
+			"description": "Requested lease duration in seconds (1..3600, default 3600).",
+		},
+		"max_calls": map[string]any{
+			"type":        paramTypeInteger,
+			"description": "Maximum upstream provider read calls allowed on this lease (1..100, default 100; must be omitted or 1 for single-write leases).",
+		},
+	}
+
+	desc := "Request a short-lived (<=1h) read-only delegated lease pairing reference for human approval at /unlock. Metadata-only: returns a pairing reference, never tokens or workspace data."
+	if includeWrites {
+		desc = "Request a short-lived (<=1h) delegated lease pairing reference for human approval at /unlock. Defaults to read-only leases; explicit single-write Google approvals require workit:write, provider=\"google\", max_calls=1, and a compiled write_request bound to exact target and body hashes. Metadata-only: returns a pairing reference, never tokens or workspace data."
+		props["write_request"] = objectSchema(map[string]any{
+			"op": map[string]any{
+				"type":        paramTypeString,
+				"description": "Exact canonical compiled Google Workspace write operation ID (must match allowed_ops[0]).",
+			},
+			"args": map[string]any{
+				"type":        "object",
+				"description": "Optional operation-specific path and query parameters as exact string key-value pairs.",
+			},
+			"body": map[string]any{
+				"type":        "object",
+				"description": "Strict JSON request body matching the operation's closed write schema.",
+			},
+		}, "op", "body")
+	}
+
+	return mcpToolDefinition{
+		Name:        toolNameWorkitLeaseRequest,
+		Description: desc,
+		InputSchema: objectSchema(props, "provider", "account", "allowed_ops"),
+		Annotations: toolAnnotations(true, false, false, false),
+		Requires:    scopeRead,
+		Core:        true,
+	}
 }
 
 func (r *toolRegistry) registerLeaseTools(leases *leaseManager, baseURL string) {
@@ -849,42 +917,7 @@ func (r *toolRegistry) registerLeaseTools(leases *leaseManager, baseURL string) 
 	r.leaseBaseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	leases.setToolRegistry(r)
 
-	r.defs = append(r.defs, mcpToolDefinition{
-		Name:        toolNameWorkitLeaseRequest,
-		Description: "Request a short-lived (<=1h) read-only delegated lease pairing reference for human approval at /unlock. Metadata-only: returns a pairing reference, never tokens or workspace data.",
-		InputSchema: objectSchema(map[string]any{
-			"provider": map[string]any{
-				"type":        paramTypeString,
-				"enum":        []string{string(ProviderGoogle), string(ProviderM365)},
-				"description": "Workspace provider for the delegated read-only lease (\"google\" or \"m365\").",
-			},
-			"account": map[string]any{
-				"type":        paramTypeString,
-				"description": "Single connected workspace account email to scope the lease to.",
-			},
-			"allowed_ops": map[string]any{
-				"type":        "array",
-				"items":       map[string]any{"type": paramTypeString},
-				"description": "Allowlisted read-only compiled catalog op IDs or dedicated read tools permitted by this lease.",
-			},
-			"resource_constraints": map[string]any{
-				"type":                 "object",
-				"additionalProperties": map[string]any{"type": paramTypeString},
-				"description":          "Optional closed-schema resource constraints (label, folder, query, calendar_id, target, max_limit).",
-			},
-			"duration_s": map[string]any{
-				"type":        paramTypeInteger,
-				"description": "Requested lease duration in seconds (1..3600, default 3600).",
-			},
-			"max_calls": map[string]any{
-				"type":        paramTypeInteger,
-				"description": "Maximum upstream provider read calls allowed on this lease (1..100, default 100).",
-			},
-		}, "provider", "account", "allowed_ops"),
-		Annotations: toolAnnotations(true, false, false, false),
-		Requires:    scopeRead,
-		Core:        true,
-	})
+	r.defs = append(r.defs, workitLeaseRequestToolDefinition(leases.writesEnabled() && !r.readOnly))
 
 	r.handlers[toolNameWorkitLeaseRequest] = r.toolLeaseRequest
 }
@@ -894,7 +927,7 @@ func (r *toolRegistry) toolLeaseRequest(ctx context.Context, claims TokenClaims,
 		return nil, errDelegatedLeasesDisabled
 	}
 
-	args, err := decodeStrictLeaseArgs[leaseProposalCreateHTTPRequest](rawArgs)
+	args, err := decodeStrictLeaseProposalCreateRequest(rawArgs)
 	if err != nil {
 		return nil, &safeToolError{
 			payload: map[string]any{
@@ -911,6 +944,7 @@ func (r *toolRegistry) toolLeaseRequest(ctx context.Context, claims TokenClaims,
 		ResourceConstraints: args.ResourceConstraints,
 		DurationSec:         args.DurationS,
 		MaxCalls:            args.MaxCalls,
+		WriteRequest:        args.WriteRequest,
 	})
 	if propErr != nil {
 		code := errCodeLeaseProposalInvalid
@@ -922,6 +956,12 @@ func (r *toolRegistry) toolLeaseRequest(ctx context.Context, claims TokenClaims,
 			code = errCodeLeaseBrokerRequired
 		case errors.Is(propErr, errLeaseFamilyInactive):
 			code = errCodeLeaseFamilyInactive
+		case errors.Is(propErr, errInsufficientScope):
+			code = errCodeInsufficientScope
+		case errors.Is(propErr, errLeaseWriteDisabled):
+			code = errCodeLeaseWritesDisabled
+		case errors.Is(propErr, errLeaseReadOnly):
+			code = errCodeLeaseReadOnly
 		}
 
 		return nil, &safeToolError{
@@ -950,6 +990,7 @@ func (r *toolRegistry) toolLeaseRequest(ctx context.Context, claims TokenClaims,
 		RequestedDurationS:  int64(prop.requestedDuration / time.Second),
 		MaxCalls:            prop.maxCalls,
 		DisclosureSummary:   prop.disclosureSummary,
+		WritePreview:        prop.writePreviewHTTP(),
 	}, nil
 }
 
@@ -963,15 +1004,27 @@ func (r *toolRegistry) listForLeaseBoundFamily(
 	out := make([]mcpToolDefinition, 0, len(allowedTools)+1)
 
 	for _, def := range all {
-		if def.IsWrite {
-			continue
-		}
-
 		if def.Name == toolNameWorkitLeaseRequest {
 			if allowLeaseRequest {
 				out = append(out, def)
 			}
 
+			continue
+		}
+
+		if def.Name == toolNameWorkitApply {
+			if _, ok := allowedTools[toolNameWorkitApply]; ok &&
+				!r.readOnly &&
+				claims.HasScope(scopeWrite) &&
+				r.leases != nil &&
+				r.leases.writesEnabled() {
+				out = append(out, def)
+			}
+
+			continue
+		}
+
+		if def.IsWrite {
 			continue
 		}
 
@@ -1050,6 +1103,10 @@ func (r *toolRegistry) call(
 
 	out, err := handler(withMCPProfile(ctx, profile), claims, rawArgs)
 	if err != nil {
+		if errors.Is(err, errLeaseFamilyInactive) {
+			return mcpToolResult{}, -32001, err
+		}
+
 		var safeErr *safeToolError
 		if errors.As(err, &safeErr) {
 			return marshalSafeToolError(safeErr)

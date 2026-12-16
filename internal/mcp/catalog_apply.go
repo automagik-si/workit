@@ -53,9 +53,117 @@ const (
 	applyErrUpstreamTimeout  = "upstream_timeout"
 	applyErrConfigError      = "provider_not_configured"
 	applyErrAccountError     = "account_unavailable"
+	applyErrPolicyDenied     = "policy_denied"
+	applyErrCallCapExceeded  = "call_cap_exceeded"
 	reconcileReadGuidance    = "Outcome is uncertain; reconcile via workit_read before considering another write."
 	reconcileAppliedGuidance = "Mutation succeeded upstream, but the response could not be read safely; reconcile via workit_read before considering another write."
 )
+
+type leaseBoundFamilyContextKey struct{}
+
+func withLeaseBoundFamily(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	return context.WithValue(ctx, leaseBoundFamilyContextKey{}, true)
+}
+
+func isLeaseBoundFamilyFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+
+	bound, _ := ctx.Value(leaseBoundFamilyContextKey{}).(bool)
+
+	return bound
+}
+
+type preparedCompiledWrite struct {
+	op            *writeOp
+	finalURL      string
+	validatedArgs map[string]string
+	compactedBody []byte
+}
+
+func prepareCompiledWrite(
+	writeCatalog *googleWriteCatalog,
+	opStr string,
+	argsObj map[string]any,
+	bodyObj map[string]any,
+	dryRun *bool,
+) (*preparedCompiledWrite, *safeToolError) {
+	if writeCatalog == nil {
+		return nil, newApplyFailure("", dryRun, 0, outcomeNotSent, applyErrorDetail{
+			Code:    applyErrConfigError,
+			Message: "Write catalog is unavailable.",
+		})
+	}
+
+	op, ok := writeCatalog.lookup(opStr)
+	if !ok || opStr != op.ID {
+		return nil, newApplyFailure("", dryRun, 0, outcomeNotSent, applyErrorDetail{
+			Code:    applyErrUnknownOp,
+			Message: "Unknown compiled write operation; inspect available operations with workit_describe (kind=\"write\").",
+		})
+	}
+
+	if _, polOK := writepolicy.Lookup(op.ID); !polOK {
+		return nil, newApplyFailure("", dryRun, 0, outcomeNotSent, applyErrorDetail{
+			Code:    applyErrUnknownOp,
+			Message: "Unknown compiled write operation; inspect available operations with workit_describe (kind=\"write\").",
+		})
+	}
+
+	if argsObj == nil {
+		argsObj = map[string]any{}
+	}
+
+	pathVals, queryVals, validatedParams, paramErr := validateApplyArgs(op, argsObj)
+	if paramErr != nil {
+		return nil, newApplyFailure(op.ID, dryRun, 0, outcomeNotSent, applyErrorDetail{
+			Code:    errCodeInvalidArguments,
+			Message: paramErr.Error(),
+		})
+	}
+
+	finalURL, urlErr := buildWriteRequestURL(op, pathVals, queryVals)
+	if urlErr != nil {
+		return nil, newApplyFailure(op.ID, dryRun, 0, outcomeNotSent, applyErrorDetail{
+			Code:    errCodeInvalidArguments,
+			Message: urlErr.Error(),
+		})
+	}
+
+	if bodyErr := validateWriteBody(op.BodyValidator, bodyObj); bodyErr != nil {
+		return nil, newApplyFailure(op.ID, dryRun, 0, outcomeNotSent, applyErrorDetail{
+			Code:    errCodeInvalidArguments,
+			Message: bodyErr.Error(),
+		})
+	}
+
+	compactedBody, compactErr := compactStrictJSON(bodyObj)
+	if compactErr != nil {
+		return nil, newApplyFailure(op.ID, dryRun, 0, outcomeNotSent, applyErrorDetail{
+			Code:    errCodeInvalidArguments,
+			Message: "Failed to encode validated request body.",
+		})
+	}
+
+	if len(compactedBody) > maxApplyBodyBytes {
+		return nil, newApplyFailure(op.ID, dryRun, 0, outcomeNotSent, applyErrorDetail{
+			Code:    applyErrBodyTooLarge,
+			Message: "Compacted request body exceeds the 1 MiB limit.",
+		})
+	}
+
+	return &preparedCompiledWrite{
+		op:            op,
+		finalURL:      finalURL,
+		validatedArgs: validatedParams,
+		compactedBody: compactedBody,
+	}, nil
+}
 
 const workitApplyDescription = `Preview (dry_run: true) or execute (dry_run: false) one compiled Google Workspace write operation across Slides, Docs, Sheets, and Tasks.
 Requires workit:write, a non-read-only server, and a confirmed Google OAuth write grant.
@@ -263,6 +371,20 @@ func applyProviderNotConfiguredError() *safeToolError {
 }
 
 func (r *toolRegistry) toolWorkitApply(ctx context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
+	if r.readOnly {
+		return nil, newApplyFailure("", nil, 0, outcomeNotSent, applyErrorDetail{
+			Code:    errCodeLeaseReadOnly,
+			Message: "Server is running in read-only mode; writes are disabled.",
+		})
+	}
+
+	if !claims.HasScope(scopeWrite) {
+		return nil, newApplyFailure("", nil, 0, outcomeNotSent, applyErrorDetail{
+			Code:    errCodeInsufficientScope,
+			Message: "workit:write scope is required for write operations.",
+		})
+	}
+
 	if r.writeCatalog == nil {
 		return nil, newApplyFailure("", nil, 0, outcomeNotSent, applyErrorDetail{
 			Code:    applyErrConfigError,
@@ -281,51 +403,18 @@ func (r *toolRegistry) toolWorkitApply(ctx context.Context, claims TokenClaims, 
 
 	dryRun := env.dryRun
 
-	op, ok := r.writeCatalog.lookup(env.op)
-	if !ok || env.op != op.ID {
-		return nil, newApplyFailure("", &dryRun, 0, outcomeNotSent, applyErrorDetail{
-			Code:    applyErrUnknownOp,
-			Message: "Unknown compiled write operation; inspect available operations with workit_describe (kind=\"write\").",
-		})
+	prepared, prepErr := prepareCompiledWrite(r.writeCatalog, env.op, env.args, env.body, &dryRun)
+	if prepErr != nil {
+		return nil, prepErr
 	}
 
-	pathVals, queryVals, validatedParams, paramErr := validateApplyArgs(op, env.args)
-	if paramErr != nil {
-		return nil, newApplyFailure(op.ID, &dryRun, 0, outcomeNotSent, applyErrorDetail{
-			Code:    errCodeInvalidArguments,
-			Message: paramErr.Error(),
-		})
+	if isLeaseBoundFamilyFromContext(ctx) {
+		return r.executeLeaseBoundWorkitApply(ctx, claims, env, prepared)
 	}
 
-	finalURL, urlErr := buildWriteRequestURL(op, pathVals, queryVals)
-	if urlErr != nil {
-		return nil, newApplyFailure(op.ID, &dryRun, 0, outcomeNotSent, applyErrorDetail{
-			Code:    errCodeInvalidArguments,
-			Message: urlErr.Error(),
-		})
-	}
-
-	if bodyErr := validateWriteBody(op.BodyValidator, env.body); bodyErr != nil {
-		return nil, newApplyFailure(op.ID, &dryRun, 0, outcomeNotSent, applyErrorDetail{
-			Code:    errCodeInvalidArguments,
-			Message: bodyErr.Error(),
-		})
-	}
-
-	compactedBody, compactErr := compactStrictJSON(env.body)
-	if compactErr != nil {
-		return nil, newApplyFailure(op.ID, &dryRun, 0, outcomeNotSent, applyErrorDetail{
-			Code:    errCodeInvalidArguments,
-			Message: "Failed to encode validated request body.",
-		})
-	}
-
-	if len(compactedBody) > maxApplyBodyBytes {
-		return nil, newApplyFailure(op.ID, &dryRun, 0, outcomeNotSent, applyErrorDetail{
-			Code:    applyErrBodyTooLarge,
-			Message: "Compacted request body exceeds the 1 MiB limit.",
-		})
-	}
+	op := prepared.op
+	validatedParams := prepared.validatedArgs
+	compactedBody := prepared.compactedBody
 
 	// Snapshot credential once and verify ConfirmedScopes BEFORE any OAuth refresh or Google call.
 	cred, _, credErr := r.providers.snapshotGoogleCredential(ctx, claims.TenantKey(), env.account, nil)
@@ -364,7 +453,125 @@ func (r *toolRegistry) toolWorkitApply(ctx context.Context, claims TokenClaims, 
 		}, nil
 	}
 
-	return r.executeLiveWrite(ctx, op, cred, finalURL, compactedBody)
+	return r.executeLiveWrite(ctx, op, cred, prepared.finalURL, compactedBody)
+}
+
+func (r *toolRegistry) executeLeaseBoundWorkitApply(
+	ctx context.Context,
+	claims TokenClaims,
+	env applyEnvelope,
+	prepared *preparedCompiledWrite,
+) (any, error) {
+	op := prepared.op
+	dryRun := env.dryRun
+
+	if r.leases == nil || !r.leases.writesEnabled() {
+		detail := applyErrorDetail{
+			Code:    applyErrPolicyDenied,
+			Message: "Delegated lease writes are disabled on this server.",
+		}
+		if dryRun {
+			return nil, newPreviewFailure(op, len(prepared.compactedBody), prepared.validatedArgs, detail)
+		}
+
+		return nil, newApplyFailure(op.ID, &dryRun, 0, outcomeNotSent, detail)
+	}
+
+	if dryRun {
+		if authErr := r.leases.AuthorizeLeaseWriteDryRun(ctx, claims, env.account, prepared); authErr != nil {
+			if errors.Is(authErr, errLeaseFamilyInactive) {
+				return nil, errLeaseFamilyInactive
+			}
+
+			return nil, newPreviewFailure(op, len(prepared.compactedBody), prepared.validatedArgs, classifyLeaseWriteAuthError(authErr, op.Service))
+		}
+
+		return applyPreviewResponse{
+			DryRun:         true,
+			Op:             op.ID,
+			HTTPMethod:     op.HTTPMethod,
+			URLTemplate:    op.urlTemplate(),
+			RequiredScopes: slices.Clone(op.Scopes),
+			Authorized:     true,
+			BodyBytes:      len(prepared.compactedBody),
+			Params:         prepared.validatedArgs,
+		}, nil
+	}
+
+	leaseCtx, exec, releaseLease, authErr := r.leases.AuthorizeLeaseWriteDispatch(ctx, claims, env.account, prepared)
+	if authErr != nil {
+		if errors.Is(authErr, errLeaseFamilyInactive) {
+			return nil, errLeaseFamilyInactive
+		}
+
+		return nil, newApplyFailure(op.ID, &dryRun, 0, outcomeNotSent, classifyLeaseWriteAuthError(authErr, op.Service))
+	}
+
+	defer releaseLease()
+
+	writeCtx, cancel := context.WithTimeout(leaseCtx, r.liveApplyTimeout())
+	defer cancel()
+
+	httpClient, hcErr := r.providers.googleWriteAccessTokenHTTPClient(exec.accessToken, 1, exec.onUnauthorized)
+	if hcErr != nil {
+		return nil, newApplyFailure(op.ID, &dryRun, 0, outcomeNotSent, applyErrorDetail{
+			Code:    applyErrUnauthenticated,
+			Message: "Delegated lease access token is unavailable; write was not sent.",
+		})
+	}
+
+	return r.executeLiveWriteWithHTTPClient(writeCtx, op, prepared.finalURL, prepared.compactedBody, httpClient)
+}
+
+func classifyLeaseWriteAuthError(err error, service string) applyErrorDetail {
+	switch {
+	case errors.Is(err, errLeaseReadOnly):
+		return applyErrorDetail{
+			Code:    errCodeLeaseReadOnly,
+			Message: "Server is running in read-only mode; writes are disabled.",
+		}
+	case errors.Is(err, errLeaseWriteDisabled):
+		return applyErrorDetail{
+			Code:    applyErrPolicyDenied,
+			Message: "Delegated lease writes are disabled on this server.",
+		}
+	case errors.Is(err, errInsufficientScope):
+		return applyErrorDetail{
+			Code:    errCodeInsufficientScope,
+			Message: "workit:write scope is required for delegated lease writes.",
+		}
+	case errors.Is(err, errLeaseUnlockRequired):
+		return applyErrorDetail{
+			Code:    errCodeLeaseUnlockRequired,
+			Message: "Active single-write delegated lease required; approve a write lease at /unlock.",
+		}
+	case errors.Is(err, errLeaseCallCapExceeded):
+		return applyErrorDetail{
+			Code:    applyErrCallCapExceeded,
+			Message: "Delegated write lease call limit exceeded.",
+		}
+	case errors.Is(err, errLeaseWriteMissingScope):
+		return applyErrorDetail{
+			Code:    applyErrMissingScope,
+			Message: "Approved Google vault grant lacks a confirmed write scope for this operation.",
+			Hint:    writeScopeRemediationHint(service),
+		}
+	case errors.Is(err, errLeaseOperationDenied):
+		return applyErrorDetail{
+			Code:    applyErrPolicyDenied,
+			Message: "Write request does not match the approved single-write delegated lease binding.",
+		}
+	case errors.Is(err, errLeaseAuditRequired):
+		return applyErrorDetail{
+			Code:    errCodeLeaseAuditUnavailable,
+			Message: "Required delegated lease audit persistence failed; write was not sent.",
+		}
+	default:
+		return applyErrorDetail{
+			Code:    "temporarily_unavailable",
+			Message: "Delegated lease authorization unavailable; write was not sent.",
+		}
+	}
 }
 
 func newPreviewFailure(op *writeOp, bodyBytes int, params map[string]string, detail applyErrorDetail) *safeToolError {
@@ -471,6 +678,20 @@ func (r *toolRegistry) executeLiveWrite(
 		}
 	}
 
+	httpClient := r.providers.googleWriteHTTPClient(tok)
+
+	return r.executeLiveWriteWithHTTPClient(writeCtx, op, finalURL, compactedBody, httpClient)
+}
+
+func (r *toolRegistry) executeLiveWriteWithHTTPClient(
+	writeCtx context.Context,
+	op *writeOp,
+	finalURL string,
+	compactedBody []byte,
+	httpClient *http.Client,
+) (any, error) {
+	dryRunFalse := false
+
 	req, err := http.NewRequestWithContext(writeCtx, op.HTTPMethod, finalURL, bytes.NewReader(compactedBody))
 	if err != nil {
 		return nil, newApplyFailure(op.ID, &dryRunFalse, 0, outcomeNotSent, applyErrorDetail{
@@ -484,8 +705,6 @@ func (r *toolRegistry) executeLiveWrite(
 	req.ContentLength = int64(len(compactedBody))
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
-
-	httpClient := r.providers.googleWriteHTTPClient(tok)
 
 	resp, doErr := httpClient.Do(req)
 	if doErr != nil {

@@ -650,10 +650,43 @@ func (f *providerFactory) googleWriteHTTPClient(tok *oauth2.Token) *http.Client 
 			Source: oauth2.StaticTokenSource(tok),
 			Base:   f.writeBaseTransport(),
 		},
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return googleapi.ErrRedirectNotAllowed
-		},
+		CheckRedirect: rejectWriteRedirect,
 	}
+}
+
+func rejectWriteRedirect(*http.Request, []*http.Request) error {
+	return googleapi.ErrRedirectNotAllowed
+}
+
+// googleWriteAccessTokenHTTPClient builds a single-attempt, no-redirect,
+// access-token-only *http.Client for delegated lease writes, bypassing
+// RetryTransport and oauth2.TokenSource completely while atomically capping
+// upstream HTTP requests at maxRequests.
+func (f *providerFactory) googleWriteAccessTokenHTTPClient(
+	accessToken string,
+	maxRequests int,
+	onUnauthorized func(),
+) (*http.Client, error) {
+	trimmed := strings.TrimSpace(accessToken)
+	if trimmed == "" || containsDisallowedConstraintChars(trimmed) {
+		return nil, errInvalidAccessToken
+	}
+
+	if maxRequests <= 0 {
+		return nil, errLeaseHTTPBudgetExceeded
+	}
+
+	return &http.Client{
+		Transport: &leaseUnauthorizedTransport{
+			base: &staticBearerTransport{
+				accessToken: trimmed,
+				base:        f.writeBaseTransport(),
+			},
+			onUnauthorized: onUnauthorized,
+			maxRequests:    int64(maxRequests),
+		},
+		CheckRedirect: rejectWriteRedirect,
+	}, nil
 }
 
 func (f *providerFactory) driveServiceFromCredential(ctx context.Context, cred StoredCredential) (*drive.Service, error) {

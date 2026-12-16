@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/automagik-si/workit/internal/googleapi"
 	"github.com/automagik-si/workit/internal/grantseal"
 )
 
@@ -84,6 +85,7 @@ var (
 	errCustodyProviderExchange   = errors.New("mcp: provider refresh exchange failed")
 	errCustodyOperationDenied    = errors.New("mcp: operation is not authorized by the sealed grant handle")
 	errCustodyUnsupportedWriteOp = errors.New("mcp: write operations are not permitted on Tier 1A client custody handles")
+	errGoogleRefreshInvalidScope = errors.New("mcp: google refresh returned invalid scope claim")
 )
 
 var allowedGoogleDedicatedReadTools = map[string]struct{}{
@@ -2571,6 +2573,15 @@ func (e *guestCustodyEngine) exchangeGoogleRefresh(
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return providerRefreshResult{}, fmt.Errorf(
+			"%w: google refresh attempted disallowed redirect (HTTP %d): %w",
+			errConnExchangeFailed,
+			resp.StatusCode,
+			googleapi.ErrRedirectNotAllowed,
+		)
+	}
+
 	if resp.StatusCode != http.StatusOK {
 		return providerRefreshResult{}, fmt.Errorf("%w: google returned HTTP %d", errConnExchangeFailed, resp.StatusCode)
 	}
@@ -2581,12 +2592,12 @@ func (e *guestCustodyEngine) exchangeGoogleRefresh(
 	}
 
 	var raw struct {
-		AccessToken           string `json:"access_token"`
-		RefreshToken          string `json:"refresh_token"`
-		TokenType             string `json:"token_type"`
-		ExpiresIn             int    `json:"expires_in"`
-		RefreshTokenExpiresIn *int64 `json:"refresh_token_expires_in"`
-		Scope                 string `json:"scope"`
+		AccessToken           string          `json:"access_token"`
+		RefreshToken          string          `json:"refresh_token"`
+		TokenType             string          `json:"token_type"`
+		ExpiresIn             int             `json:"expires_in"`
+		RefreshTokenExpiresIn *int64          `json:"refresh_token_expires_in"`
+		Scope                 json.RawMessage `json:"scope"`
 	}
 
 	if err := json.Unmarshal(body, &raw); err != nil {
@@ -2617,10 +2628,25 @@ func (e *guestCustodyEngine) exchangeGoogleRefresh(
 		RefreshExpiry: refreshExpiry,
 	}
 
-	returnedFields := strings.Fields(raw.Scope)
-	if len(returnedFields) > 0 {
+	if len(raw.Scope) > 0 {
+		trimmedScope := bytes.TrimSpace(raw.Scope)
+		if len(trimmedScope) < 2 || trimmedScope[0] != '"' {
+			return providerRefreshResult{}, errGoogleRefreshInvalidScope
+		}
+
+		var scopeStr string
+		if err := json.Unmarshal(trimmedScope, &scopeStr); err != nil {
+			return providerRefreshResult{}, fmt.Errorf("%w: %w", errGoogleRefreshInvalidScope, err)
+		}
+
 		res.HasReturnedScopes = true
-		res.ConfirmedScopes = canonicalSortedUniqueScopes(intersectConfirmedScopes(binding.RequestedScopes, returnedFields))
+
+		// Enforce strictly monotonic scope narrowing against ConfirmedScopes (never widen
+		// from RequestedScopes or populate ConfirmedScopes when previously empty).
+		returnedFields := strings.Fields(scopeStr)
+		if len(binding.ConfirmedScopes) > 0 && len(returnedFields) > 0 {
+			res.ConfirmedScopes = canonicalSortedUniqueScopes(intersectExactScopes(binding.ConfirmedScopes, returnedFields))
+		}
 	}
 
 	return res, nil

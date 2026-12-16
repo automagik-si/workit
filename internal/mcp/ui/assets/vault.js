@@ -7985,6 +7985,91 @@
       assertOpCurrent(gen);
       return res.data;
     }
+    const LOWER_HEX_64_RE = /^[0-9a-f]{64}$/;
+    const WRITE_LEASE_CONSTRAINT_KEYS = [
+      "account",
+      "provider",
+      "write_body_sha256",
+      "write_op",
+      "write_preview_sha256",
+      "write_target_sha256"
+    ];
+    function isLowerHex64(val) {
+      return typeof val === "string" && LOWER_HEX_64_RE.test(val);
+    }
+    function bytesToLowerHex(bytes) {
+      let out = "";
+      for (let i = 0; i < bytes.length; i += 1) {
+        out += bytes[i].toString(16).padStart(2, "0");
+      }
+      return out;
+    }
+    function hex64ToBytes32(hexStr) {
+      const out = new Uint8Array(32);
+      for (let i = 0; i < 32; i += 1) {
+        out[i] = Number.parseInt(hexStr.slice(i * 2, i * 2 + 2), 16);
+      }
+      return out;
+    }
+    function validateReviewedWriteProposal(proposal, reviewedConstraints) {
+      const hasWritePreview = proposal.write_preview !== void 0 && proposal.write_preview !== null;
+      const hasAnyWriteConstraint = reviewedConstraints.keys.some((k) => k.startsWith("write_"));
+      if (hasWritePreview !== hasAnyWriteConstraint) {
+        throw new Error(
+          "write lease proposal mismatch between write_preview and write_* resource_constraints"
+        );
+      }
+      if (!hasWritePreview) {
+        return false;
+      }
+      const wp = proposal.write_preview;
+      if (!wp || typeof wp !== "object" || Array.isArray(wp)) {
+        throw new Error("reviewed lease proposal write_preview must be an object");
+      }
+      if (proposal.provider !== "google") {
+        throw new Error("delegated write leases are permitted for google provider only");
+      }
+      if (Number(proposal.max_calls) !== 1) {
+        throw new Error("delegated write leases require max_calls === 1");
+      }
+      if (!Array.isArray(proposal.allowed_ops) || proposal.allowed_ops.length !== 1 || typeof wp.op !== "string" || wp.op.trim().length === 0 || wp.op !== wp.op.trim() || proposal.allowed_ops[0] !== wp.op) {
+        throw new Error("delegated write lease allowed_ops must match single write_preview.op");
+      }
+      if (reviewedConstraints.keys.length !== WRITE_LEASE_CONSTRAINT_KEYS.length || WRITE_LEASE_CONSTRAINT_KEYS.some((k, idx) => reviewedConstraints.keys[idx] !== k)) {
+        throw new Error("delegated write lease resource_constraints must contain exact write binding keys only");
+      }
+      if (typeof wp.http_method !== "string" || wp.http_method.trim().length === 0 || wp.http_method !== wp.http_method.trim() || typeof wp.target !== "string" || wp.target.trim().length === 0 || wp.target !== wp.target.trim() || wp.target.includes("://")) {
+        throw new Error("write_preview has invalid http_method or target");
+      }
+      if (!isLowerHex64(wp.target_sha256) || !isLowerHex64(wp.body_sha256) || !isLowerHex64(wp.preview_sha256)) {
+        throw new Error("write_preview SHA-256 digests must be 64-char lowercase hex");
+      }
+      if (reviewedConstraints.map.write_op !== wp.op || reviewedConstraints.map.write_target_sha256 !== wp.target_sha256 || reviewedConstraints.map.write_body_sha256 !== wp.body_sha256 || reviewedConstraints.map.write_preview_sha256 !== wp.preview_sha256) {
+        throw new Error("write_preview digests do not match reviewed write_* resource_constraints");
+      }
+      const fullURL = "https://" + wp.target;
+      const computedTargetHex = bytesToLowerHex(
+        sha256Digest(utf8Bytes(wp.http_method + " " + fullURL))
+      );
+      if (computedTargetHex !== wp.target_sha256) {
+        throw new Error("write_preview target does not match target_sha256 digest");
+      }
+      const bodyShaBytes = hex64ToBytes32(wp.body_sha256);
+      const previewFramed = encodeFields(
+        utf8Bytes("workit/lease-write-preview/v1"),
+        utf8Bytes("google"),
+        utf8Bytes(String(proposal.account || "").trim().toLowerCase()),
+        utf8Bytes(wp.op),
+        utf8Bytes(wp.http_method),
+        utf8Bytes(fullURL),
+        bodyShaBytes
+      );
+      const computedPreviewHex = bytesToLowerHex(sha256Digest(previewFramed));
+      if (computedPreviewHex !== wp.preview_sha256) {
+        throw new Error("write_preview metadata does not match preview_sha256 digest");
+      }
+      return true;
+    }
     async function approveLeaseProposal(opts) {
       const gen = currentGen();
       const assertReviewCurrent = opts && typeof opts.assertReviewCurrent === "function" ? opts.assertReviewCurrent : null;
@@ -8016,6 +8101,7 @@
       if (reviewedConstraints.map.provider !== proposal.provider || String(reviewedConstraints.map.account || "").toLowerCase() !== String(proposal.account || "").toLowerCase()) {
         throw new Error("reviewed lease proposal constraints do not match provider or account");
       }
+      const isWriteProposal = validateReviewedWriteProposal(proposal, reviewedConstraints);
       if (!grant || !grant.grant_id || !grant.blob) {
         throw new Error("matching unlocked vault grant is required");
       }
@@ -8075,6 +8161,9 @@
         throw new Error("lease guest offer does not match the reviewed immutable proposal");
       }
       assertCanonicalOpsEqual(proposal.allowed_ops, offer.proposal.allowed_ops);
+      if (isWriteProposal && (Number(offer.proposal.max_calls) !== 1 || offer.proposal.allowed_ops.length !== 1 || offer.proposal.allowed_ops[0] !== proposal.write_preview.op)) {
+        throw new Error("write lease guest offer violates single-write max_calls=1 or allowed_ops invariant");
+      }
       if (!sameCanonicalStringMap(proposal.resource_constraints, offer.proposal.resource_constraints)) {
         throw new Error("lease guest offer resource_constraints mismatch against reviewed proposal");
       }
@@ -8974,6 +9063,34 @@
         const ops = Array.isArray(p.allowed_ops) ? p.allowed_ops.join(", ") : "";
         const categories = Array.isArray(p.data_categories) ? p.data_categories.join("; ") : "";
         const constraints = p.resource_constraints && typeof p.resource_constraints === "object" ? Object.keys(p.resource_constraints).sort().map((k) => String(k) + "=" + String(p.resource_constraints[k])).join(", ") : "";
+        const wp = p.write_preview && typeof p.write_preview === "object" && !Array.isArray(p.write_preview) ? p.write_preview : null;
+        if (wp) {
+          const paramsText = wp.params && typeof wp.params === "object" && !Array.isArray(wp.params) ? Object.keys(wp.params).sort().map((k) => String(k) + "=" + String(wp.params[k])).join(", ") || "(none)" : "(none)";
+          const disclosureText = p.disclosure_summary || "Explicit one-write approval only. App op constraints may be narrower than provider OAuth permissions.";
+          return [
+            "Mode: EXPLICIT SINGLE GOOGLE WRITE APPROVAL (max 1 call)",
+            "Recipient client ID: " + String(p.client_id || ""),
+            "Broker family (sid): " + String(p.sid || ""),
+            "Provider: " + String(p.provider || ""),
+            "Account: " + String(p.account || ""),
+            "Compiled Op ID: " + String(wp.op || ""),
+            "HTTP Method: " + String(wp.http_method || ""),
+            "Exact Target: " + String(wp.target || ""),
+            "Parameters: " + paramsText,
+            "Body Size: " + String(wp.body_bytes ?? 0) + " bytes",
+            "Body SHA-256: " + String(wp.body_sha256 || ""),
+            "Target SHA-256: " + String(wp.target_sha256 || ""),
+            "Preview SHA-256: " + String(wp.preview_sha256 || ""),
+            "Body Summary: " + String(wp.body_summary || ""),
+            "Allowed ops: " + ops,
+            "Constraints: " + constraints,
+            "Max duration: " + String(p.requested_duration_s || 0) + "s",
+            "Max lease expiry: " + String(p.max_expires_at || ""),
+            "Max calls: " + String(p.max_calls || 0),
+            "Disclosure: " + String(disclosureText),
+            "Proposal expires: " + String(p.expires_at || "")
+          ].join("\n");
+        }
         return [
           "Recipient client ID: " + String(p.client_id || ""),
           "Broker family (sid): " + String(p.sid || ""),
