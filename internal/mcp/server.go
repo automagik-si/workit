@@ -47,60 +47,61 @@ var (
 
 // Config configures the Streamable HTTP MCP server and OAuth 2.1 AS/broker.
 type Config struct {
-	Addr                      string
-	BaseURL                   string
-	ResourceURL               string
-	UpstreamIssuer            string
-	UpstreamAuthURL           string
-	UpstreamTokenURL          string
-	UpstreamJWKSURL           string
-	UpstreamClientID          string
-	UpstreamClientSecret      string
-	GoogleClientID            string
-	GoogleClientSecret        string
-	GoogleAuthURL             string
-	GoogleTokenURL            string
-	GoogleUserinfoURL         string
-	GoogleAPIEndpoint         string
-	M365ClientID              string
-	M365TenantID              string
-	M365AuthBaseURL           string
-	M365GraphMeURL            string
-	M365GraphBaseURL          string
-	MasterKey                 []byte
-	TokenStore                ProviderTokenStore
-	GrantUseResolver          GrantUseResolver
-	CustodyPolicy             CustodyPolicy
-	EnableClientCustody       bool
-	EnableBrowserVault        bool
-	EnableDelegatedLeases     bool
-	VaultRPID                 string
-	UpstreamPasskeyLookupURL  string
-	UpstreamPasskeyCounterURL string
-	Environment               string
-	GuestSignerKey            ed25519.PrivateKey
-	GuestSignerID             []byte
-	GuestTrustSet             map[string]ed25519.PublicKey
-	BootID                    []byte
-	CustodyExchangeTimeout    time.Duration
-	BearerValidator           BearerValidator
-	UpstreamJWKS              *EdDSAJWKSValidator
-	BrokerSigningKey          ed25519.PrivateKey
-	HTTPClient                *http.Client
-	CIMDClient                *http.Client
-	AllowedOrigins            []string
-	ReadOnly                  bool
-	AppName                   string
-	ServerVersion             string
-	SupportEmail              string
-	OperatorName              string
-	SessionTTL                time.Duration
-	HeartbeatInterval         time.Duration
-	GrantPurgeInterval        time.Duration
-	ArtifactDir               string
-	ArtifactMaxTotalBytes     int64
-	RequireEphemeralArtifacts bool
-	Now                       func() time.Time
+	Addr                       string
+	BaseURL                    string
+	ResourceURL                string
+	UpstreamIssuer             string
+	UpstreamAuthURL            string
+	UpstreamTokenURL           string
+	UpstreamJWKSURL            string
+	UpstreamClientID           string
+	UpstreamClientSecret       string
+	GoogleClientID             string
+	GoogleClientSecret         string
+	GoogleAuthURL              string
+	GoogleTokenURL             string
+	GoogleUserinfoURL          string
+	GoogleAPIEndpoint          string
+	M365ClientID               string
+	M365TenantID               string
+	M365AuthBaseURL            string
+	M365GraphMeURL             string
+	M365GraphBaseURL           string
+	MasterKey                  []byte
+	TokenStore                 ProviderTokenStore
+	GrantUseResolver           GrantUseResolver
+	CustodyPolicy              CustodyPolicy
+	EnableClientCustody        bool
+	EnableBrowserVault         bool
+	EnableDelegatedLeases      bool
+	EnableDelegatedLeaseWrites bool
+	VaultRPID                  string
+	UpstreamPasskeyLookupURL   string
+	UpstreamPasskeyCounterURL  string
+	Environment                string
+	GuestSignerKey             ed25519.PrivateKey
+	GuestSignerID              []byte
+	GuestTrustSet              map[string]ed25519.PublicKey
+	BootID                     []byte
+	CustodyExchangeTimeout     time.Duration
+	BearerValidator            BearerValidator
+	UpstreamJWKS               *EdDSAJWKSValidator
+	BrokerSigningKey           ed25519.PrivateKey
+	HTTPClient                 *http.Client
+	CIMDClient                 *http.Client
+	AllowedOrigins             []string
+	ReadOnly                   bool
+	AppName                    string
+	ServerVersion              string
+	SupportEmail               string
+	OperatorName               string
+	SessionTTL                 time.Duration
+	HeartbeatInterval          time.Duration
+	GrantPurgeInterval         time.Duration
+	ArtifactDir                string
+	ArtifactMaxTotalBytes      int64
+	RequireEphemeralArtifacts  bool
+	Now                        func() time.Time
 }
 
 type mcpSession struct {
@@ -419,19 +420,22 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.EnableDelegatedLeases {
 		vaultStore, _ := cfg.TokenStore.(VaultStore)
 		leaseMgr = newLeaseManager(leaseManagerConfig{
-			Environment:  cfg.Environment,
-			ResourceURL:  cfg.ResourceURL,
-			BaseURL:      cfg.BaseURL,
-			LeaseStore:   leaseStore,
-			VaultStore:   vaultStore,
-			GrantStore:   grantStore,
-			OAuthAS:      as,
-			Custody:      custodyEngine,
-			VaultGrants:  vaultGrants,
-			Catalog:      tools.catalog,
-			WriteCatalog: tools.writeCatalog,
-			Tools:        tools,
-			Now:          cfg.Now,
+			Environment:                cfg.Environment,
+			ResourceURL:                cfg.ResourceURL,
+			BaseURL:                    cfg.BaseURL,
+			LeaseStore:                 leaseStore,
+			VaultStore:                 vaultStore,
+			GrantStore:                 grantStore,
+			OAuthAS:                    as,
+			Custody:                    custodyEngine,
+			VaultGrants:                vaultGrants,
+			Providers:                  providers,
+			Catalog:                    tools.catalog,
+			WriteCatalog:               tools.writeCatalog,
+			Tools:                      tools,
+			EnableDelegatedLeaseWrites: cfg.EnableDelegatedLeaseWrites && !cfg.ReadOnly,
+			ReadOnly:                   cfg.ReadOnly,
+			Now:                        cfg.Now,
 		})
 
 		as.onFamilyRevoked = func(familyID string) {
@@ -1585,78 +1589,86 @@ func (s *Server) dispatchJSONRPC(
 		callCtx := ctx
 
 		if leaseBound && toolName != toolNameWorkitLeaseRequest {
-			if isForbiddenLeaseTool(toolName) && toolName != toolNameWorkitRead {
-				return jsonRPCResponse{
-					JSONRPC: "2.0",
-					ID:      req.ID,
-					Error: &jsonRPCError{
-						Code:    -32003,
-						Message: errLeaseOperationDenied.Error(),
-						Data:    map[string]any{leaseFieldError: errCodeLeasePolicyDenied, custodyConstraintTool: toolName},
-					},
-				}, false
-			}
-
-			if s.leases == nil {
-				return jsonRPCResponse{
-					JSONRPC: "2.0",
-					ID:      req.ID,
-					Error: &jsonRPCError{
-						Code:    -32003,
-						Message: "unlock_required: delegated lease requires human unlock at /unlock",
-						Data:    map[string]any{leaseFieldError: errCodeLeaseUnlockRequired, "unlock_url": vaultUnlockReturnPath},
-					},
-				}, false
-			}
-
-			leaseCtx, exec, releaseLease, prepErr := s.leases.PrepareDispatch(ctx, claims, toolName, params.Arguments)
-			if prepErr != nil {
-				if errors.Is(prepErr, errLeaseFamilyInactive) {
-					return jsonRPCResponse{}, true
-				}
-
-				if errors.Is(prepErr, errLeaseUnlockRequired) {
+			if toolName == toolNameWorkitApply && s.leases != nil && s.leases.writesEnabled() {
+				callCtx = withLeaseBoundFamily(ctx)
+			} else {
+				if isForbiddenLeaseTool(toolName) && toolName != toolNameWorkitRead {
 					return jsonRPCResponse{
 						JSONRPC: "2.0",
 						ID:      req.ID,
 						Error: &jsonRPCError{
 							Code:    -32003,
-							Message: "unlock_required: active delegated lease required; unlock at /unlock",
+							Message: errLeaseOperationDenied.Error(),
+							Data:    map[string]any{leaseFieldError: errCodeLeasePolicyDenied, custodyConstraintTool: toolName},
+						},
+					}, false
+				}
+
+				if s.leases == nil {
+					return jsonRPCResponse{
+						JSONRPC: "2.0",
+						ID:      req.ID,
+						Error: &jsonRPCError{
+							Code:    -32003,
+							Message: "unlock_required: delegated lease requires human unlock at /unlock",
 							Data:    map[string]any{leaseFieldError: errCodeLeaseUnlockRequired, "unlock_url": vaultUnlockReturnPath},
 						},
 					}, false
 				}
 
-				if errors.Is(prepErr, errLeaseOperationDenied) || errors.Is(prepErr, errLeaseCallCapExceeded) {
+				leaseCtx, exec, releaseLease, prepErr := s.leases.PrepareDispatch(ctx, claims, toolName, params.Arguments)
+				if prepErr != nil {
+					if errors.Is(prepErr, errLeaseFamilyInactive) {
+						return jsonRPCResponse{}, true
+					}
+
+					if errors.Is(prepErr, errLeaseUnlockRequired) {
+						return jsonRPCResponse{
+							JSONRPC: "2.0",
+							ID:      req.ID,
+							Error: &jsonRPCError{
+								Code:    -32003,
+								Message: "unlock_required: active delegated lease required; unlock at /unlock",
+								Data:    map[string]any{leaseFieldError: errCodeLeaseUnlockRequired, "unlock_url": vaultUnlockReturnPath},
+							},
+						}, false
+					}
+
+					if errors.Is(prepErr, errLeaseOperationDenied) || errors.Is(prepErr, errLeaseCallCapExceeded) {
+						return jsonRPCResponse{
+							JSONRPC: "2.0",
+							ID:      req.ID,
+							Error: &jsonRPCError{
+								Code:    -32003,
+								Message: prepErr.Error(),
+								Data:    map[string]any{leaseFieldError: errCodeLeasePolicyDenied},
+							},
+						}, false
+					}
+
 					return jsonRPCResponse{
 						JSONRPC: "2.0",
 						ID:      req.ID,
 						Error: &jsonRPCError{
-							Code:    -32003,
-							Message: prepErr.Error(),
-							Data:    map[string]any{leaseFieldError: errCodeLeasePolicyDenied},
+							Code:    -32000,
+							Message: "temporarily_unavailable: " + prepErr.Error(),
+							Data:    map[string]any{leaseFieldError: "temporarily_unavailable"},
 						},
 					}, false
 				}
 
-				return jsonRPCResponse{
-					JSONRPC: "2.0",
-					ID:      req.ID,
-					Error: &jsonRPCError{
-						Code:    -32000,
-						Message: "temporarily_unavailable: " + prepErr.Error(),
-						Data:    map[string]any{leaseFieldError: "temporarily_unavailable"},
-					},
-				}, false
+				defer releaseLease()
+
+				callCtx = withResolvedGrantExecution(leaseCtx, exec)
 			}
-
-			defer releaseLease()
-
-			callCtx = withResolvedGrantExecution(leaseCtx, exec)
 		}
 
 		res, errCode, err := s.tools.call(callCtx, claims, profile, toolName, params.Arguments)
 		if err != nil {
+			if errors.Is(err, errLeaseFamilyInactive) {
+				return jsonRPCResponse{}, true
+			}
+
 			return jsonRPCResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,

@@ -47,7 +47,11 @@ const (
 	leaseMaxFreeBusySchedules  = 5
 	toolNameWorkitLeaseRequest = "workit_lease_request"
 	leaseFieldError            = "error"
+	leaseFieldErrorDescription = "error_description"
 	leaseFieldMessage          = "message"
+	leaseFieldWriteOp          = "op"
+	leaseFieldWriteArgs        = "args"
+	leaseFieldWriteBody        = "body"
 
 	leaseForbiddenConnStatus    = "workit_connection_status"
 	leaseForbiddenConnProvider  = "workit_connect_provider"
@@ -59,13 +63,21 @@ const (
 	leaseForbiddenDocxInspect   = "workit_docx_inspect"
 	leaseForbiddenDocxReplace   = "workit_docx_track_replace"
 
-	leaseConstraintLabel      = "label"
-	leaseConstraintFolder     = "folder"
-	leaseConstraintQuery      = "query"
-	leaseConstraintCalendarID = "calendar_id"
-	leaseConstraintTarget     = "target"
-	leaseConstraintMaxLimit   = "max_limit"
-	leaseParamSpreadsheetID   = "spreadsheetId"
+	leaseConstraintLabel              = "label"
+	leaseConstraintFolder             = "folder"
+	leaseConstraintQuery              = "query"
+	leaseConstraintCalendarID         = "calendar_id"
+	leaseConstraintTarget             = "target"
+	leaseConstraintMaxLimit           = "max_limit"
+	leaseConstraintWriteOp            = "write_op"
+	leaseConstraintWriteTargetSHA256  = "write_target_sha256"
+	leaseConstraintWriteBodySHA256    = "write_body_sha256"
+	leaseConstraintWritePreviewSHA256 = "write_preview_sha256"
+	leaseParamSpreadsheetID           = "spreadsheetId"
+	leaseWritePreviewDigestDomain     = "workit/lease-write-preview/v1"
+	leaseMaxWriteBodyBytes            = 64 * 1024
+	leaseMaxRAMWriteBodyBytes         = 16 * 1024 * 1024
+	leaseJSONRPCVersion               = "2.0"
 )
 
 var (
@@ -85,7 +97,29 @@ var (
 	errLeaseCapacityExceeded   = errors.New("mcp: delegated lease RAM capacity reached")
 	errLeaseBrokerRequired     = errors.New("mcp: broker-issued token with active session family required")
 	errLeaseHTTPBudgetExceeded = errors.New("mcp: delegated lease per-dispatch HTTP request budget exceeded")
+	errLeaseWriteDisabled      = errors.New("mcp: delegated lease writes are disabled")
+	errLeaseReadOnly           = errors.New("mcp: server is running in read-only mode")
+	errLeaseWriteMissingScope  = errors.New("mcp: google vault grant lacks confirmed write scope")
 )
+
+type leaseWriteScopeError struct {
+	code    string
+	service string
+	msg     string
+	hint    string
+}
+
+func (e *leaseWriteScopeError) Error() string {
+	return e.msg
+}
+
+func (e *leaseWriteScopeError) Unwrap() error {
+	if e.code == applyErrMissingScope {
+		return errLeaseWriteMissingScope
+	}
+
+	return nil
+}
 
 var leaseAllowedConstraintKeys = map[string]struct{}{
 	custodyConstraintProvider: {},
@@ -130,6 +164,137 @@ type leaseProposalInput struct {
 	ResourceConstraints map[string]string
 	DurationSec         optionalInt64
 	MaxCalls            optionalInt64
+	WriteRequest        *leaseWriteRequestInput
+}
+
+type leaseProposalWriteBinding struct {
+	op             string
+	service        string
+	httpMethod     string
+	urlTemplate    string
+	finalURL       string
+	targetDisplay  string
+	params         map[string]string
+	requiredScopes []string
+	bodyBytes      int
+	targetSHA256   [sha256.Size]byte
+	bodySHA256     [sha256.Size]byte
+	previewSHA256  [sha256.Size]byte
+	canonicalBody  []byte
+}
+
+func (wb *leaseProposalWriteBinding) clone() *leaseProposalWriteBinding {
+	if wb == nil {
+		return nil
+	}
+
+	cp := *wb
+	cp.params = cloneStringMap(wb.params)
+	cp.requiredScopes = cloneStringSlice(wb.requiredScopes)
+	cp.canonicalBody = bytes.Clone(wb.canonicalBody)
+
+	return &cp
+}
+
+func (wb *leaseProposalWriteBinding) wipe() {
+	if wb == nil {
+		return
+	}
+
+	clear(wb.targetSHA256[:])
+	clear(wb.bodySHA256[:])
+	clear(wb.previewSHA256[:])
+	clear(wb.params)
+	clear(wb.canonicalBody)
+	wb.op = ""
+	wb.service = ""
+	wb.httpMethod = ""
+	wb.urlTemplate = ""
+	wb.finalURL = ""
+	wb.targetDisplay = ""
+	wb.canonicalBody = nil
+	wb.params = nil
+	wb.requiredScopes = nil
+	wb.bodyBytes = 0
+}
+
+func (wb *leaseProposalWriteBinding) toActiveBinding() *leaseWriteBinding {
+	if wb == nil {
+		return nil
+	}
+
+	return &leaseWriteBinding{
+		op:             wb.op,
+		service:        wb.service,
+		httpMethod:     wb.httpMethod,
+		finalURL:       wb.finalURL,
+		targetSHA256:   wb.targetSHA256,
+		bodySHA256:     wb.bodySHA256,
+		previewSHA256:  wb.previewSHA256,
+		requiredScopes: cloneStringSlice(wb.requiredScopes),
+	}
+}
+
+func (wb *leaseProposalWriteBinding) toHTTPPreview() *leaseWritePreviewHTTP {
+	if wb == nil {
+		return nil
+	}
+
+	params := cloneStringMap(wb.params)
+	if params == nil {
+		params = map[string]string{}
+	}
+
+	return &leaseWritePreviewHTTP{
+		Op:             wb.op,
+		HTTPMethod:     wb.httpMethod,
+		URLTemplate:    wb.urlTemplate,
+		Target:         wb.targetDisplay,
+		Params:         params,
+		RequiredScopes: cloneStringSlice(wb.requiredScopes),
+		BodyBytes:      wb.bodyBytes,
+		TargetSHA256:   hex.EncodeToString(wb.targetSHA256[:]),
+		BodySHA256:     hex.EncodeToString(wb.bodySHA256[:]),
+		PreviewSHA256:  hex.EncodeToString(wb.previewSHA256[:]),
+		CanonicalBody:  string(wb.canonicalBody),
+	}
+}
+
+type leaseWriteBinding struct {
+	op             string
+	service        string
+	httpMethod     string
+	finalURL       string
+	targetSHA256   [sha256.Size]byte
+	bodySHA256     [sha256.Size]byte
+	previewSHA256  [sha256.Size]byte
+	requiredScopes []string
+}
+
+func (wb *leaseWriteBinding) clone() *leaseWriteBinding {
+	if wb == nil {
+		return nil
+	}
+
+	cp := *wb
+	cp.requiredScopes = cloneStringSlice(wb.requiredScopes)
+
+	return &cp
+}
+
+func (wb *leaseWriteBinding) wipe() {
+	if wb == nil {
+		return
+	}
+
+	clear(wb.targetSHA256[:])
+	clear(wb.bodySHA256[:])
+	clear(wb.previewSHA256[:])
+	wb.op = ""
+	wb.service = ""
+	wb.httpMethod = ""
+	wb.finalURL = ""
+	wb.requiredScopes = nil
 }
 
 type leaseProposalLookupResult struct {
@@ -154,9 +319,26 @@ type leaseProposal struct {
 	maxCalls            int64
 	dataCategories      []string
 	disclosureSummary   string
+	writeBinding        *leaseProposalWriteBinding
 	createdAt           time.Time
 	expiresAt           time.Time
 	activating          bool
+}
+
+func (p *leaseProposal) writePreviewHTTP() *leaseWritePreviewHTTP {
+	if p == nil || p.writeBinding == nil {
+		return nil
+	}
+
+	return p.writeBinding.toHTTPPreview()
+}
+
+func (p *leaseProposal) writeBodyBytes() int64 {
+	if p == nil || p.writeBinding == nil {
+		return 0
+	}
+
+	return int64(len(p.writeBinding.canonicalBody))
 }
 
 func (p *leaseProposal) wipe() {
@@ -167,6 +349,8 @@ func (p *leaseProposal) wipe() {
 	clear(p.pairingRef)
 	clear(p.proposalDigest[:])
 	p.pairingRef = nil
+	p.writeBinding.wipe()
+	p.writeBinding = nil
 }
 
 type ephemeralLeaseOffer struct {
@@ -188,6 +372,7 @@ type ephemeralLeaseOffer struct {
 	maxCalls            int64
 	allowedOps          []string
 	resourceConstraints map[string]string
+	writeBinding        *leaseWriteBinding
 	ownerPub            grantseal.PublicKey
 	blob                []byte
 	blobDigest          [sha256.Size]byte
@@ -216,6 +401,8 @@ func (o *ephemeralLeaseOffer) wipe() {
 	o.blob = nil
 	o.transcriptBytes = nil
 	o.challenge = nil
+	o.writeBinding.wipe()
+	o.writeBinding = nil
 }
 
 type inFlightLeaseActivation struct {
@@ -248,6 +435,7 @@ type activeLease struct {
 	confirmedScopes     []string
 	allowedOps          []string
 	resourceConstraints map[string]string
+	writeBinding        *leaseWriteBinding
 	maxCalls            int64
 	usedCalls           int64
 	inFlight            int
@@ -270,6 +458,8 @@ func (l *activeLease) wipe() {
 	l.accessToken = ""
 	clear(l.grantID)
 	clear(l.vaultID)
+	l.writeBinding.wipe()
+	l.writeBinding = nil
 }
 
 func (l *activeLease) cancelAllInFlight() []chan struct{} {
@@ -338,20 +528,23 @@ func makeLeaseGrantGenKey(tenant TenantKey, grantID []byte) leaseGrantGenKey {
 }
 
 type leaseManagerConfig struct {
-	Environment       string
-	ResourceURL       string
-	BaseURL           string
-	LeaseStore        LeaseStore
-	VaultStore        VaultStore
-	GrantStore        GrantStore
-	OAuthAS           *oauthAS
-	Custody           *guestCustodyEngine
-	VaultGrants       *vaultGrantEngine
-	Catalog           *googleReadCatalog
-	WriteCatalog      *googleWriteCatalog
-	Tools             *toolRegistry
-	Now               func() time.Time
-	AuditDrainTimeout time.Duration
+	Environment                string
+	ResourceURL                string
+	BaseURL                    string
+	LeaseStore                 LeaseStore
+	VaultStore                 VaultStore
+	GrantStore                 GrantStore
+	OAuthAS                    *oauthAS
+	Custody                    *guestCustodyEngine
+	VaultGrants                *vaultGrantEngine
+	Providers                  *providerFactory
+	Catalog                    *googleReadCatalog
+	WriteCatalog               *googleWriteCatalog
+	Tools                      *toolRegistry
+	EnableDelegatedLeaseWrites bool
+	ReadOnly                   bool
+	Now                        func() time.Time
+	AuditDrainTimeout          time.Duration
 }
 
 type leaseManager struct {
@@ -364,28 +557,32 @@ type leaseManager struct {
 	oauthAS      *oauthAS
 	custody      *guestCustodyEngine
 	vaultGrants  *vaultGrantEngine
+	providers    *providerFactory
 	catalog      *googleReadCatalog
 	writeCatalog *googleWriteCatalog
 	tools        *toolRegistry
+	enableWrites bool
+	readOnly     bool
 	nowFn        func() time.Time
 
-	mu                 sync.Mutex
-	closed             bool
-	nextSeq            uint64
-	proposalsByRef     map[string]*leaseProposal
-	proposalByFamily   map[string]string // familyID -> refHashHex
-	activatingByFamily map[string]*inFlightLeaseActivation
-	offersByID         map[string]*ephemeralLeaseOffer
-	leasesByFamily     map[string]*activeLease
-	leasesByID         map[string]*activeLease
-	inFlightAct        map[uint64]*inFlightLeaseActivation
-	latestGrantGen     map[leaseGrantGenKey]int64
-	auditCh            chan LeaseEventInput
-	auditStop          chan struct{}
-	auditDone          chan struct{}
-	auditCancel        context.CancelFunc
-	auditDrainTimeout  time.Duration
-	testHookAfterExch  func(ctx context.Context)
+	mu                    sync.Mutex
+	closed                bool
+	nextSeq               uint64
+	pendingWriteBodyBytes int64
+	proposalsByRef        map[string]*leaseProposal
+	proposalByFamily      map[string]string // familyID -> refHashHex
+	activatingByFamily    map[string]*inFlightLeaseActivation
+	offersByID            map[string]*ephemeralLeaseOffer
+	leasesByFamily        map[string]*activeLease
+	leasesByID            map[string]*activeLease
+	inFlightAct           map[uint64]*inFlightLeaseActivation
+	latestGrantGen        map[leaseGrantGenKey]int64
+	auditCh               chan LeaseEventInput
+	auditStop             chan struct{}
+	auditDone             chan struct{}
+	auditCancel           context.CancelFunc
+	auditDrainTimeout     time.Duration
+	testHookAfterExch     func(ctx context.Context)
 }
 
 func newLeaseManager(cfg leaseManagerConfig) *leaseManager {
@@ -414,9 +611,12 @@ func newLeaseManager(cfg leaseManagerConfig) *leaseManager {
 		oauthAS:            cfg.OAuthAS,
 		custody:            cfg.Custody,
 		vaultGrants:        cfg.VaultGrants,
+		providers:          cfg.Providers,
 		catalog:            cfg.Catalog,
 		writeCatalog:       cfg.WriteCatalog,
 		tools:              cfg.Tools,
+		enableWrites:       cfg.EnableDelegatedLeaseWrites && !cfg.ReadOnly,
+		readOnly:           cfg.ReadOnly,
 		nowFn:              nowFn,
 		proposalsByRef:     make(map[string]*leaseProposal),
 		proposalByFamily:   make(map[string]string),
@@ -434,6 +634,15 @@ func newLeaseManager(cfg leaseManagerConfig) *leaseManager {
 	}
 
 	return mgr
+}
+
+func (m *leaseManager) writesEnabled() bool {
+	return m != nil &&
+		m.enableWrites &&
+		!m.readOnly &&
+		m.writeCatalog != nil &&
+		m.providers != nil &&
+		m.providers.providerConfigured(ProviderGoogle)
 }
 
 func (m *leaseManager) setToolRegistry(tools *toolRegistry) {
@@ -498,9 +707,10 @@ func (m *leaseManager) Close() {
 	m.closed = true
 
 	for refHash, prop := range m.proposalsByRef {
-		prop.wipe()
-		delete(m.proposalsByRef, refHash)
+		m.deleteProposalLocked(refHash, prop)
 	}
+
+	m.pendingWriteBodyBytes = 0
 
 	clear(m.proposalByFamily)
 	clear(m.activatingByFamily)
@@ -585,15 +795,27 @@ func (m *leaseManager) Sweep(now time.Time) {
 	}
 }
 
+func (m *leaseManager) deleteProposalLocked(refHash string, prop *leaseProposal) {
+	if prop != nil {
+		m.pendingWriteBodyBytes -= prop.writeBodyBytes()
+		if m.pendingWriteBodyBytes < 0 {
+			m.pendingWriteBodyBytes = 0
+		}
+
+		if m.proposalByFamily[prop.sid] == refHash {
+			delete(m.proposalByFamily, prop.sid)
+		}
+
+		prop.wipe()
+	}
+
+	delete(m.proposalsByRef, refHash)
+}
+
 func (m *leaseManager) pruneLocked(now time.Time) []LeaseEventInput {
 	for refHash, prop := range m.proposalsByRef {
 		if !prop.activating && !now.Before(prop.expiresAt) {
-			if m.proposalByFamily[prop.sid] == refHash {
-				delete(m.proposalByFamily, prop.sid)
-			}
-
-			prop.wipe()
-			delete(m.proposalsByRef, refHash)
+			m.deleteProposalLocked(refHash, prop)
 		}
 	}
 
@@ -747,6 +969,14 @@ func (m *leaseManager) ActiveLeaseAllowedTools(familyID string) map[string]struc
 		return nil
 	}
 
+	if lease.writeBinding != nil {
+		if m.writesEnabled() {
+			return map[string]struct{}{toolNameWorkitApply: {}}
+		}
+
+		return nil
+	}
+
 	allowed := make(map[string]struct{}, len(lease.allowedOps)+1)
 	for _, op := range lease.allowedOps {
 		if lease.provider == ProviderGoogle && m.catalog != nil {
@@ -794,7 +1024,7 @@ func (m *leaseManager) CreateProposal(
 		return nil, "", errLeaseFamilyInactive
 	}
 
-	normAccount, canonicalOps, canonicalConstraints, duration, maxCalls, err := m.validateProposalInput(in)
+	normAccount, canonicalOps, canonicalConstraints, duration, maxCalls, writeBinding, err := m.validateProposalInput(claims, in)
 	if err != nil {
 		return nil, "", err
 	}
@@ -826,18 +1056,29 @@ func (m *leaseManager) CreateProposal(
 	)
 	if err != nil {
 		clear(refBytes)
+		writeBinding.wipe()
+
 		return nil, "", err
 	}
 
-	disclosure, dataCategories := buildLeaseDisclosureSummary(
-		claims.ClientID,
-		in.Provider,
-		normAccount,
-		canonicalOps,
-		canonicalConstraints,
-		duration,
-		maxCalls,
+	var (
+		disclosure     string
+		dataCategories []string
 	)
+
+	if writeBinding != nil {
+		disclosure, dataCategories = buildLeaseWriteDisclosureSummary(claims.ClientID, normAccount, writeBinding, duration)
+	} else {
+		disclosure, dataCategories = buildLeaseDisclosureSummary(
+			claims.ClientID,
+			in.Provider,
+			normAccount,
+			canonicalOps,
+			canonicalConstraints,
+			duration,
+			maxCalls,
+		)
+	}
 
 	prop := &leaseProposal{
 		pairingRef:          refBytes,
@@ -855,6 +1096,7 @@ func (m *leaseManager) CreateProposal(
 		maxCalls:            maxCalls,
 		dataCategories:      dataCategories,
 		disclosureSummary:   disclosure,
+		writeBinding:        writeBinding,
 		createdAt:           now,
 		expiresAt:           expiresAt,
 	}
@@ -913,8 +1155,21 @@ func (m *leaseManager) CreateProposal(
 		return nil, "", errLeaseCapacityExceeded
 	}
 
+	propWriteBodyBytes := prop.writeBodyBytes()
+	if propWriteBodyBytes > 0 && m.pendingWriteBodyBytes+propWriteBodyBytes > leaseMaxRAMWriteBodyBytes {
+		m.mu.Unlock()
+		prop.wipe()
+
+		for _, ev := range expiredEvents {
+			m.recordBestEffortAudit(ev)
+		}
+
+		return nil, "", errLeaseCapacityExceeded
+	}
+
 	m.proposalsByRef[refHashHex] = prop
 	m.proposalByFamily[claims.SessionID] = refHashHex
+	m.pendingWriteBodyBytes += propWriteBodyBytes
 	snapshot := cloneLeaseProposal(prop)
 	m.mu.Unlock()
 
@@ -945,53 +1200,235 @@ func cloneLeaseProposal(p *leaseProposal) *leaseProposal {
 		maxCalls:            p.maxCalls,
 		dataCategories:      cloneStringSlice(p.dataCategories),
 		disclosureSummary:   p.disclosureSummary,
+		writeBinding:        p.writeBinding.clone(),
 		createdAt:           p.createdAt,
 		expiresAt:           p.expiresAt,
 	}
 }
 
+func decodeStrictLeaseProposalCreateRequest(raw []byte) (leaseProposalCreateHTTPRequest, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return leaseProposalCreateHTTPRequest{}, fmt.Errorf("%w: empty proposal payload", errLeaseProposalInvalid)
+	}
+
+	val, err := parseStrictJSONValue(trimmed)
+	if err != nil {
+		return leaseProposalCreateHTTPRequest{}, fmt.Errorf("%w: invalid strict json: %w", errLeaseProposalInvalid, err)
+	}
+
+	obj, ok := val.(map[string]any)
+	if !ok {
+		return leaseProposalCreateHTTPRequest{}, fmt.Errorf("%w: proposal payload must be a JSON object", errLeaseProposalInvalid)
+	}
+
+	for key := range obj {
+		switch key {
+		case custodyConstraintProvider, custodyConstraintAccount, "allowed_ops", "resource_constraints", "duration_s", "max_calls", "write_request":
+		default:
+			return leaseProposalCreateHTTPRequest{}, fmt.Errorf("%w: unsupported field %q", errLeaseProposalInvalid, key)
+		}
+	}
+
+	var req leaseProposalCreateHTTPRequest
+
+	if rawProv, has := obj[custodyConstraintProvider]; has {
+		provStr, isStr := rawProv.(string)
+		if !isStr {
+			return leaseProposalCreateHTTPRequest{}, fmt.Errorf("%w: provider must be a string", errLeaseProposalInvalid)
+		}
+
+		req.Provider = Provider(provStr)
+	}
+
+	if rawAcct, has := obj[custodyConstraintAccount]; has {
+		acctStr, isStr := rawAcct.(string)
+		if !isStr {
+			return leaseProposalCreateHTTPRequest{}, fmt.Errorf("%w: account must be a string", errLeaseProposalInvalid)
+		}
+
+		req.Account = acctStr
+	}
+
+	if rawOps, has := obj["allowed_ops"]; has && rawOps != nil {
+		opsArr, isArr := rawOps.([]any)
+		if !isArr {
+			return leaseProposalCreateHTTPRequest{}, fmt.Errorf("%w: allowed_ops must be a string array", errLeaseProposalInvalid)
+		}
+
+		ops := make([]string, 0, len(opsArr))
+		for _, item := range opsArr {
+			opStr, isStr := item.(string)
+			if !isStr {
+				return leaseProposalCreateHTTPRequest{}, fmt.Errorf("%w: allowed_ops entries must be strings", errLeaseProposalInvalid)
+			}
+
+			ops = append(ops, opStr)
+		}
+
+		req.AllowedOps = ops
+	}
+
+	if rawConstraints, has := obj["resource_constraints"]; has && rawConstraints != nil {
+		cObj, isObj := rawConstraints.(map[string]any)
+		if !isObj {
+			return leaseProposalCreateHTTPRequest{}, fmt.Errorf("%w: resource_constraints must be a string map", errLeaseProposalInvalid)
+		}
+
+		constraints := make(map[string]string, len(cObj))
+		for k, v := range cObj {
+			vStr, isStr := v.(string)
+			if !isStr {
+				return leaseProposalCreateHTTPRequest{}, fmt.Errorf("%w: resource_constraints[%q] must be a string", errLeaseProposalInvalid, k)
+			}
+
+			constraints[k] = vStr
+		}
+
+		req.ResourceConstraints = constraints
+	}
+
+	if rawDur, has := obj["duration_s"]; has {
+		parsedDur, durErr := parseStrictOptionalInt64(rawDur, "duration_s")
+		if durErr != nil {
+			return leaseProposalCreateHTTPRequest{}, durErr
+		}
+
+		req.DurationS = parsedDur
+	}
+
+	if rawCalls, has := obj["max_calls"]; has {
+		parsedCalls, callsErr := parseStrictOptionalInt64(rawCalls, "max_calls")
+		if callsErr != nil {
+			return leaseProposalCreateHTTPRequest{}, callsErr
+		}
+
+		req.MaxCalls = parsedCalls
+	}
+
+	if rawWrite, has := obj["write_request"]; has {
+		wr, wrErr := parseStrictLeaseWriteRequest(rawWrite)
+		if wrErr != nil {
+			return leaseProposalCreateHTTPRequest{}, wrErr
+		}
+
+		req.WriteRequest = wr
+	}
+
+	return req, nil
+}
+
+func parseStrictOptionalInt64(raw any, field string) (optionalInt64, error) {
+	if raw == nil {
+		return optionalInt64{Set: true, Null: true}, nil
+	}
+
+	num, ok := raw.(json.Number)
+	if !ok {
+		return optionalInt64{}, fmt.Errorf("%w: %s must be an integer", errLeaseProposalInvalid, field)
+	}
+
+	parsed, err := strconv.ParseInt(num.String(), 10, 64)
+	if err != nil {
+		return optionalInt64{}, fmt.Errorf("%w: %s must be an integer", errLeaseProposalInvalid, field)
+	}
+
+	return optionalInt64{Set: true, Value: parsed}, nil
+}
+
+func parseStrictLeaseWriteRequest(raw any) (*leaseWriteRequestInput, error) {
+	wObj, ok := raw.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%w: write_request must be a JSON object", errLeaseProposalInvalid)
+	}
+
+	for key := range wObj {
+		switch key {
+		case leaseFieldWriteOp, leaseFieldWriteArgs, leaseFieldWriteBody:
+		default:
+			return nil, fmt.Errorf("%w: unsupported field %q in write_request", errLeaseProposalInvalid, key)
+		}
+	}
+
+	rawOp, hasOp := wObj[leaseFieldWriteOp]
+	opStr, isOpStr := rawOp.(string)
+
+	if !hasOp || !isOpStr || strings.TrimSpace(opStr) == "" || opStr != strings.TrimSpace(opStr) {
+		return nil, fmt.Errorf("%w: write_request.op must be a canonical non-blank string", errLeaseProposalInvalid)
+	}
+
+	rawBody, hasBody := wObj[leaseFieldWriteBody]
+	bodyObj, isBodyObj := rawBody.(map[string]any)
+
+	if !hasBody || !isBodyObj {
+		return nil, fmt.Errorf("%w: write_request.body must be a JSON object", errLeaseProposalInvalid)
+	}
+
+	var argsObj map[string]any
+
+	if rawArgs, hasArgs := wObj[leaseFieldWriteArgs]; hasArgs {
+		parsedArgs, isArgsObj := rawArgs.(map[string]any)
+		if !isArgsObj {
+			return nil, fmt.Errorf("%w: write_request.args must be a JSON object when provided", errLeaseProposalInvalid)
+		}
+
+		argsObj = parsedArgs
+	}
+
+	return &leaseWriteRequestInput{
+		Op:   opStr,
+		Args: argsObj,
+		Body: bodyObj,
+	}, nil
+}
+
 func (m *leaseManager) validateProposalInput(
+	claims TokenClaims,
 	in leaseProposalInput,
-) (string, []string, map[string]string, time.Duration, int64, error) {
+) (string, []string, map[string]string, time.Duration, int64, *leaseProposalWriteBinding, error) {
+	if in.WriteRequest != nil {
+		return m.validateWriteProposalInput(claims, in)
+	}
+
 	if err := in.Provider.Validate(); err != nil {
-		return "", nil, nil, 0, 0, fmt.Errorf("%w: %w", errLeaseProposalInvalid, err)
+		return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: %w", errLeaseProposalInvalid, err)
 	}
 
 	normAccount := normalizeAccount(in.Account)
 	if normAccount == "" || strings.Contains(normAccount, "://") {
-		return "", nil, nil, 0, 0, fmt.Errorf("%w: single valid account is required", errLeaseProposalInvalid)
+		return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: single valid account is required", errLeaseProposalInvalid)
 	}
 
 	durationSec := int64(leaseMaxDurationSec)
 
 	if in.DurationSec.Set {
 		if in.DurationSec.Null {
-			return "", nil, nil, 0, 0, fmt.Errorf("%w: duration_s must be between 1 and %d", errLeaseProposalInvalid, leaseMaxDurationSec)
+			return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: duration_s must be between 1 and %d", errLeaseProposalInvalid, leaseMaxDurationSec)
 		}
 
 		durationSec = in.DurationSec.Value
 	}
 
 	if durationSec < 1 || durationSec > leaseMaxDurationSec {
-		return "", nil, nil, 0, 0, fmt.Errorf("%w: duration_s must be between 1 and %d", errLeaseProposalInvalid, leaseMaxDurationSec)
+		return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: duration_s must be between 1 and %d", errLeaseProposalInvalid, leaseMaxDurationSec)
 	}
 
 	maxCalls := int64(leaseDefaultMaxCalls)
 
 	if in.MaxCalls.Set {
 		if in.MaxCalls.Null {
-			return "", nil, nil, 0, 0, fmt.Errorf("%w: max_calls must be between 1 and %d", errLeaseProposalInvalid, leaseMaxCallsCap)
+			return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: max_calls must be between 1 and %d", errLeaseProposalInvalid, leaseMaxCallsCap)
 		}
 
 		maxCalls = in.MaxCalls.Value
 	}
 
 	if maxCalls < 1 || maxCalls > leaseMaxCallsCap {
-		return "", nil, nil, 0, 0, fmt.Errorf("%w: max_calls must be between 1 and %d", errLeaseProposalInvalid, leaseMaxCallsCap)
+		return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: max_calls must be between 1 and %d", errLeaseProposalInvalid, leaseMaxCallsCap)
 	}
 
 	if len(in.AllowedOps) == 0 || len(in.AllowedOps) > leaseMaxAllowedOps {
-		return "", nil, nil, 0, 0, fmt.Errorf("%w: allowed_ops must contain between 1 and %d read-only ops", errLeaseProposalInvalid, leaseMaxAllowedOps)
+		return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: allowed_ops must contain between 1 and %d read-only ops", errLeaseProposalInvalid, leaseMaxAllowedOps)
 	}
 
 	seenOps := make(map[string]struct{}, len(in.AllowedOps))
@@ -1000,15 +1437,15 @@ func (m *leaseManager) validateProposalInput(
 	for _, rawOp := range in.AllowedOps {
 		op := strings.TrimSpace(rawOp)
 		if op == "" || op != rawOp || strings.Contains(op, "://") {
-			return "", nil, nil, 0, 0, fmt.Errorf("%w: invalid op identifier %q", errLeaseProposalInvalid, rawOp)
+			return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: invalid op identifier %q", errLeaseProposalInvalid, rawOp)
 		}
 
 		if !m.isAllowedLeaseOp(in.Provider, op) {
-			return "", nil, nil, 0, 0, fmt.Errorf("%w: operation %q is not permitted for delegated read-only leases", errLeaseProposalInvalid, op)
+			return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: operation %q is not permitted for delegated read-only leases", errLeaseProposalInvalid, op)
 		}
 
 		if _, dup := seenOps[op]; dup {
-			return "", nil, nil, 0, 0, fmt.Errorf("%w: duplicate operation %q", errLeaseProposalInvalid, op)
+			return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: duplicate operation %q", errLeaseProposalInvalid, op)
 		}
 
 		seenOps[op] = struct{}{}
@@ -1023,43 +1460,43 @@ func (m *leaseManager) validateProposalInput(
 
 	for rawKey, rawVal := range in.ResourceConstraints {
 		if _, ok := leaseAllowedConstraintKeys[rawKey]; !ok {
-			return "", nil, nil, 0, 0, fmt.Errorf("%w: unsupported resource constraint %q", errLeaseProposalInvalid, rawKey)
+			return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: unsupported resource constraint %q", errLeaseProposalInvalid, rawKey)
 		}
 
 		val := strings.TrimSpace(rawVal)
 		if val == "" || val != rawVal || len(val) > maxConstraintValueBytes {
-			return "", nil, nil, 0, 0, fmt.Errorf("%w: invalid value for resource constraint %q", errLeaseProposalInvalid, rawKey)
+			return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: invalid value for resource constraint %q", errLeaseProposalInvalid, rawKey)
 		}
 
 		if containsDisallowedConstraintChars(val) || containsGenericURL(val) {
-			return "", nil, nil, 0, 0, fmt.Errorf("%w: disallowed characters or URL in resource constraint %q", errLeaseProposalInvalid, rawKey)
+			return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: disallowed characters or URL in resource constraint %q", errLeaseProposalInvalid, rawKey)
 		}
 
 		switch rawKey {
 		case custodyConstraintProvider:
 			if val != string(in.Provider) {
-				return "", nil, nil, 0, 0, fmt.Errorf("%w: provider constraint mismatch", errLeaseProposalInvalid)
+				return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: provider constraint mismatch", errLeaseProposalInvalid)
 			}
 		case custodyConstraintAccount:
 			if normalizeAccount(val) != normAccount {
-				return "", nil, nil, 0, 0, fmt.Errorf("%w: account constraint mismatch", errLeaseProposalInvalid)
+				return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: account constraint mismatch", errLeaseProposalInvalid)
 			}
 		case leaseConstraintMaxLimit:
 			parsed, parseErr := strconv.ParseInt(val, 10, 64)
 			if parseErr != nil || parsed < 1 || parsed > leaseMaxCallsCap || strconv.FormatInt(parsed, 10) != val {
-				return "", nil, nil, 0, 0, fmt.Errorf("%w: max_limit must be canonical integer 1..%d", errLeaseProposalInvalid, leaseMaxCallsCap)
+				return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: max_limit must be canonical integer 1..%d", errLeaseProposalInvalid, leaseMaxCallsCap)
 			}
 
 			constraints[rawKey] = val
 		case leaseConstraintFolder:
 			if !isCanonicalLeaseIdentifier(val) {
-				return "", nil, nil, 0, 0, fmt.Errorf("%w: folder constraint must be a canonical identifier", errLeaseProposalInvalid)
+				return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: folder constraint must be a canonical identifier", errLeaseProposalInvalid)
 			}
 
 			constraints[rawKey] = val
 		case leaseConstraintLabel:
 			if !isCanonicalLeaseLabel(val) {
-				return "", nil, nil, 0, 0, fmt.Errorf("%w: label constraint must be a canonical label identifier", errLeaseProposalInvalid)
+				return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: label constraint must be a canonical label identifier", errLeaseProposalInvalid)
 			}
 
 			constraints[rawKey] = val
@@ -1069,10 +1506,240 @@ func (m *leaseManager) validateProposalInput(
 	}
 
 	if err := m.validateProposalConstraintsForOps(in.Provider, canonicalOps, constraints); err != nil {
-		return "", nil, nil, 0, 0, err
+		return "", nil, nil, 0, 0, nil, err
 	}
 
-	return normAccount, canonicalOps, constraints, time.Duration(durationSec) * time.Second, maxCalls, nil
+	return normAccount, canonicalOps, constraints, time.Duration(durationSec) * time.Second, maxCalls, nil, nil
+}
+
+func (m *leaseManager) validateWriteProposalInput(
+	claims TokenClaims,
+	in leaseProposalInput,
+) (string, []string, map[string]string, time.Duration, int64, *leaseProposalWriteBinding, error) {
+	if m.readOnly {
+		return "", nil, nil, 0, 0, nil, errLeaseReadOnly
+	}
+
+	if !m.writesEnabled() {
+		return "", nil, nil, 0, 0, nil, errLeaseWriteDisabled
+	}
+
+	if !claims.HasScope(scopeWrite) {
+		return "", nil, nil, 0, 0, nil, errInsufficientScope
+	}
+
+	if in.Provider != ProviderGoogle {
+		return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: delegated write leases are permitted for google only", errLeaseProposalInvalid)
+	}
+
+	normAccount := normalizeAccount(in.Account)
+	if normAccount == "" || strings.Contains(normAccount, "://") {
+		return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: single valid account is required", errLeaseProposalInvalid)
+	}
+
+	durationSec := int64(leaseMaxDurationSec)
+
+	if in.DurationSec.Set {
+		if in.DurationSec.Null {
+			return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: duration_s must be between 1 and %d", errLeaseProposalInvalid, leaseMaxDurationSec)
+		}
+
+		durationSec = in.DurationSec.Value
+	}
+
+	if durationSec < 1 || durationSec > leaseMaxDurationSec {
+		return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: duration_s must be between 1 and %d", errLeaseProposalInvalid, leaseMaxDurationSec)
+	}
+
+	if in.MaxCalls.Set {
+		if in.MaxCalls.Null || in.MaxCalls.Value != 1 {
+			return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: single-write delegated leases require max_calls=1", errLeaseProposalInvalid)
+		}
+	}
+
+	prepared, prepErr := prepareCompiledWrite(m.writeCatalog, in.WriteRequest.Op, in.WriteRequest.Args, in.WriteRequest.Body, nil)
+	if prepErr != nil {
+		msg := "invalid compiled write_request"
+		if failResp, ok := prepErr.payload.(applyFailureResponse); ok && strings.TrimSpace(failResp.Error.Message) != "" {
+			msg = failResp.Error.Message
+		}
+
+		return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: %s", errLeaseProposalInvalid, msg)
+	}
+
+	if len(prepared.compactedBody) > leaseMaxWriteBodyBytes {
+		return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: delegated lease write body exceeds 64 KiB complete-review limit", errLeaseProposalInvalid)
+	}
+
+	mcpReqBytes, envErr := estimateCompactApplyMCPRequestBytes(
+		prepared.op.ID,
+		prepared.validatedArgs,
+		prepared.compactedBody,
+		normAccount,
+	)
+	if envErr != nil {
+		return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: estimate apply request size: %w", errLeaseProposalInvalid, envErr)
+	}
+
+	if mcpReqBytes > maxMCPRequestBodySize {
+		return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: matching workit_apply MCP request exceeds 1 MiB request limit", errLeaseProposalInvalid)
+	}
+
+	if len(in.AllowedOps) != 1 || in.AllowedOps[0] != prepared.op.ID {
+		return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: allowed_ops must contain only the single matching write_request.op %q", errLeaseProposalInvalid, prepared.op.ID)
+	}
+
+	for rawKey, rawVal := range in.ResourceConstraints {
+		val := strings.TrimSpace(rawVal)
+		if val == "" || val != rawVal || len(val) > maxConstraintValueBytes || containsDisallowedConstraintChars(val) || containsGenericURL(val) {
+			return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: invalid value for resource constraint %q", errLeaseProposalInvalid, rawKey)
+		}
+
+		switch rawKey {
+		case custodyConstraintProvider:
+			if val != string(ProviderGoogle) {
+				return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: provider constraint mismatch", errLeaseProposalInvalid)
+			}
+		case custodyConstraintAccount:
+			if normalizeAccount(val) != normAccount {
+				return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: account constraint mismatch", errLeaseProposalInvalid)
+			}
+		default:
+			return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: resource constraint %q is not permitted on single-write proposals", errLeaseProposalInvalid, rawKey)
+		}
+	}
+
+	targetSHA256, bodySHA256, previewSHA256, hashErr := computeLeaseWriteHashes(normAccount, prepared)
+	if hashErr != nil {
+		return "", nil, nil, 0, 0, nil, fmt.Errorf("%w: compute write preview binding: %w", errLeaseProposalInvalid, hashErr)
+	}
+
+	targetDisplay := strings.TrimPrefix(prepared.finalURL, "https://")
+	targetHex := hex.EncodeToString(targetSHA256[:])
+	bodyHex := hex.EncodeToString(bodySHA256[:])
+	previewHex := hex.EncodeToString(previewSHA256[:])
+
+	constraints := map[string]string{
+		custodyConstraintProvider:         string(ProviderGoogle),
+		custodyConstraintAccount:          normAccount,
+		leaseConstraintWriteOp:            prepared.op.ID,
+		leaseConstraintWriteTargetSHA256:  targetHex,
+		leaseConstraintWriteBodySHA256:    bodyHex,
+		leaseConstraintWritePreviewSHA256: previewHex,
+	}
+
+	writeBinding := &leaseProposalWriteBinding{
+		op:             prepared.op.ID,
+		service:        prepared.op.Service,
+		httpMethod:     prepared.op.HTTPMethod,
+		urlTemplate:    prepared.op.urlTemplate(),
+		finalURL:       prepared.finalURL,
+		targetDisplay:  targetDisplay,
+		params:         cloneStringMap(prepared.validatedArgs),
+		requiredScopes: cloneStringSlice(prepared.op.Scopes),
+		bodyBytes:      len(prepared.compactedBody),
+		targetSHA256:   targetSHA256,
+		bodySHA256:     bodySHA256,
+		previewSHA256:  previewSHA256,
+		canonicalBody:  bytes.Clone(prepared.compactedBody),
+	}
+
+	return normAccount, []string{prepared.op.ID}, constraints, time.Duration(durationSec) * time.Second, 1, writeBinding, nil
+}
+
+func estimateCompactApplyMCPRequestBytes(
+	opID string,
+	validatedParams map[string]string,
+	compactedBody []byte,
+	normAccount string,
+) (int, error) {
+	applyArgs := struct {
+		Op      string            `json:"op"`
+		Args    map[string]string `json:"args,omitempty"`
+		Body    json.RawMessage   `json:"body"`
+		Account string            `json:"account,omitempty"`
+		DryRun  bool              `json:"dry_run"`
+	}{
+		Op:      opID,
+		Args:    validatedParams,
+		Body:    json.RawMessage(compactedBody),
+		Account: normAccount,
+		DryRun:  false,
+	}
+
+	req := struct {
+		JSONRPC string `json:"jsonrpc"`
+		ID      int    `json:"id"`
+		Method  string `json:"method"`
+		Params  struct {
+			Name      string `json:"name"`
+			Arguments any    `json:"arguments"`
+		} `json:"params"`
+	}{
+		JSONRPC: leaseJSONRPCVersion,
+		ID:      1,
+		Method:  "tools/call",
+	}
+	req.Params.Name = toolNameWorkitApply
+	req.Params.Arguments = applyArgs
+
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+
+	if err := enc.Encode(req); err != nil {
+		return 0, fmt.Errorf("encode compact apply mcp envelope: %w", err)
+	}
+
+	return len(bytes.TrimSuffix(buf.Bytes(), []byte("\n"))), nil
+}
+
+func computeLeaseWriteHashes(
+	normAccount string,
+	prepared *preparedCompiledWrite,
+) ([sha256.Size]byte, [sha256.Size]byte, [sha256.Size]byte, error) {
+	targetSHA := sha256.Sum256([]byte(prepared.op.HTTPMethod + " " + prepared.finalURL))
+	bodySHA := sha256.Sum256(prepared.compactedBody)
+
+	framed, err := grantseal.EncodeFields(
+		[]byte(leaseWritePreviewDigestDomain),
+		[]byte(ProviderGoogle),
+		[]byte(normAccount),
+		[]byte(prepared.op.ID),
+		[]byte(prepared.op.HTTPMethod),
+		[]byte(prepared.finalURL),
+		bodySHA[:],
+	)
+	if err != nil {
+		return [sha256.Size]byte{}, [sha256.Size]byte{}, [sha256.Size]byte{}, fmt.Errorf("encode write preview digest: %w", err)
+	}
+
+	previewSHA := sha256.Sum256(framed)
+
+	return targetSHA, bodySHA, previewSHA, nil
+}
+
+func buildLeaseWriteDisclosureSummary(
+	clientID string,
+	account string,
+	wb *leaseProposalWriteBinding,
+	duration time.Duration,
+) (string, []string) {
+	categories := []string{
+		fmt.Sprintf("Explicit single Google Workspace write: %s (%s)", wb.op, wb.httpMethod),
+	}
+
+	summary := fmt.Sprintf(
+		"Explicit one-write approval only (max 1 call) for broker client %s on google account %s: op %s (%s %s), max %ds (<=1h; shortened by token/grant/session expiry; single dispatch only; no automatic retry; no unattended renewal). App op constraints may be narrower than provider OAuth permissions.",
+		clientID,
+		account,
+		wb.op,
+		wb.httpMethod,
+		wb.targetDisplay,
+		int64(duration/time.Second),
+	)
+
+	return summary, categories
 }
 
 func (m *leaseManager) isAllowedLeaseOp(provider Provider, op string) bool {
@@ -1380,6 +2047,20 @@ func (m *leaseManager) LookupProposal(
 		return leaseProposalLookupResult{}, errLeaseProposalNotFound
 	}
 
+	if snapshot.writeBinding != nil {
+		if m.readOnly {
+			return leaseProposalLookupResult{}, errLeaseReadOnly
+		}
+
+		if !m.writesEnabled() {
+			return leaseProposalLookupResult{}, errLeaseWriteDisabled
+		}
+
+		if !slices.Contains(snapshot.callerScopes, scopeWrite) {
+			return leaseProposalLookupResult{}, errInsufficientScope
+		}
+	}
+
 	familyExpiry, live, famErr := m.checkFamilyExpiry(ctx, snapshot.tenant, snapshot.sid, snapshot.clientID, snapshot.callerScopes)
 	if famErr != nil {
 		return leaseProposalLookupResult{}, famErr
@@ -1534,6 +2215,20 @@ func (m *leaseManager) CreateProposalOffer(
 		return leaseOfferHTTPResponse{}, errLeaseProposalNotFound
 	}
 
+	if snapshot.writeBinding != nil {
+		if m.readOnly {
+			return leaseOfferHTTPResponse{}, errLeaseReadOnly
+		}
+
+		if !m.writesEnabled() {
+			return leaseOfferHTTPResponse{}, errLeaseWriteDisabled
+		}
+
+		if !slices.Contains(snapshot.callerScopes, scopeWrite) {
+			return leaseOfferHTTPResponse{}, errInsufficientScope
+		}
+	}
+
 	familyExpiry, live, famErr := m.checkFamilyExpiry(ctx, snapshot.tenant, snapshot.sid, snapshot.clientID, snapshot.callerScopes)
 	if famErr != nil {
 		return leaseOfferHTTPResponse{}, famErr
@@ -1547,6 +2242,15 @@ func (m *leaseManager) CreateProposalOffer(
 	grantData, grantErr := m.loadVerifiedVaultGrantForLeaseOffer(ctx, sess.Tenant, snapshot, grantID, expectedEpoch, expectedRevision, now)
 	if grantErr != nil {
 		return leaseOfferHTTPResponse{}, grantErr
+	}
+
+	if snapshot.writeBinding != nil && !hasConfirmedGoogleScope(grantData.binding.ConfirmedScopes, snapshot.writeBinding.requiredScopes) {
+		return leaseOfferHTTPResponse{}, &leaseWriteScopeError{
+			code:    applyErrMissingScope,
+			service: snapshot.writeBinding.service,
+			msg:     "Connected Google vault grant lacks a confirmed write scope for this operation.",
+			hint:    writeScopeRemediationHint(snapshot.writeBinding.service),
+		}
 	}
 
 	vaultRec := grantData.vaultRec
@@ -1682,6 +2386,7 @@ func (m *leaseManager) CreateProposalOffer(
 		maxCalls:            snapshot.maxCalls,
 		allowedOps:          cloneStringSlice(snapshot.allowedOps),
 		resourceConstraints: cloneStringMap(snapshot.resourceConstraints),
+		writeBinding:        snapshot.writeBinding.toActiveBinding(),
 		ownerPub:            ownerPub,
 		blob:                cloneBytes(body.Blob),
 		blobDigest:          blobDigest,
@@ -1778,6 +2483,29 @@ func (m *leaseManager) ApproveLease(
 		return leaseSummary{}, errGrantVersionConflict
 	}
 
+	if offer.writeBinding != nil {
+		if m.readOnly {
+			return leaseSummary{}, errLeaseReadOnly
+		}
+
+		if !m.writesEnabled() {
+			return leaseSummary{}, errLeaseWriteDisabled
+		}
+
+		if !slices.Contains(offer.callerScopes, scopeWrite) {
+			return leaseSummary{}, errInsufficientScope
+		}
+
+		if !hasConfirmedGoogleScope(innerBinding.ConfirmedScopes, offer.writeBinding.requiredScopes) {
+			return leaseSummary{}, &leaseWriteScopeError{
+				code:    applyErrMissingScope,
+				service: offer.writeBinding.service,
+				msg:     "Connected Google vault grant lacks a confirmed write scope for this operation.",
+				hint:    writeScopeRemediationHint(offer.writeBinding.service),
+			}
+		}
+	}
+
 	vaultOffer := &ephemeralVaultOffer{
 		tenant:        offer.tenant,
 		vaultID:       offer.vaultID,
@@ -1803,12 +2531,30 @@ func (m *leaseManager) ApproveLease(
 	clear(refreshBytes)
 
 	if err != nil {
+		if offer.writeBinding != nil && errors.Is(err, errGoogleRefreshInvalidScope) {
+			return leaseSummary{}, &leaseWriteScopeError{
+				code:    applyErrGrantChanged,
+				service: offer.writeBinding.service,
+				msg:     "Google OAuth refresh returned an invalid scope claim; write lease was not issued.",
+				hint:    writeScopeRemediationHint(offer.writeBinding.service),
+			}
+		}
+
 		return leaseSummary{}, err
 	}
 
 	defer func() {
 		accessToken = ""
 	}()
+
+	if offer.writeBinding != nil && !hasConfirmedGoogleScope(finalBinding.ConfirmedScopes, offer.writeBinding.requiredScopes) {
+		return leaseSummary{}, &leaseWriteScopeError{
+			code:    applyErrGrantChanged,
+			service: offer.writeBinding.service,
+			msg:     "Google OAuth refresh narrowed the granted scopes below what this write requires; write lease was not issued.",
+			hint:    writeScopeRemediationHint(offer.writeBinding.service),
+		}
+	}
 
 	m.mu.Lock()
 	afterExchHook := m.testHookAfterExch
@@ -1954,6 +2700,29 @@ func (m *leaseManager) reverifyAndPublishLease(
 		return leaseSummary{}, errLeaseFamilyInactive
 	}
 
+	if offer.writeBinding != nil {
+		if m.readOnly {
+			return leaseSummary{}, errLeaseReadOnly
+		}
+
+		if !m.writesEnabled() {
+			return leaseSummary{}, errLeaseWriteDisabled
+		}
+
+		if !slices.Contains(offer.callerScopes, scopeWrite) {
+			return leaseSummary{}, errInsufficientScope
+		}
+
+		if !hasConfirmedGoogleScope(finalBinding.ConfirmedScopes, offer.writeBinding.requiredScopes) {
+			return leaseSummary{}, &leaseWriteScopeError{
+				code:    applyErrGrantChanged,
+				service: offer.writeBinding.service,
+				msg:     "Google OAuth refresh narrowed the granted scopes below what this write requires; write lease was not issued.",
+				hint:    writeScopeRemediationHint(offer.writeBinding.service),
+			}
+		}
+	}
+
 	// Re-check live broker family + authoritative expiry after provider refresh exchange.
 	familyExpiry, live, famErr := m.checkFamilyExpiry(actCtx, offer.tenant, offer.sid, offer.clientID, offer.callerScopes)
 	if famErr != nil {
@@ -2050,6 +2819,7 @@ func (m *leaseManager) reverifyAndPublishLease(
 		confirmedScopes:     cloneStringSlice(finalBinding.ConfirmedScopes),
 		allowedOps:          cloneStringSlice(offer.allowedOps),
 		resourceConstraints: cloneStringMap(offer.resourceConstraints),
+		writeBinding:        offer.writeBinding.clone(),
 		maxCalls:            offer.maxCalls,
 		usedCalls:           0,
 		issuedAt:            now,
@@ -2381,13 +3151,7 @@ func (m *leaseManager) consumeProposalAndOffer(
 
 	// Atomically consume the pairing proposal ONCE and retain an activation reservation
 	// for prop.sid until publication or error release.
-	delete(m.proposalsByRef, refHashHex)
-
-	if m.proposalByFamily[prop.sid] == refHashHex {
-		delete(m.proposalByFamily, prop.sid)
-	}
-
-	prop.wipe()
+	m.deleteProposalLocked(refHashHex, prop)
 
 	// Wipe any other pending offers referencing the consumed proposal.
 	for otherID, otherOffer := range m.offersByID {
@@ -2713,12 +3477,7 @@ func (m *leaseManager) revokeMatching(
 
 	for refHash, prop := range m.proposalsByRef {
 		if match(prop.tenant, prop.sid, nil, nil, prop.provider, prop.account) {
-			if m.proposalByFamily[prop.sid] == refHash {
-				delete(m.proposalByFamily, prop.sid)
-			}
-
-			prop.wipe()
-			delete(m.proposalsByRef, refHash)
+			m.deleteProposalLocked(refHash, prop)
 		}
 	}
 
@@ -3012,6 +3771,358 @@ func (m *leaseManager) PrepareDispatch(
 	}
 
 	return callCtx, exec, releaseFn, nil
+}
+
+// AuthorizeLeaseWriteDryRun validates a workit_apply dry_run=true request against an
+// active single-write delegated lease without consuming call capacity or dispatching I/O.
+func (m *leaseManager) AuthorizeLeaseWriteDryRun(
+	ctx context.Context,
+	claims TokenClaims,
+	account string,
+	prepared *preparedCompiledWrite,
+) error {
+	if m == nil || m.isClosed() {
+		return errLeaseUnlockRequired
+	}
+
+	if m.readOnly {
+		return errLeaseReadOnly
+	}
+
+	if !m.writesEnabled() {
+		return errLeaseWriteDisabled
+	}
+
+	if !claims.HasScope(scopeWrite) {
+		return errInsufficientScope
+	}
+
+	if prepared == nil || prepared.op == nil {
+		return errLeaseOperationDenied
+	}
+
+	normTenant := claims.TenantKey().normalized()
+	familyID := claims.SessionID
+
+	if m.oauthAS == nil {
+		return errLeaseFamilyInactive
+	}
+
+	live, famErr := m.oauthAS.checkBrokerFamily(ctx, claims)
+	if famErr != nil {
+		return famErr
+	}
+
+	if !live {
+		m.RevokeByFamily(familyID, "family_inactive")
+		return errLeaseFamilyInactive
+	}
+
+	validatedLeaseID, validatedRev, err := m.reverifyLeaseBackingState(ctx, normTenant, claims)
+	if err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+
+	lease, _, _, evictEv, lockErr := m.verifyActiveLeaseLocked(normTenant, claims, validatedLeaseID, validatedRev, m.now())
+	if lockErr != nil {
+		m.mu.Unlock()
+
+		if evictEv != nil {
+			m.recordBestEffortAudit(*evictEv)
+		}
+
+		return lockErr
+	}
+
+	denyReason, matchErr := matchLeaseWriteBindingLocked(lease, account, prepared)
+	if matchErr != nil {
+		deniedEv := lease.auditEvent(m.now(), LeaseEventDenied, denyReason)
+		m.mu.Unlock()
+
+		m.recordBestEffortAudit(deniedEv)
+
+		return matchErr
+	}
+
+	m.mu.Unlock()
+
+	return nil
+}
+
+// AuthorizeLeaseWriteDispatch verifies exact cryptographic write binding, atomically
+// reserves the single call (1/1), records synchronous required dispatch audit, and
+// returns an ephemeral access-token execution context that evicts and wipes the lease
+// immediately upon completion.
+func (m *leaseManager) AuthorizeLeaseWriteDispatch(
+	ctx context.Context,
+	claims TokenClaims,
+	account string,
+	prepared *preparedCompiledWrite,
+) (context.Context, *resolvedGrantExecution, func(), error) {
+	if m == nil || m.isClosed() {
+		return nil, nil, nil, errLeaseUnlockRequired
+	}
+
+	if m.readOnly {
+		return nil, nil, nil, errLeaseReadOnly
+	}
+
+	if !m.writesEnabled() {
+		return nil, nil, nil, errLeaseWriteDisabled
+	}
+
+	if !claims.HasScope(scopeWrite) {
+		return nil, nil, nil, errInsufficientScope
+	}
+
+	if prepared == nil || prepared.op == nil {
+		return nil, nil, nil, errLeaseOperationDenied
+	}
+
+	normTenant := claims.TenantKey().normalized()
+	familyID := claims.SessionID
+
+	if m.oauthAS == nil {
+		return nil, nil, nil, errLeaseFamilyInactive
+	}
+
+	live, famErr := m.oauthAS.checkBrokerFamily(ctx, claims)
+	if famErr != nil {
+		return nil, nil, nil, famErr
+	}
+
+	if !live {
+		m.RevokeByFamily(familyID, "family_inactive")
+		return nil, nil, nil, errLeaseFamilyInactive
+	}
+
+	validatedLeaseID, validatedRev, err := m.reverifyLeaseBackingState(ctx, normTenant, claims)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	m.mu.Lock()
+	now := m.now()
+
+	lease, remainingWall, remainingMono, evictEv, lockErr := m.verifyActiveLeaseLocked(normTenant, claims, validatedLeaseID, validatedRev, now)
+	if lockErr != nil {
+		m.mu.Unlock()
+
+		if evictEv != nil {
+			m.recordBestEffortAudit(*evictEv)
+		}
+
+		return nil, nil, nil, lockErr
+	}
+
+	denyReason, matchErr := matchLeaseWriteBindingLocked(lease, account, prepared)
+	if matchErr != nil {
+		deniedEv := lease.auditEvent(now, LeaseEventDenied, denyReason)
+		m.mu.Unlock()
+
+		m.recordBestEffortAudit(deniedEv)
+
+		return nil, nil, nil, matchErr
+	}
+
+	if lease.usedCalls+1 > lease.maxCalls {
+		deniedEv := lease.auditEvent(now, LeaseEventDenied, "call_cap_exceeded")
+		m.mu.Unlock()
+
+		m.recordBestEffortAudit(deniedEv)
+
+		return nil, nil, nil, errLeaseCallCapExceeded
+	}
+
+	lease.usedCalls++
+	lease.inFlight++
+	reservedCalls := lease.usedCalls
+
+	remaining := remainingWall
+	if remainingMono < remaining {
+		remaining = remainingMono
+	}
+
+	m.nextSeq++
+	dispatchID := m.nextSeq
+	callCtx, callCancel := context.WithTimeout(ctx, remaining)
+	doneCh := make(chan struct{})
+	lease.inFlightCancels[dispatchID] = callCancel
+	lease.inFlightDone[dispatchID] = doneCh
+
+	capturedLeaseID := lease.leaseID
+	dispatchEvent := LeaseEventInput{
+		At:        now,
+		LeaseID:   capturedLeaseID,
+		Tenant:    lease.tenant,
+		FamilyID:  lease.sid,
+		ClientID:  lease.clientID,
+		Provider:  lease.provider,
+		Ops:       []string{prepared.op.ID},
+		ExpiresAt: lease.expiresAt.Unix(),
+		Calls:     reservedCalls,
+		Event:     LeaseEventDispatch,
+		Reason:    "ok",
+	}
+
+	exec := &resolvedGrantExecution{
+		tenant:              lease.tenant,
+		grantID:             cloneBytes(lease.grantID),
+		generation:          lease.generation,
+		provider:            lease.provider,
+		account:             lease.account,
+		scopes:              cloneStringSlice(lease.scopes),
+		confirmedScopes:     cloneStringSlice(lease.confirmedScopes),
+		allowedOps:          cloneStringSlice(lease.allowedOps),
+		resourceConstraints: cloneStringMap(lease.resourceConstraints),
+		accessToken:         lease.accessToken,
+		expiresAt:           lease.expiresAt,
+		isDelegatedLease:    true,
+		maxHTTPRequests:     1,
+		onUnauthorized: func() {
+			m.RevokeByIDWithEvent(capturedLeaseID, LeaseEventInvalidToken, "upstream_unauthorized")
+		},
+	}
+	m.mu.Unlock()
+
+	var releaseOnce sync.Once
+	releaseFn := func() {
+		releaseOnce.Do(func() {
+			exec.accessToken = ""
+
+			callCancel()
+
+			m.mu.Lock()
+			delete(lease.inFlightCancels, dispatchID)
+			delete(lease.inFlightDone, dispatchID)
+
+			if lease.inFlight > 0 {
+				lease.inFlight--
+			}
+
+			exhaustedEv := m.maybeEvictExhaustedLocked(lease, m.now())
+			m.mu.Unlock()
+
+			close(doneCh)
+
+			if exhaustedEv != nil {
+				m.recordBestEffortAudit(*exhaustedEv)
+			}
+		})
+	}
+
+	store := m.currentLeaseStore()
+	if store == nil {
+		m.rollbackDispatchReservation(lease, dispatchID, 1, callCancel, doneCh, exec)
+		return nil, nil, nil, errMissingLeaseStore
+	}
+
+	if auditErr := store.RecordLeaseEvent(callCtx, dispatchEvent); auditErr != nil {
+		m.rollbackDispatchReservation(lease, dispatchID, 1, callCancel, doneCh, exec)
+		return nil, nil, nil, fmt.Errorf("%w: %w", errLeaseAuditRequired, auditErr)
+	}
+
+	if !m.verifyPostAuditDispatch(callCtx, familyID, lease, validatedLeaseID, validatedRev) {
+		releaseFn()
+		return nil, nil, nil, errLeaseUnlockRequired
+	}
+
+	return callCtx, exec, releaseFn, nil
+}
+
+func (m *leaseManager) verifyActiveLeaseLocked(
+	normTenant TenantKey,
+	claims TokenClaims,
+	validatedLeaseID string,
+	validatedRev uint64,
+	now time.Time,
+) (*activeLease, time.Duration, time.Duration, *LeaseEventInput, error) {
+	if m.closed {
+		return nil, 0, 0, nil, errLeaseUnlockRequired
+	}
+
+	familyID := claims.SessionID
+
+	lease, exists := m.leasesByFamily[familyID]
+	if !exists || lease == nil || lease.publishing || lease.revoked ||
+		lease.leaseID != validatedLeaseID || lease.revision != validatedRev {
+		return nil, 0, 0, nil, errLeaseUnlockRequired
+	}
+
+	if lease.tenant != normTenant || lease.clientID != claims.ClientID || lease.sid != claims.SessionID {
+		return nil, 0, 0, nil, errLeaseUnlockRequired
+	}
+
+	grantKey := makeLeaseGrantGenKey(lease.tenant, lease.grantID)
+	if latestGen, hasLatest := m.latestGrantGen[grantKey]; hasLatest && latestGen > lease.generation {
+		ev := lease.auditEvent(now, LeaseEventRevoked, "grant_rotated")
+		lease.revoked = true
+		_ = lease.cancelAllInFlight()
+		lease.wipe()
+		delete(m.leasesByFamily, familyID)
+		delete(m.leasesByID, lease.leaseID)
+
+		return nil, 0, 0, &ev, errLeaseUnlockRequired
+	}
+
+	remainingWall := lease.expiresAt.Sub(now)
+	remainingMono := lease.maxLifetime - time.Since(lease.createdMono)
+
+	if !now.Before(lease.expiresAt) || remainingWall <= 0 || remainingMono <= 0 {
+		ev := lease.auditEvent(now, LeaseEventExpired, "lease_expired")
+		lease.revoked = true
+		_ = lease.cancelAllInFlight()
+		lease.wipe()
+		delete(m.leasesByFamily, familyID)
+		delete(m.leasesByID, lease.leaseID)
+
+		return nil, 0, 0, &ev, errLeaseUnlockRequired
+	}
+
+	if lease.usedCalls >= lease.maxCalls {
+		ev := m.maybeEvictExhaustedLocked(lease, now)
+		return nil, 0, 0, ev, errLeaseUnlockRequired
+	}
+
+	return lease, remainingWall, remainingMono, nil, nil
+}
+
+func matchLeaseWriteBindingLocked(
+	lease *activeLease,
+	account string,
+	prepared *preparedCompiledWrite,
+) (string, error) {
+	if lease == nil || lease.writeBinding == nil || lease.maxCalls != 1 || lease.provider != ProviderGoogle {
+		return applyErrPolicyDenied, errLeaseOperationDenied
+	}
+
+	if acct := normalizeAccount(account); acct != "" && acct != lease.account {
+		return applyErrPolicyDenied, errLeaseOperationDenied
+	}
+
+	wb := lease.writeBinding
+	if prepared.op.ID != wb.op || prepared.op.HTTPMethod != wb.httpMethod || prepared.finalURL != wb.finalURL {
+		return applyErrPolicyDenied, errLeaseOperationDenied
+	}
+
+	targetSHA, bodySHA, previewSHA, err := computeLeaseWriteHashes(lease.account, prepared)
+	if err != nil {
+		return applyErrPolicyDenied, errLeaseOperationDenied
+	}
+
+	if subtle.ConstantTimeCompare(targetSHA[:], wb.targetSHA256[:]) != 1 ||
+		subtle.ConstantTimeCompare(bodySHA[:], wb.bodySHA256[:]) != 1 ||
+		subtle.ConstantTimeCompare(previewSHA[:], wb.previewSHA256[:]) != 1 {
+		return applyErrPolicyDenied, errLeaseOperationDenied
+	}
+
+	if !hasConfirmedGoogleScope(lease.confirmedScopes, prepared.op.Scopes) {
+		return applyErrMissingScope, errLeaseWriteMissingScope
+	}
+
+	return "", nil
 }
 
 func (m *leaseManager) verifyPostAuditDispatch(
@@ -3476,6 +4587,10 @@ func (m *leaseManager) validateLeaseToolCallLocked(
 	rawArgs json.RawMessage,
 	now time.Time,
 ) ([]string, int64, *preparedWorkitReadPlan, error) {
+	if lease.writeBinding != nil {
+		return nil, 0, nil, fmt.Errorf("%w: single-write delegated lease permits workit_apply only", errLeaseOperationDenied)
+	}
+
 	if isForbiddenLeaseTool(toolName) && toolName != toolNameWorkitRead {
 		return nil, 0, nil, fmt.Errorf("%w: tool %q is forbidden", errLeaseOperationDenied, toolName)
 	}

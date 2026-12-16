@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -31,6 +32,7 @@ import (
 
 	"github.com/automagik-si/workit/internal/grantclient"
 	"github.com/automagik-si/workit/internal/grantseal"
+	"github.com/automagik-si/workit/internal/mcp/writepolicy"
 )
 
 var errSimulatedSQLiteIO = errors.New("simulated sqlite disk I/O error")
@@ -16183,6 +16185,2218 @@ func TestSecurityMutation_28_DelegatedLeasesIsolationAndRevocation(t *testing.T)
 					if len(afterEvents) != len(beforeEvents) {
 						t.Fatalf("canceled best-effort audit wrote stale event after MemoryTokenStore.mu unlock: before=%d after=%d", len(beforeEvents), len(afterEvents))
 					}
+				}
+			})
+		})
+	}
+}
+
+type leaseWriteTestHarness struct {
+	*leaseTestHarness
+
+	writeMu             sync.Mutex
+	writeCalls          atomic.Int64
+	lastWriteReq        *capturedWriteReq
+	writeRespFn         func(req *http.Request, body []byte) (*http.Response, error)
+	authCodeScopes      string
+	refreshScopeSet     bool
+	refreshScopeRawJSON string
+	refreshRedirect     bool
+	refreshCalls        atomic.Int64
+}
+
+func newLeaseWriteTestHarness(
+	ctx context.Context,
+	t *testing.T,
+	backend string,
+	enableWrites bool,
+	readOnly bool,
+) *leaseWriteTestHarness {
+	t.Helper()
+
+	base := &leaseTestHarness{
+		t:                  t,
+		resourceURL:        "https://workit.automagik.si",
+		masterKey:          bytes.Repeat([]byte{0x71}, masterKeyLen),
+		guestPriv:          ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x72}, ed25519.SeedSize)),
+		guestID:            []byte("guest-lease-write-v1"),
+		now:                time.Date(2026, 12, 15, 19, 0, 0, 0, time.UTC),
+		googleAccessExpSec: 3600,
+		googleAccessToken:  "goog-write-at-1",
+		googleRefreshToken: "goog-write-rt-1",
+		m365AccessExp:      3600,
+		m365AccessToken:    "m365-at-1",
+		sub:                "lease-write-owner-1",
+	}
+	base.guestPub = base.guestPriv.Public().(ed25519.PublicKey)
+
+	h := &leaseWriteTestHarness{
+		leaseTestHarness: base,
+		authCodeScopes: strings.Join([]string{
+			writepolicy.ScopeDriveFile,
+			writepolicy.ScopeTasks,
+			"https://www.googleapis.com/auth/gmail.readonly",
+			"https://www.googleapis.com/auth/drive.readonly",
+		}, " "),
+	}
+
+	nowFn := base.currentTime
+	base.planeA = newMockPlaneAIDServer(t, base.resourceURL, nowFn)
+	base.tenant = TenantKey{Issuer: base.planeA.issuer, Subject: base.sub}
+
+	base.mockGoogle = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/google/token":
+			_ = r.ParseForm()
+
+			h.writeMu.Lock()
+			authScopes := h.authCodeScopes
+			refScopeSet := h.refreshScopeSet
+			refScopeRaw := h.refreshScopeRawJSON
+			refRedirect := h.refreshRedirect
+			h.writeMu.Unlock()
+
+			base.googleMu.Lock()
+			expSec := base.googleAccessExpSec
+			at := base.googleAccessToken
+			rt := base.googleRefreshToken
+			base.googleMu.Unlock()
+
+			if r.FormValue("grant_type") == "authorization_code" {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  at,
+					"refresh_token": rt,
+					"expires_in":    expSec,
+					"scope":         authScopes,
+					"token_type":    "Bearer",
+				})
+
+				return
+			}
+
+			h.refreshCalls.Add(1)
+
+			if refRedirect {
+				http.Redirect(w, r, "https://redirect.example.test/steal", http.StatusFound)
+				return
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+
+			if refScopeSet {
+				_, _ = fmt.Fprintf(
+					w,
+					`{"access_token":%q,"expires_in":%d,"token_type":"Bearer","scope":%s}`,
+					at,
+					expSec,
+					refScopeRaw,
+				)
+
+				return
+			}
+
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": at,
+				"expires_in":   expSec,
+				"scope":        authScopes,
+				"token_type":   "Bearer",
+			})
+		case r.URL.Path == "/google/userinfo":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"email": "lease-write-alice@example.test"})
+		case strings.Contains(r.URL.Path, "/gmail/v1/users/me/messages"):
+			base.googleReadCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"messages": []map[string]any{{"id": "msg-w-1", "threadId": "thr-w-1"}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(base.mockGoogle.Close)
+
+	base.mockM365 = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"value": []any{}})
+	}))
+	t.Cleanup(base.mockM365.Close)
+
+	switch backend {
+	case "sqlite":
+		base.dbPath = filepath.Join(t.TempDir(), "lease_writes.db")
+
+		st, err := NewSQLiteTokenStore(ctx, base.dbPath, base.masterKey)
+		if err != nil {
+			t.Fatalf("NewSQLiteTokenStore: %v", err)
+		}
+
+		st.nowFn = nowFn
+		base.sqliteStore = st
+		base.store = st
+		base.leaseStore = st
+
+		t.Cleanup(func() { _ = st.Close() })
+	case "memory":
+		st, err := NewMemoryTokenStore(base.masterKey)
+		if err != nil {
+			t.Fatalf("NewMemoryTokenStore: %v", err)
+		}
+
+		st.nowFn = nowFn
+		base.memStore = st
+		base.store = st
+		base.leaseStore = st
+	default:
+		t.Fatalf("unknown backend %q", backend)
+	}
+
+	upstreamClientID := base.planeA.clientID
+	upstreamClientKey := base.planeA.clientAuth
+
+	if base.memStore != nil {
+		upstreamClientID = ""
+		upstreamClientKey = ""
+	}
+
+	srv, err := NewServer(Config{
+		BaseURL:                    base.resourceURL,
+		ResourceURL:                base.resourceURL,
+		UpstreamIssuer:             base.planeA.issuer,
+		UpstreamAuthURL:            base.planeA.issuer + "/oauth2/authorize",
+		UpstreamTokenURL:           base.planeA.issuer + "/oauth2/token",
+		UpstreamJWKSURL:            base.planeA.issuer + "/jwks",
+		UpstreamClientID:           upstreamClientID,
+		UpstreamClientSecret:       upstreamClientKey,
+		UpstreamPasskeyLookupURL:   base.planeA.httpServer.URL + vaultLookupPath,
+		UpstreamPasskeyCounterURL:  base.planeA.httpServer.URL + vaultCounterPath,
+		GoogleClientID:             "goog-write-cid",
+		GoogleClientSecret:         "test",
+		GoogleAuthURL:              base.mockGoogle.URL + "/google/auth",
+		GoogleTokenURL:             base.mockGoogle.URL + "/google/token",
+		GoogleUserinfoURL:          base.mockGoogle.URL + "/google/userinfo",
+		GoogleAPIEndpoint:          base.mockGoogle.URL,
+		M365ClientID:               "m365-cid",
+		M365TenantID:               "common",
+		M365AuthBaseURL:            base.mockM365.URL,
+		M365GraphMeURL:             base.mockM365.URL + "/v1.0/me",
+		M365GraphBaseURL:           base.mockM365.URL + "/v1.0",
+		MasterKey:                  base.masterKey,
+		TokenStore:                 base.store,
+		EnableBrowserVault:         true,
+		EnableDelegatedLeases:      true,
+		EnableDelegatedLeaseWrites: enableWrites,
+		ReadOnly:                   readOnly,
+		Environment:                "test",
+		GuestSignerKey:             base.guestPriv,
+		GuestSignerID:              base.guestID,
+		GuestTrustSet:              map[string]ed25519.PublicKey{string(base.guestID): base.guestPub},
+		HTTPClient:                 base.planeA.httpServer.Client(),
+		Now:                        nowFn,
+		ArtifactDir:                t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	if base.memStore != nil && srv.vaultAuth != nil {
+		srv.vaultAuth.upstreamClientID = base.planeA.clientID
+		srv.vaultAuth.upstreamClientKey = base.planeA.clientAuth
+	}
+
+	srv.tools.providers.googleWriteBaseTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		h.writeCalls.Add(1)
+
+		var bodyBytes []byte
+		if req.Body != nil {
+			bodyBytes, _ = io.ReadAll(req.Body)
+			_ = req.Body.Close()
+		}
+
+		h.writeMu.Lock()
+		h.lastWriteReq = &capturedWriteReq{
+			Method:        req.Method,
+			URL:           req.URL.String(),
+			Scheme:        req.URL.Scheme,
+			Host:          req.URL.Host,
+			EscapedPath:   req.URL.EscapedPath(),
+			RawQuery:      req.URL.RawQuery,
+			Accept:        req.Header.Get("Accept"),
+			ContentType:   req.Header.Get("Content-Type"),
+			Authorization: req.Header.Get("Authorization"),
+			HasGetBody:    req.GetBody != nil,
+			Body:          string(bodyBytes),
+		}
+		fn := h.writeRespFn
+		h.writeMu.Unlock()
+
+		if fn != nil {
+			return fn(req, bodyBytes)
+		}
+
+		return jsonHTTPResponse(http.StatusOK, defaultMockGoogleWriteResponse(req)), nil
+	})
+
+	base.srv = srv
+
+	t.Cleanup(func() { _ = srv.Close() })
+
+	return h
+}
+
+func defaultMockGoogleWriteResponse(req *http.Request) map[string]any {
+	switch {
+	case req.URL.Host == "docs.googleapis.com":
+		return map[string]any{
+			"documentId":   "doc-created-29",
+			"revisionId":   "rev-doc-29",
+			"writeControl": map[string]any{"requiredRevisionId": "rev-doc-29"},
+			"replies":      []any{map[string]any{"replaceAllText": map[string]any{"occurrencesChanged": 1}}},
+		}
+	case req.URL.Host == "sheets.googleapis.com" && strings.Contains(req.URL.Path, ":append"):
+		return map[string]any{
+			"spreadsheetId": "sheet-created-29",
+			"updates": map[string]any{
+				"updatedRange":   "Sheet1!A1:B1",
+				"updatedRows":    1,
+				"updatedColumns": 2,
+				"updatedCells":   2,
+			},
+		}
+	case req.URL.Host == "sheets.googleapis.com" && strings.Contains(req.URL.Path, "/values/"):
+		return map[string]any{
+			"spreadsheetId":  "sheet-created-29",
+			"updatedRange":   "Sheet1!A1:B1",
+			"updatedRows":    1,
+			"updatedColumns": 2,
+			"updatedCells":   2,
+		}
+	case req.URL.Host == "sheets.googleapis.com" && strings.Contains(req.URL.Path, ":batchUpdate"):
+		return map[string]any{
+			"spreadsheetId": "sheet-created-29",
+			"replies": []any{
+				map[string]any{"addSheet": map[string]any{"properties": map[string]any{"sheetId": 77}}},
+			},
+		}
+	case req.URL.Host == "sheets.googleapis.com":
+		return map[string]any{"spreadsheetId": "sheet-created-29"}
+	case req.URL.Host == "slides.googleapis.com":
+		return map[string]any{
+			"presentationId": "deck-created-29",
+			"revisionId":     "rev-deck-29",
+			"writeControl":   map[string]any{"requiredRevisionId": "rev-deck-29"},
+			"replies":        []any{map[string]any{"replaceAllText": map[string]any{"occurrencesChanged": 1}}},
+		}
+	default:
+		return map[string]any{"id": "task-created-29"}
+	}
+}
+
+func (h *leaseWriteTestHarness) enrollGoogleVaultGrant(ctx context.Context, services []string, readonly bool) {
+	h.t.Helper()
+
+	edPub, edPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+
+	h.edPriv = edPriv
+	rawCredID := bytes.Repeat([]byte{0x7a}, 16)
+	h.credID = h.planeA.registerPasskeyWithDeviceType(h.sub, rawCredID, encodeTestCOSEEd25519(edPub), 0, true, "multiDevice", true)
+	h.cookie, h.csrf = loginTestVaultBrowserSession(ctx, h.t, h.srv, h.planeA, h.sub, "/unlock")
+
+	seedBytes := bytes.Repeat([]byte{0x39}, grantseal.SeedSize)
+
+	xPriv, xPub, err := grantseal.DeriveKeyPair(seedBytes)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+
+	h.xPriv = xPriv
+	h.xPub = xPub
+	h.vaultID = bytes.Repeat([]byte{0x7b}, vaultIDLen)
+
+	vmk := bytes.Repeat([]byte{0x31}, 32)
+	prfInput := bytes.Repeat([]byte{0x32}, 32)
+	prfOut := bytes.Repeat([]byte{0x33}, 32)
+	pkSalt := bytes.Repeat([]byte{0x34}, 32)
+	recSlotID := bytes.Repeat([]byte{0x35}, 16)
+	recKeyBytes := bytes.Repeat([]byte{0x36}, 32)
+	recSalt := bytes.Repeat([]byte{0x37}, 32)
+	seedSalt := bytes.Repeat([]byte{0x38}, 32)
+
+	vBytes := testBuildVaultContextV(h.t, "test", h.resourceURL, h.planeA.issuer, h.sub, defaultVaultRPID, h.vaultID, 1, xPub.Bytes())
+	wrappedSeed := testWrapVaultSeed(h.t, vBytes, seedSalt, vmk, seedBytes)
+	wrappedPK := testWrapVaultVMK(h.t, vBytes, VaultSlotPasskey, rawCredID, prfInput, pkSalt, prfOut, vmk)
+	wrappedRec := testWrapVaultVMK(h.t, vBytes, VaultSlotRecovery, recSlotID, nil, recSalt, recKeyBytes, vmk)
+
+	flags := byte(vaultWebAuthnFlagUP | vaultWebAuthnFlagUV | vaultWebAuthnFlagBE | vaultWebAuthnFlagBS)
+	permitCreate := issueTestVaultPermit(ctx, h.t, h.srv, h.resourceURL, h.cookie, h.csrf, vaultActionCreate, 0, 0, nil, h.credID, h.edPriv, vaultCOSEAlgEdDSA, flags, 0)
+
+	createBody, _ := json.Marshal(vaultCreateHTTPRequest{
+		PermitID:    permitCreate,
+		VaultID:     encodeCanonicalBase64URL(h.vaultID),
+		RecipientPK: encodeCanonicalBase64URL(xPub.Bytes()),
+		SeedSalt:    encodeCanonicalBase64URL(seedSalt),
+		WrappedSeed: encodeCanonicalBase64URL(wrappedSeed),
+		PasskeySlot: vaultCreateSlotInput{
+			SlotID:     h.credID,
+			PRFInput:   encodeCanonicalBase64URL(prfInput),
+			Salt:       encodeCanonicalBase64URL(pkSalt),
+			WrappedVMK: encodeCanonicalBase64URL(wrappedPK),
+		},
+		RecoverySlot: vaultCreateSlotInput{
+			SlotID:     encodeCanonicalBase64URL(recSlotID),
+			Salt:       encodeCanonicalBase64URL(recSalt),
+			WrappedVMK: encodeCanonicalBase64URL(wrappedRec),
+		},
+	})
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/create", bytes.NewReader(createBody))
+	req.Header.Set("Origin", h.resourceURL)
+	req.Header.Set(vaultCSRFHeader, h.csrf)
+	req.AddCookie(h.cookie)
+
+	rec := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusCreated {
+		h.t.Fatalf("vault create = %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	permitConnect := issueTestVaultPermit(ctx, h.t, h.srv, h.resourceURL, h.cookie, h.csrf, vaultActionConnect, 1, 1, nil, h.credID, h.edPriv, vaultCOSEAlgEdDSA, flags, 0)
+	startBody, _ := json.Marshal(vaultGrantStartHTTPRequest{
+		PermitID:         permitConnect,
+		ExpectedEpoch:    1,
+		ExpectedRevision: 1,
+		Provider:         string(ProviderGoogle),
+		Services:         services,
+		Readonly:         &readonly,
+	})
+	sReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/grants/start", bytes.NewReader(startBody))
+	sReq.Header.Set("Origin", h.resourceURL)
+	sReq.Header.Set(vaultCSRFHeader, h.csrf)
+	sReq.AddCookie(h.cookie)
+
+	sRec := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(sRec, sReq)
+
+	if sRec.Code != http.StatusOK {
+		h.t.Fatalf("vault grants/start = %d (%s)", sRec.Code, sRec.Body.String())
+	}
+
+	var startResp vaultGrantStartHTTPResponse
+	if err := json.Unmarshal(sRec.Body.Bytes(), &startResp); err != nil {
+		h.t.Fatalf("decode startResp: %v", err)
+	}
+
+	cbRec, _ := runConnectionConsentFlow(ctx, h.t, h.srv, ProviderGoogle, startResp.AuthorizeURL, "auth-code-write-1")
+	if cbRec.Code != http.StatusOK {
+		h.t.Fatalf("callback = %d (%s)", cbRec.Code, cbRec.Body.String())
+	}
+
+	pUnl := issueTestVaultPermit(ctx, h.t, h.srv, h.resourceURL, h.cookie, h.csrf, vaultActionUnlock, 1, 1, nil, h.credID, h.edPriv, vaultCOSEAlgEdDSA, flags, 0)
+	uBody, _ := json.Marshal(vaultUnlockHTTPRequest{PermitID: pUnl, Action: vaultActionUnlock, ExpectedEpoch: 1, ExpectedRevision: 1})
+	uReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/unlock", bytes.NewReader(uBody))
+	uReq.Header.Set("Origin", h.resourceURL)
+	uReq.Header.Set(vaultCSRFHeader, h.csrf)
+	uReq.AddCookie(h.cookie)
+
+	uRec := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(uRec, uReq)
+
+	if uRec.Code != http.StatusOK {
+		h.t.Fatalf("unlock = %d (%s)", uRec.Code, uRec.Body.String())
+	}
+
+	var unl vaultUnlockHTTPResponse
+	_ = json.Unmarshal(uRec.Body.Bytes(), &unl)
+
+	if len(unl.Grants) != 1 {
+		h.t.Fatalf("unlock grants = %d, want 1", len(unl.Grants))
+	}
+
+	g := unl.Grants[0]
+	h.grantID = g.GrantID
+	h.grantGen = g.Generation
+
+	blobHash, _ := decodeCanonicalBase64URL(g.BlobHash, grantHashLen)
+	pAck := issueTestVaultPermit(ctx, h.t, h.srv, h.resourceURL, h.cookie, h.csrf, vaultActionConnect, 1, 1, blobHash, h.credID, h.edPriv, vaultCOSEAlgEdDSA, flags, 0)
+	ackBody, _ := json.Marshal(vaultGrantAckHTTPRequest{
+		PermitID:         pAck,
+		GrantID:          g.GrantID,
+		Epoch:            1,
+		ExpectedRevision: 1,
+		Generation:       g.Generation,
+		BlobHash:         g.BlobHash,
+		BindingHash:      g.BindingHash,
+	})
+	aReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vault/v1/grants/ack", bytes.NewReader(ackBody))
+	aReq.Header.Set("Origin", h.resourceURL)
+	aReq.Header.Set(vaultCSRFHeader, h.csrf)
+	aReq.AddCookie(h.cookie)
+
+	aRec := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(aRec, aReq)
+
+	if aRec.Code != http.StatusOK {
+		h.t.Fatalf("ack = %d (%s)", aRec.Code, aRec.Body.String())
+	}
+}
+
+func decodeApplyToolResult(t *testing.T, rpc jsonRPCResponse) (mcpToolResult, map[string]any) {
+	t.Helper()
+
+	if rpc.Error != nil {
+		t.Fatalf("expected MCP tool result, got JSON-RPC error %+v", rpc.Error)
+	}
+
+	raw, err := json.Marshal(rpc.Result)
+	if err != nil {
+		t.Fatalf("marshal rpc.Result: %v", err)
+	}
+
+	var tr mcpToolResult
+	if err := json.Unmarshal(raw, &tr); err != nil {
+		t.Fatalf("unmarshal mcpToolResult: %v", err)
+	}
+
+	if len(tr.Content) == 0 {
+		t.Fatalf("empty tool content in %+v", tr)
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(tr.Content[0].Text), &payload); err != nil {
+		t.Fatalf("unmarshal tool content JSON %q: %v", tr.Content[0].Text, err)
+	}
+
+	return tr, payload
+}
+
+func assertApplyErrorCode(t *testing.T, tr mcpToolResult, payload map[string]any, wantCode, wantOutcome string) {
+	t.Helper()
+
+	if !tr.IsError {
+		t.Fatalf("expected isError=true, got payload=%v", payload)
+	}
+
+	if gotOutcome, _ := payload["outcome"].(string); wantOutcome != "" && gotOutcome != wantOutcome {
+		t.Fatalf("outcome = %q, want %q (payload=%v)", gotOutcome, wantOutcome, payload)
+	}
+
+	errObj, _ := payload["error"].(map[string]any)
+	if gotCode, _ := errObj["code"].(string); gotCode != wantCode {
+		t.Fatalf("error.code = %q, want %q (payload=%v)", gotCode, wantCode, payload)
+	}
+}
+
+func TestSecurityMutation29_DelegatedLeaseSingleWrite(t *testing.T) {
+	t.Parallel()
+
+	for _, backend := range []string{"sqlite", "memory"} {
+		t.Run(backend, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+
+			t.Run("29_1_all_ten_compiled_google_write_ops", func(t *testing.T) {
+				t.Parallel()
+
+				h := newLeaseWriteTestHarness(ctx, t, backend, true, false)
+				h.enrollGoogleVaultGrant(ctx, []string{"drive_file", "tasks"}, false)
+
+				allTen := []struct {
+					op       string
+					wantHost string
+					args     map[string]any
+					body     map[string]any
+					useTool  bool
+				}{
+					{
+						op:       "docs.documents.create",
+						wantHost: "docs.googleapis.com",
+						body:     map[string]any{"title": "Case29 Doc"},
+						useTool:  false,
+					},
+					{
+						op:       "docs.documents.batchUpdate",
+						wantHost: "docs.googleapis.com",
+						args:     map[string]any{"documentId": "doc-29-id"},
+						body: map[string]any{
+							"requests": []any{
+								map[string]any{
+									"insertText": map[string]any{
+										"text":     "hello",
+										"location": map[string]any{"index": 1},
+									},
+								},
+							},
+						},
+						useTool: true,
+					},
+					{
+						op:       "sheets.spreadsheets.create",
+						wantHost: "sheets.googleapis.com",
+						body:     map[string]any{"properties": map[string]any{"title": "Case29 Sheet"}},
+						useTool:  false,
+					},
+					{
+						op:       "sheets.spreadsheets.batchUpdate",
+						wantHost: "sheets.googleapis.com",
+						args:     map[string]any{"spreadsheetId": "sheet-29-id"},
+						body: map[string]any{
+							"requests": []any{
+								map[string]any{
+									"addSheet": map[string]any{
+										"properties": map[string]any{"title": "Tab29"},
+									},
+								},
+							},
+						},
+						useTool: true,
+					},
+					{
+						op:       "sheets.spreadsheets.values.update",
+						wantHost: "sheets.googleapis.com",
+						args: map[string]any{
+							"spreadsheetId":    "sheet-29-id",
+							"range":            "Sheet1!A1:B1",
+							"valueInputOption": "RAW",
+						},
+						body: map[string]any{
+							"values":         []any{[]any{"k", 29}},
+							"majorDimension": "ROWS",
+						},
+						useTool: false,
+					},
+					{
+						op:       "sheets.spreadsheets.values.append",
+						wantHost: "sheets.googleapis.com",
+						args: map[string]any{
+							"spreadsheetId":    "sheet-29-id",
+							"range":            "Sheet1!A1:B1",
+							"valueInputOption": "RAW",
+							"insertDataOption": "INSERT_ROWS",
+						},
+						body: map[string]any{
+							"values": []any{[]any{"row", true}},
+						},
+						useTool: true,
+					},
+					{
+						op:       "slides.presentations.create",
+						wantHost: "slides.googleapis.com",
+						body:     map[string]any{"title": "Case29 Deck"},
+						useTool:  false,
+					},
+					{
+						op:       "slides.presentations.batchUpdate",
+						wantHost: "slides.googleapis.com",
+						args:     map[string]any{"presentationId": "deck-29-id"},
+						body: map[string]any{
+							"requests": []any{
+								map[string]any{
+									"replaceAllText": map[string]any{
+										"containsText": map[string]any{"text": "OLD", "matchCase": true},
+										"replaceText":  "NEW",
+									},
+								},
+							},
+						},
+						useTool: true,
+					},
+					{
+						op:       "tasks.tasks.insert",
+						wantHost: "tasks.googleapis.com",
+						args:     map[string]any{"tasklist": "@default"},
+						body: map[string]any{
+							"title":  "Case29 Task",
+							"notes":  "note",
+							"due":    "2026-12-20T00:00:00Z",
+							"status": "needsAction",
+						},
+						useTool: false,
+					},
+					{
+						op:       "tasks.tasks.patch",
+						wantHost: "tasks.googleapis.com",
+						args:     map[string]any{"tasklist": "@default", "task": "task-29-id"},
+						body:     map[string]any{"status": "completed"},
+						useTool:  true,
+					},
+				}
+
+				if len(allTen) != len(writepolicy.Operations()) {
+					t.Fatalf("test covers %d ops, policy has %d", len(allTen), len(writepolicy.Operations()))
+				}
+
+				for idx, tc := range allTen {
+					brokerJWT, _, _ := h.issueBrokerFamily(ctx, fmt.Sprintf("cli-29-1-%d", idx), []string{scopeRead, scopeWrite}, 24*time.Hour)
+					sessID := h.mcpInit(ctx, brokerJWT)
+
+					wr := map[string]any{"op": tc.op, "body": tc.body}
+					if tc.args != nil {
+						wr["args"] = tc.args
+					}
+
+					propPayload := map[string]any{
+						"provider":      "google",
+						"account":       "lease-write-alice@example.test",
+						"allowed_ops":   []string{tc.op},
+						"duration_s":    600,
+						"write_request": wr,
+					}
+
+					var propResp leaseProposalCreateHTTPResponse
+
+					if tc.useTool {
+						code, rpc := h.mcpCall(ctx, brokerJWT, sessID, toolNameWorkitLeaseRequest, propPayload)
+						if code != http.StatusOK || rpc.Error != nil {
+							t.Fatalf("op %s workit_lease_request failed: code=%d err=%+v", tc.op, code, rpc.Error)
+						}
+
+						tr, _ := decodeApplyToolResult(t, rpc)
+						if tr.IsError {
+							t.Fatalf("op %s workit_lease_request isError: %s", tc.op, tr.Content[0].Text)
+						}
+
+						if err := json.Unmarshal([]byte(tr.Content[0].Text), &propResp); err != nil {
+							t.Fatalf("decode tool proposal %s: %v", tc.op, err)
+						}
+					} else {
+						rawBody, _ := json.Marshal(propPayload)
+						req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals", bytes.NewReader(rawBody))
+						req.Header.Set("Authorization", "Bearer "+brokerJWT)
+
+						rec := httptest.NewRecorder()
+						h.srv.Handler().ServeHTTP(rec, req)
+
+						if rec.Code != http.StatusCreated {
+							t.Fatalf("op %s POST /leases/v1/proposals = %d (%s)", tc.op, rec.Code, rec.Body.String())
+						}
+
+						if err := json.Unmarshal(rec.Body.Bytes(), &propResp); err != nil {
+							t.Fatalf("decode HTTP proposal %s: %v", tc.op, err)
+						}
+					}
+
+					if propResp.MaxCalls != 1 || propResp.WritePreview == nil || propResp.WritePreview.Op != tc.op {
+						t.Fatalf("op %s unexpected proposal response: %+v", tc.op, propResp)
+					}
+
+					if !strings.HasPrefix(propResp.WritePreview.URLTemplate, "https://") ||
+						propResp.WritePreview.CanonicalBody == "" ||
+						propResp.WritePreview.BodyBytes != len(propResp.WritePreview.CanonicalBody) {
+						t.Fatalf("op %s incomplete write_preview: %+v", tc.op, propResp.WritePreview)
+					}
+
+					wantBodySum := sha256.Sum256([]byte(propResp.WritePreview.CanonicalBody))
+					if propResp.WritePreview.BodySHA256 != hex.EncodeToString(wantBodySum[:]) {
+						t.Fatalf("op %s write_preview canonical_body digest mismatch", tc.op)
+					}
+
+					if !strings.Contains(propResp.DisclosureSummary, "Explicit one-write approval only") ||
+						!strings.Contains(propResp.DisclosureSummary, "App op constraints may be narrower than provider OAuth permissions.") {
+						t.Fatalf("op %s disclosure_summary missing required wording: %q", tc.op, propResp.DisclosureSummary)
+					}
+
+					// Approve at /unlock (lookup -> offer -> approve).
+					summary, appCode, appBody := h.approveProposalEndToEnd(ctx, propResp.PairingRef, 1, 1)
+					if appCode != http.StatusCreated || summary.MaxCalls != 1 || len(summary.AllowedOps) != 1 || summary.AllowedOps[0] != tc.op {
+						t.Fatalf("op %s approve = %d (%s) summary=%+v", tc.op, appCode, appBody, summary)
+					}
+
+					// tools/list on active write lease exposes workit_apply and hides read tools & non-catalog writes.
+					listReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
+					listReq.Header.Set("Authorization", "Bearer "+brokerJWT)
+					listReq.Header.Set(headerMCPSessionID, sessID)
+
+					listRec := httptest.NewRecorder()
+					h.srv.Handler().ServeHTTP(listRec, listReq)
+
+					if !strings.Contains(listRec.Body.String(), toolNameWorkitApply) {
+						t.Fatalf("op %s tools/list missing workit_apply on active write lease: %s", tc.op, listRec.Body.String())
+					}
+
+					for _, hidden := range []string{toolGmailSearch, toolNameWorkitRead, "gmail_send", "calendar_create_event"} {
+						if strings.Contains(listRec.Body.String(), `"`+hidden+`"`) {
+							t.Fatalf("op %s tools/list leaked %q on active write lease", tc.op, hidden)
+						}
+					}
+
+					// Read tool on active write lease MUST be denied without consuming the single write call.
+					_, readOnWriteResp := h.mcpCall(ctx, brokerJWT, sessID, toolGmailSearch, map[string]any{"query": "in:inbox"})
+					if readOnWriteResp.Error == nil || readOnWriteResp.Error.Code != -32003 {
+						t.Fatalf("op %s read tool on write lease = %+v, want -32003", tc.op, readOnWriteResp)
+					}
+
+					// Dry run MUST validate & succeed with 0 upstream HTTP calls and 0 calls consumed.
+					callsBefore := h.writeCalls.Load()
+
+					applyArgs := map[string]any{"op": tc.op, "body": tc.body, "dry_run": true}
+					if tc.args != nil {
+						applyArgs["args"] = tc.args
+					}
+
+					_, dryRPC := h.mcpCall(ctx, brokerJWT, sessID, toolNameWorkitApply, applyArgs)
+					dryTR, dryPayload := decodeApplyToolResult(t, dryRPC)
+
+					if dryTR.IsError || dryPayload["authorized"] != true || dryPayload["dry_run"] != true {
+						t.Fatalf("op %s dry_run failed: isError=%v payload=%v", tc.op, dryTR.IsError, dryPayload)
+					}
+
+					if h.writeCalls.Load() != callsBefore {
+						t.Fatalf("op %s dry_run dispatched upstream write!", tc.op)
+					}
+
+					activeMid := h.srv.leases.ListOwnerLeases(h.tenant)
+					if len(activeMid) != 1 || activeMid[0].UsedCalls != 0 {
+						t.Fatalf("op %s after dry_run active leases = %+v, want 1 active with 0 used", tc.op, activeMid)
+					}
+
+					// Live write MUST dispatch EXACTLY 1 host-pinned HTTP request and immediately evict lease.
+					applyArgs["dry_run"] = false
+
+					_, liveRPC := h.mcpCall(ctx, brokerJWT, sessID, toolNameWorkitApply, applyArgs)
+					liveTR, livePayload := decodeApplyToolResult(t, liveRPC)
+
+					if liveTR.IsError || livePayload["outcome"] != outcomeApplied || livePayload["op"] != tc.op {
+						t.Fatalf("op %s live write failed: isError=%v payload=%v", tc.op, liveTR.IsError, livePayload)
+					}
+
+					if delta := h.writeCalls.Load() - callsBefore; delta != 1 {
+						t.Fatalf("op %s upstream write count = %d, want exactly 1", tc.op, delta)
+					}
+
+					h.writeMu.Lock()
+					gotReq := h.lastWriteReq
+					h.writeMu.Unlock()
+
+					if gotReq == nil || gotReq.Host != tc.wantHost || gotReq.Scheme != httpsScheme || gotReq.HasGetBody || gotReq.Authorization != "Bearer goog-write-at-1" {
+						t.Fatalf("op %s captured write req = %+v, want host=%s https GetBody=false Bearer", tc.op, gotReq, tc.wantHost)
+					}
+
+					if activeAfter := h.srv.leases.ListOwnerLeases(h.tenant); len(activeAfter) != 0 {
+						t.Fatalf("op %s write lease not evicted after single use: %+v", tc.op, activeAfter)
+					}
+
+					// Second attempt MUST fail closed with unlock_required and 0 extra upstream calls.
+					_, replayRPC := h.mcpCall(ctx, brokerJWT, sessID, toolNameWorkitApply, applyArgs)
+					replayTR, replayPayload := decodeApplyToolResult(t, replayRPC)
+					assertApplyErrorCode(t, replayTR, replayPayload, errCodeLeaseUnlockRequired, outcomeNotSent)
+
+					if h.writeCalls.Load() != callsBefore+1 {
+						t.Fatalf("op %s replay triggered extra upstream call!", tc.op)
+					}
+				}
+			})
+
+			t.Run("29_2_exact_preview_body_target_op_account_binding", func(t *testing.T) {
+				t.Parallel()
+
+				h := newLeaseWriteTestHarness(ctx, t, backend, true, false)
+				h.enrollGoogleVaultGrant(ctx, []string{"drive_file", "tasks"}, false)
+
+				brokerJWT, _, _ := h.issueBrokerFamily(ctx, "cli-29-2", []string{scopeRead, scopeWrite}, 24*time.Hour)
+				sessID := h.mcpInit(ctx, brokerJWT)
+
+				origArgs := map[string]any{
+					"spreadsheetId":    "sheet-exact-1",
+					"range":            "Sheet1!A1:B1",
+					"valueInputOption": "RAW",
+				}
+				origBody := map[string]any{"values": []any{[]any{"alpha", "beta"}}}
+
+				rawProp, _ := json.Marshal(map[string]any{
+					"provider":    "google",
+					"account":     "lease-write-alice@example.test",
+					"allowed_ops": []string{"sheets.spreadsheets.values.update"},
+					"duration_s":  600,
+					"write_request": map[string]any{
+						"op":   "sheets.spreadsheets.values.update",
+						"args": origArgs,
+						"body": origBody,
+					},
+				})
+				pReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals", bytes.NewReader(rawProp))
+				pReq.Header.Set("Authorization", "Bearer "+brokerJWT)
+
+				pRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec, pReq)
+
+				if pRec.Code != http.StatusCreated {
+					t.Fatalf("proposal = %d (%s)", pRec.Code, pRec.Body.String())
+				}
+
+				var propResp leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec.Body.Bytes(), &propResp)
+
+				if _, c, b := h.approveProposalEndToEnd(ctx, propResp.PairingRef, 1, 1); c != http.StatusCreated {
+					t.Fatalf("approve = %d (%s)", c, b)
+				}
+
+				mismatches := []struct {
+					name string
+					args map[string]any
+				}{
+					{
+						name: "one_byte_body_mutation",
+						args: map[string]any{
+							"op":   "sheets.spreadsheets.values.update",
+							"args": origArgs,
+							"body": map[string]any{"values": []any{[]any{"alpha", "betb"}}},
+						},
+					},
+					{
+						name: "changed_path_arg",
+						args: map[string]any{
+							"op": "sheets.spreadsheets.values.update",
+							"args": map[string]any{
+								"spreadsheetId":    "sheet-exact-2",
+								"range":            "Sheet1!A1:B1",
+								"valueInputOption": "RAW",
+							},
+							"body": origBody,
+						},
+					},
+					{
+						name: "changed_query_arg",
+						args: map[string]any{
+							"op": "sheets.spreadsheets.values.update",
+							"args": map[string]any{
+								"spreadsheetId":    "sheet-exact-1",
+								"range":            "Sheet1!A1:B1",
+								"valueInputOption": "USER_ENTERED",
+							},
+							"body": origBody,
+						},
+					},
+					{
+						name: "different_compiled_op",
+						args: map[string]any{
+							"op":   "docs.documents.create",
+							"body": map[string]any{"title": "Other"},
+						},
+					},
+					{
+						name: "different_account",
+						args: map[string]any{
+							"account": "other@example.test",
+							"op":      "sheets.spreadsheets.values.update",
+							"args":    origArgs,
+							"body":    origBody,
+						},
+					},
+				}
+
+				for _, mc := range mismatches {
+					for _, dryRun := range []bool{true, false} {
+						callArgs := make(map[string]any, len(mc.args)+1)
+						for k, v := range mc.args {
+							callArgs[k] = v
+						}
+
+						callArgs["dry_run"] = dryRun
+
+						_, rpc := h.mcpCall(ctx, brokerJWT, sessID, toolNameWorkitApply, callArgs)
+						tr, payload := decodeApplyToolResult(t, rpc)
+						assertApplyErrorCode(t, tr, payload, applyErrPolicyDenied, outcomeNotSent)
+					}
+				}
+
+				// Local invalid body validation failure MUST also consume 0 calls and preserve the active lease.
+				_, badRPC := h.mcpCall(ctx, brokerJWT, sessID, toolNameWorkitApply, map[string]any{
+					"op":      "sheets.spreadsheets.values.update",
+					"args":    origArgs,
+					"body":    map[string]any{"values": []any{[]any{"ok"}}, "unknownKey": true},
+					"dry_run": false,
+				})
+				badTR, badPayload := decodeApplyToolResult(t, badRPC)
+				assertApplyErrorCode(t, badTR, badPayload, errCodeInvalidArguments, outcomeNotSent)
+
+				if h.writeCalls.Load() != 0 {
+					t.Fatalf("mismatched/invalid calls dispatched %d upstream writes, want 0", h.writeCalls.Load())
+				}
+
+				// Exact matching live call MUST still succeed once!
+				_, okRPC := h.mcpCall(ctx, brokerJWT, sessID, toolNameWorkitApply, map[string]any{
+					"op":      "sheets.spreadsheets.values.update",
+					"args":    origArgs,
+					"body":    origBody,
+					"dry_run": false,
+				})
+				okTR, okPayload := decodeApplyToolResult(t, okRPC)
+
+				if okTR.IsError || okPayload["outcome"] != outcomeApplied {
+					t.Fatalf("exact match after mismatches failed: isError=%v payload=%v", okTR.IsError, okPayload)
+				}
+
+				if h.writeCalls.Load() != 1 {
+					t.Fatalf("expected exactly 1 upstream write, got %d", h.writeCalls.Load())
+				}
+
+				evs := waitForLeaseEventKind(ctx, t, h.leaseStore, LeaseEventDenied)
+				deniedFound := false
+
+				for _, ev := range evs {
+					if ev.Event == LeaseEventDenied && ev.Reason == applyErrPolicyDenied {
+						deniedFound = true
+					}
+				}
+
+				if !deniedFound {
+					t.Fatalf("expected denied audit event with policy_denied, got %+v", evs)
+				}
+			})
+
+			t.Run("29_3_gate_readonly_scope_and_sealed_unbound", func(t *testing.T) {
+				t.Parallel()
+
+				writeProposalBody := `{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["docs.documents.create"],"write_request":{"op":"docs.documents.create","body":{"title":"Gated"}}}`
+
+				// 29.3a EnableDelegatedLeaseWrites=false -> write proposal rejected (403) & write_request omitted from tool schema.
+				hOff := newLeaseWriteTestHarness(ctx, t, backend, false, false)
+				hOff.enrollGoogleVaultGrant(ctx, []string{"drive_file"}, false)
+
+				jwtOff, _, _ := hOff.issueBrokerFamily(ctx, "cli-29-3a", []string{scopeRead, scopeWrite}, 24*time.Hour)
+				reqOff := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals", strings.NewReader(writeProposalBody))
+				reqOff.Header.Set("Authorization", "Bearer "+jwtOff)
+
+				recOff := httptest.NewRecorder()
+				hOff.srv.Handler().ServeHTTP(recOff, reqOff)
+
+				if recOff.Code != http.StatusForbidden {
+					t.Fatalf("write proposal with EnableDelegatedLeaseWrites=false = %d (%s), want 403", recOff.Code, recOff.Body.String())
+				}
+
+				sessOff := hOff.mcpInit(ctx, jwtOff)
+				listOffReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
+				listOffReq.Header.Set("Authorization", "Bearer "+jwtOff)
+				listOffReq.Header.Set(headerMCPSessionID, sessOff)
+
+				listOffRec := httptest.NewRecorder()
+				hOff.srv.Handler().ServeHTTP(listOffRec, listOffReq)
+
+				if strings.Contains(listOffRec.Body.String(), `"write_request"`) {
+					t.Fatalf("tools/list exposed write_request when EnableDelegatedLeaseWrites=false")
+				}
+
+				// Non-lease-bound sealed account attempting workit_apply MUST return unlock_required and NEVER fall back to shared.
+				if err := hOff.store.Put(ctx, StoredCredential{
+					Tenant:          hOff.tenant,
+					Provider:        ProviderGoogle,
+					Account:         "shared-write@example.test",
+					Scopes:          []string{writepolicy.ScopeDriveFile},
+					ConfirmedScopes: []string{writepolicy.ScopeDriveFile},
+					RefreshToken:    "shared-rt-1",
+					UpdatedAt:       hOff.currentTime(),
+				}); err != nil {
+					t.Fatalf("seed shared cred: %v", err)
+				}
+
+				_, sealedRPC := hOff.mcpCall(ctx, jwtOff, sessOff, toolNameWorkitApply, map[string]any{
+					"account": "lease-write-alice@example.test",
+					"op":      "docs.documents.create",
+					"body":    map[string]any{"title": "Sealed Unbound"},
+					"dry_run": false,
+				})
+				sealedTR, sealedPayload := decodeApplyToolResult(t, sealedRPC)
+				assertApplyErrorCode(t, sealedTR, sealedPayload, errCodeLeaseUnlockRequired, outcomeNotSent)
+
+				// 29.3b ReadOnly=true (even with EnableDelegatedLeaseWrites=true!) -> proposal rejected, workit_apply hidden & denied.
+				hRO := newLeaseWriteTestHarness(ctx, t, backend, true, true)
+				hRO.enrollGoogleVaultGrant(ctx, []string{"drive_file"}, false)
+
+				jwtRO, _, _ := hRO.issueBrokerFamily(ctx, "cli-29-3b", []string{scopeRead, scopeWrite}, 24*time.Hour)
+				reqRO := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals", strings.NewReader(writeProposalBody))
+				reqRO.Header.Set("Authorization", "Bearer "+jwtRO)
+
+				recRO := httptest.NewRecorder()
+				hRO.srv.Handler().ServeHTTP(recRO, reqRO)
+
+				if recRO.Code != http.StatusForbidden {
+					t.Fatalf("write proposal on ReadOnly server = %d (%s), want 403", recRO.Code, recRO.Body.String())
+				}
+
+				sessRO := hRO.mcpInit(ctx, jwtRO)
+				listROReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
+				listROReq.Header.Set("Authorization", "Bearer "+jwtRO)
+				listROReq.Header.Set(headerMCPSessionID, sessRO)
+
+				listRORec := httptest.NewRecorder()
+				hRO.srv.Handler().ServeHTTP(listRORec, listROReq)
+
+				if strings.Contains(listRORec.Body.String(), toolNameWorkitApply) || strings.Contains(listRORec.Body.String(), `"write_request"`) {
+					t.Fatalf("ReadOnly server leaked workit_apply or write_request in tools/list")
+				}
+
+				_, applyRO := hRO.mcpCall(ctx, jwtRO, sessRO, toolNameWorkitApply, map[string]any{
+					"op":      "docs.documents.create",
+					"body":    map[string]any{"title": "Blocked"},
+					"dry_run": false,
+				})
+				if applyRO.Error == nil || applyRO.Error.Code != -32003 {
+					t.Fatalf("workit_apply on ReadOnly server = %+v, want -32003", applyRO)
+				}
+
+				// 29.3c Read-only broker token (workit:read only, missing workit:write) -> rejected on HTTP, tool, and workit_apply.
+				hOn := newLeaseWriteTestHarness(ctx, t, backend, true, false)
+				hOn.enrollGoogleVaultGrant(ctx, []string{"drive_file"}, false)
+
+				jwtReadOnly, _, _ := hOn.issueBrokerFamily(ctx, "cli-29-3c", []string{scopeRead}, 24*time.Hour)
+				reqScope := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals", strings.NewReader(writeProposalBody))
+				reqScope.Header.Set("Authorization", "Bearer "+jwtReadOnly)
+
+				recScope := httptest.NewRecorder()
+				hOn.srv.Handler().ServeHTTP(recScope, reqScope)
+
+				if recScope.Code != http.StatusForbidden || !strings.Contains(recScope.Body.String(), errCodeInsufficientScope) {
+					t.Fatalf("read-only broker token write proposal = %d (%s), want 403 insufficient_scope", recScope.Code, recScope.Body.String())
+				}
+
+				sessReadOnly := hOn.mcpInit(ctx, jwtReadOnly)
+				_, toolScopeRPC := hOn.mcpCall(ctx, jwtReadOnly, sessReadOnly, toolNameWorkitLeaseRequest, map[string]any{
+					"provider":      "google",
+					"account":       "lease-write-alice@example.test",
+					"allowed_ops":   []string{"docs.documents.create"},
+					"write_request": map[string]any{"op": "docs.documents.create", "body": map[string]any{"title": "NoScope"}},
+				})
+				toolScopeTR, toolScopePayload := decodeApplyToolResult(t, toolScopeRPC)
+
+				if !toolScopeTR.IsError || toolScopePayload[leaseFieldError] != errCodeInsufficientScope {
+					t.Fatalf("workit_lease_request without workit:write = %+v, want insufficient_scope", toolScopePayload)
+				}
+
+				_, applyScopeRPC := hOn.mcpCall(ctx, jwtReadOnly, sessReadOnly, toolNameWorkitApply, map[string]any{
+					"op":      "docs.documents.create",
+					"body":    map[string]any{"title": "NoScope"},
+					"dry_run": false,
+				})
+				if applyScopeRPC.Error == nil || applyScopeRPC.Error.Code != -32003 {
+					t.Fatalf("workit_apply without workit:write = %+v, want -32003", applyScopeRPC)
+				}
+			})
+
+			t.Run("29_4_no_m365_writes_no_non_catalog_no_multicall_no_readonly_fallback", func(t *testing.T) {
+				t.Parallel()
+
+				h := newLeaseWriteTestHarness(ctx, t, backend, true, false)
+				h.enrollGoogleVaultGrant(ctx, []string{"drive_file", "gmail"}, false)
+
+				// Also seed a standing shared Google write credential on the same tenant to prove ZERO shared fallback!
+				if err := h.store.Put(ctx, StoredCredential{
+					Tenant:          h.tenant,
+					Provider:        ProviderGoogle,
+					Account:         "shared-write-alice@example.test",
+					Scopes:          []string{writepolicy.ScopeDriveFile},
+					ConfirmedScopes: []string{writepolicy.ScopeDriveFile},
+					RefreshToken:    "shared-write-rt",
+					UpdatedAt:       h.currentTime(),
+				}); err != nil {
+					t.Fatalf("put shared write cred: %v", err)
+				}
+
+				badProposals := []struct {
+					name string
+					body string
+				}{
+					{"m365_write", `{"provider":"m365","account":"u@contoso.test","allowed_ops":["docs.documents.create"],"write_request":{"op":"docs.documents.create","body":{"title":"No"}}}`},
+					{"gmail_send", `{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["gmail_send"],"write_request":{"op":"gmail_send","body":{"to":"a@example.test","subject":"s","body":"b"}}}`},
+					{"calendar_create_event", `{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["calendar_create_event"],"write_request":{"op":"calendar_create_event","body":{"summary":"s"}}}`},
+					{"docx_replace", `{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["workit_docx_track_replace"],"write_request":{"op":"workit_docx_track_replace","body":{"artifact_id":"a1"}}}`},
+					{"unknown_op", `{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["drive.files.delete"],"write_request":{"op":"drive.files.delete","body":{"title":"No"}}}`},
+					{"max_calls_2", `{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["docs.documents.create"],"max_calls":2,"write_request":{"op":"docs.documents.create","body":{"title":"No"}}}`},
+					{"max_calls_null", `{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["docs.documents.create"],"max_calls":null,"write_request":{"op":"docs.documents.create","body":{"title":"No"}}}`},
+					{"mixed_read_and_write", `{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["gmail_search","docs.documents.create"],"write_request":{"op":"docs.documents.create","body":{"title":"No"}}}`},
+					{"two_write_ops", `{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["docs.documents.create","slides.presentations.create"],"write_request":{"op":"docs.documents.create","body":{"title":"No"}}}`},
+					{"caller_supplied_write_constraint", `{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["docs.documents.create"],"resource_constraints":{"write_op":"docs.documents.create"},"write_request":{"op":"docs.documents.create","body":{"title":"No"}}}`},
+					{"read_constraint_on_write", `{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["docs.documents.create"],"resource_constraints":{"label":"INBOX"},"write_request":{"op":"docs.documents.create","body":{"title":"No"}}}`},
+					{"write_constraint_on_readonly", `{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["gmail_search"],"resource_constraints":{"write_op":"docs.documents.create"}}`},
+					{"write_op_without_write_request", `{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["docs.documents.create"]}`},
+					{"duplicate_key_in_write_body", `{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["docs.documents.create"],"write_request":{"op":"docs.documents.create","body":{"title":"A","title":"B"}}}`},
+					{"unknown_field_in_write_request", `{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["docs.documents.create"],"write_request":{"op":"docs.documents.create","body":{"title":"A"},"extra":1}}`},
+					{"null_write_request", `{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["gmail_search"],"write_request":null}`},
+				}
+
+				for _, tc := range badProposals {
+					jwt, _, famID := h.issueBrokerFamily(ctx, "cli-29-4-"+tc.name, []string{scopeRead, scopeWrite}, 24*time.Hour)
+					req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals", strings.NewReader(tc.body))
+					req.Header.Set("Authorization", "Bearer "+jwt)
+
+					rec := httptest.NewRecorder()
+					h.srv.Handler().ServeHTTP(rec, req)
+					h.srv.leases.RevokeByFamily(famID, "cleanup")
+
+					if rec.Code != http.StatusBadRequest {
+						t.Fatalf("bad proposal %s = %d (%s), want 400", tc.name, rec.Code, rec.Body.String())
+					}
+				}
+
+				// Active READ-ONLY lease attempting workit_apply (both dry_run=true and dry_run=false)
+				// MUST be rejected with policy_denied and NEVER fall back to shared storage!
+				roJWT, _, _ := h.issueBrokerFamily(ctx, "cli-29-4-ro", []string{scopeRead, scopeWrite}, 24*time.Hour)
+				pReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["gmail_search"],"duration_s":600,"max_calls":5}`))
+				pReq.Header.Set("Authorization", "Bearer "+roJWT)
+
+				pRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec, pReq)
+
+				if pRec.Code != http.StatusCreated {
+					t.Fatalf("readonly proposal = %d (%s)", pRec.Code, pRec.Body.String())
+				}
+
+				var roProp leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec.Body.Bytes(), &roProp)
+
+				if _, c, b := h.approveProposalEndToEnd(ctx, roProp.PairingRef, 1, 1); c != http.StatusCreated {
+					t.Fatalf("approve readonly = %d (%s)", c, b)
+				}
+
+				roSess := h.mcpInit(ctx, roJWT)
+
+				for _, dryRun := range []bool{true, false} {
+					for _, targetAcct := range []string{"lease-write-alice@example.test", "shared-write-alice@example.test"} {
+						_, rpc := h.mcpCall(ctx, roJWT, roSess, toolNameWorkitApply, map[string]any{
+							"account": targetAcct,
+							"op":      "docs.documents.create",
+							"body":    map[string]any{"title": "Blocked on RO Lease"},
+							"dry_run": dryRun,
+						})
+						tr, payload := decodeApplyToolResult(t, rpc)
+						assertApplyErrorCode(t, tr, payload, applyErrPolicyDenied, outcomeNotSent)
+					}
+				}
+
+				if h.writeCalls.Load() != 0 {
+					t.Fatalf("readonly lease dispatched %d upstream writes, want 0", h.writeCalls.Load())
+				}
+			})
+
+			t.Run("29_5_confirmed_scopes_and_google_refresh_narrowing", func(t *testing.T) {
+				t.Parallel()
+
+				// 29.5a Vault grant with readonly confirmed scopes -> approval fails closed (403 missing_scope).
+				hROGrant := newLeaseWriteTestHarness(ctx, t, backend, true, false)
+				hROGrant.writeMu.Lock()
+				hROGrant.authCodeScopes = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/drive.readonly"
+				hROGrant.writeMu.Unlock()
+				hROGrant.enrollGoogleVaultGrant(ctx, []string{"gmail", "drive"}, true)
+
+				jwtA, _, _ := hROGrant.issueBrokerFamily(ctx, "cli-29-5a", []string{scopeRead, scopeWrite}, 24*time.Hour)
+				pReqA := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["docs.documents.create"],"write_request":{"op":"docs.documents.create","body":{"title":"NoWriteScope"}}}`))
+				pReqA.Header.Set("Authorization", "Bearer "+jwtA)
+
+				pRecA := httptest.NewRecorder()
+				hROGrant.srv.Handler().ServeHTTP(pRecA, pReqA)
+
+				if pRecA.Code != http.StatusCreated {
+					t.Fatalf("proposal 29.5a = %d (%s)", pRecA.Code, pRecA.Body.String())
+				}
+
+				var propA leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRecA.Body.Bytes(), &propA)
+
+				_, appCodeA, appBodyA := hROGrant.approveProposalEndToEnd(ctx, propA.PairingRef, 1, 1)
+				if appCodeA != http.StatusForbidden || !strings.Contains(appBodyA, applyErrMissingScope) || !strings.Contains(appBodyA, "hint") {
+					t.Fatalf("readonly vault grant approval = %d (%s), want 403 missing_scope with hint", appCodeA, appBodyA)
+				}
+
+				if hROGrant.refreshCalls.Load() != 0 || len(hROGrant.srv.leases.ListOwnerLeases(hROGrant.tenant)) != 0 {
+					t.Fatalf("readonly vault grant triggered refresh (%d) or published lease!", hROGrant.refreshCalls.Load())
+				}
+
+				// 29.5b/c/d Vault grant with write confirmed scopes where Google refresh narrows, empties, or returns non-string scope -> 403 grant_changed!
+				narrowCases := []struct {
+					name         string
+					refreshScope string
+				}{
+					{"narrowed_to_readonly", `"https://www.googleapis.com/auth/drive.readonly"`},
+					{"explicit_empty_string", `""`},
+					{"non_string_number", `12345`},
+					{"non_string_null", `null`},
+				}
+
+				for _, nc := range narrowCases {
+					hN := newLeaseWriteTestHarness(ctx, t, backend, true, false)
+					hN.enrollGoogleVaultGrant(ctx, []string{"drive_file", "tasks"}, false)
+
+					hN.writeMu.Lock()
+					hN.refreshScopeSet = true
+					hN.refreshScopeRawJSON = nc.refreshScope
+					hN.writeMu.Unlock()
+
+					jwtN, _, _ := hN.issueBrokerFamily(ctx, "cli-29-5-"+nc.name, []string{scopeRead, scopeWrite}, 24*time.Hour)
+					pReqN := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+						strings.NewReader(`{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["docs.documents.create"],"write_request":{"op":"docs.documents.create","body":{"title":"Narrowed"}}}`))
+					pReqN.Header.Set("Authorization", "Bearer "+jwtN)
+
+					pRecN := httptest.NewRecorder()
+					hN.srv.Handler().ServeHTTP(pRecN, pReqN)
+
+					if pRecN.Code != http.StatusCreated {
+						t.Fatalf("proposal %s = %d (%s)", nc.name, pRecN.Code, pRecN.Body.String())
+					}
+
+					var propN leaseProposalCreateHTTPResponse
+					_ = json.Unmarshal(pRecN.Body.Bytes(), &propN)
+
+					_, appCodeN, appBodyN := hN.approveProposalEndToEnd(ctx, propN.PairingRef, 1, 1)
+					if appCodeN != http.StatusForbidden || !strings.Contains(appBodyN, applyErrGrantChanged) {
+						t.Fatalf("narrow case %s approval = %d (%s), want 403 grant_changed", nc.name, appCodeN, appBodyN)
+					}
+
+					if len(hN.srv.leases.ListOwnerLeases(hN.tenant)) != 0 || hN.writeCalls.Load() != 0 {
+						t.Fatalf("narrow case %s published lease or dispatched writes!", nc.name)
+					}
+				}
+
+				// 29.5e Strictly monotonic non-widening: empty or readonly ConfirmedScopes MUST NEVER widen
+				// even if Google refresh returns write scopes matching RequestedScopes!
+				hMono := newLeaseWriteTestHarness(ctx, t, backend, true, false)
+				hMono.writeMu.Lock()
+				hMono.refreshScopeSet = true
+				hMono.refreshScopeRawJSON = `"https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/gmail.readonly"`
+				hMono.writeMu.Unlock()
+
+				resEmpty, errEmpty := hMono.srv.custody.exchangeGoogleRefresh(ctx, grantseal.GrantBinding{
+					Provider:        string(ProviderGoogle),
+					RequestedScopes: []string{"https://www.googleapis.com/auth/drive.file"},
+					ConfirmedScopes: nil,
+				}, "mock-refresh-token")
+				if errEmpty != nil {
+					t.Fatalf("exchangeGoogleRefresh empty confirmed: %v", errEmpty)
+				}
+
+				if !resEmpty.HasReturnedScopes || len(resEmpty.ConfirmedScopes) != 0 {
+					t.Fatalf("empty confirmed scopes widened on refresh: %+v", resEmpty.ConfirmedScopes)
+				}
+
+				resReadOnly, errRO := hMono.srv.custody.exchangeGoogleRefresh(ctx, grantseal.GrantBinding{
+					Provider:        string(ProviderGoogle),
+					RequestedScopes: []string{"https://www.googleapis.com/auth/drive.file", "https://www.googleapis.com/auth/gmail.readonly"},
+					ConfirmedScopes: []string{"https://www.googleapis.com/auth/gmail.readonly"},
+				}, "mock-refresh-token")
+				if errRO != nil {
+					t.Fatalf("exchangeGoogleRefresh readonly confirmed: %v", errRO)
+				}
+
+				if len(resReadOnly.ConfirmedScopes) != 1 || resReadOnly.ConfirmedScopes[0] != "https://www.googleapis.com/auth/gmail.readonly" {
+					t.Fatalf("readonly confirmed scopes widened on refresh: %+v", resReadOnly.ConfirmedScopes)
+				}
+			})
+
+			t.Run("29_6_no_retry_no_redirects_timeout_and_reconciliation", func(t *testing.T) {
+				t.Parallel()
+
+				errCases := []struct {
+					name        string
+					applyTime   time.Duration
+					wantOutcome string
+					wantCode    string
+					wantRecon   bool
+					respFn      func(req *http.Request, body []byte) (*http.Response, error)
+				}{
+					{
+						name:        "upstream_500",
+						wantOutcome: outcomeUnknown,
+						wantCode:    applyErrUpstreamError,
+						wantRecon:   true,
+						respFn: func(*http.Request, []byte) (*http.Response, error) {
+							return jsonHTTPResponse(http.StatusInternalServerError, map[string]any{"error": map[string]any{"code": 500, "status": "INTERNAL"}}), nil
+						},
+					},
+					{
+						name:        "upstream_503",
+						wantOutcome: outcomeUnknown,
+						wantCode:    applyErrUpstreamError,
+						wantRecon:   true,
+						respFn: func(*http.Request, []byte) (*http.Response, error) {
+							return jsonHTTPResponse(http.StatusServiceUnavailable, map[string]any{"error": map[string]any{"code": 503, "status": "UNAVAILABLE"}}), nil
+						},
+					},
+					{
+						name:        "upstream_429",
+						wantOutcome: outcomeRejected,
+						wantCode:    applyErrRateLimited,
+						wantRecon:   false,
+						respFn: func(*http.Request, []byte) (*http.Response, error) {
+							return jsonHTTPResponse(http.StatusTooManyRequests, map[string]any{"error": map[string]any{"code": 429, "status": "RESOURCE_EXHAUSTED"}}), nil
+						},
+					},
+					{
+						name:        "upstream_401",
+						wantOutcome: outcomeRejected,
+						wantCode:    applyErrUnauthenticated,
+						wantRecon:   false,
+						respFn: func(*http.Request, []byte) (*http.Response, error) {
+							return jsonHTTPResponse(http.StatusUnauthorized, map[string]any{"error": map[string]any{"code": 401, "status": "UNAUTHENTICATED"}}), nil
+						},
+					},
+					{
+						name:        "transport_drop",
+						wantOutcome: outcomeUnknown,
+						wantCode:    applyErrTransport,
+						wantRecon:   true,
+						respFn: func(*http.Request, []byte) (*http.Response, error) {
+							return nil, io.ErrUnexpectedEOF
+						},
+					},
+					{
+						name:        "upstream_timeout",
+						applyTime:   40 * time.Millisecond,
+						wantOutcome: outcomeUnknown,
+						wantCode:    applyErrTimeout,
+						wantRecon:   true,
+						respFn: func(req *http.Request, _ []byte) (*http.Response, error) {
+							<-req.Context().Done()
+							return nil, req.Context().Err()
+						},
+					},
+					{
+						name:        "upstream_302_redirect",
+						wantOutcome: outcomeUnknown,
+						wantCode:    applyErrRedirectBlocked,
+						wantRecon:   true,
+						respFn: func(*http.Request, []byte) (*http.Response, error) {
+							return &http.Response{
+								StatusCode: http.StatusFound,
+								Header:     http.Header{"Location": []string{"https://evil.example.test/steal"}},
+								Body:       io.NopCloser(strings.NewReader("")),
+							}, nil
+						},
+					},
+				}
+
+				for _, ec := range errCases {
+					h := newLeaseWriteTestHarness(ctx, t, backend, true, false)
+					if ec.applyTime > 0 {
+						h.srv.tools.applyTimeout = ec.applyTime
+					}
+
+					h.enrollGoogleVaultGrant(ctx, []string{"drive_file"}, false)
+
+					h.writeMu.Lock()
+					h.writeRespFn = ec.respFn
+					h.writeMu.Unlock()
+
+					jwt, _, _ := h.issueBrokerFamily(ctx, "cli-29-6-"+ec.name, []string{scopeRead, scopeWrite}, 24*time.Hour)
+					sessID := h.mcpInit(ctx, jwt)
+
+					pReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+						strings.NewReader(`{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["docs.documents.create"],"write_request":{"op":"docs.documents.create","body":{"title":"ErrCase"}}}`))
+					pReq.Header.Set("Authorization", "Bearer "+jwt)
+
+					pRec := httptest.NewRecorder()
+					h.srv.Handler().ServeHTTP(pRec, pReq)
+
+					var prop leaseProposalCreateHTTPResponse
+					_ = json.Unmarshal(pRec.Body.Bytes(), &prop)
+
+					if _, c, b := h.approveProposalEndToEnd(ctx, prop.PairingRef, 1, 1); c != http.StatusCreated {
+						t.Fatalf("%s approve = %d (%s)", ec.name, c, b)
+					}
+
+					_, rpc := h.mcpCall(ctx, jwt, sessID, toolNameWorkitApply, map[string]any{
+						"op":      "docs.documents.create",
+						"body":    map[string]any{"title": "ErrCase"},
+						"dry_run": false,
+					})
+					tr, payload := decodeApplyToolResult(t, rpc)
+					assertApplyErrorCode(t, tr, payload, ec.wantCode, ec.wantOutcome)
+
+					if ec.wantRecon {
+						errObj, _ := payload["error"].(map[string]any)
+						msg, _ := errObj["message"].(string)
+
+						if !strings.Contains(msg, reconcileReadGuidance) {
+							t.Fatalf("%s message = %q, want reconciliation guidance", ec.name, msg)
+						}
+					}
+
+					if got := h.writeCalls.Load(); got != 1 {
+						t.Fatalf("%s upstream attempts = %d, want EXACTLY 1 (zero retries!)", ec.name, got)
+					}
+
+					if len(h.srv.leases.ListOwnerLeases(h.tenant)) != 0 {
+						t.Fatalf("%s lease still active after failure!", ec.name)
+					}
+
+					// Subsequent retry MUST return unlock_required with 0 extra calls.
+					_, retryRPC := h.mcpCall(ctx, jwt, sessID, toolNameWorkitApply, map[string]any{
+						"op":      "docs.documents.create",
+						"body":    map[string]any{"title": "ErrCase"},
+						"dry_run": false,
+					})
+					retryTR, retryPayload := decodeApplyToolResult(t, retryRPC)
+					assertApplyErrorCode(t, retryTR, retryPayload, errCodeLeaseUnlockRequired, outcomeNotSent)
+
+					if got := h.writeCalls.Load(); got != 1 {
+						t.Fatalf("%s retry sent extra upstream call (%d)", ec.name, got)
+					}
+				}
+
+				// Google refresh exchange 302 redirect MUST also be blocked (redirect_not_allowed, 1 attempt, 0 leases)!
+				hRedir := newLeaseWriteTestHarness(ctx, t, backend, true, false)
+				hRedir.enrollGoogleVaultGrant(ctx, []string{"drive_file"}, false)
+
+				hRedir.writeMu.Lock()
+				hRedir.refreshRedirect = true
+				hRedir.writeMu.Unlock()
+
+				jwtR, _, _ := hRedir.issueBrokerFamily(ctx, "cli-29-6-refredir", []string{scopeRead, scopeWrite}, 24*time.Hour)
+				pReqR := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["docs.documents.create"],"write_request":{"op":"docs.documents.create","body":{"title":"RedirRef"}}}`))
+				pReqR.Header.Set("Authorization", "Bearer "+jwtR)
+
+				pRecR := httptest.NewRecorder()
+				hRedir.srv.Handler().ServeHTTP(pRecR, pReqR)
+
+				var propR leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRecR.Body.Bytes(), &propR)
+
+				_, rCode, rBody := hRedir.approveProposalEndToEnd(ctx, propR.PairingRef, 1, 1)
+				if rCode != http.StatusBadGateway || !strings.Contains(rBody, applyErrRedirectBlocked) {
+					t.Fatalf("refresh 302 redirect = %d (%s), want 502 redirect_not_allowed", rCode, rBody)
+				}
+
+				if hRedir.refreshCalls.Load() != 1 || len(hRedir.srv.leases.ListOwnerLeases(hRedir.tenant)) != 0 {
+					t.Fatalf("refresh 302 attempts=%d active=%d, want 1 and 0", hRedir.refreshCalls.Load(), len(hRedir.srv.leases.ListOwnerLeases(hRedir.tenant)))
+				}
+			})
+
+			t.Run("29_7_single_dispatch_concurrency_race", func(t *testing.T) {
+				t.Parallel()
+
+				h := newLeaseWriteTestHarness(ctx, t, backend, true, false)
+				h.enrollGoogleVaultGrant(ctx, []string{"drive_file"}, false)
+
+				h.writeMu.Lock()
+				h.writeRespFn = func(req *http.Request, _ []byte) (*http.Response, error) {
+					select {
+					case <-time.After(15 * time.Millisecond):
+					case <-req.Context().Done():
+						return nil, req.Context().Err()
+					}
+
+					return jsonHTTPResponse(http.StatusOK, defaultMockGoogleWriteResponse(req)), nil
+				}
+				h.writeMu.Unlock()
+
+				jwt, _, _ := h.issueBrokerFamily(ctx, "cli-29-7-race", []string{scopeRead, scopeWrite}, 24*time.Hour)
+				sessID := h.mcpInit(ctx, jwt)
+
+				pReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals",
+					strings.NewReader(`{"provider":"google","account":"lease-write-alice@example.test","allowed_ops":["docs.documents.create"],"write_request":{"op":"docs.documents.create","body":{"title":"RaceDoc"}}}`))
+				pReq.Header.Set("Authorization", "Bearer "+jwt)
+
+				pRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec, pReq)
+
+				var prop leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec.Body.Bytes(), &prop)
+
+				if _, c, b := h.approveProposalEndToEnd(ctx, prop.PairingRef, 1, 1); c != http.StatusCreated {
+					t.Fatalf("approve = %d (%s)", c, b)
+				}
+
+				const workers = 10
+				startGate := make(chan struct{})
+
+				var (
+					wg       sync.WaitGroup
+					okCount  atomic.Int64
+					rejCount atomic.Int64
+				)
+
+				for range workers {
+					wg.Add(1)
+
+					go func() {
+						defer wg.Done()
+
+						<-startGate
+
+						_, rpc := h.mcpCall(ctx, jwt, sessID, toolNameWorkitApply, map[string]any{
+							"op":      "docs.documents.create",
+							"body":    map[string]any{"title": "RaceDoc"},
+							"dry_run": false,
+						})
+						tr, payload := decodeApplyToolResult(t, rpc)
+
+						if !tr.IsError && payload["outcome"] == outcomeApplied {
+							okCount.Add(1)
+							return
+						}
+
+						errObj, _ := payload["error"].(map[string]any)
+						code, _ := errObj["code"].(string)
+
+						if code == errCodeLeaseUnlockRequired || code == applyErrCallCapExceeded {
+							rejCount.Add(1)
+						}
+					}()
+				}
+
+				close(startGate)
+				wg.Wait()
+
+				if okCount.Load() != 1 || rejCount.Load() != workers-1 || h.writeCalls.Load() != 1 {
+					t.Fatalf("concurrency race: ok=%d rej=%d upstream=%d, want 1/%d/1", okCount.Load(), rejCount.Load(), h.writeCalls.Load(), workers-1)
+				}
+
+				if len(h.srv.leases.ListOwnerLeases(h.tenant)) != 0 {
+					t.Fatalf("write lease not evicted after concurrent race")
+				}
+			})
+
+			t.Run("29_8_audit_zero_leakage_and_required_audit_rollback", func(t *testing.T) {
+				t.Parallel()
+
+				const (
+					bodyCanary   = "audit-canary-body-29"
+					docIDCanary  = "audit-canary-doc-29"
+					bearerCanary = "audit-canary-bearer-29"
+				)
+
+				h := newLeaseWriteTestHarness(ctx, t, backend, true, false)
+				h.googleMu.Lock()
+				h.googleAccessToken = bearerCanary
+				h.googleMu.Unlock()
+				h.enrollGoogleVaultGrant(ctx, []string{"drive_file"}, false)
+
+				jwt, _, famID := h.issueBrokerFamily(ctx, "cli-29-8-audit", []string{scopeRead, scopeWrite}, 24*time.Hour)
+				sessID := h.mcpInit(ctx, jwt)
+
+				rawProp, _ := json.Marshal(map[string]any{
+					"provider":    "google",
+					"account":     "lease-write-alice@example.test",
+					"allowed_ops": []string{"docs.documents.batchUpdate"},
+					"duration_s":  600,
+					"write_request": map[string]any{
+						"op":   "docs.documents.batchUpdate",
+						"args": map[string]any{"documentId": docIDCanary},
+						"body": map[string]any{
+							"requests": []any{
+								map[string]any{
+									"insertText": map[string]any{
+										"text":     bodyCanary,
+										"location": map[string]any{"index": 1},
+									},
+								},
+							},
+						},
+					},
+				})
+				pReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals", bytes.NewReader(rawProp))
+				pReq.Header.Set("Authorization", "Bearer "+jwt)
+
+				pRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(pRec, pReq)
+
+				if pRec.Code != http.StatusCreated {
+					t.Fatalf("proposal = %d (%s)", pRec.Code, pRec.Body.String())
+				}
+
+				var prop leaseProposalCreateHTTPResponse
+				_ = json.Unmarshal(pRec.Body.Bytes(), &prop)
+
+				if _, c, b := h.approveProposalEndToEnd(ctx, prop.PairingRef, 1, 1); c != http.StatusCreated {
+					t.Fatalf("approve = %d (%s)", c, b)
+				}
+
+				// 1. Trigger a denied audit row via body mismatch.
+				_, denyRPC := h.mcpCall(ctx, jwt, sessID, toolNameWorkitApply, map[string]any{
+					"op":   "docs.documents.batchUpdate",
+					"args": map[string]any{"documentId": docIDCanary},
+					"body": map[string]any{
+						"requests": []any{
+							map[string]any{
+								"insertText": map[string]any{
+									"text":     "TAMPERED_BODY",
+									"location": map[string]any{"index": 1},
+								},
+							},
+						},
+					},
+					"dry_run": false,
+				})
+				denyTR, denyPayload := decodeApplyToolResult(t, denyRPC)
+				assertApplyErrorCode(t, denyTR, denyPayload, applyErrPolicyDenied, outcomeNotSent)
+
+				// Flush async best-effort denied event before injecting audit write faults.
+				waitForLeaseEventKind(ctx, t, h.leaseStore, LeaseEventDenied)
+
+				// 2. Inject required audit failure on RecordLeaseEvent -> MUST fail closed, roll back reservation, 0 upstream calls!
+				faultStore := &faultInjectingLeaseStore{inner: h.leaseStore}
+				faultStore.failRecordEvent.Store(true)
+
+				h.srv.leases.mu.Lock()
+				h.srv.leases.leaseStore = faultStore
+				h.srv.leases.mu.Unlock()
+
+				exactArgs := map[string]any{
+					"op":   "docs.documents.batchUpdate",
+					"args": map[string]any{"documentId": docIDCanary},
+					"body": map[string]any{
+						"requests": []any{
+							map[string]any{
+								"insertText": map[string]any{
+									"text":     bodyCanary,
+									"location": map[string]any{"index": 1},
+								},
+							},
+						},
+					},
+					"dry_run": false,
+				}
+
+				_, auditFailRPC := h.mcpCall(ctx, jwt, sessID, toolNameWorkitApply, exactArgs)
+				auditFailTR, auditFailPayload := decodeApplyToolResult(t, auditFailRPC)
+				assertApplyErrorCode(t, auditFailTR, auditFailPayload, errCodeLeaseAuditUnavailable, outcomeNotSent)
+
+				if h.writeCalls.Load() != 0 {
+					t.Fatalf("audit failure still dispatched %d upstream writes, want 0", h.writeCalls.Load())
+				}
+
+				activeAfterRollback := h.srv.leases.ListOwnerLeases(h.tenant)
+				if len(activeAfterRollback) != 1 || activeAfterRollback[0].UsedCalls != 0 {
+					t.Fatalf("after audit rollback active leases = %+v, want 1 active with 0 used", activeAfterRollback)
+				}
+
+				// 3. Clear audit fault -> exact write succeeds once and emits dispatch + exhausted!
+				faultStore.failRecordEvent.Store(false)
+
+				_, okRPC := h.mcpCall(ctx, jwt, sessID, toolNameWorkitApply, exactArgs)
+				okTR, okPayload := decodeApplyToolResult(t, okRPC)
+
+				if okTR.IsError || okPayload["outcome"] != outcomeApplied {
+					t.Fatalf("write after clearing audit fault failed: isError=%v payload=%v", okTR.IsError, okPayload)
+				}
+
+				if h.writeCalls.Load() != 1 {
+					t.Fatalf("upstream write calls = %d, want 1", h.writeCalls.Load())
+				}
+
+				evs := waitForLeaseEventKind(ctx, t, h.leaseStore, LeaseEventExhausted)
+
+				var hasIssued, hasDenied, hasDispatch, hasExhausted bool
+
+				for _, ev := range evs {
+					switch ev.Event {
+					case LeaseEventIssued:
+						hasIssued = true
+					case LeaseEventDenied:
+						hasDenied = true
+					case LeaseEventDispatch:
+						hasDispatch = true
+
+						if ev.Calls != 1 || ev.Ops != "docs.documents.batchUpdate" || ev.Provider != ProviderGoogle {
+							t.Fatalf("unexpected dispatch audit row: %+v", ev)
+						}
+					case LeaseEventExhausted:
+						hasExhausted = true
+					}
+
+					rawRow := fmt.Sprintf("%+v", ev)
+					for _, forbidden := range []string{
+						bodyCanary,
+						docIDCanary,
+						bearerCanary,
+						"lease-write-alice@example.test",
+						famID,
+					} {
+						if strings.Contains(rawRow, forbidden) {
+							t.Fatalf("audit row leaked forbidden secret %q: %s", forbidden, rawRow)
+						}
+					}
+				}
+
+				if !hasIssued || !hasDenied || !hasDispatch || !hasExhausted {
+					t.Fatalf("missing required audit events (issued=%v denied=%v dispatch=%v exhausted=%v): %+v", hasIssued, hasDenied, hasDispatch, hasExhausted, evs)
+				}
+
+				// On SQLite, verify raw mcp_lease_events columns contain zero sensitive data as well.
+				if backend == "sqlite" && h.sqliteStore != nil {
+					rows, qErr := h.sqliteStore.db.QueryContext(ctx, `SELECT provider, ops, event, reason, hex(lease_tag), hex(owner_tag), hex(family_tag), hex(client_tag) FROM mcp_lease_events`)
+					if qErr != nil {
+						t.Fatalf("query raw mcp_lease_events: %v", qErr)
+					}
+					defer func() { _ = rows.Close() }()
+
+					rowCount := 0
+
+					for rows.Next() {
+						var p, o, e, r, lt, ot, ft, ct string
+						if scanErr := rows.Scan(&p, &o, &e, &r, &lt, &ot, &ft, &ct); scanErr != nil {
+							t.Fatalf("scan mcp_lease_events: %v", scanErr)
+						}
+
+						rowCount++
+						combined := strings.Join([]string{p, o, e, r, lt, ot, ft, ct}, "|")
+
+						for _, forbidden := range []string{
+							bodyCanary,
+							docIDCanary,
+							bearerCanary,
+							"lease-write-alice@example.test",
+							famID,
+						} {
+							if strings.Contains(combined, forbidden) {
+								t.Fatalf("raw SQLite mcp_lease_events row leaked %q: %s", forbidden, combined)
+							}
+						}
+					}
+
+					if rowsErr := rows.Err(); rowsErr != nil {
+						t.Fatalf("iterate mcp_lease_events: %v", rowsErr)
+					}
+
+					if rowCount < 4 {
+						t.Fatalf("raw SQLite mcp_lease_events rows = %d, want >= 4", rowCount)
+					}
+				}
+			})
+
+			t.Run("29_9_complete_review_canonical_body_and_size_boundaries", func(t *testing.T) {
+				t.Parallel()
+
+				h := newLeaseWriteTestHarness(ctx, t, backend, true, false)
+				h.enrollGoogleVaultGrant(ctx, []string{"drive_file"}, false)
+
+				lookupProposal := func(pairingRef string) leaseProposalLookupHTTPResponse {
+					t.Helper()
+
+					raw, _ := json.Marshal(leaseProposalLookupHTTPRequest{PairingRef: pairingRef})
+					req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals/lookup", bytes.NewReader(raw))
+					req.Header.Set("Origin", h.resourceURL)
+					req.Header.Set(vaultCSRFHeader, h.csrf)
+					req.AddCookie(h.cookie)
+
+					rec := httptest.NewRecorder()
+					h.srv.Handler().ServeHTTP(rec, req)
+
+					if rec.Code != http.StatusOK {
+						t.Fatalf("POST /leases/v1/proposals/lookup = %d (%s)", rec.Code, rec.Body.String())
+					}
+
+					var out leaseProposalLookupHTTPResponse
+					if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+						t.Fatalf("decode lookup response: %v", err)
+					}
+
+					return out
+				}
+
+				// 1. Exact 2,048-byte boundary multi-row Sheets update:
+				// Sheet1!A1:A2, valueInputOption=RAW, A1=2050 'q's, A2="January" vs "October" (both 2,079 bytes).
+				a1Pad := strings.Repeat("q", 2050)
+				makeMonthProposal := func(month string) (string, string, leaseProposalCreateHTTPResponse, leaseProposalLookupHTTPResponse) {
+					jwt, _, famID := h.issueBrokerFamily(ctx, "cli-29-9-"+month, []string{scopeRead, scopeWrite}, 24*time.Hour)
+					sessID := h.mcpInit(ctx, jwt)
+
+					bodyObj := map[string]any{
+						"values": []any{
+							[]any{a1Pad},
+							[]any{month},
+						},
+					}
+					rawProp, _ := json.Marshal(map[string]any{
+						"provider":    "google",
+						"account":     "lease-write-alice@example.test",
+						"allowed_ops": []string{"sheets.spreadsheets.values.update"},
+						"duration_s":  600,
+						"write_request": map[string]any{
+							"op": "sheets.spreadsheets.values.update",
+							"args": map[string]any{
+								"spreadsheetId":    "sheet-29-9-id",
+								"range":            "Sheet1!A1:A2",
+								"valueInputOption": "RAW",
+							},
+							"body": bodyObj,
+						},
+					})
+
+					req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals", bytes.NewReader(rawProp))
+					req.Header.Set("Authorization", "Bearer "+jwt)
+
+					rec := httptest.NewRecorder()
+					h.srv.Handler().ServeHTTP(rec, req)
+
+					if rec.Code != http.StatusCreated {
+						t.Fatalf("month %s proposal = %d (%s)", month, rec.Code, rec.Body.String())
+					}
+
+					var propResp leaseProposalCreateHTTPResponse
+					if err := json.Unmarshal(rec.Body.Bytes(), &propResp); err != nil {
+						t.Fatalf("decode month %s proposal: %v", month, err)
+					}
+
+					lookupResp := lookupProposal(propResp.PairingRef)
+					_ = famID
+
+					return jwt, sessID, propResp, lookupResp
+				}
+
+				janJWT, janSess, janProp, janLookup := makeMonthProposal("January")
+				_, _, octProp, octLookup := makeMonthProposal("October")
+
+				for _, tc := range []struct {
+					month  string
+					prop   leaseProposalCreateHTTPResponse
+					lookup leaseProposalLookupHTTPResponse
+				}{
+					{"January", janProp, janLookup},
+					{"October", octProp, octLookup},
+				} {
+					if tc.prop.WritePreview == nil || tc.lookup.WritePreview == nil {
+						t.Fatalf("month %s missing write_preview", tc.month)
+					}
+
+					for _, wp := range []*leaseWritePreviewHTTP{tc.prop.WritePreview, tc.lookup.WritePreview} {
+						if wp.BodyBytes != 2079 {
+							t.Fatalf("month %s body_bytes = %d, want 2079", tc.month, wp.BodyBytes)
+						}
+
+						if len(wp.CanonicalBody) != 2079 {
+							t.Fatalf("month %s len(canonical_body) = %d, want 2079", tc.month, len(wp.CanonicalBody))
+						}
+
+						if !strings.Contains(wp.CanonicalBody, tc.month) {
+							t.Fatalf("month %s canonical_body missing %q", tc.month, tc.month)
+						}
+
+						if wp.URLTemplate != "https://sheets.googleapis.com/v4/spreadsheets/{spreadsheetId}/values/{range}" {
+							t.Fatalf("month %s url_template = %q", tc.month, wp.URLTemplate)
+						}
+
+						wantTarget := "sheets.googleapis.com/v4/spreadsheets/sheet-29-9-id/values/Sheet1%21A1:A2?valueInputOption=RAW"
+						if wp.Target != wantTarget {
+							t.Fatalf("month %s target = %q, want %q", tc.month, wp.Target, wantTarget)
+						}
+
+						sum := sha256.Sum256([]byte(wp.CanonicalBody))
+						if wp.BodySHA256 != hex.EncodeToString(sum[:]) {
+							t.Fatalf("month %s body_sha256 mismatch", tc.month)
+						}
+					}
+				}
+
+				if janProp.WritePreview.CanonicalBody == octProp.WritePreview.CanonicalBody ||
+					janProp.WritePreview.BodySHA256 == octProp.WritePreview.BodySHA256 ||
+					janProp.WritePreview.PreviewSHA256 == octProp.WritePreview.PreviewSHA256 {
+					t.Fatalf("January and October canonical bodies and digests must differ")
+				}
+
+				// Verify pending RAM write-body accounting tracks both live proposals (2079 + 2079).
+				h.srv.leases.mu.Lock()
+				pendingTwo := h.srv.leases.pendingWriteBodyBytes
+				h.srv.leases.mu.Unlock()
+
+				if pendingTwo != 4158 {
+					t.Fatalf("pendingWriteBodyBytes = %d, want 4158", pendingTwo)
+				}
+
+				// Approve & execute January; verify audit rows contain ZERO bytes of canonical_body.
+				if _, c, b := h.approveProposalEndToEnd(ctx, janProp.PairingRef, 1, 1); c != http.StatusCreated {
+					t.Fatalf("approve January = %d (%s)", c, b)
+				}
+
+				_, janRPC := h.mcpCall(ctx, janJWT, janSess, toolNameWorkitApply, map[string]any{
+					"op": "sheets.spreadsheets.values.update",
+					"args": map[string]any{
+						"spreadsheetId":    "sheet-29-9-id",
+						"range":            "Sheet1!A1:A2",
+						"valueInputOption": "RAW",
+					},
+					"body": map[string]any{
+						"values": []any{
+							[]any{a1Pad},
+							[]any{"January"},
+						},
+					},
+					"dry_run": false,
+				})
+				janTR, janPayload := decodeApplyToolResult(t, janRPC)
+
+				if janTR.IsError || janPayload["outcome"] != outcomeApplied {
+					t.Fatalf("January execute failed: isError=%v payload=%v", janTR.IsError, janPayload)
+				}
+
+				evs := waitForLeaseEventKind(ctx, t, h.leaseStore, LeaseEventExhausted)
+				for _, ev := range evs {
+					rawRow := fmt.Sprintf("%+v", ev)
+					for _, forbidden := range []string{"qqqqqqqqqq", "January", "October", "sheet-29-9-id"} {
+						if strings.Contains(rawRow, forbidden) {
+							t.Fatalf("audit row leaked %q: %s", forbidden, rawRow)
+						}
+					}
+				}
+
+				if backend == "sqlite" && h.sqliteStore != nil {
+					rows, qErr := h.sqliteStore.db.QueryContext(ctx, `SELECT provider, ops, event, reason, hex(lease_tag), hex(owner_tag), hex(family_tag), hex(client_tag) FROM mcp_lease_events`)
+					if qErr != nil {
+						t.Fatalf("query raw mcp_lease_events: %v", qErr)
+					}
+					defer func() { _ = rows.Close() }()
+
+					for rows.Next() {
+						var p, o, e, r, lt, ot, ft, ct string
+						if scanErr := rows.Scan(&p, &o, &e, &r, &lt, &ot, &ft, &ct); scanErr != nil {
+							t.Fatalf("scan mcp_lease_events: %v", scanErr)
+						}
+
+						combined := strings.Join([]string{p, o, e, r, lt, ot, ft, ct}, "|")
+						for _, forbidden := range []string{"qqqqqqqqqq", "January", "October", "sheet-29-9-id"} {
+							if strings.Contains(combined, forbidden) {
+								t.Fatalf("raw SQLite mcp_lease_events row leaked %q: %s", forbidden, combined)
+							}
+						}
+					}
+
+					if rowsErr := rows.Err(); rowsErr != nil {
+						t.Fatalf("iterate mcp_lease_events: %v", rowsErr)
+					}
+				}
+
+				// Expire October proposal via Sweep and confirm pendingWriteBodyBytes returns to 0.
+				h.srv.leases.Sweep(h.currentTime().Add(leaseProposalTTL + time.Second))
+
+				h.srv.leases.mu.Lock()
+				pendingAfterSweep := h.srv.leases.pendingWriteBodyBytes
+				h.srv.leases.mu.Unlock()
+
+				if pendingAfterSweep != 0 {
+					t.Fatalf("pendingWriteBodyBytes after approve+sweep = %d, want 0", pendingAfterSweep)
+				}
+
+				// 2. Exact largest executable write body: 65,536 bytes (= leaseMaxWriteBodyBytes).
+				// Compact JSON is `{"values":[["<pad>"]]}` -> 17 bytes overhead.
+				makeExactSizeSheetsBody := func(totalBytes int) (map[string]any, []byte) {
+					t.Helper()
+
+					const overhead = len(`{"values":[["` + `"]]}`)
+					padLen := totalBytes - overhead
+					bodyObj := map[string]any{
+						"values": []any{
+							[]any{strings.Repeat("x", padLen)},
+						},
+					}
+
+					compacted, err := compactStrictJSON(bodyObj)
+					if err != nil {
+						t.Fatalf("compactStrictJSON: %v", err)
+					}
+
+					if len(compacted) != totalBytes {
+						t.Fatalf("compacted len = %d, want %d", len(compacted), totalBytes)
+					}
+
+					return bodyObj, compacted
+				}
+
+				maxBodyObj, maxCompacted := makeExactSizeSheetsBody(leaseMaxWriteBodyBytes)
+				maxArgs := map[string]any{
+					"spreadsheetId":    "sheet-29-9-max",
+					"range":            "Sheet1!A1",
+					"valueInputOption": "RAW",
+				}
+				maxJWT, _, _ := h.issueBrokerFamily(ctx, "cli-29-9-max64k", []string{scopeRead, scopeWrite}, 24*time.Hour)
+				maxSess := h.mcpInit(ctx, maxJWT)
+
+				rawMaxProp, _ := json.Marshal(map[string]any{
+					"provider":    "google",
+					"account":     "lease-write-alice@example.test",
+					"allowed_ops": []string{"sheets.spreadsheets.values.update"},
+					"duration_s":  600,
+					"write_request": map[string]any{
+						"op":   "sheets.spreadsheets.values.update",
+						"args": maxArgs,
+						"body": maxBodyObj,
+					},
+				})
+				maxPropReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals", bytes.NewReader(rawMaxProp))
+				maxPropReq.Header.Set("Authorization", "Bearer "+maxJWT)
+
+				maxPropRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(maxPropRec, maxPropReq)
+
+				if maxPropRec.Code != http.StatusCreated {
+					t.Fatalf("65536-byte proposal = %d (%s), want 201", maxPropRec.Code, maxPropRec.Body.String())
+				}
+
+				var maxPropResp leaseProposalCreateHTTPResponse
+				if err := json.Unmarshal(maxPropRec.Body.Bytes(), &maxPropResp); err != nil {
+					t.Fatalf("decode 65536-byte proposal: %v", err)
+				}
+
+				maxLookup := lookupProposal(maxPropResp.PairingRef)
+				if maxLookup.WritePreview == nil ||
+					maxLookup.WritePreview.BodyBytes != leaseMaxWriteBodyBytes ||
+					len(maxLookup.WritePreview.CanonicalBody) != leaseMaxWriteBodyBytes ||
+					maxLookup.WritePreview.CanonicalBody != string(maxCompacted) {
+					t.Fatalf("65536-byte lookup write_preview mismatch: bytes=%d len=%d", maxLookup.WritePreview.BodyBytes, len(maxLookup.WritePreview.CanonicalBody))
+				}
+
+				if _, c, b := h.approveProposalEndToEnd(ctx, maxPropResp.PairingRef, 1, 1); c != http.StatusCreated {
+					t.Fatalf("approve 65536-byte proposal = %d (%s)", c, b)
+				}
+
+				writesBefore := h.writeCalls.Load()
+
+				// Real handleMCPPost dry_run: true -> HTTP 200, 0 upstream calls.
+				dryCode, dryRPC := h.mcpCall(ctx, maxJWT, maxSess, toolNameWorkitApply, map[string]any{
+					"op":      "sheets.spreadsheets.values.update",
+					"args":    maxArgs,
+					"body":    maxBodyObj,
+					"account": "lease-write-alice@example.test",
+					"dry_run": true,
+				})
+				if dryCode != http.StatusOK || dryRPC.Error != nil {
+					t.Fatalf("65536-byte dry_run = %d err=%+v, want 200", dryCode, dryRPC.Error)
+				}
+
+				dryTR, _ := decodeApplyToolResult(t, dryRPC)
+				if dryTR.IsError {
+					t.Fatalf("65536-byte dry_run isError: %s", dryTR.Content[0].Text)
+				}
+
+				if h.writeCalls.Load() != writesBefore {
+					t.Fatalf("65536-byte dry_run dispatched upstream write")
+				}
+
+				// Real handleMCPPost dry_run: false -> HTTP 200, exactly 1 upstream call with exact 65,536-byte body!
+				liveCode, liveRPC := h.mcpCall(ctx, maxJWT, maxSess, toolNameWorkitApply, map[string]any{
+					"op":      "sheets.spreadsheets.values.update",
+					"args":    maxArgs,
+					"body":    maxBodyObj,
+					"account": "lease-write-alice@example.test",
+					"dry_run": false,
+				})
+				if liveCode != http.StatusOK || liveRPC.Error != nil {
+					t.Fatalf("65536-byte live apply = %d err=%+v, want 200", liveCode, liveRPC.Error)
+				}
+
+				liveTR, livePayload := decodeApplyToolResult(t, liveRPC)
+				if liveTR.IsError || livePayload["outcome"] != outcomeApplied {
+					t.Fatalf("65536-byte live apply failed: isError=%v payload=%v", liveTR.IsError, livePayload)
+				}
+
+				if h.writeCalls.Load() != writesBefore+1 {
+					t.Fatalf("65536-byte live apply writeCalls = %d, want %d", h.writeCalls.Load(), writesBefore+1)
+				}
+
+				h.writeMu.Lock()
+				gotUpstreamBody := h.lastWriteReq.Body
+				h.writeMu.Unlock()
+
+				if len(gotUpstreamBody) != leaseMaxWriteBodyBytes || gotUpstreamBody != string(maxCompacted) {
+					t.Fatalf("upstream received %d bytes, want exact %d-byte canonical body", len(gotUpstreamBody), leaseMaxWriteBodyBytes)
+				}
+
+				// 3. Next byte over (65,537 bytes): rejected by BOTH POST /leases/v1/proposals AND workit_lease_request!
+				overBodyObj, _ := makeExactSizeSheetsBody(leaseMaxWriteBodyBytes + 1)
+				overJWT, _, _ := h.issueBrokerFamily(ctx, "cli-29-9-over64k", []string{scopeRead, scopeWrite}, 24*time.Hour)
+				overSess := h.mcpInit(ctx, overJWT)
+
+				overPropPayload := map[string]any{
+					"provider":    "google",
+					"account":     "lease-write-alice@example.test",
+					"allowed_ops": []string{"sheets.spreadsheets.values.update"},
+					"duration_s":  600,
+					"write_request": map[string]any{
+						"op":   "sheets.spreadsheets.values.update",
+						"args": maxArgs,
+						"body": overBodyObj,
+					},
+				}
+
+				rawOverProp, _ := json.Marshal(overPropPayload)
+				overHTTPReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals", bytes.NewReader(rawOverProp))
+				overHTTPReq.Header.Set("Authorization", "Bearer "+overJWT)
+
+				overHTTPRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(overHTTPRec, overHTTPReq)
+
+				if overHTTPRec.Code != http.StatusBadRequest || !strings.Contains(overHTTPRec.Body.String(), "64 KiB") {
+					t.Fatalf("65537-byte HTTP proposal = %d (%s), want 400 mentioning 64 KiB", overHTTPRec.Code, overHTTPRec.Body.String())
+				}
+
+				if strings.Contains(overHTTPRec.Body.String(), "pairing_ref") {
+					t.Fatalf("65537-byte HTTP proposal must NOT issue pairing_ref: %s", overHTTPRec.Body.String())
+				}
+
+				overToolCode, overToolRPC := h.mcpCall(ctx, overJWT, overSess, toolNameWorkitLeaseRequest, overPropPayload)
+				if overToolCode != http.StatusOK || overToolRPC.Error != nil {
+					t.Fatalf("65537-byte workit_lease_request RPC = %d err=%+v", overToolCode, overToolRPC.Error)
+				}
+
+				overToolTR, overToolPayload := decodeApplyToolResult(t, overToolRPC)
+				if !overToolTR.IsError || overToolPayload[leaseFieldError] != errCodeLeaseProposalInvalid {
+					t.Fatalf("65537-byte workit_lease_request = isError:%v payload:%+v, want invalid_lease_proposal", overToolTR.IsError, overToolPayload)
+				}
+
+				// 4. Exact 1 MiB (1,048,576-byte) repro: rejected cleanly by POST /leases/v1/proposals!
+				oneMiBBodyObj, oneMiBCompacted := makeExactSizeSheetsBody(maxMCPRequestBodySize)
+				rawOneMiBProp, _ := json.Marshal(map[string]any{
+					"provider":    "google",
+					"account":     "lease-write-alice@example.test",
+					"allowed_ops": []string{"sheets.spreadsheets.values.update"},
+					"duration_s":  600,
+					"write_request": map[string]any{
+						"op":   "sheets.spreadsheets.values.update",
+						"args": maxArgs,
+						"body": oneMiBBodyObj,
+					},
+				})
+				oneMiBReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/leases/v1/proposals", bytes.NewReader(rawOneMiBProp))
+				oneMiBReq.Header.Set("Authorization", "Bearer "+overJWT)
+
+				oneMiBRec := httptest.NewRecorder()
+				h.srv.Handler().ServeHTTP(oneMiBRec, oneMiBReq)
+
+				if oneMiBRec.Code != http.StatusRequestEntityTooLarge {
+					t.Fatalf("1 MiB HTTP proposal = %d (%s), want 413", oneMiBRec.Code, oneMiBRec.Body.String())
+				}
+
+				if strings.Contains(oneMiBRec.Body.String(), "pairing_ref") {
+					t.Fatalf("1 MiB HTTP proposal must NOT issue pairing_ref")
+				}
+
+				// 5. Direct estimateCompactApplyMCPRequestBytes envelope-cap helper check.
+				validatedParams := map[string]string{
+					"spreadsheetId":    "sheet-29-9-max",
+					"range":            "Sheet1!A1",
+					"valueInputOption": "RAW",
+				}
+
+				est64K, err := estimateCompactApplyMCPRequestBytes(
+					"sheets.spreadsheets.values.update",
+					validatedParams,
+					maxCompacted,
+					"lease-write-alice@example.test",
+				)
+				if err != nil {
+					t.Fatalf("estimateCompactApplyMCPRequestBytes(64K): %v", err)
+				}
+
+				if est64K >= maxMCPRequestBodySize || est64K <= leaseMaxWriteBodyBytes {
+					t.Fatalf("estimateCompactApplyMCPRequestBytes(64K) = %d, want (%d, %d)", est64K, leaseMaxWriteBodyBytes, maxMCPRequestBodySize)
+				}
+
+				est1MiB, err := estimateCompactApplyMCPRequestBytes(
+					"sheets.spreadsheets.values.update",
+					validatedParams,
+					oneMiBCompacted,
+					"lease-write-alice@example.test",
+				)
+				if err != nil {
+					t.Fatalf("estimateCompactApplyMCPRequestBytes(1MiB): %v", err)
+				}
+
+				if est1MiB <= maxMCPRequestBodySize {
+					t.Fatalf("estimateCompactApplyMCPRequestBytes(1MiB) = %d, want > %d", est1MiB, maxMCPRequestBodySize)
 				}
 			})
 		})

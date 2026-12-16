@@ -1,11 +1,15 @@
 package mcp
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/automagik-si/workit/internal/googleapi"
 	"github.com/automagik-si/workit/internal/grantseal"
 )
 
@@ -21,30 +25,55 @@ const (
 	errCodeLeaseBrokerRequired   = "broker_token_required"
 	errCodeLeasePolicyDenied     = "lease_policy_denied"
 	errCodeLeaseUnlockRequired   = "unlock_required"
+	errCodeLeaseWritesDisabled   = "lease_writes_disabled"
+	errCodeLeaseReadOnly         = "server_read_only"
+	maxLeaseWriteProposalBodyCap = leaseMaxWriteBodyBytes + 32*1024
 )
 
+type leaseWriteRequestInput struct {
+	Op   string         `json:"op"`
+	Args map[string]any `json:"args,omitempty"`
+	Body map[string]any `json:"body"`
+}
+
+type leaseWritePreviewHTTP struct {
+	Op             string            `json:"op"`
+	HTTPMethod     string            `json:"http_method"`
+	URLTemplate    string            `json:"url_template"`
+	Target         string            `json:"target"`
+	Params         map[string]string `json:"params"`
+	RequiredScopes []string          `json:"required_scopes"`
+	BodyBytes      int               `json:"body_bytes"`
+	TargetSHA256   string            `json:"target_sha256"`
+	BodySHA256     string            `json:"body_sha256"`
+	PreviewSHA256  string            `json:"preview_sha256"`
+	CanonicalBody  string            `json:"canonical_body"`
+}
+
 type leaseProposalCreateHTTPRequest struct {
-	Provider            Provider          `json:"provider"`
-	Account             string            `json:"account"`
-	AllowedOps          []string          `json:"allowed_ops"`
-	ResourceConstraints map[string]string `json:"resource_constraints,omitempty"`
-	DurationS           optionalInt64     `json:"duration_s,omitempty"`
-	MaxCalls            optionalInt64     `json:"max_calls,omitempty"`
+	Provider            Provider                `json:"provider"`
+	Account             string                  `json:"account"`
+	AllowedOps          []string                `json:"allowed_ops"`
+	ResourceConstraints map[string]string       `json:"resource_constraints,omitempty"`
+	DurationS           optionalInt64           `json:"duration_s,omitempty"`
+	MaxCalls            optionalInt64           `json:"max_calls,omitempty"`
+	WriteRequest        *leaseWriteRequestInput `json:"write_request,omitempty"`
 }
 
 type leaseProposalCreateHTTPResponse struct {
-	PairingRef          string            `json:"pairing_ref"`
-	ProposalDigest      string            `json:"proposal_digest"`
-	UnlockURL           string            `json:"unlock_url"`
-	ExpiresAt           time.Time         `json:"expires_at"`
-	ClientID            string            `json:"client_id"`
-	Provider            Provider          `json:"provider"`
-	Account             string            `json:"account"`
-	AllowedOps          []string          `json:"allowed_ops"`
-	ResourceConstraints map[string]string `json:"resource_constraints"`
-	RequestedDurationS  int64             `json:"requested_duration_s"`
-	MaxCalls            int64             `json:"max_calls"`
-	DisclosureSummary   string            `json:"disclosure_summary"`
+	PairingRef          string                 `json:"pairing_ref"`
+	ProposalDigest      string                 `json:"proposal_digest"`
+	UnlockURL           string                 `json:"unlock_url"`
+	ExpiresAt           time.Time              `json:"expires_at"`
+	ClientID            string                 `json:"client_id"`
+	Provider            Provider               `json:"provider"`
+	Account             string                 `json:"account"`
+	AllowedOps          []string               `json:"allowed_ops"`
+	ResourceConstraints map[string]string      `json:"resource_constraints"`
+	RequestedDurationS  int64                  `json:"requested_duration_s"`
+	MaxCalls            int64                  `json:"max_calls"`
+	DisclosureSummary   string                 `json:"disclosure_summary"`
+	WritePreview        *leaseWritePreviewHTTP `json:"write_preview,omitempty"`
 }
 
 type leaseProposalLookupHTTPRequest struct {
@@ -67,6 +96,7 @@ type leaseProposalLookupHTTPResponse struct {
 	ExpiresAt           time.Time                      `json:"expires_at"`
 	MaxExpiresAt        time.Time                      `json:"max_expires_at"`
 	Grant               *vaultManifestGrantSummaryHTTP `json:"grant,omitempty"`
+	WritePreview        *leaseWritePreviewHTTP         `json:"write_preview,omitempty"`
 }
 
 type leaseProposalOfferHTTPRequest struct {
@@ -143,8 +173,13 @@ func (s *Server) handleLeaseProposalCreate(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	var req leaseProposalCreateHTTPRequest
-	if err := readStrictCustodyJSON(w, r, &req); err != nil {
+	maxBodyBytes := int64(grantseal.MaxHTTPJSONBodyBytes)
+	if s.leases != nil && s.leases.writesEnabled() {
+		maxBodyBytes = maxLeaseWriteProposalBodyCap
+	}
+
+	req, err := readStrictLeaseProposalJSON(w, r, maxBodyBytes)
+	if err != nil {
 		writeCustodyDecodeError(w, err)
 		return
 	}
@@ -156,6 +191,7 @@ func (s *Server) handleLeaseProposalCreate(w http.ResponseWriter, r *http.Reques
 		ResourceConstraints: req.ResourceConstraints,
 		DurationSec:         req.DurationS,
 		MaxCalls:            req.MaxCalls,
+		WriteRequest:        req.WriteRequest,
 	})
 	if err != nil {
 		writeLeaseHTTPError(w, err)
@@ -175,6 +211,7 @@ func (s *Server) handleLeaseProposalCreate(w http.ResponseWriter, r *http.Reques
 		RequestedDurationS:  int64(prop.requestedDuration / time.Second),
 		MaxCalls:            prop.maxCalls,
 		DisclosureSummary:   prop.disclosureSummary,
+		WritePreview:        prop.writePreviewHTTP(),
 	})
 }
 
@@ -238,6 +275,7 @@ func (s *Server) handleLeaseProposalLookup(w http.ResponseWriter, r *http.Reques
 		ExpiresAt:           prop.expiresAt,
 		MaxExpiresAt:        lookupRes.maxExpiresAt,
 		Grant:               lookupRes.grant,
+		WritePreview:        prop.writePreviewHTTP(),
 	})
 }
 
@@ -540,10 +578,68 @@ func (s *Server) authenticateDirectLeaseOwner(
 	return TenantKey{}, false
 }
 
+func readStrictLeaseProposalJSON(
+	w http.ResponseWriter,
+	r *http.Request,
+	maxBytes int64,
+) (leaseProposalCreateHTTPRequest, error) {
+	if r.Body == nil {
+		return leaseProposalCreateHTTPRequest{}, fmt.Errorf("%w: empty request body", errCustodyJSONInvalid)
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return leaseProposalCreateHTTPRequest{}, errCustodyJSONBodyTooLarge
+		}
+
+		return leaseProposalCreateHTTPRequest{}, fmt.Errorf("%w: unreadable request body", errCustodyJSONInvalid)
+	}
+
+	if int64(len(body)) > maxBytes {
+		return leaseProposalCreateHTTPRequest{}, errCustodyJSONBodyTooLarge
+	}
+
+	if len(bytes.TrimSpace(body)) == 0 {
+		return leaseProposalCreateHTTPRequest{}, fmt.Errorf("%w: empty request body", errCustodyJSONInvalid)
+	}
+
+	req, decErr := decodeStrictLeaseProposalCreateRequest(body)
+	if decErr != nil {
+		return leaseProposalCreateHTTPRequest{}, fmt.Errorf("%w: %w", errCustodyJSONInvalid, decErr)
+	}
+
+	return req, nil
+}
+
 func writeLeaseHTTPError(w http.ResponseWriter, err error) {
+	var scopeErr *leaseWriteScopeError
+	if errors.As(err, &scopeErr) {
+		payload := map[string]string{
+			leaseFieldError:            scopeErr.code,
+			leaseFieldErrorDescription: scopeErr.msg,
+		}
+		if scopeErr.hint != "" {
+			payload["hint"] = scopeErr.hint
+		}
+
+		writeJSONResponse(w, http.StatusForbidden, payload)
+
+		return
+	}
+
 	switch {
 	case errors.Is(err, errDelegatedLeasesDisabled):
 		writeOAuthError(w, http.StatusNotFound, "not_found", "delegated leases are disabled")
+	case errors.Is(err, errLeaseReadOnly):
+		writeOAuthError(w, http.StatusForbidden, errCodeLeaseReadOnly, err.Error())
+	case errors.Is(err, errLeaseWriteDisabled):
+		writeOAuthError(w, http.StatusForbidden, errCodeLeaseWritesDisabled, err.Error())
+	case errors.Is(err, errInsufficientScope):
+		writeOAuthError(w, http.StatusForbidden, errCodeInsufficientScope, "workit:write scope required")
 	case errors.Is(err, errLeaseBrokerRequired):
 		writeOAuthError(w, http.StatusForbidden, errCodeLeaseBrokerRequired, err.Error())
 	case errors.Is(err, errLeaseProposalInvalid):
@@ -574,6 +670,10 @@ func writeLeaseHTTPError(w http.ResponseWriter, err error) {
 		writeOAuthError(w, http.StatusConflict, errCodeVaultConflict, err.Error())
 	case errors.Is(err, errCustodyOfferInvalid), errors.Is(err, errInvalidVaultRecord):
 		writeOAuthError(w, http.StatusBadRequest, errCodeInvalidRequest, err.Error())
+	case errors.Is(err, errGoogleRefreshInvalidScope):
+		writeOAuthError(w, http.StatusForbidden, applyErrGrantChanged, "provider refresh returned an invalid scope claim")
+	case errors.Is(err, googleapi.ErrRedirectNotAllowed):
+		writeOAuthError(w, http.StatusBadGateway, applyErrRedirectBlocked, "provider refresh attempted a disallowed redirect")
 	case errors.Is(err, errCustodyProviderExchange):
 		writeOAuthError(w, http.StatusBadGateway, "provider_exchange_failed", "provider refresh exchange failed")
 	default:

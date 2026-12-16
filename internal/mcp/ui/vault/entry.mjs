@@ -904,6 +904,45 @@ export function bootstrapVaultBrowserUI(win, doc) {
               .map((k) => String(k) + "=" + String(p.resource_constraints[k]))
               .join(", ")
           : "";
+      const wp =
+        p.write_preview && typeof p.write_preview === "object" && !Array.isArray(p.write_preview)
+          ? p.write_preview
+          : null;
+      if (wp) {
+        const paramsText =
+          wp.params && typeof wp.params === "object" && !Array.isArray(wp.params)
+            ? Object.keys(wp.params)
+                .sort()
+                .map((k) => String(k) + "=" + String(wp.params[k]))
+                .join(", ") || "(none)"
+            : "(none)";
+        const disclosureText =
+          p.disclosure_summary ||
+          "Explicit one-write approval only. App op constraints may be narrower than provider OAuth permissions.";
+        return [
+          "Mode: EXPLICIT SINGLE GOOGLE WRITE APPROVAL (max 1 call)",
+          "Recipient client ID: " + String(p.client_id || ""),
+          "Broker family (sid): " + String(p.sid || ""),
+          "Provider: " + String(p.provider || ""),
+          "Account: " + String(p.account || ""),
+          "Compiled Op ID: " + String(wp.op || ""),
+          "HTTP Method: " + String(wp.http_method || ""),
+          "Exact Target: " + String(wp.target || ""),
+          "Parameters: " + paramsText,
+          "Body Size: " + String(wp.body_bytes ?? 0) + " bytes",
+          "Body SHA-256: " + String(wp.body_sha256 || ""),
+          "Target SHA-256: " + String(wp.target_sha256 || ""),
+          "Preview SHA-256: " + String(wp.preview_sha256 || ""),
+          "Body (complete canonical JSON): " + String(wp.canonical_body || ""),
+          "Allowed ops: " + ops,
+          "Constraints: " + constraints,
+          "Max duration: " + String(p.requested_duration_s || 0) + "s",
+          "Max lease expiry: " + String(p.max_expires_at || ""),
+          "Max calls: " + String(p.max_calls || 0),
+          "Disclosure: " + String(disclosureText),
+          "Proposal expires: " + String(p.expires_at || ""),
+        ].join("\n");
+      }
       return [
         "Recipient client ID: " + String(p.client_id || ""),
         "Broker family (sid): " + String(p.sid || ""),
@@ -1009,6 +1048,18 @@ export function bootstrapVaultBrowserUI(win, doc) {
         const proposal = await client.lookupLeaseProposal({ pairingRef });
         if (reqSeq !== leaseLookupSeq) {
           return;
+        }
+        const hasWriteField =
+          (proposal && proposal.write_preview !== undefined && proposal.write_preview !== null) ||
+          (proposal &&
+            proposal.resource_constraints &&
+            typeof proposal.resource_constraints === "object" &&
+            Object.keys(proposal.resource_constraints).some((k) => k.startsWith("write_")));
+        if (hasWriteField) {
+          await client.validateLeaseProposalPreview(proposal);
+          if (reqSeq !== leaseLookupSeq) {
+            return;
+          }
         }
         if (readInputValue(doc, "lease-pairing-ref-input").trim() !== pairingRef) {
           return;
