@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -74,25 +75,77 @@ type capturedForensicHTTP struct {
 	RespBody    []byte
 }
 
+func registerCleanupCloseOnce(tb testing.TB, closer interface{ Close() error }) func() {
+	tb.Helper()
+
+	var once sync.Once
+	fn := func() {
+		once.Do(func() {
+			if closer != nil {
+				_ = closer.Close()
+			}
+		})
+	}
+	tb.Cleanup(fn)
+
+	return fn
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	n, err := b.buf.Write(p)
+	if err != nil {
+		return n, fmt.Errorf("write sync buffer: %w", err)
+	}
+
+	return n, nil
+}
+
+func (b *syncBuffer) BytesClone() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return bytes.Clone(b.buf.Bytes())
+}
+
 type forensicRecorder struct {
 	mu          sync.Mutex
-	logBuf      bytes.Buffer
+	logBuf      syncBuffer
 	logger      *slog.Logger
 	transcripts []capturedForensicHTTP
 }
 
-func newForensicRecorder() *forensicRecorder {
+// newForensicRecorder installs a synchronized JSON slog.Handler as the process
+// default logger so ALL application slog records (not just test HTTP summaries)
+// are captured and scanned. Tests using newForensicRecorder must NOT call t.Parallel().
+func newForensicRecorder(tb testing.TB) *forensicRecorder {
+	tb.Helper()
+
 	r := &forensicRecorder{}
 	r.logger = slog.New(slog.NewJSONHandler(&r.logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	prev := slog.Default()
+
+	slog.SetDefault(r.logger)
+	tb.Cleanup(func() {
+		slog.SetDefault(prev)
+	})
 
 	return r
 }
 
 func (r *forensicRecorder) record(entry capturedForensicHTTP) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	r.transcripts = append(r.transcripts, entry)
+	r.mu.Unlock()
+
 	// Emit a realistic structured server log line for every HTTP interaction.
 	// Deliberately log method, path, status, and error bodies (4xx/5xx) so any secret
 	// accidentally echoed into error responses or URLs is guaranteed to surface in logs.
@@ -114,10 +167,7 @@ func (r *forensicRecorder) record(entry capturedForensicHTTP) {
 }
 
 func (r *forensicRecorder) snapshotLogs() []byte {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	return bytes.Clone(r.logBuf.Bytes())
+	return r.logBuf.BytesClone()
 }
 
 func (r *forensicRecorder) snapshotTranscripts() []capturedForensicHTTP {
@@ -221,11 +271,18 @@ func (r *forensicRecorder) wrapUpstreamTransport(base http.RoundTripper) http.Ro
 
 type forensicCanarySpec struct {
 	Name                   string
+	Provider               Provider
 	Raw                    []byte
 	ExtraStrings           []string
 	AllowInProviderTokens  bool
 	AllowUpstreamTokenPath bool
 	AllowUpstreamAPI       bool
+}
+
+type forensicUpstreamEndpoint struct {
+	Provider       Provider
+	TokenURL       string
+	APIURLPrefixes []string
 }
 
 type forensicVaultContext struct {
@@ -250,15 +307,16 @@ type forensicServerKeys struct {
 }
 
 type forensicInventoryInput struct {
-	Label            string
-	DBPath           string
-	BackupPaths      []string
-	ArtifactDirs     []string
-	LogBytes         []byte
-	HTTPTranscript   []capturedForensicHTTP
-	ServerKeys       forensicServerKeys
-	Canaries         []forensicCanarySpec
-	ExtraSealedBlobs [][]byte
+	Label             string
+	DBPath            string
+	BackupPaths       []string
+	ArtifactDirs      []string
+	LogBytes          []byte
+	HTTPTranscript    []capturedForensicHTTP
+	UpstreamEndpoints []forensicUpstreamEndpoint
+	ServerKeys        forensicServerKeys
+	Canaries          []forensicCanarySpec
+	ExtraSealedBlobs  [][]byte
 }
 
 type decryptedProviderTokenRow struct {
@@ -295,9 +353,11 @@ type forensicInventoryReport struct {
 	Label                   string
 	DBAudits                []forensicDBAudit
 	DecryptedProviderTokens []decryptedProviderTokenRow
+	CandidateCount          int
 	TotalWrapAttackAttempts int
 	WrapAttackSuccesses     int
 	Leaks                   []forensicLeakFinding
+	AuditErrors             []string
 }
 
 type encodedCanaryNeedle struct {
@@ -394,17 +454,91 @@ func scanBytesForCanaries(surface string, data []byte, needles []encodedCanaryNe
 	return findings
 }
 
+func extractCandidateKeysFromBytes(raw []byte, addKey32 func([]byte), includeRawChunks bool) {
+	if len(raw) == 0 {
+		return
+	}
+
+	if len(raw) == 32 {
+		addKey32(raw)
+	}
+
+	if includeRawChunks && len(raw) >= 32 {
+		limit := min(len(raw), 4096)
+		for off := 0; off+32 <= limit; off += 32 {
+			addKey32(raw[off : off+32])
+		}
+
+		addKey32(raw[len(raw)-32:])
+	}
+
+	tryDecodeToken := func(tok []byte) {
+		if len(tok) == 32 {
+			addKey32(tok)
+		}
+
+		if len(tok) < 42 || len(tok) > 88 {
+			return
+		}
+
+		s := string(tok)
+		if len(s) == 64 {
+			if dec, err := hex.DecodeString(s); err == nil && len(dec) == 32 {
+				addKey32(dec)
+			}
+		}
+
+		if dec, err := base64.RawURLEncoding.DecodeString(s); err == nil && len(dec) == 32 {
+			addKey32(dec)
+		}
+
+		if dec, err := base64.StdEncoding.DecodeString(s); err == nil && len(dec) == 32 {
+			addKey32(dec)
+		}
+
+		if dec, err := base64.RawStdEncoding.DecodeString(s); err == nil && len(dec) == 32 {
+			addKey32(dec)
+		}
+
+		if dec, err := base64.URLEncoding.DecodeString(s); err == nil && len(dec) == 32 {
+			addKey32(dec)
+		}
+	}
+
+	isDelim := func(b byte) bool {
+		switch b {
+		case ' ', '\t', '\r', '\n', '"', '\'', ',', ';', ':', '=', '&', '?', '{', '}', '[', ']', '(', ')':
+			return true
+		default:
+			return false
+		}
+	}
+
+	start := 0
+
+	for i := 0; i <= len(raw); i++ {
+		if i == len(raw) || isDelim(raw[i]) {
+			if i > start {
+				tryDecodeToken(raw[start:i])
+			}
+
+			start = i + 1
+		}
+	}
+}
+
 func collectServerCandidateKeys(
-	t *testing.T,
+	tb testing.TB,
 	keys forensicServerKeys,
 	dbBlobs [][]byte,
+	artifactBlobs [][]byte,
 	logBytes []byte,
 	transcripts []capturedForensicHTTP,
 ) [][]byte {
-	t.Helper()
+	tb.Helper()
 
-	seen := make(map[[32]byte]struct{}, 256)
-	out := make([][]byte, 0, 256)
+	seen := make(map[[32]byte]struct{}, 512)
+	out := make([][]byte, 0, 512)
 
 	addKey32 := func(b []byte) {
 		if len(b) != 32 {
@@ -450,7 +584,7 @@ func collectServerCandidateKeys(
 		for _, domain := range serviceMasterSubkeyDomains {
 			sub, err := deriveSubkey(mk, domain)
 			if err != nil {
-				t.Fatalf("deriveSubkey(%q): %v", domain, err)
+				tb.Fatalf("deriveSubkey(%q): %v", domain, err)
 			}
 
 			addWithDigests(sub)
@@ -474,7 +608,7 @@ func collectServerCandidateKeys(
 	addWithDigests(keys.GuestSignerPub)
 	addWithDigests(keys.GuestSignerID)
 
-	// 2. Every salt, tag, hash, or metadata byte slice stored in DB rows.
+	// 2. Every salt, tag, hash, or metadata byte slice stored across ALL captured DBs.
 	for _, blob := range dbBlobs {
 		addWithDigests(blob)
 
@@ -506,9 +640,16 @@ func collectServerCandidateKeys(
 		}
 	}
 
-	// 3. Digests & extracted base64url 32-byte tokens from captured logs and client-server HTTP traffic.
+	// 3. Raw 32-byte chunks & decoded hex/base64/base64url 32-byte tokens from scanned artifact files.
+	for _, raw := range artifactBlobs {
+		addWithDigests(raw)
+		extractCandidateKeysFromBytes(raw, addKey32, true)
+	}
+
+	// 4. Digests & extracted 32-byte tokens from captured slog logs and HTTP traffic.
 	if len(logBytes) > 0 {
 		addWithDigests(logBytes)
+		extractCandidateKeysFromBytes(logBytes, addKey32, false)
 
 		for _, line := range bytes.Split(logBytes, []byte("\n")) {
 			if len(line) > 0 {
@@ -524,19 +665,14 @@ func collectServerCandidateKeys(
 
 		addWithDigests(tr.ReqBody)
 		addWithDigests(tr.RespBody)
+		extractCandidateKeysFromBytes([]byte(tr.RawQuery), addKey32, false)
+		extractCandidateKeysFromBytes(tr.ReqBody, addKey32, false)
+		extractCandidateKeysFromBytes(tr.RespBody, addKey32, false)
 
-		// Extract JSON string fields from captured client/server HTTP bodies (any 32-byte base64url token).
-		for _, body := range [][]byte{tr.ReqBody, tr.RespBody} {
-			var obj map[string]any
-			if json.Unmarshal(body, &obj) != nil {
-				continue
-			}
-
-			for _, v := range obj {
-				if s, ok := v.(string); ok && len(s) >= 32 && len(s) <= 88 {
-					if decoded, decErr := base64.RawURLEncoding.DecodeString(s); decErr == nil && len(decoded) == 32 {
-						addKey32(decoded)
-					}
+		for _, hdrs := range []http.Header{tr.ReqHeaders, tr.RespHeaders} {
+			for _, vals := range hdrs {
+				for _, v := range vals {
+					extractCandidateKeysFromBytes([]byte(v), addKey32, false)
 				}
 			}
 		}
@@ -545,19 +681,19 @@ func collectServerCandidateKeys(
 	return out
 }
 
-func openForensicSQLiteCopy(t *testing.T, srcDBPath string) (*sql.DB, []byte, []byte, []byte) {
-	t.Helper()
+func openForensicSQLiteCopy(ctx context.Context, tb testing.TB, srcDBPath string) (*sql.DB, []byte, []byte, []byte) {
+	tb.Helper()
 
 	dbRaw, err := os.ReadFile(srcDBPath)
 	if err != nil {
-		t.Fatalf("forensic read sqlite db %s: %v", srcDBPath, err)
+		tb.Fatalf("forensic read sqlite db %s: %v", srcDBPath, err)
 	}
 
-	snapDir := t.TempDir()
+	snapDir := tb.TempDir()
 	snapDB := filepath.Join(snapDir, "forensic_copy.db")
 
 	if writeErr := os.WriteFile(snapDB, dbRaw, 0o600); writeErr != nil {
-		t.Fatalf("forensic write sqlite copy: %v", writeErr)
+		tb.Fatalf("forensic write sqlite copy: %v", writeErr)
 	}
 
 	var walRaw, shmRaw []byte
@@ -565,49 +701,324 @@ func openForensicSQLiteCopy(t *testing.T, srcDBPath string) (*sql.DB, []byte, []
 	if b, walErr := os.ReadFile(srcDBPath + "-wal"); walErr == nil {
 		walRaw = b
 		if writeErr := os.WriteFile(snapDB+"-wal", walRaw, 0o600); writeErr != nil {
-			t.Fatalf("forensic write wal copy: %v", writeErr)
+			tb.Fatalf("forensic write wal copy: %v", writeErr)
 		}
 	} else if !errors.Is(walErr, os.ErrNotExist) {
-		t.Fatalf("forensic read wal %s-wal: %v", srcDBPath, walErr)
+		tb.Fatalf("forensic read wal %s-wal: %v", srcDBPath, walErr)
 	}
 
 	if b, shmErr := os.ReadFile(srcDBPath + "-shm"); shmErr == nil {
 		shmRaw = b
 	} else if !errors.Is(shmErr, os.ErrNotExist) {
-		t.Fatalf("forensic read shm %s-shm: %v", srcDBPath, shmErr)
+		tb.Fatalf("forensic read shm %s-shm: %v", srcDBPath, shmErr)
 	}
 
 	// Open an independent sql.DB (not SQLiteTokenStore) and enforce read-only queries after WAL replay.
 	db, err := sql.Open("sqlite", withSQLiteForeignKeysDSN(snapDB))
 	if err != nil {
-		t.Fatalf("forensic sql.Open(%s): %v", snapDB, err)
+		tb.Fatalf("forensic sql.Open(%s): %v", snapDB, err)
 	}
 
 	db.SetMaxOpenConns(1)
-
-	ctx := t.Context()
 
 	// Touch sqlite_master once so WAL is replayed into the isolated snapshot copy, then lock query_only=ON.
 	var tblCount int
 	if probeErr := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master`).Scan(&tblCount); probeErr != nil {
 		_ = db.Close()
 
-		t.Fatalf("forensic sqlite_master probe(%s): %v", srcDBPath, probeErr)
+		tb.Fatalf("forensic sqlite_master probe(%s): %v", srcDBPath, probeErr)
 	}
 
 	if _, pragmaErr := db.ExecContext(ctx, `PRAGMA query_only = ON;`); pragmaErr != nil {
 		_ = db.Close()
 
-		t.Fatalf("forensic PRAGMA query_only=ON(%s): %v", srcDBPath, pragmaErr)
+		tb.Fatalf("forensic PRAGMA query_only=ON(%s): %v", srcDBPath, pragmaErr)
 	}
 
 	return db, dbRaw, walRaw, shmRaw
 }
 
-func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInventoryReport {
-	t.Helper()
+func encodeForensicVaultContextV(vc forensicVaultContext) ([]byte, error) {
+	pubDigest := sha256.Sum256(vc.RecipientPK)
 
-	ctx := t.Context()
+	var epochBuf [8]byte
+	for i := range 8 {
+		epochBuf[7-i] = byte(vc.Epoch >> (8 * i))
+	}
+
+	encoded, err := grantseal.EncodeFields(
+		[]byte(vc.Environment),
+		[]byte(vc.ResourceURL),
+		[]byte(vc.Issuer),
+		[]byte(vc.Subject),
+		[]byte(vc.RPID),
+		vc.VaultID,
+		epochBuf[:],
+		pubDigest[:],
+	)
+	if err != nil {
+		return nil, fmt.Errorf("encode vault context V: %w", err)
+	}
+
+	return encoded, nil
+}
+
+func serializeForensicHeaders(h http.Header) []byte {
+	if len(h) == 0 {
+		return nil
+	}
+
+	keys := make([]string, 0, len(h))
+	for k := range h {
+		keys = append(keys, k)
+	}
+
+	sort.Strings(keys)
+
+	var buf bytes.Buffer
+
+	for _, k := range keys {
+		for _, v := range h[k] {
+			buf.WriteString(k)
+			buf.WriteString(": ")
+			buf.WriteString(v)
+			buf.WriteByte('\n')
+		}
+	}
+
+	return buf.Bytes()
+}
+
+func auditTokenEndpointReqForm(surface string, reqBody []byte, provider Provider, needles []encodedCanaryNeedle) []forensicLeakFinding {
+	if len(reqBody) == 0 {
+		return nil
+	}
+
+	var (
+		findings        []forensicLeakFinding
+		sawRefreshToken bool
+	)
+
+	for _, seg := range strings.Split(string(reqBody), "&") {
+		rawKey, rawVal, hasEq := strings.Cut(seg, "=")
+		if hasEq && rawKey == "refresh_token" && !sawRefreshToken {
+			sawRefreshToken = true
+
+			decodedVal, err := url.QueryUnescape(rawVal)
+			if err == nil {
+				filter := func(c forensicCanarySpec) bool {
+					return !(c.Provider == provider && c.AllowUpstreamTokenPath && decodedVal == string(c.Raw))
+				}
+				findings = append(findings, scanBytesForCanaries(surface+":form_refresh_token", []byte(seg), needles, filter)...)
+				findings = append(findings, scanBytesForCanaries(surface+":form_refresh_token_decoded", []byte(decodedVal), needles, filter)...)
+
+				continue
+			}
+		}
+
+		findings = append(findings, scanBytesForCanaries(surface+":form_field", []byte(seg), needles, nil)...)
+		if decoded, err := url.QueryUnescape(seg); err == nil && decoded != seg {
+			findings = append(findings, scanBytesForCanaries(surface+":form_field_decoded", []byte(decoded), needles, nil)...)
+		}
+	}
+
+	return findings
+}
+
+func auditTokenEndpointRespJSON(surface string, respBody []byte, provider Provider, needles []encodedCanaryNeedle) []forensicLeakFinding {
+	if len(bytes.TrimSpace(respBody)) == 0 {
+		return nil
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(respBody))
+
+	tok, err := dec.Token()
+	if err != nil {
+		return scanBytesForCanaries(surface+":non_json", respBody, needles, nil)
+	}
+
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return scanBytesForCanaries(surface+":non_object_json", respBody, needles, nil)
+	}
+
+	seenKeys := make(map[string]struct{}, 8)
+	var findings []forensicLeakFinding
+
+	for dec.More() {
+		keyTok, kErr := dec.Token()
+		if kErr != nil {
+			return scanBytesForCanaries(surface+":malformed_json_key", respBody, needles, nil)
+		}
+
+		key, isStr := keyTok.(string)
+		if !isStr {
+			return scanBytesForCanaries(surface+":non_string_json_key", respBody, needles, nil)
+		}
+
+		if _, dup := seenKeys[key]; dup {
+			return scanBytesForCanaries(surface+":duplicate_json_key", respBody, needles, nil)
+		}
+
+		seenKeys[key] = struct{}{}
+
+		var rawVal json.RawMessage
+		if vErr := dec.Decode(&rawVal); vErr != nil {
+			return scanBytesForCanaries(surface+":malformed_json_val", respBody, needles, nil)
+		}
+
+		findings = append(findings, scanBytesForCanaries(surface+":json_key:"+key, []byte(key), needles, nil)...)
+
+		switch key {
+		case "refresh_token":
+			var strVal string
+			if json.Unmarshal(rawVal, &strVal) == nil {
+				filter := func(c forensicCanarySpec) bool {
+					return !(c.Provider == provider && c.AllowUpstreamTokenPath && strVal == string(c.Raw))
+				}
+				findings = append(findings, scanBytesForCanaries(surface+":json_refresh_token", rawVal, needles, filter)...)
+				findings = append(findings, scanBytesForCanaries(surface+":json_refresh_token_val", []byte(strVal), needles, filter)...)
+
+				continue
+			}
+		case "access_token":
+			var strVal string
+			if json.Unmarshal(rawVal, &strVal) == nil {
+				filter := func(c forensicCanarySpec) bool {
+					return !(c.Provider == provider && c.AllowUpstreamAPI && strVal == string(c.Raw))
+				}
+				findings = append(findings, scanBytesForCanaries(surface+":json_access_token", rawVal, needles, filter)...)
+				findings = append(findings, scanBytesForCanaries(surface+":json_access_token_val", []byte(strVal), needles, filter)...)
+
+				continue
+			}
+		}
+
+		findings = append(findings, scanBytesForCanaries(surface+":json_field:"+key, rawVal, needles, nil)...)
+	}
+
+	endTok, endErr := dec.Token()
+	if endErr != nil {
+		return scanBytesForCanaries(surface+":unterminated_json", respBody, needles, nil)
+	}
+
+	if endDelim, isDelim := endTok.(json.Delim); !isDelim || endDelim != '}' {
+		return scanBytesForCanaries(surface+":bad_end_json", respBody, needles, nil)
+	}
+
+	if _, trailErr := dec.Token(); !errors.Is(trailErr, io.EOF) {
+		return scanBytesForCanaries(surface+":trailing_json", respBody, needles, nil)
+	}
+
+	return findings
+}
+
+func auditForensicHTTPTranscript(
+	idx int,
+	tr capturedForensicHTTP,
+	endpoints []forensicUpstreamEndpoint,
+	needles []encodedCanaryNeedle,
+) []forensicLeakFinding {
+	surface := fmt.Sprintf("http[%d]:%s:%s:%s", idx, tr.Leg, tr.Method, tr.Path)
+
+	var findings []forensicLeakFinding
+
+	if tr.Leg == rgLegClientServer {
+		// Client/browser <-> Workit leg MUST NEVER contain ANY raw refresh token,
+		// leased access token, VMK, PRF secret, recovery code, X-Wing seed, or DEK!
+		findings = append(findings, scanBytesForCanaries(surface+":url", []byte(tr.URL), needles, nil)...)
+		findings = append(findings, scanBytesForCanaries(surface+":query", []byte(tr.RawQuery), needles, nil)...)
+		findings = append(findings, scanBytesForCanaries(surface+":req_headers", serializeForensicHeaders(tr.ReqHeaders), needles, nil)...)
+		findings = append(findings, scanBytesForCanaries(surface+":req_body", tr.ReqBody, needles, nil)...)
+		findings = append(findings, scanBytesForCanaries(surface+":resp_headers", serializeForensicHeaders(tr.RespHeaders), needles, nil)...)
+		findings = append(findings, scanBytesForCanaries(surface+":resp_body", tr.RespBody, needles, nil)...)
+
+		return findings
+	}
+
+	if tr.Leg != rgLegServerUpstream {
+		return findings
+	}
+
+	var baseURL string
+	if parsed, err := url.Parse(tr.URL); err == nil && parsed.Scheme != "" && parsed.Host != "" {
+		baseURL = parsed.Scheme + "://" + parsed.Host + parsed.Path
+	}
+
+	var tokenProvider, apiProvider Provider
+	for _, ep := range endpoints {
+		if tokenProvider == "" && tr.Method == http.MethodPost && ep.TokenURL != "" && baseURL == ep.TokenURL {
+			tokenProvider = ep.Provider
+		}
+
+		if apiProvider == "" {
+			for _, prefix := range ep.APIURLPrefixes {
+				if prefix != "" && (baseURL == prefix || strings.HasPrefix(baseURL, prefix)) {
+					apiProvider = ep.Provider
+					break
+				}
+			}
+		}
+	}
+
+	// URL and query string NEVER carry secrets on any upstream endpoint.
+	findings = append(findings, scanBytesForCanaries(surface+":url", []byte(tr.URL), needles, nil)...)
+	findings = append(findings, scanBytesForCanaries(surface+":query", []byte(tr.RawQuery), needles, nil)...)
+
+	// Request headers: exempt ONLY exact `Authorization: Bearer <provider AT>` on matching provider API endpoint.
+	reqHeaderKeys := make([]string, 0, len(tr.ReqHeaders))
+	for k := range tr.ReqHeaders {
+		reqHeaderKeys = append(reqHeaderKeys, k)
+	}
+
+	sort.Strings(reqHeaderKeys)
+
+	for _, k := range reqHeaderKeys {
+		vals := tr.ReqHeaders[k]
+		if apiProvider != "" && strings.EqualFold(k, "Authorization") && len(vals) == 1 {
+			val := vals[0]
+			filter := func(c forensicCanarySpec) bool {
+				return !(c.Provider == apiProvider && c.AllowUpstreamAPI && val == "Bearer "+string(c.Raw))
+			}
+			findings = append(findings, scanBytesForCanaries(surface+":req_header:Authorization", []byte(val), needles, filter)...)
+
+			continue
+		}
+
+		for _, v := range vals {
+			findings = append(findings, scanBytesForCanaries(surface+":req_header:"+k, []byte(k+": "+v), needles, nil)...)
+		}
+	}
+
+	// Request body: exempt ONLY exact form parameter `refresh_token=<provider RT>` on matching provider token endpoint.
+	if tokenProvider != "" {
+		findings = append(findings, auditTokenEndpointReqForm(surface+":req_body", tr.ReqBody, tokenProvider, needles)...)
+	} else {
+		findings = append(findings, scanBytesForCanaries(surface+":req_body", tr.ReqBody, needles, nil)...)
+	}
+
+	// Response headers NEVER carry secrets on any upstream endpoint.
+	findings = append(findings, scanBytesForCanaries(surface+":resp_headers", serializeForensicHeaders(tr.RespHeaders), needles, nil)...)
+
+	// Response body: exempt ONLY JSON fields `"refresh_token"` and `"access_token"` on matching provider token endpoint.
+	if tokenProvider != "" {
+		findings = append(findings, auditTokenEndpointRespJSON(surface+":resp_body", tr.RespBody, tokenProvider, needles)...)
+	} else {
+		findings = append(findings, scanBytesForCanaries(surface+":resp_body", tr.RespBody, needles, nil)...)
+	}
+
+	return findings
+}
+
+func runForensicInventory(tb testing.TB, in forensicInventoryInput) forensicInventoryReport {
+	tb.Helper()
+
+	return runForensicInventoryWithContext(tb.Context(), tb, in)
+}
+
+func runForensicInventoryWithContext(ctx context.Context, tb testing.TB, in forensicInventoryInput) forensicInventoryReport {
+	tb.Helper()
+
 	needles := buildMultiEncodingNeedles(in.Canaries)
 
 	report := forensicInventoryReport{
@@ -654,18 +1065,101 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 	}
 
 	// Precompute vault context V byte slices for every known vault context (all public/server-known metadata).
-	vaultVByKey := make(map[string][]byte, len(in.ServerKeys.VaultContexts))
-	for _, vc := range in.ServerKeys.VaultContexts {
-		vBytes := testBuildVaultContextV(t, vc.Environment, vc.ResourceURL, vc.Issuer, vc.Subject, vc.RPID, vc.VaultID, vc.Epoch, vc.RecipientPK)
-		key := fmt.Sprintf("%x:%d", vc.VaultID, vc.Epoch)
-		vaultVByKey[key] = vBytes
+	type vaultContextEntry struct {
+		vBytes      []byte
+		recipientPK []byte
 	}
 
-	// Inspect every SQLite DB source independently.
-	var extraBlobsAttacked bool
+	vaultCtxByKey := make(map[string]vaultContextEntry, len(in.ServerKeys.VaultContexts))
+	for _, vc := range in.ServerKeys.VaultContexts {
+		vBytes, vErr := encodeForensicVaultContextV(vc)
+		if vErr != nil {
+			tb.Fatalf("[%s] encodeForensicVaultContextV(%x:%d): %v", in.Label, vc.VaultID, vc.Epoch, vErr)
+		}
 
-	for _, tgt := range dbTargets {
-		db, dbRaw, walRaw, shmRaw := openForensicSQLiteCopy(t, tgt.path)
+		key := fmt.Sprintf("%x:%d", vc.VaultID, vc.Epoch)
+		vaultCtxByKey[key] = vaultContextEntry{
+			vBytes:      vBytes,
+			recipientPK: bytes.Clone(vc.RecipientPK),
+		}
+	}
+
+	// Analysis 4 (Artifacts): Walk every artifact directory FIRST so file bytes are both
+	// scanned for canaries AND fed into the unified unwrap candidate pool.
+	var artifactBlobs [][]byte
+
+	for _, dir := range in.ArtifactDirs {
+		if dir == "" {
+			continue
+		}
+
+		walkErr := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+
+				return err
+			}
+
+			if d.IsDir() {
+				return nil
+			}
+
+			raw, rErr := os.ReadFile(path)
+			if rErr != nil {
+				return fmt.Errorf("read artifact %s: %w", path, rErr)
+			}
+
+			artifactBlobs = append(artifactBlobs, raw)
+			report.Leaks = append(report.Leaks, scanBytesForCanaries("artifact:"+filepath.Base(path), raw, needles, nil)...)
+
+			return nil
+		})
+		if walkErr != nil {
+			tb.Fatalf("[%s] walk artifact dir %s: %v", in.Label, dir, walkErr)
+		}
+	}
+
+	type vaultRow struct {
+		dbIdx       int
+		source      string
+		vaultID     []byte
+		ownerTag    []byte
+		epoch       int64
+		recipientPK []byte
+		seedSalt    []byte
+		wrappedSeed []byte
+	}
+
+	type slotRow struct {
+		dbIdx      int
+		source     string
+		vaultID    []byte
+		kind       VaultSlotKind
+		slotID     []byte
+		epoch      int64
+		prfInput   []byte
+		salt       []byte
+		wrappedVMK []byte
+	}
+
+	type sealedBlobTarget struct {
+		dbIdx  int
+		source string
+		blob   []byte
+	}
+
+	var (
+		allDBMetadataBlobs [][]byte
+		allVaultRows       []vaultRow
+		allSlotRows        []slotRow
+		allSealedBlobs     []sealedBlobTarget
+	)
+
+	// Phase 1: Inspect every SQLite DB source independently and collect all rows & metadata.
+	for dbIdx, tgt := range dbTargets {
+		db, dbRaw, walRaw, shmRaw := openForensicSQLiteCopy(ctx, tb, tgt.path)
 
 		// Analysis 4 (Disk): Multi-encoding raw byte scan of .db, -wal, -shm.
 		report.Leaks = append(report.Leaks, scanBytesForCanaries(tgt.source+":db_raw", dbRaw, needles, nil)...)
@@ -682,14 +1176,14 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 		if err := db.QueryRowContext(ctx, `PRAGMA integrity_check;`).Scan(&integrityStatus); err != nil {
 			_ = db.Close()
 
-			t.Fatalf("[%s/%s] PRAGMA integrity_check: %v", in.Label, tgt.source, err)
+			tb.Fatalf("[%s/%s] PRAGMA integrity_check: %v", in.Label, tgt.source, err)
 		}
 
 		audit.IntegrityCheck = integrityStatus
 		if integrityStatus != "ok" {
 			_ = db.Close()
 
-			t.Fatalf("[%s/%s] PRAGMA integrity_check = %q, want \"ok\"", in.Label, tgt.source, integrityStatus)
+			tb.Fatalf("[%s/%s] PRAGMA integrity_check = %q, want \"ok\"", in.Label, tgt.source, integrityStatus)
 		}
 
 		func() {
@@ -697,7 +1191,7 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 			if fkErr != nil {
 				_ = db.Close()
 
-				t.Fatalf("[%s/%s] PRAGMA foreign_key_check: %v", in.Label, tgt.source, fkErr)
+				tb.Fatalf("[%s/%s] PRAGMA foreign_key_check: %v", in.Label, tgt.source, fkErr)
 			}
 			defer func() { _ = fkRows.Close() }()
 
@@ -708,14 +1202,14 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 			if fkIterErr := fkRows.Err(); fkIterErr != nil {
 				_ = db.Close()
 
-				t.Fatalf("[%s/%s] iterate foreign_key_check: %v", in.Label, tgt.source, fkIterErr)
+				tb.Fatalf("[%s/%s] iterate foreign_key_check: %v", in.Label, tgt.source, fkIterErr)
 			}
 		}()
 
 		if audit.ForeignKeyViolations != 0 {
 			_ = db.Close()
 
-			t.Fatalf("[%s/%s] PRAGMA foreign_key_check found %d violations", in.Label, tgt.source, audit.ForeignKeyViolations)
+			tb.Fatalf("[%s/%s] PRAGMA foreign_key_check found %d violations", in.Label, tgt.source, audit.ForeignKeyViolations)
 		}
 
 		var tableNames []string
@@ -725,7 +1219,7 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 			if tblErr != nil {
 				_ = db.Close()
 
-				t.Fatalf("[%s/%s] enumerate sqlite_master: %v", in.Label, tgt.source, tblErr)
+				tb.Fatalf("[%s/%s] enumerate sqlite_master: %v", in.Label, tgt.source, tblErr)
 			}
 			defer func() { _ = tblRows.Close() }()
 
@@ -734,7 +1228,7 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 				if scanErr := tblRows.Scan(&name); scanErr != nil {
 					_ = db.Close()
 
-					t.Fatalf("[%s/%s] scan table name: %v", in.Label, tgt.source, scanErr)
+					tb.Fatalf("[%s/%s] scan table name: %v", in.Label, tgt.source, scanErr)
 				}
 
 				tableNames = append(tableNames, name)
@@ -743,7 +1237,7 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 			if tblIterErr := tblRows.Err(); tblIterErr != nil {
 				_ = db.Close()
 
-				t.Fatalf("[%s/%s] iterate sqlite_master: %v", in.Label, tgt.source, tblIterErr)
+				tb.Fatalf("[%s/%s] iterate sqlite_master: %v", in.Label, tgt.source, tblIterErr)
 			}
 		}()
 
@@ -752,7 +1246,7 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 			if err := db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM "%s"`, tbl)).Scan(&cnt); err != nil {
 				_ = db.Close()
 
-				t.Fatalf("[%s/%s] count rows in %s: %v", in.Label, tgt.source, tbl, err)
+				tb.Fatalf("[%s/%s] count rows in %s: %v", in.Label, tgt.source, tbl, err)
 			}
 
 			audit.TableRowCounts[tbl] = cnt
@@ -765,7 +1259,7 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 				if colErr != nil {
 					_ = db.Close()
 
-					t.Fatalf("[%s/%s] table_info(mcp_grant_heads): %v", in.Label, tgt.source, colErr)
+					tb.Fatalf("[%s/%s] table_info(mcp_grant_heads): %v", in.Label, tgt.source, colErr)
 				}
 				defer func() { _ = colRows.Close() }()
 
@@ -781,20 +1275,20 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 					if scanErr := colRows.Scan(&cid, &colName, &colType, &notNull, &dflt, &pk); scanErr != nil {
 						_ = db.Close()
 
-						t.Fatalf("[%s/%s] scan table_info(mcp_grant_heads): %v", in.Label, tgt.source, scanErr)
+						tb.Fatalf("[%s/%s] scan table_info(mcp_grant_heads): %v", in.Label, tgt.source, scanErr)
 					}
 
 					if _, allowed := expectedGrantHeadColumns[colName]; !allowed {
 						_ = db.Close()
 
-						t.Fatalf("[%s/%s] unexpected column %q in mcp_grant_heads", in.Label, tgt.source, colName)
+						tb.Fatalf("[%s/%s] unexpected column %q in mcp_grant_heads", in.Label, tgt.source, colName)
 					}
 				}
 
 				if colIterErr := colRows.Err(); colIterErr != nil {
 					_ = db.Close()
 
-					t.Fatalf("[%s/%s] iterate table_info(mcp_grant_heads): %v", in.Label, tgt.source, colIterErr)
+					tb.Fatalf("[%s/%s] iterate table_info(mcp_grant_heads): %v", in.Label, tgt.source, colIterErr)
 				}
 			}()
 		}
@@ -805,7 +1299,7 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 			if ptErr != nil {
 				_ = db.Close()
 
-				t.Fatalf("[%s/%s] query mcp_provider_tokens: %v", in.Label, tgt.source, ptErr)
+				tb.Fatalf("[%s/%s] query mcp_provider_tokens: %v", in.Label, tgt.source, ptErr)
 			}
 			defer func() { _ = ptRows.Close() }()
 
@@ -820,7 +1314,7 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 				if scanErr := ptRows.Scan(&issuer, &subject, &provider, &account, &ct); scanErr != nil {
 					_ = db.Close()
 
-					t.Fatalf("[%s/%s] scan mcp_provider_tokens: %v", in.Label, tgt.source, scanErr)
+					tb.Fatalf("[%s/%s] scan mcp_provider_tokens: %v", in.Label, tgt.source, scanErr)
 				}
 
 				aad := credentialAAD(TenantKey{Issuer: issuer, Subject: subject}, Provider(provider), account)
@@ -840,7 +1334,7 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 				if decErr != nil {
 					_ = db.Close()
 
-					t.Fatalf("[%s/%s] active decrypt mcp_provider_tokens(%s/%s/%s) failed: %v", in.Label, tgt.source, subject, provider, account, decErr)
+					tb.Fatalf("[%s/%s] active decrypt mcp_provider_tokens(%s/%s/%s) failed: %v", in.Label, tgt.source, subject, provider, account, decErr)
 				}
 
 				row := decryptedProviderTokenRow{
@@ -866,19 +1360,20 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 			if ptIterErr := ptRows.Err(); ptIterErr != nil {
 				_ = db.Close()
 
-				t.Fatalf("[%s/%s] iterate mcp_provider_tokens: %v", in.Label, tgt.source, ptIterErr)
+				tb.Fatalf("[%s/%s] iterate mcp_provider_tokens: %v", in.Label, tgt.source, ptIterErr)
 			}
 		}()
 
-		// Also actively decrypt ALL OAuth state tables (clients, auth codes, refresh tokens) using derived subkeys!
-		decryptOAuthTable := func(table, query string, keys [][]byte, aadFn func(k1, k2 string) []byte) {
-			t.Helper()
+		// Actively decrypt ALL OAuth state tables (clients, auth codes, refresh tokens) using derived subkeys!
+		// NEVER silently ignore a row that fails authentication/decryption.
+		auditOAuthTable := func(table, query string, keys [][]byte, aadFn func(k1, k2 string) []byte) {
+			tb.Helper()
 
 			rows, qErr := db.QueryContext(ctx, query)
 			if qErr != nil {
 				_ = db.Close()
 
-				t.Fatalf("[%s/%s] query %s: %v", in.Label, tgt.source, table, qErr)
+				tb.Fatalf("[%s/%s] query %s: %v", in.Label, tgt.source, table, qErr)
 			}
 			defer func() { _ = rows.Close() }()
 
@@ -889,31 +1384,50 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 					ct []byte
 				)
 				if scanErr := rows.Scan(&k1, &k2, &ct); scanErr != nil {
-					t.Fatalf("[%s/%s] scan %s: %v", in.Label, tgt.source, table, scanErr)
+					_ = db.Close()
+
+					tb.Fatalf("[%s/%s] scan %s: %v", in.Label, tgt.source, table, scanErr)
 				}
 
 				aad := aadFn(k1, k2)
 
+				var (
+					decrypted bool
+					lastErr   error
+				)
+
 				for _, k := range keys {
-					if plain, decErr := decryptWithAAD(k, aad, ct); decErr == nil {
+					plain, decErr := decryptWithAAD(k, aad, ct)
+					if decErr == nil {
+						decrypted = true
+
 						report.Leaks = append(report.Leaks, scanBytesForCanaries(tgt.source+":"+table+"_decrypted", plain, needles, nil)...)
+
 						break
 					}
+
+					lastErr = decErr
+				}
+
+				if !decrypted {
+					report.AuditErrors = append(report.AuditErrors, fmt.Sprintf("[%s/%s] active decrypt %s(%q,%q) failed: %v", in.Label, tgt.source, table, k1, k2, lastErr))
 				}
 			}
 
 			if iterErr := rows.Err(); iterErr != nil {
-				t.Fatalf("[%s/%s] iterate %s: %v", in.Label, tgt.source, table, iterErr)
+				_ = db.Close()
+
+				tb.Fatalf("[%s/%s] iterate %s: %v", in.Label, tgt.source, table, iterErr)
 			}
 		}
 
-		decryptOAuthTable("mcp_oauth_clients", `SELECT client_id, '', ciphertext FROM mcp_oauth_clients`, oauthClientKeys, func(k1, _ string) []byte {
+		auditOAuthTable("mcp_oauth_clients", `SELECT client_id, '', ciphertext FROM mcp_oauth_clients`, oauthClientKeys, func(k1, _ string) []byte {
 			return oauthClientAAD(k1)
 		})
-		decryptOAuthTable("mcp_oauth_auth_codes", `SELECT code_hash, '', ciphertext FROM mcp_oauth_auth_codes`, oauthCodeKeys, func(k1, _ string) []byte {
+		auditOAuthTable("mcp_oauth_auth_codes", `SELECT code_hash, '', ciphertext FROM mcp_oauth_auth_codes`, oauthCodeKeys, func(k1, _ string) []byte {
 			return oauthAuthCodeAAD(k1)
 		})
-		decryptOAuthTable("mcp_oauth_refresh_tokens", `SELECT token_hash, family_id, ciphertext FROM mcp_oauth_refresh_tokens`, oauthRefreshKeys, oauthRefreshTokenAAD)
+		auditOAuthTable("mcp_oauth_refresh_tokens", `SELECT token_hash, family_id, ciphertext FROM mcp_oauth_refresh_tokens`, oauthRefreshKeys, oauthRefreshTokenAAD)
 
 		// Scan every mcp_lease_events row (all columns + hex encodings).
 		func() {
@@ -921,7 +1435,7 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 			if leErr != nil {
 				_ = db.Close()
 
-				t.Fatalf("[%s/%s] query mcp_lease_events: %v", in.Label, tgt.source, leErr)
+				tb.Fatalf("[%s/%s] query mcp_lease_events: %v", in.Label, tgt.source, leErr)
 			}
 			defer func() { _ = leRows.Close() }()
 
@@ -942,7 +1456,7 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 				if scanErr := leRows.Scan(&atS, &leaseTag, &ownerTag, &familyTag, &clientTag, &provider, &ops, &expiresAt, &calls, &event, &reason); scanErr != nil {
 					_ = db.Close()
 
-					t.Fatalf("[%s/%s] scan mcp_lease_events: %v", in.Label, tgt.source, scanErr)
+					tb.Fatalf("[%s/%s] scan mcp_lease_events: %v", in.Label, tgt.source, scanErr)
 				}
 
 				audit.LeaseEventCount++
@@ -951,7 +1465,7 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 					len(familyTag) != leaseAuditTagLen || len(clientTag) != leaseAuditTagLen {
 					_ = db.Close()
 
-					t.Fatalf("[%s/%s] mcp_lease_events row has non-32-byte pseudonymous tag", in.Label, tgt.source)
+					tb.Fatalf("[%s/%s] mcp_lease_events row has non-32-byte pseudonymous tag", in.Label, tgt.source)
 				}
 
 				var rowBuf bytes.Buffer
@@ -971,20 +1485,17 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 			if leIterErr := leRows.Err(); leIterErr != nil {
 				_ = db.Close()
 
-				t.Fatalf("[%s/%s] iterate mcp_lease_events: %v", in.Label, tgt.source, leIterErr)
+				tb.Fatalf("[%s/%s] iterate mcp_lease_events: %v", in.Label, tgt.source, leIterErr)
 			}
 		}()
 
-		// Analysis 3: Harvest DB metadata + run active cryptographic unwrap attack against EVERY vault wrap & grant blob!
-		var dbMetadataBlobs [][]byte
-
-		// Inspect mcp_grant_heads structurally & harvest digests.
+		// Inspect mcp_grant_heads structurally & harvest digests into the unified candidate pool.
 		func() {
 			ghRows, ghErr := db.QueryContext(ctx, `SELECT grant_id, owner_tag, account_tag, provider, mode, vault_id, epoch, recipient_hash, generation, blob_hash, binding_hash FROM mcp_grant_heads`)
 			if ghErr != nil {
 				_ = db.Close()
 
-				t.Fatalf("[%s/%s] query mcp_grant_heads: %v", in.Label, tgt.source, ghErr)
+				tb.Fatalf("[%s/%s] query mcp_grant_heads: %v", in.Label, tgt.source, ghErr)
 			}
 			defer func() { _ = ghRows.Close() }()
 
@@ -1005,7 +1516,7 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 				if scanErr := ghRows.Scan(&grantID, &ownerTag, &accountTag, &provider, &mode, &vaultID, &epoch, &recipientHash, &generation, &blobHash, &bindingHash); scanErr != nil {
 					_ = db.Close()
 
-					t.Fatalf("[%s/%s] scan mcp_grant_heads: %v", in.Label, tgt.source, scanErr)
+					tb.Fatalf("[%s/%s] scan mcp_grant_heads: %v", in.Label, tgt.source, scanErr)
 				}
 
 				audit.GrantHeadCount++
@@ -1014,45 +1525,34 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 					len(recipientHash) != grantHashLen || len(blobHash) != grantHashLen || len(bindingHash) != grantHashLen {
 					_ = db.Close()
 
-					t.Fatalf("[%s/%s] mcp_grant_heads structural length violation (mode=%s provider=%s gen=%d)", in.Label, tgt.source, mode, provider, generation)
+					tb.Fatalf("[%s/%s] mcp_grant_heads structural length violation (mode=%s provider=%s gen=%d)", in.Label, tgt.source, mode, provider, generation)
 				}
 
-				dbMetadataBlobs = append(dbMetadataBlobs, grantID, ownerTag, accountTag, vaultID, recipientHash, blobHash, bindingHash)
+				allDBMetadataBlobs = append(allDBMetadataBlobs, grantID, ownerTag, accountTag, vaultID, recipientHash, blobHash, bindingHash)
 			}
 
 			if ghIterErr := ghRows.Err(); ghIterErr != nil {
 				_ = db.Close()
 
-				t.Fatalf("[%s/%s] iterate mcp_grant_heads: %v", in.Label, tgt.source, ghIterErr)
+				tb.Fatalf("[%s/%s] iterate mcp_grant_heads: %v", in.Label, tgt.source, ghIterErr)
 			}
 		}()
-
-		type vaultRow struct {
-			vaultID     []byte
-			ownerTag    []byte
-			epoch       int64
-			recipientPK []byte
-			seedSalt    []byte
-			wrappedSeed []byte
-		}
-
-		var vaultRowsData []vaultRow
 
 		func() {
 			vRows, vErr := db.QueryContext(ctx, `SELECT vault_id, owner_tag, epoch, recipient_pk, seed_salt, wrapped_seed FROM mcp_vaults`)
 			if vErr != nil {
 				_ = db.Close()
 
-				t.Fatalf("[%s/%s] query mcp_vaults: %v", in.Label, tgt.source, vErr)
+				tb.Fatalf("[%s/%s] query mcp_vaults: %v", in.Label, tgt.source, vErr)
 			}
 			defer func() { _ = vRows.Close() }()
 
 			for vRows.Next() {
-				var vr vaultRow
+				vr := vaultRow{dbIdx: dbIdx, source: tgt.source}
 				if scanErr := vRows.Scan(&vr.vaultID, &vr.ownerTag, &vr.epoch, &vr.recipientPK, &vr.seedSalt, &vr.wrappedSeed); scanErr != nil {
 					_ = db.Close()
 
-					t.Fatalf("[%s/%s] scan mcp_vaults: %v", in.Label, tgt.source, scanErr)
+					tb.Fatalf("[%s/%s] scan mcp_vaults: %v", in.Label, tgt.source, scanErr)
 				}
 
 				audit.VaultCount++
@@ -1061,50 +1561,38 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 					len(vr.seedSalt) != vaultSaltLen || len(vr.wrappedSeed) != vaultWrappedKeyLen {
 					_ = db.Close()
 
-					t.Fatalf("[%s/%s] mcp_vaults structural length violation", in.Label, tgt.source)
+					tb.Fatalf("[%s/%s] mcp_vaults structural length violation", in.Label, tgt.source)
 				}
 
-				dbMetadataBlobs = append(dbMetadataBlobs, vr.vaultID, vr.ownerTag, vr.seedSalt, vr.recipientPK)
-				vaultRowsData = append(vaultRowsData, vr)
+				allDBMetadataBlobs = append(allDBMetadataBlobs, vr.vaultID, vr.ownerTag, vr.seedSalt, vr.recipientPK)
+				allVaultRows = append(allVaultRows, vr)
 			}
 
 			if vIterErr := vRows.Err(); vIterErr != nil {
 				_ = db.Close()
 
-				t.Fatalf("[%s/%s] iterate mcp_vaults: %v", in.Label, tgt.source, vIterErr)
+				tb.Fatalf("[%s/%s] iterate mcp_vaults: %v", in.Label, tgt.source, vIterErr)
 			}
 		}()
-
-		type slotRow struct {
-			vaultID    []byte
-			kind       VaultSlotKind
-			slotID     []byte
-			epoch      int64
-			prfInput   []byte
-			salt       []byte
-			wrappedVMK []byte
-		}
-
-		var slotRowsData []slotRow
 
 		func() {
 			sRows, sErr := db.QueryContext(ctx, `SELECT vault_id, kind, slot_id, epoch, prf_input, salt, wrapped_vmk FROM mcp_vault_slots`)
 			if sErr != nil {
 				_ = db.Close()
 
-				t.Fatalf("[%s/%s] query mcp_vault_slots: %v", in.Label, tgt.source, sErr)
+				tb.Fatalf("[%s/%s] query mcp_vault_slots: %v", in.Label, tgt.source, sErr)
 			}
 			defer func() { _ = sRows.Close() }()
 
 			for sRows.Next() {
 				var (
-					sr      slotRow
+					sr      = slotRow{dbIdx: dbIdx, source: tgt.source}
 					kindStr string
 				)
 				if scanErr := sRows.Scan(&sr.vaultID, &kindStr, &sr.slotID, &sr.epoch, &sr.prfInput, &sr.salt, &sr.wrappedVMK); scanErr != nil {
 					_ = db.Close()
 
-					t.Fatalf("[%s/%s] scan mcp_vault_slots: %v", in.Label, tgt.source, scanErr)
+					tb.Fatalf("[%s/%s] scan mcp_vault_slots: %v", in.Label, tgt.source, scanErr)
 				}
 
 				sr.kind = VaultSlotKind(kindStr)
@@ -1113,40 +1601,38 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 				if len(sr.vaultID) != vaultIDLen || len(sr.salt) != vaultSaltLen || len(sr.wrappedVMK) != vaultWrappedKeyLen {
 					_ = db.Close()
 
-					t.Fatalf("[%s/%s] mcp_vault_slots structural length violation (kind=%s)", in.Label, tgt.source, sr.kind)
+					tb.Fatalf("[%s/%s] mcp_vault_slots structural length violation (kind=%s)", in.Label, tgt.source, sr.kind)
 				}
 
 				if sr.kind == VaultSlotPasskey && len(sr.prfInput) != vaultPRFInputLen {
 					_ = db.Close()
 
-					t.Fatalf("[%s/%s] passkey slot prf_input len = %d, want %d", in.Label, tgt.source, len(sr.prfInput), vaultPRFInputLen)
+					tb.Fatalf("[%s/%s] passkey slot prf_input len = %d, want %d", in.Label, tgt.source, len(sr.prfInput), vaultPRFInputLen)
 				}
 
 				if sr.kind == VaultSlotRecovery && len(sr.prfInput) != 0 {
 					_ = db.Close()
 
-					t.Fatalf("[%s/%s] recovery slot must have NULL prf_input", in.Label, tgt.source)
+					tb.Fatalf("[%s/%s] recovery slot must have NULL prf_input", in.Label, tgt.source)
 				}
 
-				dbMetadataBlobs = append(dbMetadataBlobs, sr.slotID, sr.prfInput, sr.salt)
-				slotRowsData = append(slotRowsData, sr)
+				allDBMetadataBlobs = append(allDBMetadataBlobs, sr.slotID, sr.prfInput, sr.salt)
+				allSlotRows = append(allSlotRows, sr)
 			}
 
 			if sIterErr := sRows.Err(); sIterErr != nil {
 				_ = db.Close()
 
-				t.Fatalf("[%s/%s] iterate mcp_vault_slots: %v", in.Label, tgt.source, sIterErr)
+				tb.Fatalf("[%s/%s] iterate mcp_vault_slots: %v", in.Label, tgt.source, sIterErr)
 			}
 		}()
-
-		var grantBlobs [][]byte
 
 		func() {
 			vgRows, vgErr := db.QueryContext(ctx, `SELECT grant_id, vault_id, generation, blob, signer_id, receipt FROM mcp_vault_grants`)
 			if vgErr != nil {
 				_ = db.Close()
 
-				t.Fatalf("[%s/%s] query mcp_vault_grants: %v", in.Label, tgt.source, vgErr)
+				tb.Fatalf("[%s/%s] query mcp_vault_grants: %v", in.Label, tgt.source, vgErr)
 			}
 			defer func() { _ = vgRows.Close() }()
 
@@ -1162,7 +1648,7 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 				if scanErr := vgRows.Scan(&grantID, &vaultID, &generation, &blob, &signerID, &receipt); scanErr != nil {
 					_ = db.Close()
 
-					t.Fatalf("[%s/%s] scan mcp_vault_grants: %v", in.Label, tgt.source, scanErr)
+					tb.Fatalf("[%s/%s] scan mcp_vault_grants: %v", in.Label, tgt.source, scanErr)
 				}
 
 				audit.VaultGrantCount++
@@ -1170,246 +1656,210 @@ func runForensicInventory(t *testing.T, in forensicInventoryInput) forensicInven
 				if len(grantID) != grantIDLen || len(vaultID) != vaultIDLen || len(receipt) != vaultReceiptLen || generation <= 0 {
 					_ = db.Close()
 
-					t.Fatalf("[%s/%s] mcp_vault_grants structural length violation", in.Label, tgt.source)
+					tb.Fatalf("[%s/%s] mcp_vault_grants structural length violation", in.Label, tgt.source)
 				}
 
 				binding, _, inspErr := grantseal.InspectGrant(blob)
 				if inspErr != nil || binding.Mode != grantseal.ModeVault {
 					_ = db.Close()
 
-					t.Fatalf("[%s/%s] mcp_vault_grants blob failed InspectGrant: mode=%q err=%v", in.Label, tgt.source, binding.Mode, inspErr)
+					tb.Fatalf("[%s/%s] mcp_vault_grants blob failed InspectGrant: mode=%q err=%v", in.Label, tgt.source, binding.Mode, inspErr)
 				}
 
-				grantBlobs = append(grantBlobs, blob)
+				allDBMetadataBlobs = append(allDBMetadataBlobs, grantID, vaultID, signerID, receipt)
+				allSealedBlobs = append(allSealedBlobs, sealedBlobTarget{dbIdx: dbIdx, source: tgt.source, blob: blob})
 			}
 
 			if vgIterErr := vgRows.Err(); vgIterErr != nil {
 				_ = db.Close()
 
-				t.Fatalf("[%s/%s] iterate mcp_vault_grants: %v", in.Label, tgt.source, vgIterErr)
+				tb.Fatalf("[%s/%s] iterate mcp_vault_grants: %v", in.Label, tgt.source, vgIterErr)
 			}
 		}()
 
 		_ = db.Close()
 
-		// Assemble complete server-side candidate key pool for active cryptographic unwrap attack.
-		candidates := collectServerCandidateKeys(t, in.ServerKeys, dbMetadataBlobs, in.LogBytes, in.HTTPTranscript)
-
-		// Active attack 3A: attempt to unwrap every mcp_vault_slots.wrapped_vmk using all server candidates!
-		for _, sr := range slotRowsData {
-			vBytes := vaultVByKey[fmt.Sprintf("%x:%d", sr.vaultID, sr.epoch)]
-
-			var xBytes []byte
-
-			if len(vBytes) > 0 {
-				var inputField []byte
-				if sr.kind == VaultSlotPasskey {
-					inputField = sr.prfInput
-				}
-
-				xBytes, _ = grantseal.EncodeFields([]byte("workit/vmk-wrap/v1"), vBytes, []byte(sr.kind), sr.slotID, inputField, sr.salt)
-			}
-
-			for _, cand := range candidates {
-				if len(vBytes) > 0 {
-					audit.WrapAttackAttempts++
-					if _, err := testUnwrapVaultVMK(vBytes, sr.kind, sr.slotID, sr.prfInput, sr.salt, sr.wrappedVMK, cand); err == nil {
-						audit.WrapAttackSuccesses++
-
-						t.Fatalf("[%s/%s] CRITICAL: server-accessible key unwrapped mcp_vault_slots(%s) VMK!", in.Label, tgt.source, sr.kind)
-					}
-				}
-
-				audit.WrapAttackAttempts++
-				if _, err := decryptWithAAD(cand, xBytes, sr.wrappedVMK); err == nil {
-					audit.WrapAttackSuccesses++
-
-					t.Fatalf("[%s/%s] CRITICAL: raw AES-GCM server key unwrapped mcp_vault_slots(%s) VMK (with AAD)!", in.Label, tgt.source, sr.kind)
-				}
-
-				audit.WrapAttackAttempts++
-				if _, err := decryptWithAAD(cand, nil, sr.wrappedVMK); err == nil {
-					audit.WrapAttackSuccesses++
-
-					t.Fatalf("[%s/%s] CRITICAL: raw AES-GCM server key unwrapped mcp_vault_slots(%s) VMK (nil AAD)!", in.Label, tgt.source, sr.kind)
-				}
-			}
-		}
-
-		// Active attack 3B: attempt to unwrap every mcp_vaults.wrapped_seed using all server candidates!
-		for _, vr := range vaultRowsData {
-			vBytes := vaultVByKey[fmt.Sprintf("%x:%d", vr.vaultID, vr.epoch)]
-
-			var yBytes []byte
-
-			if len(vBytes) > 0 {
-				yBytes, _ = grantseal.EncodeFields([]byte("workit/vault-seed/v1"), vBytes, vr.seedSalt)
-			}
-
-			for _, cand := range candidates {
-				if len(vBytes) > 0 {
-					audit.WrapAttackAttempts++
-					if _, err := testUnwrapVaultSeed(vBytes, vr.seedSalt, vr.wrappedSeed, cand); err == nil {
-						audit.WrapAttackSuccesses++
-
-						t.Fatalf("[%s/%s] CRITICAL: server-accessible key unwrapped mcp_vaults wrapped_seed!", in.Label, tgt.source)
-					}
-				}
-
-				audit.WrapAttackAttempts++
-				if _, err := decryptWithAAD(cand, yBytes, vr.wrappedSeed); err == nil {
-					audit.WrapAttackSuccesses++
-
-					t.Fatalf("[%s/%s] CRITICAL: raw AES-GCM server key unwrapped mcp_vaults wrapped_seed (with AAD)!", in.Label, tgt.source)
-				}
-
-				audit.WrapAttackAttempts++
-				if _, err := decryptWithAAD(cand, nil, vr.wrappedSeed); err == nil {
-					audit.WrapAttackSuccesses++
-
-					t.Fatalf("[%s/%s] CRITICAL: raw AES-GCM server key unwrapped mcp_vaults wrapped_seed (nil AAD)!", in.Label, tgt.source)
-				}
-			}
-		}
-
-		// Active attack 3C: attempt to open every sealed grant blob (DB mcp_vault_grants + ExtraSealedBlobs)
-		// via BOTH direct DEK attack (OpenGrantWithDEK) AND X-Wing seed guess (DeriveKeyPair + OpenGrantDEK)!
-		blobsToAttack := append([][]byte(nil), grantBlobs...)
-		if !extraBlobsAttacked && len(in.ExtraSealedBlobs) > 0 {
-			blobsToAttack = append(blobsToAttack, in.ExtraSealedBlobs...)
-			extraBlobsAttacked = true
-		}
-
-		if len(blobsToAttack) > 0 {
-			// Cap expensive X-Wing MLKEM768 key derivations to the highest-signal primary server keys
-			// while testing EVERY candidate against OpenGrantWithDEK (fast AES-256-GCM).
-			xwingSeedLimit := min(len(candidates), 24)
-
-			for _, blob := range blobsToAttack {
-				for idx, cand := range candidates {
-					audit.WrapAttackAttempts++
-					if _, _, err := grantseal.OpenGrantWithDEK(cand, blob); err == nil {
-						audit.WrapAttackSuccesses++
-
-						t.Fatalf("[%s/%s] CRITICAL: server-accessible key opened sealed grant blob D as DEK!", in.Label, tgt.source)
-					}
-
-					if idx < xwingSeedLimit {
-						audit.WrapAttackAttempts++
-
-						if priv, _, dErr := grantseal.DeriveKeyPair(cand); dErr == nil {
-							if _, _, oErr := grantseal.OpenGrantDEK(priv, blob); oErr == nil {
-								audit.WrapAttackSuccesses++
-
-								t.Fatalf("[%s/%s] CRITICAL: server-accessible seed opened sealed grant blob W via X-Wing!", in.Label, tgt.source)
-							}
-						}
-					}
-				}
-			}
-		}
-
 		report.DBAudits = append(report.DBAudits, audit)
-		report.TotalWrapAttackAttempts += audit.WrapAttackAttempts
-		report.WrapAttackSuccesses += audit.WrapAttackSuccesses
 	}
 
-	// Analysis 4 (Artifacts): Scan every file inside every artifact directory.
-	for _, dir := range in.ArtifactDirs {
-		if dir == "" {
+	// Include every ExtraSealedBlobs (e.g., Tier 1A client blobs) so they are tested against the
+	// FULL unified server candidate pool combining ALL captured DBs, artifacts, logs, and HTTP!
+	for i, blob := range in.ExtraSealedBlobs {
+		if len(blob) > 0 {
+			allSealedBlobs = append(allSealedBlobs, sealedBlobTarget{
+				dbIdx:  -1,
+				source: fmt.Sprintf("extra_blob_%d", i),
+				blob:   blob,
+			})
+		}
+	}
+
+	// Phase 2: Build ONE unified, deduplicated 32-byte server-accessible candidate pool across ALL
+	// captures (all DBs, WAL/backups, artifact files, slog logs, and HTTP transcripts).
+	candidates := collectServerCandidateKeys(tb, in.ServerKeys, allDBMetadataBlobs, artifactBlobs, in.LogBytes, in.HTTPTranscript)
+	report.CandidateCount = len(candidates)
+
+	// Active attack 3A: attempt to unwrap every mcp_vault_slots.wrapped_vmk using ALL server candidates!
+	// Require an exact matching vault context V for every slot row (never silently fall back to nil AAD).
+	for _, sr := range allSlotRows {
+		ctxEntry, ok := vaultCtxByKey[fmt.Sprintf("%x:%d", sr.vaultID, sr.epoch)]
+		if !ok || len(ctxEntry.vBytes) == 0 {
+			report.AuditErrors = append(report.AuditErrors, fmt.Sprintf("[%s/%s] missing exact vault context V for mcp_vault_slots(kind=%s vault_id=%x epoch=%d)", in.Label, sr.source, sr.kind, sr.vaultID, sr.epoch))
 			continue
 		}
 
-		walkErr := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					return nil
-				}
+		var inputField []byte
+		if sr.kind == VaultSlotPasskey {
+			inputField = sr.prfInput
+		}
 
-				return err
+		xBytes, encErr := grantseal.EncodeFields([]byte("workit/vmk-wrap/v1"), ctxEntry.vBytes, []byte(sr.kind), sr.slotID, inputField, sr.salt)
+		if encErr != nil {
+			report.AuditErrors = append(report.AuditErrors, fmt.Sprintf("[%s/%s] encode vmk wrap AAD: %v", in.Label, sr.source, encErr))
+			continue
+		}
+
+		for _, cand := range candidates {
+			report.DBAudits[sr.dbIdx].WrapAttackAttempts++
+			report.TotalWrapAttackAttempts++
+
+			if _, err := testUnwrapVaultVMK(ctxEntry.vBytes, sr.kind, sr.slotID, sr.prfInput, sr.salt, sr.wrappedVMK, cand); err == nil {
+				report.DBAudits[sr.dbIdx].WrapAttackSuccesses++
+				report.WrapAttackSuccesses++
+				report.AuditErrors = append(report.AuditErrors, fmt.Sprintf("[%s/%s] CRITICAL: server-accessible key unwrapped mcp_vault_slots(%s) VMK", in.Label, sr.source, sr.kind))
 			}
 
-			if d.IsDir() {
-				return nil
+			report.DBAudits[sr.dbIdx].WrapAttackAttempts++
+			report.TotalWrapAttackAttempts++
+
+			if _, err := decryptWithAAD(cand, xBytes, sr.wrappedVMK); err == nil {
+				report.DBAudits[sr.dbIdx].WrapAttackSuccesses++
+				report.WrapAttackSuccesses++
+				report.AuditErrors = append(report.AuditErrors, fmt.Sprintf("[%s/%s] CRITICAL: raw AES-GCM server key unwrapped mcp_vault_slots(%s) VMK (with AAD)", in.Label, sr.source, sr.kind))
 			}
 
-			raw, rErr := os.ReadFile(path)
-			if rErr != nil {
-				return fmt.Errorf("read artifact %s: %w", path, rErr)
+			report.DBAudits[sr.dbIdx].WrapAttackAttempts++
+			report.TotalWrapAttackAttempts++
+
+			if _, err := decryptWithAAD(cand, nil, sr.wrappedVMK); err == nil {
+				report.DBAudits[sr.dbIdx].WrapAttackSuccesses++
+				report.WrapAttackSuccesses++
+				report.AuditErrors = append(report.AuditErrors, fmt.Sprintf("[%s/%s] CRITICAL: raw AES-GCM server key unwrapped mcp_vault_slots(%s) VMK (nil AAD)", in.Label, sr.source, sr.kind))
 			}
-
-			report.Leaks = append(report.Leaks, scanBytesForCanaries("artifact:"+filepath.Base(path), raw, needles, nil)...)
-
-			return nil
-		})
-		if walkErr != nil {
-			t.Fatalf("[%s] walk artifact dir %s: %v", in.Label, dir, walkErr)
 		}
 	}
 
-	// Analysis 4 (Logs): Scan structured slog JSON output buffer.
+	// Active attack 3B: attempt to unwrap every mcp_vaults.wrapped_seed using ALL server candidates!
+	// Require an exact matching vault context V (including matching recipient_pk) for every vault row.
+	for _, vr := range allVaultRows {
+		ctxEntry, ok := vaultCtxByKey[fmt.Sprintf("%x:%d", vr.vaultID, vr.epoch)]
+		if !ok || len(ctxEntry.vBytes) == 0 || !bytes.Equal(ctxEntry.recipientPK, vr.recipientPK) {
+			report.AuditErrors = append(report.AuditErrors, fmt.Sprintf("[%s/%s] missing or mismatched vault context V for mcp_vaults(vault_id=%x epoch=%d)", in.Label, vr.source, vr.vaultID, vr.epoch))
+			continue
+		}
+
+		yBytes, encErr := grantseal.EncodeFields([]byte("workit/vault-seed/v1"), ctxEntry.vBytes, vr.seedSalt)
+		if encErr != nil {
+			report.AuditErrors = append(report.AuditErrors, fmt.Sprintf("[%s/%s] encode vault seed AAD: %v", in.Label, vr.source, encErr))
+			continue
+		}
+
+		for _, cand := range candidates {
+			report.DBAudits[vr.dbIdx].WrapAttackAttempts++
+			report.TotalWrapAttackAttempts++
+
+			if _, err := testUnwrapVaultSeed(ctxEntry.vBytes, vr.seedSalt, vr.wrappedSeed, cand); err == nil {
+				report.DBAudits[vr.dbIdx].WrapAttackSuccesses++
+				report.WrapAttackSuccesses++
+				report.AuditErrors = append(report.AuditErrors, fmt.Sprintf("[%s/%s] CRITICAL: server-accessible key unwrapped mcp_vaults wrapped_seed", in.Label, vr.source))
+			}
+
+			report.DBAudits[vr.dbIdx].WrapAttackAttempts++
+			report.TotalWrapAttackAttempts++
+
+			if _, err := decryptWithAAD(cand, yBytes, vr.wrappedSeed); err == nil {
+				report.DBAudits[vr.dbIdx].WrapAttackSuccesses++
+				report.WrapAttackSuccesses++
+				report.AuditErrors = append(report.AuditErrors, fmt.Sprintf("[%s/%s] CRITICAL: raw AES-GCM server key unwrapped mcp_vaults wrapped_seed (with AAD)", in.Label, vr.source))
+			}
+
+			report.DBAudits[vr.dbIdx].WrapAttackAttempts++
+			report.TotalWrapAttackAttempts++
+
+			if _, err := decryptWithAAD(cand, nil, vr.wrappedSeed); err == nil {
+				report.DBAudits[vr.dbIdx].WrapAttackSuccesses++
+				report.WrapAttackSuccesses++
+				report.AuditErrors = append(report.AuditErrors, fmt.Sprintf("[%s/%s] CRITICAL: raw AES-GCM server key unwrapped mcp_vaults wrapped_seed (nil AAD)", in.Label, vr.source))
+			}
+		}
+	}
+
+	// Active attack 3C: attempt to open EVERY sealed grant blob (DB mcp_vault_grants + ExtraSealedBlobs)
+	// via BOTH direct DEK attack (OpenGrantWithDEK) AND UNBOUNDED X-Wing seed guess (DeriveKeyPair + OpenGrantDEK)!
+	// Pre-derive ALL unique X-Wing keypairs ONCE per forensic inventory run (zero candidate cap!).
+	if len(allSealedBlobs) > 0 {
+		xwingPrivs := make([]grantseal.PrivateKey, 0, len(candidates))
+		for _, cand := range candidates {
+			if priv, _, dErr := grantseal.DeriveKeyPair(cand); dErr == nil {
+				xwingPrivs = append(xwingPrivs, priv)
+			}
+		}
+
+		for _, tgt := range allSealedBlobs {
+			for _, cand := range candidates {
+				if tgt.dbIdx >= 0 {
+					report.DBAudits[tgt.dbIdx].WrapAttackAttempts++
+				}
+
+				report.TotalWrapAttackAttempts++
+
+				if _, _, err := grantseal.OpenGrantWithDEK(cand, tgt.blob); err == nil {
+					if tgt.dbIdx >= 0 {
+						report.DBAudits[tgt.dbIdx].WrapAttackSuccesses++
+					}
+
+					report.WrapAttackSuccesses++
+					report.AuditErrors = append(report.AuditErrors, fmt.Sprintf("[%s/%s] CRITICAL: server-accessible key opened sealed grant blob D as DEK", in.Label, tgt.source))
+				}
+			}
+
+			for _, priv := range xwingPrivs {
+				if tgt.dbIdx >= 0 {
+					report.DBAudits[tgt.dbIdx].WrapAttackAttempts++
+				}
+
+				report.TotalWrapAttackAttempts++
+
+				if _, _, oErr := grantseal.OpenGrantDEK(priv, tgt.blob); oErr == nil {
+					if tgt.dbIdx >= 0 {
+						report.DBAudits[tgt.dbIdx].WrapAttackSuccesses++
+					}
+
+					report.WrapAttackSuccesses++
+					report.AuditErrors = append(report.AuditErrors, fmt.Sprintf("[%s/%s] CRITICAL: server-accessible seed opened sealed grant blob W via X-Wing", in.Label, tgt.source))
+				}
+			}
+		}
+	}
+
+	// Analysis 4 (Logs): Scan structured slog JSON output buffer (including direct default slog output).
 	report.Leaks = append(report.Leaks, scanBytesForCanaries("slog_json", in.LogBytes, needles, nil)...)
 
-	// Analysis 4 (HTTP Transcripts): Scope strictly by leg & endpoint!
+	// Analysis 4 (HTTP Transcripts): Surgical scoping by provider + destination + direction + exact protocol field!
 	for idx, tr := range in.HTTPTranscript {
-		var wireBuf bytes.Buffer
-		wireBuf.WriteString(tr.URL)
-		wireBuf.WriteByte('\n')
-		wireBuf.WriteString(tr.RawQuery)
-		wireBuf.WriteByte('\n')
+		report.Leaks = append(report.Leaks, auditForensicHTTPTranscript(idx, tr, in.UpstreamEndpoints, needles)...)
+	}
 
-		writeHeaders := func(h http.Header) {
-			keys := make([]string, 0, len(h))
-			for k := range h {
-				keys = append(keys, k)
-			}
+	if len(report.AuditErrors) > 0 {
+		tb.Fatalf("[%s] forensic inventory failed with %d audit error(s): %s", in.Label, len(report.AuditErrors), strings.Join(report.AuditErrors, "; "))
+	}
 
-			sort.Strings(keys)
+	if report.WrapAttackSuccesses > 0 {
+		tb.Fatalf("[%s] forensic inventory detected %d active unwrap success(es)", in.Label, report.WrapAttackSuccesses)
+	}
 
-			for _, k := range keys {
-				for _, v := range h[k] {
-					wireBuf.WriteString(k)
-					wireBuf.WriteString(": ")
-					wireBuf.WriteString(v)
-					wireBuf.WriteByte('\n')
-				}
-			}
-		}
-
-		writeHeaders(tr.ReqHeaders)
-		wireBuf.Write(tr.ReqBody)
-		wireBuf.WriteByte('\n')
-		writeHeaders(tr.RespHeaders)
-		wireBuf.Write(tr.RespBody)
-
-		wireBytes := wireBuf.Bytes()
-		surface := fmt.Sprintf("http[%d]:%s:%s:%s", idx, tr.Leg, tr.Method, tr.Path)
-
-		switch tr.Leg {
-		case rgLegClientServer:
-			// Client/browser <-> Workit leg MUST NEVER contain ANY raw refresh token,
-			// leased access token, VMK, PRF secret, recovery code, X-Wing seed, or DEK!
-			report.Leaks = append(report.Leaks, scanBytesForCanaries(surface, wireBytes, needles, nil)...)
-		case rgLegServerUpstream:
-			isTokenEndpoint := strings.HasSuffix(tr.Path, "/google/token") || strings.HasSuffix(tr.Path, "/oauth2/v2.0/token")
-			isUpstreamAPI := strings.Contains(tr.Path, "/gmail/") ||
-				strings.Contains(tr.Path, "/spreadsheets/") ||
-				strings.Contains(tr.Path, "/v1.0/me/messages") ||
-				strings.Contains(tr.Path, "/v1.0/me") ||
-				strings.HasSuffix(tr.Path, "/google/userinfo")
-
-			report.Leaks = append(report.Leaks, scanBytesForCanaries(surface, wireBytes, needles, func(c forensicCanarySpec) bool {
-				if isTokenEndpoint && (c.AllowUpstreamTokenPath || c.AllowUpstreamAPI) {
-					return false
-				}
-
-				if isUpstreamAPI && c.AllowUpstreamAPI {
-					return false
-				}
-
-				return true
-			})...)
-		}
+	if len(report.Leaks) > 0 {
+		tb.Fatalf("[%s] forensic inventory detected %d canary leak(s): %+v", in.Label, len(report.Leaks), report.Leaks)
 	}
 
 	return report
@@ -1779,6 +2229,40 @@ func issueRGBrokerFamilyViaOAuthAS(
 	return tokResp.AccessToken, claims.SID
 }
 
+func assertMCPToolDenied(tb testing.TB, label string, rpc jsonRPCResponse, raw []byte) {
+	tb.Helper()
+
+	if rpc.Error != nil {
+		if rpc.Error.Code == 0 || strings.TrimSpace(rpc.Error.Message) == "" {
+			tb.Fatalf("%s: JSON-RPC error missing code/message: %+v (raw=%s)", label, rpc.Error, string(raw))
+		}
+
+		return
+	}
+
+	if rpc.Result == nil {
+		tb.Fatalf("%s: expected JSON-RPC error or MCP isError=true result, got empty response: %s", label, string(raw))
+	}
+
+	resRaw, err := json.Marshal(rpc.Result)
+	if err != nil {
+		tb.Fatalf("%s: marshal rpc.Result: %v (raw=%s)", label, err, string(raw))
+	}
+
+	var tr mcpToolResult
+	if err := json.Unmarshal(resRaw, &tr); err != nil {
+		tb.Fatalf("%s: unmarshal mcpToolResult: %v (raw=%s)", label, err, string(raw))
+	}
+
+	if !tr.IsError {
+		tb.Fatalf("%s: expected MCP tool denial (isError=true), got success response: %s", label, string(raw))
+	}
+
+	if len(tr.Content) == 0 || strings.TrimSpace(tr.Content[0].Text) == "" {
+		tb.Fatalf("%s: MCP tool error missing reason text: %+v", label, tr)
+	}
+}
+
 // TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart
 // implements the RFC v3 Phase 2 Common Release Gate forensic inventory and
 // lifecycle verification across:
@@ -1790,7 +2274,7 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 	t.Run("Subtest1_PositiveControl_LegacySharedMode", func(t *testing.T) {
 		ctx := t.Context()
 		clk := newRGClock()
-		recorder := newForensicRecorder()
+		recorder := newForensicRecorder(t)
 
 		const (
 			sharedCanaryRT = "CANARY_SHARED_GOOGLE_RT_CTRL_01"
@@ -1933,6 +2417,13 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 			ArtifactDirs:   []string{artifactDir},
 			LogBytes:       recorder.snapshotLogs(),
 			HTTPTranscript: recorder.snapshotTranscripts(),
+			UpstreamEndpoints: []forensicUpstreamEndpoint{
+				{
+					Provider:       ProviderGoogle,
+					TokenURL:       mockGoogle.URL + "/google/token",
+					APIURLPrefixes: []string{mockGoogle.URL + "/gmail/", mockGoogle.URL + "/google/userinfo"},
+				},
+			},
 			ServerKeys: forensicServerKeys{
 				MasterKey:        masterKey,
 				LegacyMasterKey:  legacyMasterKey,
@@ -1941,12 +2432,14 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 			Canaries: []forensicCanarySpec{
 				{
 					Name:                   "SharedCanaryRT",
+					Provider:               ProviderGoogle,
 					Raw:                    []byte(sharedCanaryRT),
 					AllowInProviderTokens:  true,
 					AllowUpstreamTokenPath: true,
 				},
 				{
 					Name:             "SharedCanaryAT",
+					Provider:         ProviderGoogle,
 					Raw:              []byte(sharedCanaryAT),
 					AllowUpstreamAPI: true,
 				},
@@ -2001,7 +2494,7 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 	t.Run("Subtest2_Tier1A_ClientCustody_FullLifecycle", func(t *testing.T) {
 		ctx := t.Context()
 		clk := newRGClock()
-		recorder := newForensicRecorder()
+		recorder := newForensicRecorder(t)
 
 		const (
 			clientGoogleCanaryRT = "CANARY_CLIENT_GOOGLE_RT_01"
@@ -2027,13 +2520,18 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 
 		planeA := newMockPlaneAIDServer(t, resourceURL, clk.Now)
 
-		var googleReadCalls atomic.Int64
+		var (
+			googleTokenCalls atomic.Int64
+			googleReadCalls  atomic.Int64
+		)
 
 		mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 
 			switch {
 			case r.URL.Path == "/google/token":
+				googleTokenCalls.Add(1)
+
 				_ = r.ParseForm()
 				if r.FormValue("grant_type") == "authorization_code" {
 					_ = json.NewEncoder(w).Encode(map[string]any{
@@ -2069,13 +2567,19 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 		}))
 		t.Cleanup(mockGoogle.Close)
 
-		var m365RefreshCount atomic.Int64
+		var (
+			m365TokenCalls   atomic.Int64
+			m365RefreshCount atomic.Int64
+			m365ReadCalls    atomic.Int64
+		)
 
 		mockM365 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 
 			switch {
 			case strings.HasSuffix(r.URL.Path, "/oauth2/v2.0/token"):
+				m365TokenCalls.Add(1)
+
 				_ = r.ParseForm()
 				if r.FormValue("grant_type") == "authorization_code" {
 					_ = json.NewEncoder(w).Encode(map[string]any{
@@ -2117,12 +2621,17 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 			case r.URL.Path == "/v1.0/me":
 				_ = json.NewEncoder(w).Encode(map[string]any{"mail": m365Account})
 			case strings.Contains(r.URL.Path, "/v1.0/me/messages"):
+				m365ReadCalls.Add(1)
 				_ = json.NewEncoder(w).Encode(map[string]any{"value": []map[string]any{{"id": "t1a-m365-msg-2", "subject": "Rotated"}}})
 			default:
 				http.NotFound(w, r)
 			}
 		}))
 		t.Cleanup(mockM365.Close)
+
+		totalTier1AOutbound := func() int64 {
+			return googleTokenCalls.Load() + googleReadCalls.Load() + m365TokenCalls.Load() + m365ReadCalls.Load()
+		}
 
 		workDir := t.TempDir()
 		dbPath := filepath.Join(workDir, "mcp_tokens.db")
@@ -2178,8 +2687,10 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 		}
 
 		store.nowFn = clk.Now
+		closeStore := registerCleanupCloseOnce(t, store)
 
 		srv, handler := buildClientServer(store, artifactDir)
+		closeSrv := registerCleanupCloseOnce(t, srv)
 		directJWT := issueRGDirectToken(t, planeA, resourceURL, sub, "rg-t1a-cli", clk.Now(), []string{scopeRead, scopeWrite})
 		authHdr := map[string]string{"Authorization": "Bearer " + directJWT, "Content-Type": "application/json"}
 
@@ -2191,14 +2702,14 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 			"services": []string{"gmail"},
 			"readonly": true,
 		})
-		if sharedAttemptRPC.Error == nil && !strings.Contains(string(sharedAttemptRaw), "isError") {
-			t.Fatalf("expected workit_connect_provider to fail closed in SealedOnly mode, got: %s", string(sharedAttemptRaw))
-		}
+		assertMCPToolDenied(t, "workit_connect_provider in SealedOnly mode", sharedAttemptRPC, sharedAttemptRaw)
 
 		// Explicit mode="shared" on /custody/v1/start MUST also fail closed!
-		ownerPriv, ownerPub, err := grantseal.GenerateKeyPair()
+		clientXWingSeed := bytes.Repeat([]byte{0x4b, 0xb4, 0x2c, 0xc2}, 8)
+
+		ownerPriv, ownerPub, err := grantseal.DeriveKeyPair(clientXWingSeed)
 		if err != nil {
-			t.Fatalf("GenerateKeyPair: %v", err)
+			t.Fatalf("DeriveKeyPair(clientXWingSeed): %v", err)
 		}
 
 		ownerPubB64 := encodeCanonicalBase64URL(ownerPub.Bytes())
@@ -2576,8 +3087,29 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 			t.Fatalf("stale gen1 M365 offer = %d (%s), want 409 conflict", rec.Code, rec.Body.String())
 		}
 
-		// 5. Snapshot pre-reboot backups + create an exchanging-state backup to prove stale backup restore fencing!
+		// 5. Snapshot pre-reboot backups, mint a fresh UNCONSUMED workit_grant handle,
+		// and create an exchanging-state backup to prove stale backup restore fencing!
 		preRebootOffer, preRebootFrame := requestOfferAndFrame(handler, googleBlob, googleSignerID, googleReceipt, ProviderGoogle, googleAccount, toolGmailSearch, googleMCPBody)
+
+		// Mint a brand-new, unconsumed valid workit_grant handle right before shutdown
+		// (strictly distinct from earlier consumed handles gUseResp and mAck2Resp).
+		freshPreRebootOffer, freshPreRebootFrame := requestOfferAndFrame(handler, googleBlob, googleSignerID, googleReceipt, ProviderGoogle, googleAccount, toolGmailSearch, googleMCPBody)
+		freshPreRebootUseBody, _ := json.Marshal(custodyUseHTTPRequest{OfferID: freshPreRebootOffer.OfferID, GuestFrame: encodeCanonicalBase64URL(freshPreRebootFrame)})
+
+		freshPreRebootUseRec := doRGHTTP(ctx, handler, http.MethodPost, "/custody/v1/use", freshPreRebootUseBody, authHdr)
+		if freshPreRebootUseRec.Code != http.StatusOK {
+			t.Fatalf("POST /custody/v1/use(fresh pre-reboot handle) = %d (%s)", freshPreRebootUseRec.Code, freshPreRebootUseRec.Body.String())
+		}
+
+		var freshPreRebootUseResp custodyUseHTTPResponse
+		if decErr := json.Unmarshal(freshPreRebootUseRec.Body.Bytes(), &freshPreRebootUseResp); decErr != nil || freshPreRebootUseResp.WorkitGrant == "" {
+			t.Fatalf("decode freshPreRebootUseResp = (%+v, %v)", freshPreRebootUseResp, decErr)
+		}
+
+		if freshPreRebootUseResp.WorkitGrant == gUseResp.WorkitGrant || freshPreRebootUseResp.WorkitGrant == mAck2Resp.WorkitGrant {
+			t.Fatalf("expected genuinely fresh pre-reboot workit_grant handle, got duplicate %q", freshPreRebootUseResp.WorkitGrant)
+		}
+
 		preRebootBackupPath := filepath.Join(workDir, "t1a_pre_reboot_vacuum.db")
 		vacuumIntoBackup(ctx, t, store, preRebootBackupPath)
 
@@ -2590,28 +3122,25 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 			t.Fatalf("open exchangingBackupPath: %v", err)
 		}
 
+		closeExchStore := registerCleanupCloseOnce(t, exchStore)
 		exchStore.nowFn = clk.Now
 
 		tenant := TenantKey{Issuer: planeA.issuer, Subject: sub}
 
 		m365Head, err := exchStore.GetGrant(ctx, tenant, m365GrantIDRaw)
 		if err != nil {
-			_ = exchStore.Close()
-
 			t.Fatalf("GetGrant(m365): %v", err)
 		}
 
 		if _, exchErr := exchStore.BeginGrantExchange(ctx, grantExpectedFromHead(tenant, m365Head)); exchErr != nil {
-			_ = exchStore.Close()
-
 			t.Fatalf("BeginGrantExchange(exchanging snapshot): %v", exchErr)
 		}
 
-		_ = exchStore.Close()
+		closeExchStore()
 
 		// 6. Clean guest reboot: close server & SQLite, reopen SQLite, boot fresh Server (fresh ephemeral HPKE keypair)!
-		_ = srv.Close()
-		_ = store.Close()
+		closeSrv()
+		closeStore()
 
 		store2, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
 		if err != nil {
@@ -2619,24 +3148,20 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 		}
 
 		store2.nowFn = clk.Now
-
-		t.Cleanup(func() { _ = store2.Close() })
+		_ = registerCleanupCloseOnce(t, store2)
 
 		srv2, handler2 := buildClientServer(store2, artifactDir)
-
-		t.Cleanup(func() { _ = srv2.Close() })
+		_ = registerCleanupCloseOnce(t, srv2)
 
 		// 6a. ZERO cold guest access without a fresh client handoff!
-		readsBeforeCold := googleReadCalls.Load()
+		outboundBeforeCold := totalTier1AOutbound()
 		sess2 := doRGMCPInit(ctx, t, handler2, directJWT)
 
 		_, coldRPC, coldRaw := doRGMCPCall(ctx, handler2, directJWT, sess2, toolGmailSearch, map[string]any{
 			"account": googleAccount,
 			"query":   "cold-no-handoff",
 		})
-		if coldRPC.Error == nil && !strings.Contains(string(coldRaw), "isError") {
-			t.Fatalf("cold guest access succeeded without client handoff: %s", string(coldRaw))
-		}
+		assertMCPToolDenied(t, "cold guest access without client handoff", coldRPC, coldRaw)
 
 		// Pre-reboot offer_id MUST fail on restarted guest!
 		preRebootUseBody, _ := json.Marshal(custodyUseHTTPRequest{OfferID: preRebootOffer.OfferID, GuestFrame: encodeCanonicalBase64URL(preRebootFrame)})
@@ -2644,20 +3169,29 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 			t.Fatalf("pre-reboot offer_id on restarted guest = %d (%s), want 404/410", rec.Code, rec.Body.String())
 		}
 
-		// Pre-reboot workit_grant handle MUST fail on restarted guest!
+		// Fresh, unconsumed pre-reboot workit_grant handle MUST fail with exact 403 + JSON-RPC -32003 on restarted guest!
 		coldHandleRec := doRGHTTP(ctx, handler2, http.MethodPost, "/mcp", googleMCPBody, map[string]string{
 			"Authorization":    "Bearer " + directJWT,
 			"Content-Type":     "application/json",
 			"Accept":           "application/json",
 			headerMCPSessionID: sess2,
-			headerWorkitGrant:  gUseResp.WorkitGrant,
+			headerWorkitGrant:  freshPreRebootUseResp.WorkitGrant,
 		})
-		if coldHandleRec.Code == http.StatusOK && strings.Contains(coldHandleRec.Body.String(), "t1a-goog-msg-1") {
-			t.Fatalf("pre-reboot workit_grant handle worked after reboot: %s", coldHandleRec.Body.String())
+		if coldHandleRec.Code != http.StatusForbidden {
+			t.Fatalf("unconsumed pre-reboot workit_grant handle HTTP = %d (%s), want 403 Forbidden", coldHandleRec.Code, coldHandleRec.Body.String())
 		}
 
-		if googleReadCalls.Load() != readsBeforeCold {
-			t.Fatalf("cold guest attempts triggered %d upstream reads, want 0", googleReadCalls.Load()-readsBeforeCold)
+		var coldHandleRPC jsonRPCResponse
+		if decErr := json.Unmarshal(coldHandleRec.Body.Bytes(), &coldHandleRPC); decErr != nil {
+			t.Fatalf("decode pre-reboot workit_grant rejection JSON: %v (body=%s)", decErr, coldHandleRec.Body.String())
+		}
+
+		if coldHandleRPC.Error == nil || coldHandleRPC.Error.Code != -32003 || coldHandleRPC.Error.Message != errCustodyHandleInvalid.Error() {
+			t.Fatalf("unconsumed pre-reboot workit_grant rejection = %+v, want JSON-RPC error (-32003, %q)", coldHandleRPC.Error, errCustodyHandleInvalid.Error())
+		}
+
+		if totalTier1AOutbound() != outboundBeforeCold {
+			t.Fatalf("cold guest attempts triggered %d outbound upstream calls, want 0", totalTier1AOutbound()-outboundBeforeCold)
 		}
 
 		// Fresh handoff after reboot succeeds cleanly!
@@ -2684,7 +3218,8 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 		}
 
 		// 7. Stale backup restore fencing!
-		// 7a. Restoring stale gen-1 M365 backup rejects client's gen-2 blob (409 grant_conflict)!
+		// 7a. Restoring stale gen-1 M365 backup rejects client's gen-2 blob (409 grant_conflict) with ZERO outbound calls!
+		outboundBeforePreRotRestore := totalTier1AOutbound()
 		restoredPreRotDB := filepath.Join(workDir, "t1a_restored_prerot.db")
 		copySQLiteWithWAL(t, preRotBackupPath, restoredPreRotDB)
 
@@ -2694,13 +3229,11 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 		}
 
 		stRestoredPreRot.nowFn = clk.Now
-
-		t.Cleanup(func() { _ = stRestoredPreRot.Close() })
+		_ = registerCleanupCloseOnce(t, stRestoredPreRot)
 
 		restoredPreRotArtDir := filepath.Join(workDir, "artifacts_restored_prerot")
 		srvRestoredPreRot, hRestoredPreRot := buildClientServer(stRestoredPreRot, restoredPreRotArtDir)
-
-		t.Cleanup(func() { _ = srvRestoredPreRot.Close() })
+		_ = registerCleanupCloseOnce(t, srvRestoredPreRot)
 
 		gen2AgainstGen1Body, _ := json.Marshal(custodyOfferHTTPRequest{
 			Blob:           encodeCanonicalBase64URL(m365BlobV2),
@@ -2721,7 +3254,12 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 			t.Fatalf("gen2 blob against stale restored gen1 backup = %d (%s), want 409 conflict", rec.Code, rec.Body.String())
 		}
 
-		// 7b. Restoring mid-exchange backup automatically locks the unresolved exchanging head on boot!
+		if totalTier1AOutbound() != outboundBeforePreRotRestore {
+			t.Fatalf("stale gen1 backup restore path triggered %d outbound upstream calls, want 0", totalTier1AOutbound()-outboundBeforePreRotRestore)
+		}
+
+		// 7b. Restoring mid-exchange backup automatically locks the unresolved exchanging head on boot with ZERO outbound calls!
+		outboundBeforeExchRestore := totalTier1AOutbound()
 		restoredExchDB := filepath.Join(workDir, "t1a_restored_exchanging.db")
 		copySQLiteWithWAL(t, exchangingBackupPath, restoredExchDB)
 
@@ -2731,13 +3269,11 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 		}
 
 		stRestoredExch.nowFn = clk.Now
-
-		t.Cleanup(func() { _ = stRestoredExch.Close() })
+		_ = registerCleanupCloseOnce(t, stRestoredExch)
 
 		restoredExchArtDir := filepath.Join(workDir, "artifacts_restored_exch")
 		srvRestoredExch, hRestoredExch := buildClientServer(stRestoredExch, restoredExchArtDir)
-
-		t.Cleanup(func() { _ = srvRestoredExch.Close() })
+		_ = registerCleanupCloseOnce(t, srvRestoredExch)
 
 		lockedHead, err := stRestoredExch.GetGrant(ctx, tenant, m365GrantIDRaw)
 		if err != nil || lockedHead.State != GrantStateLocked {
@@ -2746,6 +3282,10 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 
 		if rec := doRGHTTP(ctx, hRestoredExch, http.MethodPost, "/custody/v1/offer", gen2AgainstGen1Body, authHdr); rec.Code != http.StatusConflict {
 			t.Fatalf("offer on locked restored head = %d (%s), want 409 conflict", rec.Code, rec.Body.String())
+		}
+
+		if totalTier1AOutbound() != outboundBeforeExchRestore {
+			t.Fatalf("mid-exchange backup restore path triggered %d outbound upstream calls, want 0", totalTier1AOutbound()-outboundBeforeExchRestore)
 		}
 
 		// 8. Deletion: DELETE both grants -> verify heads removed and subsequent client attempts fail cleanly!
@@ -2791,6 +3331,18 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 			ArtifactDirs:   []string{artifactDir, restoredPreRotArtDir, restoredExchArtDir},
 			LogBytes:       recorder.snapshotLogs(),
 			HTTPTranscript: recorder.snapshotTranscripts(),
+			UpstreamEndpoints: []forensicUpstreamEndpoint{
+				{
+					Provider:       ProviderGoogle,
+					TokenURL:       mockGoogle.URL + "/google/token",
+					APIURLPrefixes: []string{mockGoogle.URL + "/gmail/", mockGoogle.URL + "/google/userinfo"},
+				},
+				{
+					Provider:       ProviderM365,
+					TokenURL:       mockM365.URL + "/common/oauth2/v2.0/token",
+					APIURLPrefixes: []string{mockM365.URL + "/v1.0/me"},
+				},
+			},
 			ServerKeys: forensicServerKeys{
 				MasterKey:        masterKey,
 				LegacyMasterKey:  legacyMasterKey,
@@ -2800,12 +3352,13 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 				GuestSignerID:    guestID,
 			},
 			Canaries: []forensicCanarySpec{
-				{Name: "ClientGoogleCanaryRT", Raw: []byte(clientGoogleCanaryRT), AllowUpstreamTokenPath: true},
-				{Name: "ClientM365CanaryRT_V1", Raw: []byte(clientM365CanaryRT1), AllowUpstreamTokenPath: true},
-				{Name: "ClientM365CanaryRT_V2", Raw: []byte(clientM365CanaryRT2), AllowUpstreamTokenPath: true},
-				{Name: "ClientGoogleCanaryAT", Raw: []byte(clientGoogleCanaryAT), AllowUpstreamAPI: true},
-				{Name: "ClientM365CanaryAT_V1", Raw: []byte(clientM365CanaryAT1), AllowUpstreamAPI: true},
-				{Name: "ClientM365CanaryAT_V2", Raw: []byte(clientM365CanaryAT2), AllowUpstreamAPI: true},
+				{Name: "ClientGoogleCanaryRT", Provider: ProviderGoogle, Raw: []byte(clientGoogleCanaryRT), AllowUpstreamTokenPath: true},
+				{Name: "ClientM365CanaryRT_V1", Provider: ProviderM365, Raw: []byte(clientM365CanaryRT1), AllowUpstreamTokenPath: true},
+				{Name: "ClientM365CanaryRT_V2", Provider: ProviderM365, Raw: []byte(clientM365CanaryRT2), AllowUpstreamTokenPath: true},
+				{Name: "ClientGoogleCanaryAT", Provider: ProviderGoogle, Raw: []byte(clientGoogleCanaryAT), AllowUpstreamAPI: true},
+				{Name: "ClientM365CanaryAT_V1", Provider: ProviderM365, Raw: []byte(clientM365CanaryAT1), AllowUpstreamAPI: true},
+				{Name: "ClientM365CanaryAT_V2", Provider: ProviderM365, Raw: []byte(clientM365CanaryAT2), AllowUpstreamAPI: true},
+				{Name: "ClientXWingSeed", Raw: clientXWingSeed},
 				{Name: "ClientGoogleDEK", Raw: googleDEK},
 				{Name: "ClientM365DEK_V1", Raw: m365DEKV1},
 				{Name: "ClientM365DEK_V2", Raw: m365DEKV2},
@@ -2842,7 +3395,7 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 	t.Run("Subtest3_Tier1B_Vault_And_Tier2_DelegatedLeases_FullLifecycle", func(t *testing.T) {
 		ctx := t.Context()
 		clk := newRGClock()
-		recorder := newForensicRecorder()
+		recorder := newForensicRecorder(t)
 
 		const (
 			vaultGoogleCanaryRT  = "CANARY_VAULT_GOOGLE_RT_01"
@@ -2871,11 +3424,12 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 		planeA := newMockPlaneAIDServer(t, resourceURL, clk.Now)
 
 		var (
-			googleReturn401 atomic.Bool
-			googleReads     atomic.Int64
-			sheetsWrites    atomic.Int64
-			writeBodyMu     sync.Mutex
-			lastSheetBody   string
+			googleReturn401  atomic.Bool
+			googleTokenCalls atomic.Int64
+			googleReads      atomic.Int64
+			sheetsWrites     atomic.Int64
+			writeBodyMu      sync.Mutex
+			lastSheetBody    string
 		)
 
 		mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2883,6 +3437,8 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 
 			switch {
 			case r.URL.Path == "/google/token":
+				googleTokenCalls.Add(1)
+
 				_ = r.ParseForm()
 				if r.FormValue("grant_type") == "authorization_code" {
 					_ = json.NewEncoder(w).Encode(map[string]any{
@@ -3002,8 +3558,10 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 		}
 
 		store.nowFn = clk.Now
+		closeStore := registerCleanupCloseOnce(t, store)
 
 		srv, handler := buildVaultServer(store, artifactDir)
+		closeSrv := registerCleanupCloseOnce(t, srv)
 		tenant := TenantKey{Issuer: planeA.issuer, Subject: sub}
 
 		// 1. Register WebAuthn passkey & create Browser Vault (PRF wrap + independent recovery wrap)!
@@ -3634,8 +4192,8 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 		}
 
 		vaultCanaries := []forensicCanarySpec{
-			{Name: "VaultGoogleCanaryRT", Raw: []byte(vaultGoogleCanaryRT), AllowUpstreamTokenPath: true},
-			{Name: "LeasedAccessTokenCanary", Raw: []byte(leasedAccessCanaryAT), AllowUpstreamAPI: true},
+			{Name: "VaultGoogleCanaryRT", Provider: ProviderGoogle, Raw: []byte(vaultGoogleCanaryRT), AllowUpstreamTokenPath: true},
+			{Name: "LeasedAccessTokenCanary", Provider: ProviderGoogle, Raw: []byte(leasedAccessCanaryAT), AllowUpstreamAPI: true},
 			{Name: "VaultCanaryVMK", Raw: vaultCanaryVMK},
 			{Name: "VaultCanaryPRFSecret", Raw: vaultCanaryPRFSecret},
 			{Name: "VaultCanaryRecoveryCode", Raw: vaultCanaryRecoveryRaw, ExtraStrings: []string{vaultCanaryRecCanonical, vaultCanaryRecGrouped}},
@@ -3643,14 +4201,27 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 			{Name: "VaultCanaryDEK", Raw: vaultGrantDEK},
 		}
 
+		vaultUpstreamEndpoints := []forensicUpstreamEndpoint{
+			{
+				Provider: ProviderGoogle,
+				TokenURL: mockGoogle.URL + "/google/token",
+				APIURLPrefixes: []string{
+					mockGoogle.URL + "/gmail/",
+					mockGoogle.URL + "/google/userinfo",
+					"https://sheets.googleapis.com/v4/spreadsheets/",
+				},
+			},
+		}
+
 		// Mid-lifecycle forensic inventory while mcp_vaults, mcp_vault_slots, and mcp_vault_grants are LIVE & populated!
 		midReport := runForensicInventory(t, forensicInventoryInput{
-			Label:          "tier1b_tier2_live_active_lease",
-			DBPath:         dbPath,
-			BackupPaths:    []string{vaultBackupPath, vaultRawCopyPath},
-			ArtifactDirs:   []string{artifactDir},
-			LogBytes:       recorder.snapshotLogs(),
-			HTTPTranscript: recorder.snapshotTranscripts(),
+			Label:             "tier1b_tier2_live_active_lease",
+			DBPath:            dbPath,
+			BackupPaths:       []string{vaultBackupPath, vaultRawCopyPath},
+			ArtifactDirs:      []string{artifactDir},
+			LogBytes:          recorder.snapshotLogs(),
+			HTTPTranscript:    recorder.snapshotTranscripts(),
+			UpstreamEndpoints: vaultUpstreamEndpoints,
 			ServerKeys: forensicServerKeys{
 				MasterKey:        masterKey,
 				LegacyMasterKey:  legacyMasterKey,
@@ -3676,8 +4247,8 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 		}
 
 		// 8. Clean guest reboot (srv.Close() + store.Close() + reopen SQLite + fresh NewServer)!
-		_ = srv.Close()
-		_ = store.Close()
+		closeSrv()
+		closeStore()
 
 		store2, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
 		if err != nil {
@@ -3685,12 +4256,10 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 		}
 
 		store2.nowFn = clk.Now
-
-		t.Cleanup(func() { _ = store2.Close() })
+		_ = registerCleanupCloseOnce(t, store2)
 
 		srv2, handler2 := buildVaultServer(store2, artifactDir)
-
-		t.Cleanup(func() { _ = srv2.Close() })
+		_ = registerCleanupCloseOnce(t, srv2)
 
 		// 8a. Prior RAM lease MUST be completely gone!
 		if activeAfterReboot := srv2.leases.ListOwnerLeases(tenant); len(activeAfterReboot) != 0 {
@@ -3715,13 +4284,17 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 			t.Fatalf("expected interrupted lease audit event (reason=%s calls=1), got %+v", leaseReasonBootAbort, bootEvents)
 		}
 
-		// 8c. Restricted-family marker persisted across restart -> prior broker family returns unlock_required with 0 reads!
+		// 8c. Restricted-family marker persisted across restart -> prior broker family returns unlock_required with 0 outbound calls!
 		boundAfterReboot, err := store2.IsLeaseFamilyBound(ctx, rebootFamID)
 		if err != nil || !boundAfterReboot {
 			t.Fatalf("IsLeaseFamilyBound after reboot = (%v, %v), want (true, nil)", boundAfterReboot, err)
 		}
 
-		readsBeforeCold := googleReads.Load()
+		totalVaultOutbound := func() int64 {
+			return googleTokenCalls.Load() + googleReads.Load() + sheetsWrites.Load()
+		}
+
+		outboundBeforeCold := totalVaultOutbound()
 		rebootSess2 := doRGMCPInit(ctx, t, handler2, rebootJWT)
 
 		_, postRebootRPC, _ := doRGMCPCall(ctx, handler2, rebootJWT, rebootSess2, toolNameWorkitRead, readArgs)
@@ -3729,11 +4302,12 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 			t.Fatalf("post-reboot call on bound family = %+v, want unlock_required", postRebootRPC)
 		}
 
-		if googleReads.Load() != readsBeforeCold {
-			t.Fatalf("cold guest after reboot triggered %d upstream reads, want 0", googleReads.Load()-readsBeforeCold)
+		if totalVaultOutbound() != outboundBeforeCold {
+			t.Fatalf("cold guest after reboot triggered %d outbound upstream calls, want 0", totalVaultOutbound()-outboundBeforeCold)
 		}
 
-		// 9. Restore from stale backup snapshot -> verify NO lease resumes from mcp_lease_events and NO cold access succeeds!
+		// 9. Restore from stale backup snapshot -> verify NO lease resumes from mcp_lease_events and NO cold access or outbound call succeeds!
+		outboundBeforeRestore := totalVaultOutbound()
 		restoredVaultDB := filepath.Join(workDir, "vault_restored_from_backup.db")
 		copySQLiteWithWAL(t, vaultBackupPath, restoredVaultDB)
 
@@ -3743,13 +4317,11 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 		}
 
 		stRestored.nowFn = clk.Now
-
-		t.Cleanup(func() { _ = stRestored.Close() })
+		_ = registerCleanupCloseOnce(t, stRestored)
 
 		restoredVaultArtDir := filepath.Join(workDir, "artifacts_restored_vault")
 		srvRestored, hRestored := buildVaultServer(stRestored, restoredVaultArtDir)
-
-		t.Cleanup(func() { _ = srvRestored.Close() })
+		_ = registerCleanupCloseOnce(t, srvRestored)
 
 		if len(srvRestored.leases.ListOwnerLeases(tenant)) != 0 {
 			t.Fatalf("backup restore resumed RAM leases unexpectedly")
@@ -3760,6 +4332,10 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 		_, restoredRPC, _ := doRGMCPCall(ctx, hRestored, rebootJWT, restoredSess, toolNameWorkitRead, readArgs)
 		if restoredRPC.Error == nil || !strings.Contains(restoredRPC.Error.Message, errCodeLeaseUnlockRequired) {
 			t.Fatalf("restored backup call = %+v, want unlock_required", restoredRPC)
+		}
+
+		if totalVaultOutbound() != outboundBeforeRestore {
+			t.Fatalf("stale vault backup restore triggered %d outbound upstream calls, want 0", totalVaultOutbound()-outboundBeforeRestore)
 		}
 
 		// 10. Deletion & Destructive Vault Reset -> verify headers/wraps/grants cleaned up cleanly!
@@ -3872,12 +4448,13 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 
 		// 11. Final full independent forensic inventory across live DB, backups, restored DB, logs, artifacts, and HTTP!
 		finalReport := runForensicInventory(t, forensicInventoryInput{
-			Label:          "tier1b_tier2_final_post_reboot_reset",
-			DBPath:         dbPath,
-			BackupPaths:    []string{vaultBackupPath, vaultRawCopyPath, restoredVaultDB},
-			ArtifactDirs:   []string{artifactDir, restoredVaultArtDir},
-			LogBytes:       recorder.snapshotLogs(),
-			HTTPTranscript: recorder.snapshotTranscripts(),
+			Label:             "tier1b_tier2_final_post_reboot_reset",
+			DBPath:            dbPath,
+			BackupPaths:       []string{vaultBackupPath, vaultRawCopyPath, restoredVaultDB},
+			ArtifactDirs:      []string{artifactDir, restoredVaultArtDir},
+			LogBytes:          recorder.snapshotLogs(),
+			HTTPTranscript:    recorder.snapshotTranscripts(),
+			UpstreamEndpoints: vaultUpstreamEndpoints,
 			ServerKeys: forensicServerKeys{
 				MasterKey:        masterKey,
 				LegacyMasterKey:  legacyMasterKey,
@@ -3911,5 +4488,494 @@ func TestRFCv3Phase2_CommonReleaseGate_SyntheticGrantInventoryAndColdRestart(t *
 			midReport.WrapAttackSuccesses+finalReport.WrapAttackSuccesses,
 			len(finalReport.DBAudits), len(finalReport.DBAudits[0].TableRowCounts),
 			finalReport.DBAudits[0].LeaseEventCount, len(recorder.snapshotTranscripts()), len(finalReport.Leaks))
+	})
+}
+
+type forensicFailSpy struct {
+	testing.TB
+	tmpRoot string
+	mu      sync.Mutex
+	tmpSeq  int
+	failed  bool
+	msgs    []string
+}
+
+func (s *forensicFailSpy) Helper() {}
+
+func (s *forensicFailSpy) TempDir() string {
+	s.mu.Lock()
+	s.tmpSeq++
+	dir := filepath.Join(s.tmpRoot, fmt.Sprintf("sub-%d", s.tmpSeq))
+	s.mu.Unlock()
+
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		panic(err)
+	}
+
+	return dir
+}
+
+func (s *forensicFailSpy) Errorf(format string, args ...any) {
+	s.mu.Lock()
+	s.failed = true
+	s.msgs = append(s.msgs, fmt.Sprintf(format, args...))
+	s.mu.Unlock()
+}
+
+func (s *forensicFailSpy) Fatalf(format string, args ...any) {
+	s.Errorf(format, args...)
+	runtime.Goexit()
+}
+
+func expectForensicInventoryFail(ctx context.Context, t *testing.T, label string, in forensicInventoryInput, wantSubstr string) {
+	t.Helper()
+
+	spy := &forensicFailSpy{
+		TB:      t,
+		tmpRoot: t.TempDir(),
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = runForensicInventoryWithContext(ctx, spy, in)
+	}()
+
+	<-done
+
+	spy.mu.Lock()
+	failed := spy.failed
+	joined := strings.Join(spy.msgs, "\n")
+	spy.mu.Unlock()
+
+	if !failed {
+		t.Fatalf("[%s] expected runForensicInventory to FAIL, but it passed cleanly!", label)
+	}
+
+	if wantSubstr != "" && !strings.Contains(joined, wantSubstr) {
+		t.Fatalf("[%s] runForensicInventory failed with %q, want substring %q", label, joined, wantSubstr)
+	}
+}
+
+// TestRFCv3Phase2_ReleaseGate_ForensicHarnessSelfTests provides retained paired
+// positive and negative self-tests proving runForensicInventory passes on clean
+// fixtures and deterministically FAILS on every modeled leak/unwrap/corruption gap.
+func TestRFCv3Phase2_ReleaseGate_ForensicHarnessSelfTests(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	const (
+		googleCanaryRT = "CANARY_SELFTEST_GOOGLE_RT_01"
+		googleCanaryAT = "CANARY_SELFTEST_GOOGLE_AT_01"
+		m365CanaryRT   = "CANARY_SELFTEST_M365_RT_01"
+		m365CanaryAT   = "CANARY_SELFTEST_M365_AT_01"
+		googleTokenURL = "https://oauth2.google.test/google/token"
+		googleAPIURL   = "https://gmail.google.test/gmail/v1/users/me/messages"
+		m365TokenURL   = "https://login.m365.test/common/oauth2/v2.0/token"
+		m365APIURL     = "https://graph.m365.test/v1.0/me/messages"
+		resourceURL    = "https://workit.example.test"
+		issuer         = "https://id.example.test"
+		subject        = "rg-selftest-user-1"
+		envName        = "staging"
+	)
+
+	masterKey := testFixedBytes(0xd1, masterKeyLen)
+	legacyMasterKey := testFixedBytes(0xd2, masterKeyLen)
+	brokerPriv := ed25519.NewKeyFromSeed(testFixedBytes(0xd3, ed25519.SeedSize))
+	guestPriv := ed25519.NewKeyFromSeed(testFixedBytes(0xd4, ed25519.SeedSize))
+	guestPub := guestPriv.Public().(ed25519.PublicKey)
+	guestID := []byte("guest-selftest-v1")
+
+	clientSeed := bytes.Repeat([]byte{0x3e, 0xe3, 0x1d, 0xd1}, 8)
+
+	_, clientPub, err := grantseal.DeriveKeyPair(clientSeed)
+	if err != nil {
+		t.Fatalf("DeriveKeyPair(clientSeed): %v", err)
+	}
+
+	sealTier1ABlob := func(ownerPub grantseal.PublicKey, rt string) []byte {
+		t.Helper()
+
+		binding := grantseal.GrantBinding{
+			Environment:        envName,
+			ResourceURL:        resourceURL,
+			Issuer:             issuer,
+			Subject:            subject,
+			Mode:               grantseal.ModeClient,
+			GrantID:            testFixedBytes(0x71, grantIDLen),
+			Generation:         1,
+			Provider:           string(ProviderGoogle),
+			Account:            "selftest@example.test",
+			RequestedScopes:    []string{"https://www.googleapis.com/auth/gmail.readonly"},
+			ConfirmedScopes:    []string{"https://www.googleapis.com/auth/gmail.readonly"},
+			OwnerPublicKeyHash: ownerPub.Digest(),
+			IssuedAt:           uint64(now.Unix()),
+			ExpiresAt:          uint64(now.Add(24 * time.Hour).Unix()),
+		}
+
+		blob, _, sealErr := grantseal.SealGrant(ownerPub, binding, []byte(rt))
+		if sealErr != nil {
+			t.Fatalf("SealGrant: %v", sealErr)
+		}
+
+		return blob
+	}
+
+	cleanClientBlob := sealTier1ABlob(clientPub, googleCanaryRT)
+
+	makeCleanFixture := func(t *testing.T) (forensicInventoryInput, *forensicRecorder, string, string) {
+		t.Helper()
+
+		rec := newForensicRecorder(t)
+		workDir := t.TempDir()
+		dbPath := filepath.Join(workDir, "selftest.db")
+
+		artDir := filepath.Join(workDir, "artifacts")
+		if mkErr := os.MkdirAll(artDir, 0o700); mkErr != nil {
+			t.Fatalf("MkdirAll(artDir): %v", mkErr)
+		}
+
+		st, stErr := NewSQLiteTokenStore(ctx, dbPath, masterKey)
+		if stErr != nil {
+			t.Fatalf("NewSQLiteTokenStore: %v", stErr)
+		}
+
+		closeSt := registerCleanupCloseOnce(t, st)
+		if saveErr := st.saveOAuthClient(ctx, registeredClient{
+			ClientID:     "rg-selftest-oauth-client",
+			ClientName:   "selftest",
+			RedirectURIs: []string{"http://127.0.0.1:49199/cb"},
+		}, now); saveErr != nil {
+			t.Fatalf("saveOAuthClient: %v", saveErr)
+		}
+
+		closeSt()
+
+		// Clean HTTP exchanges on exact provider endpoints.
+		cleanTranscript := []capturedForensicHTTP{
+			{
+				Leg:        rgLegServerUpstream,
+				Method:     http.MethodPost,
+				URL:        googleTokenURL,
+				Path:       "/google/token",
+				ReqHeaders: http.Header{"Content-Type": {"application/x-www-form-urlencoded"}},
+				ReqBody:    []byte("grant_type=refresh_token&refresh_token=" + url.QueryEscape(googleCanaryRT)),
+				RespStatus: http.StatusOK,
+				RespBody:   []byte(fmt.Sprintf(`{"access_token":%q,"refresh_token":%q,"token_type":"Bearer"}`, googleCanaryAT, googleCanaryRT)),
+			},
+			{
+				Leg:        rgLegServerUpstream,
+				Method:     http.MethodGet,
+				URL:        googleAPIURL,
+				Path:       "/gmail/v1/users/me/messages",
+				ReqHeaders: http.Header{"Authorization": {"Bearer " + googleCanaryAT}},
+				RespStatus: http.StatusOK,
+				RespBody:   []byte(`{"messages":[{"id":"ok"}]}`),
+			},
+			{
+				Leg:        rgLegServerUpstream,
+				Method:     http.MethodPost,
+				URL:        m365TokenURL,
+				Path:       "/common/oauth2/v2.0/token",
+				ReqHeaders: http.Header{"Content-Type": {"application/x-www-form-urlencoded"}},
+				ReqBody:    []byte("grant_type=refresh_token&refresh_token=" + url.QueryEscape(m365CanaryRT)),
+				RespStatus: http.StatusOK,
+				RespBody:   []byte(fmt.Sprintf(`{"access_token":%q,"refresh_token":%q,"token_type":"Bearer"}`, m365CanaryAT, m365CanaryRT)),
+			},
+			{
+				Leg:        rgLegServerUpstream,
+				Method:     http.MethodGet,
+				URL:        m365APIURL,
+				Path:       "/v1.0/me/messages",
+				ReqHeaders: http.Header{"Authorization": {"Bearer " + m365CanaryAT}},
+				RespStatus: http.StatusOK,
+				RespBody:   []byte(`{"value":[{"id":"ok"}]}`),
+			},
+		}
+
+		in := forensicInventoryInput{
+			Label:          "selftest_clean",
+			DBPath:         dbPath,
+			ArtifactDirs:   []string{artDir},
+			LogBytes:       rec.snapshotLogs(),
+			HTTPTranscript: cleanTranscript,
+			UpstreamEndpoints: []forensicUpstreamEndpoint{
+				{
+					Provider:       ProviderGoogle,
+					TokenURL:       googleTokenURL,
+					APIURLPrefixes: []string{"https://gmail.google.test/gmail/"},
+				},
+				{
+					Provider:       ProviderM365,
+					TokenURL:       m365TokenURL,
+					APIURLPrefixes: []string{"https://graph.m365.test/v1.0/me"},
+				},
+			},
+			ServerKeys: forensicServerKeys{
+				MasterKey:        masterKey,
+				LegacyMasterKey:  legacyMasterKey,
+				BrokerSigningKey: brokerPriv,
+				GuestSignerPriv:  guestPriv,
+				GuestSignerPub:   guestPub,
+				GuestSignerID:    guestID,
+			},
+			Canaries: []forensicCanarySpec{
+				{Name: "SelfTestGoogleRT", Provider: ProviderGoogle, Raw: []byte(googleCanaryRT), AllowUpstreamTokenPath: true},
+				{Name: "SelfTestGoogleAT", Provider: ProviderGoogle, Raw: []byte(googleCanaryAT), AllowUpstreamAPI: true},
+				{Name: "SelfTestM365RT", Provider: ProviderM365, Raw: []byte(m365CanaryRT), AllowUpstreamTokenPath: true},
+				{Name: "SelfTestM365AT", Provider: ProviderM365, Raw: []byte(m365CanaryAT), AllowUpstreamAPI: true},
+				{Name: "SelfTestClientXWingSeed", Raw: clientSeed},
+			},
+			ExtraSealedBlobs: [][]byte{cleanClientBlob},
+		}
+
+		return in, rec, dbPath, artDir
+	}
+
+	t.Run("PositiveControl_CleanFixturePasses", func(t *testing.T) {
+		in, _, _, _ := makeCleanFixture(t)
+
+		// Verify GuestSignerPriv.Seed() genuinely sits deep in the candidate pool (> index 100).
+		cands := collectServerCandidateKeys(t, in.ServerKeys, nil, nil, in.LogBytes, in.HTTPTranscript)
+		guestSeedIdx := -1
+
+		for i, c := range cands {
+			if bytes.Equal(c, guestPriv.Seed()) {
+				guestSeedIdx = i
+				break
+			}
+		}
+
+		if guestSeedIdx <= 100 {
+			t.Fatalf("expected GuestSignerPriv.Seed() at candidate index > 100, got %d (total=%d)", guestSeedIdx, len(cands))
+		}
+
+		report := runForensicInventory(t, in)
+		if report.TotalWrapAttackAttempts < 2*len(cands) || report.WrapAttackSuccesses != 0 || len(report.Leaks) != 0 {
+			t.Fatalf("unexpected positive control report: attempts=%d cands=%d successes=%d leaks=%d",
+				report.TotalWrapAttackAttempts, len(cands), report.WrapAttackSuccesses, len(report.Leaks))
+		}
+	})
+
+	t.Run("Negative1_Tier1AGrantSealedToDeepGuestSignerSeed", func(t *testing.T) {
+		in, _, _, _ := makeCleanFixture(t)
+		in.Label = "neg1_guest_signer_seed_unwrap"
+
+		_, guestXWingPub, dErr := grantseal.DeriveKeyPair(guestPriv.Seed())
+		if dErr != nil {
+			t.Fatalf("DeriveKeyPair(guestPriv.Seed): %v", dErr)
+		}
+
+		in.ExtraSealedBlobs = [][]byte{sealTier1ABlob(guestXWingPub, googleCanaryRT)}
+		expectForensicInventoryFail(ctx, t, in.Label, in, "opened sealed grant blob W via X-Wing")
+	})
+
+	t.Run("Negative2_Tier1AClientSeedWrittenToArtifactDir", func(t *testing.T) {
+		// 2a: Raw 32-byte client seed written to artifact directory (trips BOTH canary scan AND X-Wing unwrap pool).
+		inRaw, _, _, artDirRaw := makeCleanFixture(t)
+		inRaw.Label = "neg2a_artifact_seed_raw"
+
+		if wErr := os.WriteFile(filepath.Join(artDirRaw, "leaked_seed.bin"), clientSeed, 0o600); wErr != nil {
+			t.Fatalf("write raw seed artifact: %v", wErr)
+		}
+
+		// First prove X-Wing unwrap pool alone catches it even if Canaries were empty!
+		inUnwrapOnly := inRaw
+		inUnwrapOnly.Canaries = nil
+		expectForensicInventoryFail(ctx, t, "neg2a_unwrap_pool_only", inUnwrapOnly, "opened sealed grant blob W via X-Wing")
+
+		// And prove multi-encoding byte scan catches it even without ExtraSealedBlobs!
+		inScanOnly := inRaw
+		inScanOnly.ExtraSealedBlobs = nil
+		expectForensicInventoryFail(ctx, t, "neg2a_byte_scan_only", inScanOnly, "SelfTestClientXWingSeed")
+
+		// 2b: Base64url-encoded client seed written to artifact directory.
+		inB64, _, _, artDirB64 := makeCleanFixture(t)
+		inB64.Label = "neg2b_artifact_seed_b64url"
+
+		if wErr := os.WriteFile(
+			filepath.Join(artDirB64, "leaked_seed.json"),
+			[]byte(fmt.Sprintf(`{"seed":%q}`, base64.RawURLEncoding.EncodeToString(clientSeed))),
+			0o600,
+		); wErr != nil {
+			t.Fatalf("write b64url seed artifact: %v", wErr)
+		}
+
+		inB64UnwrapOnly := inB64
+		inB64UnwrapOnly.Canaries = nil
+		expectForensicInventoryFail(ctx, t, "neg2b_unwrap_pool_only", inB64UnwrapOnly, "opened sealed grant blob W via X-Wing")
+	})
+
+	t.Run("Negative3_CanaryRefreshTokenEmittedViaDefaultSlogError", func(t *testing.T) {
+		in, rec, _, _ := makeCleanFixture(t)
+		in.Label = "neg3_default_slog_error"
+
+		slog.Error("simulated application error leaking secret", "refresh_token", googleCanaryRT)
+		in.LogBytes = rec.snapshotLogs()
+
+		expectForensicInventoryFail(ctx, t, in.Label, in, "slog_json")
+	})
+
+	t.Run("Negative4_CanaryRefreshTokenInUnexpectedHeaderOrWrongProvider", func(t *testing.T) {
+		// 4a: Google RT leaked in unexpected HTTP request header on Google's token endpoint.
+		inHdr, _, _, _ := makeCleanFixture(t)
+		inHdr.Label = "neg4a_req_header_on_token_endpoint"
+		inHdr.HTTPTranscript = append(inHdr.HTTPTranscript, capturedForensicHTTP{
+			Leg:        rgLegServerUpstream,
+			Method:     http.MethodPost,
+			URL:        googleTokenURL,
+			Path:       "/google/token",
+			ReqHeaders: http.Header{"X-Debug-Leak": {googleCanaryRT}},
+			ReqBody:    []byte("grant_type=refresh_token&refresh_token=" + url.QueryEscape(googleCanaryRT)),
+			RespStatus: http.StatusOK,
+			RespBody:   []byte(fmt.Sprintf(`{"access_token":%q}`, googleCanaryAT)),
+		})
+		expectForensicInventoryFail(ctx, t, inHdr.Label, inHdr, "req_header:X-Debug-Leak")
+
+		// 4b: Google RT sent to M365's token endpoint (wrong provider!).
+		inWrongProv, _, _, _ := makeCleanFixture(t)
+		inWrongProv.Label = "neg4b_wrong_provider_token_endpoint"
+		inWrongProv.HTTPTranscript = append(inWrongProv.HTTPTranscript, capturedForensicHTTP{
+			Leg:        rgLegServerUpstream,
+			Method:     http.MethodPost,
+			URL:        m365TokenURL,
+			Path:       "/common/oauth2/v2.0/token",
+			ReqHeaders: http.Header{"Content-Type": {"application/x-www-form-urlencoded"}},
+			ReqBody:    []byte("grant_type=refresh_token&refresh_token=" + url.QueryEscape(googleCanaryRT)),
+			RespStatus: http.StatusBadRequest,
+			RespBody:   []byte(`{"error":"invalid_grant"}`),
+		})
+		expectForensicInventoryFail(ctx, t, inWrongProv.Label, inWrongProv, "form_refresh_token")
+
+		// 4c: Google RT placed in unexpected form field on Google's token endpoint.
+		inBadField, _, _, _ := makeCleanFixture(t)
+		inBadField.Label = "neg4c_unexpected_form_field"
+		inBadField.HTTPTranscript = append(inBadField.HTTPTranscript, capturedForensicHTTP{
+			Leg:        rgLegServerUpstream,
+			Method:     http.MethodPost,
+			URL:        googleTokenURL,
+			Path:       "/google/token",
+			ReqHeaders: http.Header{"Content-Type": {"application/x-www-form-urlencoded"}},
+			ReqBody:    []byte("grant_type=refresh_token&extra_leak=" + url.QueryEscape(googleCanaryRT)),
+			RespStatus: http.StatusOK,
+			RespBody:   []byte(fmt.Sprintf(`{"access_token":%q}`, googleCanaryAT)),
+		})
+		expectForensicInventoryFail(ctx, t, inBadField.Label, inBadField, "form_field")
+
+		// 4d: Google RT placed in unexpected JSON field in token response body.
+		inBadRespJSON, _, _, _ := makeCleanFixture(t)
+		inBadRespJSON.Label = "neg4d_unexpected_resp_json_field"
+		inBadRespJSON.HTTPTranscript = append(inBadRespJSON.HTTPTranscript, capturedForensicHTTP{
+			Leg:        rgLegServerUpstream,
+			Method:     http.MethodPost,
+			URL:        googleTokenURL,
+			Path:       "/google/token",
+			ReqBody:    []byte("grant_type=authorization_code&code=ok"),
+			RespStatus: http.StatusOK,
+			RespBody:   []byte(fmt.Sprintf(`{"access_token":%q,"debug_leak":%q}`, googleCanaryAT, googleCanaryRT)),
+		})
+		expectForensicInventoryFail(ctx, t, inBadRespJSON.Label, inBadRespJSON, "json_field:debug_leak")
+
+		// 4e: Google RT sent in Authorization header on Google API endpoint.
+		inRTOnAPI, _, _, _ := makeCleanFixture(t)
+		inRTOnAPI.Label = "neg4e_rt_on_api_header"
+		inRTOnAPI.HTTPTranscript = append(inRTOnAPI.HTTPTranscript, capturedForensicHTTP{
+			Leg:        rgLegServerUpstream,
+			Method:     http.MethodGet,
+			URL:        googleAPIURL,
+			Path:       "/gmail/v1/users/me/messages",
+			ReqHeaders: http.Header{"Authorization": {"Bearer " + googleCanaryRT}},
+			RespStatus: http.StatusUnauthorized,
+			RespBody:   []byte(`{"error":"unauthorized"}`),
+		})
+		expectForensicInventoryFail(ctx, t, inRTOnAPI.Label, inRTOnAPI, "req_header:Authorization")
+	})
+
+	t.Run("Negative5_CorruptedOAuthRowFailsAudit", func(t *testing.T) {
+		in, _, dbPath, _ := makeCleanFixture(t)
+		in.Label = "neg5_corrupted_oauth_ciphertext"
+
+		db, openErr := sql.Open("sqlite", withSQLiteForeignKeysDSN(dbPath))
+		if openErr != nil {
+			t.Fatalf("sql.Open: %v", openErr)
+		}
+
+		closeDB := registerCleanupCloseOnce(t, db)
+		if _, execErr := db.ExecContext(ctx, `UPDATE mcp_oauth_clients SET ciphertext = X'deadbeefcafebabe' WHERE client_id = 'rg-selftest-oauth-client'`); execErr != nil {
+			t.Fatalf("corrupt mcp_oauth_clients ciphertext: %v", execErr)
+		}
+
+		closeDB()
+
+		expectForensicInventoryFail(ctx, t, in.Label, in, "active decrypt mcp_oauth_clients")
+	})
+
+	t.Run("Negative6_MissingVaultContextVFailsAudit", func(t *testing.T) {
+		in, _, dbPath, _ := makeCleanFixture(t)
+		in.Label = "neg6_missing_vault_context_v"
+
+		st, stErr := NewSQLiteTokenStore(ctx, dbPath, masterKey)
+		if stErr != nil {
+			t.Fatalf("reopen store: %v", stErr)
+		}
+
+		closeSt := registerCleanupCloseOnce(t, st)
+		vaultID := testFixedBytes(0x61, vaultIDLen)
+		seed := testFixedBytes(0x62, grantseal.SeedSize)
+
+		_, xPub, dErr := grantseal.DeriveKeyPair(seed)
+		if dErr != nil {
+			t.Fatalf("DeriveKeyPair: %v", dErr)
+		}
+
+		vmk := testFixedBytes(0x63, 32)
+		prfSecret := testFixedBytes(0x64, 32)
+		recRaw := testFixedBytes(0x65, 32)
+		prfInput := testFixedBytes(0x66, vaultPRFInputLen)
+		pkSalt := testFixedBytes(0x67, vaultSaltLen)
+		recSalt := testFixedBytes(0x68, vaultSaltLen)
+		seedSalt := testFixedBytes(0x69, vaultSaltLen)
+		credIDRaw := testFixedBytes(0x6a, 16)
+		recSlotID := testFixedBytes(0x6b, 16)
+
+		vBytes := testBuildVaultContextV(t, envName, resourceURL, issuer, subject, defaultVaultRPID, vaultID, 1, xPub.Bytes())
+
+		if _, cErr := st.CreateVault(
+			ctx,
+			TenantKey{Issuer: issuer, Subject: subject},
+			VaultRecord{
+				VaultID:     vaultID,
+				Epoch:       1,
+				Revision:    1,
+				RecipientPK: xPub.Bytes(),
+				SeedSalt:    seedSalt,
+				WrappedSeed: testWrapVaultSeed(t, vBytes, seedSalt, vmk, seed),
+			},
+			VaultSlot{
+				VaultID:    vaultID,
+				Kind:       VaultSlotPasskey,
+				SlotID:     credIDRaw,
+				Epoch:      1,
+				PRFInput:   prfInput,
+				Salt:       pkSalt,
+				WrappedVMK: testWrapVaultVMK(t, vBytes, VaultSlotPasskey, credIDRaw, prfInput, pkSalt, prfSecret, vmk),
+			},
+			VaultSlot{
+				VaultID:    vaultID,
+				Kind:       VaultSlotRecovery,
+				SlotID:     recSlotID,
+				Epoch:      1,
+				Salt:       recSalt,
+				WrappedVMK: testWrapVaultVMK(t, vBytes, VaultSlotRecovery, recSlotID, nil, recSalt, recRaw, vmk),
+			},
+		); cErr != nil {
+			t.Fatalf("CreateVault: %v", cErr)
+		}
+
+		closeSt()
+
+		// Deliberately omit VaultContexts so exact vault context V lookup fails closed!
+		in.ServerKeys.VaultContexts = nil
+		expectForensicInventoryFail(ctx, t, in.Label, in, "missing exact vault context V")
 	})
 }

@@ -41,13 +41,17 @@ var (
 )
 
 type capturedBrowserHTTP struct {
-	Method   string
-	Path     string
-	Status   int
-	Origins  []string
-	Referer  string
-	Body     string
-	RespBody string
+	Method      string
+	Path        string
+	RawQuery    string
+	RequestURI  string
+	Status      int
+	Origins     []string
+	Referer     string
+	ReqHeaders  http.Header
+	RespHeaders http.Header
+	Body        string
+	RespBody    string
 }
 
 type statusCaptureWriter struct {
@@ -260,10 +264,21 @@ func (c *minimalLoopbackWS) ReadText(deadline time.Time) ([]byte, error) {
 	}
 }
 
+type cdpConsoleError struct {
+	Kind      string
+	Source    string
+	Level     string
+	Text      string
+	URL       string
+	PostLogin bool
+	Raw       string
+}
+
 type cdpTestSession struct {
 	ws          *minimalLoopbackWS
 	nextID      int
-	consoleErrs []string
+	postLogin   bool
+	consoleErrs []cdpConsoleError
 	cspErrs     []string
 }
 
@@ -325,13 +340,22 @@ func (s *cdpTestSession) call(method string, params map[string]any) (json.RawMes
 func (s *cdpTestSession) recordEvent(method string, params json.RawMessage) {
 	switch method {
 	case "Runtime.exceptionThrown":
-		s.consoleErrs = append(s.consoleErrs, string(params))
+		s.consoleErrs = append(s.consoleErrs, cdpConsoleError{
+			Kind:      method,
+			PostLogin: s.postLogin,
+			Raw:       string(params),
+		})
 	case "Runtime.consoleAPICalled":
 		var ev struct {
 			Type string `json:"type"`
 		}
 		if json.Unmarshal(params, &ev) == nil && ev.Type == "error" {
-			s.consoleErrs = append(s.consoleErrs, string(params))
+			s.consoleErrs = append(s.consoleErrs, cdpConsoleError{
+				Kind:      method,
+				Level:     ev.Type,
+				PostLogin: s.postLogin,
+				Raw:       string(params),
+			})
 		}
 	case "Log.entryAdded":
 		var ev struct {
@@ -339,15 +363,63 @@ func (s *cdpTestSession) recordEvent(method string, params json.RawMessage) {
 				Source string `json:"source"`
 				Level  string `json:"level"`
 				Text   string `json:"text"`
+				URL    string `json:"url"`
 			} `json:"entry"`
 		}
 		if json.Unmarshal(params, &ev) == nil {
 			if strings.Contains(strings.ToLower(ev.Entry.Text), "content security policy") || ev.Entry.Source == "security" {
 				s.cspErrs = append(s.cspErrs, ev.Entry.Text)
 			} else if ev.Entry.Level == "error" {
-				s.consoleErrs = append(s.consoleErrs, ev.Entry.Text)
+				s.consoleErrs = append(s.consoleErrs, cdpConsoleError{
+					Kind:      method,
+					Source:    ev.Entry.Source,
+					Level:     ev.Entry.Level,
+					Text:      ev.Entry.Text,
+					URL:       ev.Entry.URL,
+					PostLogin: s.postLogin,
+					Raw:       string(params),
+				})
 			}
 		}
+	}
+}
+
+func assertNoUnexpectedChromeConsoleErrors(t *testing.T, cdp *cdpTestSession, resourceURL string) {
+	t.Helper()
+
+	wantProbeURL := resourceURL + "/vault/v1/session"
+	var unexpected []cdpConsoleError
+
+	for _, entry := range cdp.consoleErrs {
+		isExpectedPreLoginProbe401 := !entry.PostLogin &&
+			entry.Kind == "Log.entryAdded" &&
+			entry.Source == "network" &&
+			entry.Level == "error" &&
+			entry.URL == wantProbeURL &&
+			strings.Contains(entry.Text, "401")
+		if isExpectedPreLoginProbe401 {
+			continue
+		}
+
+		unexpected = append(unexpected, entry)
+	}
+
+	if len(unexpected) > 0 {
+		t.Fatalf("unexpected Chrome console/JS errors (only pre-login 401 on %s is permitted): %+v", wantProbeURL, unexpected)
+	}
+}
+
+func assertZeroWebStorage(t *testing.T, cdp *cdpTestSession, phase string) {
+	t.Helper()
+
+	var storageState struct {
+		LocalLen   int `json:"localLen"`
+		SessionLen int `json:"sessionLen"`
+	}
+	cdp.evalJSON(t, `({ localLen: window.localStorage.length, sessionLen: window.sessionStorage.length })`, &storageState)
+
+	if storageState.LocalLen != 0 || storageState.SessionLen != 0 {
+		t.Fatalf("[%s] expected zero web storage, got %+v", phase, storageState)
 	}
 }
 
@@ -539,12 +611,17 @@ func TestVaultBrowserE2E_RealHeadlessChromeLoopback(t *testing.T) {
 		capMu.Lock()
 
 		capturedReqs = append(capturedReqs, capturedBrowserHTTP{
-			Method:  r.Method,
-			Path:    r.URL.Path,
-			Status:  cw.status,
-			Origins: append([]string(nil), r.Header.Values("Origin")...),
-			Referer: r.Header.Get("Referer"),
-			Body:    string(bodyCopy),
+			Method:      r.Method,
+			Path:        r.URL.Path,
+			RawQuery:    r.URL.RawQuery,
+			RequestURI:  r.URL.RequestURI(),
+			Status:      cw.status,
+			Origins:     append([]string(nil), r.Header.Values("Origin")...),
+			Referer:     r.Header.Get("Referer"),
+			ReqHeaders:  r.Header.Clone(),
+			RespHeaders: cw.Header().Clone(),
+			Body:        string(bodyCopy),
+			RespBody:    cw.respBuf.String(),
 		})
 		capMu.Unlock()
 	})
@@ -770,9 +847,9 @@ func TestVaultBrowserE2E_RealHeadlessChromeLoopback(t *testing.T) {
 		t.Fatalf("Network.setCookie: %v", err)
 	}
 
-	// Clear expected pre-login 401 session-check log before entering the authenticated vault session;
-	// keep cspErrs accumulated across the entire run.
-	cdp.consoleErrs = nil
+	// Preserve ALL console errors from initial page load; only the exact pre-login 401
+	// session probe on /vault/v1/session is permitted by assertNoUnexpectedChromeConsoleErrors.
+	cdp.postLogin = true
 
 	if _, err = cdp.call("Page.reload", map[string]any{"ignoreCache": true}); err != nil {
 		t.Fatalf("Page.reload: %v", err)
@@ -893,6 +970,7 @@ func TestVaultBrowserE2E_RealHeadlessChromeLoopback(t *testing.T) {
 	cdp.evalJSON(t, `(() => { document.getElementById("vault-ack-grant-btn").click(); return true; })()`, nil)
 	waitForText("vault-status", "Grant acknowledged (gen 1)")
 	waitForText("vault-grants-list", "current, gen 1, rev 2")
+	assertZeroWebStorage(t, cdp, "post-grant-enroll")
 
 	// Interactive compiled read #1 via real Chrome UI (triggers Tier 1B rotation gen 1 -> gen 2, rev 2 -> rev 4)!
 	cdp.evalJSON(t, `(() => {
@@ -949,9 +1027,7 @@ func TestVaultBrowserE2E_RealHeadlessChromeLoopback(t *testing.T) {
 		t.Fatalf("unexpected Chrome CSP violations: %v", cdp.cspErrs)
 	}
 
-	if len(cdp.consoleErrs) > 0 {
-		t.Fatalf("unexpected Chrome console/JS errors: %v", cdp.consoleErrs)
-	}
+	assertNoUnexpectedChromeConsoleErrors(t, cdp, resourceURL)
 
 	// Verify REAL Chrome HTTP headers & zero secret leakage across ALL captured server requests!
 	capMu.Lock()
@@ -1127,6 +1203,7 @@ func TestVaultDelegatedLeasesAndSingleWrite_RealHeadlessChromeLoopback(t *testin
 
 	ctx := t.Context()
 	startTime := time.Now()
+	slogRecorder := newForensicRecorder(t)
 
 	const (
 		chromeVaultGoogleRT   = "CANARY_CHROME_VAULT_GOOGLE_RT_01"
@@ -1152,6 +1229,8 @@ func TestVaultDelegatedLeasesAndSingleWrite_RealHeadlessChromeLoopback(t *testin
 		sheetsMu         sync.Mutex
 		lastSheetsMethod string
 		lastSheetsURL    string
+		lastSheetsPath   string
+		lastSheetsQuery  string
 		lastSheetsAuth   string
 		lastSheetsBody   string
 	)
@@ -1217,6 +1296,8 @@ func TestVaultDelegatedLeasesAndSingleWrite_RealHeadlessChromeLoopback(t *testin
 		sheetsMu.Lock()
 		lastSheetsMethod = req.Method
 		lastSheetsURL = req.URL.String()
+		lastSheetsPath = req.URL.Path
+		lastSheetsQuery = req.URL.RawQuery
 		lastSheetsAuth = req.Header.Get("Authorization")
 		lastSheetsBody = string(bodyBytes)
 		sheetsMu.Unlock()
@@ -1297,7 +1378,10 @@ func TestVaultDelegatedLeasesAndSingleWrite_RealHeadlessChromeLoopback(t *testin
 		t.Fatal(err)
 	}
 
+	closeStore := registerCleanupCloseOnce(t, store)
+
 	srv := buildServer(store)
+	closeSrv := registerCleanupCloseOnce(t, srv)
 
 	var activeSrv atomic.Pointer[Server]
 	activeSrv.Store(srv)
@@ -1320,13 +1404,17 @@ func TestVaultDelegatedLeasesAndSingleWrite_RealHeadlessChromeLoopback(t *testin
 		capMu.Lock()
 
 		capturedReqs = append(capturedReqs, capturedBrowserHTTP{
-			Method:   r.Method,
-			Path:     r.URL.Path,
-			Status:   cw.status,
-			Origins:  append([]string(nil), r.Header.Values("Origin")...),
-			Referer:  r.Header.Get("Referer"),
-			Body:     string(bodyCopy),
-			RespBody: cw.respBuf.String(),
+			Method:      r.Method,
+			Path:        r.URL.Path,
+			RawQuery:    r.URL.RawQuery,
+			RequestURI:  r.URL.RequestURI(),
+			Status:      cw.status,
+			Origins:     append([]string(nil), r.Header.Values("Origin")...),
+			Referer:     r.Header.Get("Referer"),
+			ReqHeaders:  r.Header.Clone(),
+			RespHeaders: cw.Header().Clone(),
+			Body:        string(bodyCopy),
+			RespBody:    cw.respBuf.String(),
 		})
 		capMu.Unlock()
 	})
@@ -1425,8 +1513,9 @@ func TestVaultDelegatedLeasesAndSingleWrite_RealHeadlessChromeLoopback(t *testin
 		t.Fatalf("Network.setCookie: %v", err)
 	}
 
-	// Clear expected pre-login 401 session-check error; preserve all CSP events across the entire run.
-	cdp.consoleErrs = nil
+	// Preserve ALL console errors from initial page load; only the exact pre-login 401
+	// session probe on /vault/v1/session is permitted by assertNoUnexpectedChromeConsoleErrors.
+	cdp.postLogin = true
 
 	if _, err = cdp.call("Page.reload", map[string]any{"ignoreCache": true}); err != nil {
 		t.Fatalf("Page.reload: %v", err)
@@ -1495,6 +1584,7 @@ func TestVaultDelegatedLeasesAndSingleWrite_RealHeadlessChromeLoopback(t *testin
 		return true;
 	})()`, generatedCode), nil)
 	waitForText("vault-status", "Vault created and unlocked")
+	assertZeroWebStorage(t, cdp, "post-vault-create")
 
 	// Start Google vault grant with Gmail read + Sheets write scopes via real same-origin Chrome WebAuthn UV ceremony!
 	var googleAuthURL string
@@ -1569,6 +1659,7 @@ func TestVaultDelegatedLeasesAndSingleWrite_RealHeadlessChromeLoopback(t *testin
 	cdp.evalJSON(t, `(() => { document.getElementById("vault-ack-grant-btn").click(); return true; })()`, nil)
 	waitForText("vault-status", "Grant acknowledged (gen 1)")
 	waitForText("vault-grants-list", "current, gen 1, rev 2")
+	assertZeroWebStorage(t, cdp, "post-grant-enroll")
 
 	// Helper to issue a broker OAuth session via the REAL loopback MCP AS /oauth/* endpoints!
 	loopbackHTTP := &http.Client{
@@ -1848,6 +1939,7 @@ func TestVaultDelegatedLeasesAndSingleWrite_RealHeadlessChromeLoopback(t *testin
 	})()`, nil)
 	waitForText("vault-status", "Delegated lease approved and active in RAM")
 	waitForText("lease-active-list", chromeGoogleAccount)
+	assertZeroWebStorage(t, cdp, "post-read-lease-approve")
 
 	// Call workit_read (gmail.users.messages.list) via MCP JSON-RPC using the broker bearer token!
 	roSessID := loopbackMCPInit(roBrokerJWT)
@@ -1958,6 +2050,118 @@ func TestVaultDelegatedLeasesAndSingleWrite_RealHeadlessChromeLoopback(t *testin
 		}
 	}
 
+	// Verify rendered visibility of #lease-proposal-summary + every ancestor up to document.body,
+	// locate the exact DOM Text node containing the trailing sentinel past byte 3,000, scroll it into
+	// view, and prove non-zero rendered Range client rects & innerText visibility BEFORE clicking Approve!
+	var renderAudit struct {
+		AncestorsChecked     int      `json:"ancestorsChecked"`
+		InvisibleAncestors   []string `json:"invisibleAncestors"`
+		InnerTextHasSentinel bool     `json:"innerTextHasSentinel"`
+		InnerTextHasBody     bool     `json:"innerTextHasBody"`
+		FontSizePx           float64  `json:"fontSizePx"`
+		TextNodeFound        bool     `json:"textNodeFound"`
+		SentinelOffsetInText int      `json:"sentinelOffsetInText"`
+		RangeRectCount       int      `json:"rangeRectCount"`
+		RangeWidth           float64  `json:"rangeWidth"`
+		RangeHeight          float64  `json:"rangeHeight"`
+		HasPositiveRangeRect bool     `json:"hasPositiveRangeRect"`
+	}
+	cdp.evalJSON(t, fmt.Sprintf(`(() => {
+		const el = document.getElementById("lease-proposal-summary");
+		if (!el) throw new Error("#lease-proposal-summary missing");
+		const sentinel = %q;
+		const canonicalBody = %q;
+
+		const invisibleAncestors = [];
+		let ancestorsChecked = 0;
+		let cur = el;
+		while (cur) {
+			ancestorsChecked += 1;
+			const cs = window.getComputedStyle(cur);
+			const rect = cur.getBoundingClientRect();
+			const rects = cur.getClientRects();
+			const opacity = parseFloat(cs.opacity);
+			const fontSize = parseFloat(cs.fontSize);
+			if (cs.display === "none" || cs.visibility !== "visible" || !(opacity > 0) ||
+				rects.length === 0 || !(rect.width > 0 && rect.height > 0) || !(fontSize > 0)) {
+				invisibleAncestors.push(
+					cur.tagName + (cur.id ? "#" + cur.id : "") +
+					": display=" + cs.display + " visibility=" + cs.visibility +
+					" opacity=" + cs.opacity + " rects=" + rects.length +
+					" box=" + rect.width + "x" + rect.height + " font=" + cs.fontSize
+				);
+			}
+			if (cur === document.body) break;
+			cur = cur.parentElement;
+		}
+
+		const elStyle = window.getComputedStyle(el);
+		const innerText = el.innerText || "";
+		const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+		let foundNode = null;
+		let foundOffset = -1;
+		while (walker.nextNode()) {
+			const tn = walker.currentNode;
+			const val = tn.nodeValue || "";
+			const idx = val.indexOf(sentinel);
+			if (idx >= 0) {
+				foundNode = tn;
+				foundOffset = idx;
+				break;
+			}
+		}
+
+		let rangeRectCount = 0;
+		let rangeWidth = 0;
+		let rangeHeight = 0;
+		let hasPositiveRangeRect = false;
+		if (foundNode) {
+			const targetEl = foundNode.parentElement || el;
+			targetEl.scrollIntoView({ block: "center" });
+			const range = document.createRange();
+			range.setStart(foundNode, foundOffset);
+			range.setEnd(foundNode, foundOffset + sentinel.length);
+			const rRects = Array.from(range.getClientRects());
+			rangeRectCount = rRects.length;
+			for (const r of rRects) {
+				if (r.width > 0 && r.height > 0) {
+					hasPositiveRangeRect = true;
+				}
+			}
+			const rBox = range.getBoundingClientRect();
+			rangeWidth = rBox.width;
+			rangeHeight = rBox.height;
+		}
+
+		return {
+			ancestorsChecked,
+			invisibleAncestors,
+			innerTextHasSentinel: innerText.includes(sentinel),
+			innerTextHasBody: innerText.includes(canonicalBody),
+			fontSizePx: parseFloat(elStyle.fontSize) || 0,
+			textNodeFound: Boolean(foundNode),
+			sentinelOffsetInText: foundOffset,
+			rangeRectCount,
+			rangeWidth,
+			rangeHeight,
+			hasPositiveRangeRect,
+		};
+	})()`, chromeWriteSentinel, wProp.WritePreview.CanonicalBody), &renderAudit)
+
+	if renderAudit.AncestorsChecked < 2 || len(renderAudit.InvisibleAncestors) > 0 || renderAudit.FontSizePx <= 0 {
+		t.Fatalf("#lease-proposal-summary visibility audit failed: %+v", renderAudit)
+	}
+
+	if !renderAudit.InnerTextHasSentinel || !renderAudit.InnerTextHasBody {
+		t.Fatalf("#lease-proposal-summary innerText missing rendered sentinel or canonical body: %+v", renderAudit)
+	}
+
+	if !renderAudit.TextNodeFound || renderAudit.SentinelOffsetInText <= 3000 ||
+		renderAudit.RangeRectCount == 0 || !renderAudit.HasPositiveRangeRect ||
+		renderAudit.RangeWidth <= 0 || renderAudit.RangeHeight <= 0 {
+		t.Fatalf("DOM Range rendered visibility check for trailing sentinel failed: %+v", renderAudit)
+	}
+
 	// Check explicit confirmation and click Approve (#lease-approve-btn -> browser-side SHA-256/template verify before opening W + WebAuthn UV + X-Wing HPKE)!
 	cdp.evalJSON(t, `(() => {
 		document.getElementById("lease-approve-confirm").checked = true;
@@ -1965,6 +2169,7 @@ func TestVaultDelegatedLeasesAndSingleWrite_RealHeadlessChromeLoopback(t *testin
 		return true;
 	})()`, nil)
 	waitForText("vault-status", "Delegated lease approved and active in RAM")
+	assertZeroWebStorage(t, cdp, "post-write-lease-approve")
 
 	// Execute workit_apply(dry_run: true) -> succeeds, 0 upstream Sheets write requests!
 	writeSessID := loopbackMCPInit(writeBrokerJWT)
@@ -2011,13 +2216,35 @@ func TestVaultDelegatedLeasesAndSingleWrite_RealHeadlessChromeLoopback(t *testin
 	sheetsMu.Lock()
 	gotMethod := lastSheetsMethod
 	gotURL := lastSheetsURL
+	gotPath := lastSheetsPath
+	gotQuery := lastSheetsQuery
 	gotAuth := lastSheetsAuth
 	gotBody := lastSheetsBody
 	sheetsMu.Unlock()
 
-	if gotMethod != http.MethodPut || gotAuth != "Bearer "+chromeLeasedAccessTok || gotBody != wProp.WritePreview.CanonicalBody {
-		t.Fatalf("captured Sheets write mismatch: method=%q url=%q auth_match=%v body_len=%d want_len=%d",
-			gotMethod, gotURL, gotAuth == "Bearer "+chromeLeasedAccessTok, len(gotBody), len(wProp.WritePreview.CanonicalBody))
+	wantTargetURL := "https://" + wProp.WritePreview.Target
+
+	wantTargetParsed, parseErr := url.Parse(wantTargetURL)
+	if parseErr != nil {
+		t.Fatalf("parse approved write target URL %q: %v", wantTargetURL, parseErr)
+	}
+
+	gotTargetSum := sha256.Sum256([]byte(gotMethod + " " + gotURL))
+	gotTargetSHA := hex.EncodeToString(gotTargetSum[:])
+
+	if gotMethod != http.MethodPut || gotMethod != wProp.WritePreview.HTTPMethod {
+		t.Fatalf("captured Sheets write method = %q, want %q (preview=%q)", gotMethod, http.MethodPut, wProp.WritePreview.HTTPMethod)
+	}
+
+	if gotURL != wantTargetURL || gotPath != wantTargetParsed.Path || gotQuery != wantTargetParsed.RawQuery || gotTargetSHA != wProp.WritePreview.TargetSHA256 {
+		t.Fatalf("captured Sheets write target mismatch: got(url=%q path=%q query=%q sha=%s) want(url=%q path=%q query=%q sha=%s)",
+			gotURL, gotPath, gotQuery, gotTargetSHA,
+			wantTargetURL, wantTargetParsed.Path, wantTargetParsed.RawQuery, wProp.WritePreview.TargetSHA256)
+	}
+
+	if gotAuth != "Bearer "+chromeLeasedAccessTok || gotBody != wProp.WritePreview.CanonicalBody {
+		t.Fatalf("captured Sheets write auth/body mismatch: auth_match=%v body_len=%d want_len=%d",
+			gotAuth == "Bearer "+chromeLeasedAccessTok, len(gotBody), len(wProp.WritePreview.CanonicalBody))
 	}
 
 	if !strings.Contains(gotBody, chromeWriteSentinel) || strings.Index(gotBody, chromeWriteSentinel) <= 3000 {
@@ -2042,119 +2269,21 @@ func TestVaultDelegatedLeasesAndSingleWrite_RealHeadlessChromeLoopback(t *testin
 		t.Fatalf("replay workit_apply dispatched extra write (total=%d), want 1", sheetsWriteCalls.Load())
 	}
 
-	// Step D: Security, Browser Hygiene, & Cold Server Restart Assertions!
-	var storageState struct {
-		LocalLen   int `json:"localLen"`
-		SessionLen int `json:"sessionLen"`
-	}
-	cdp.evalJSON(t, `({ localLen: window.localStorage.length, sessionLen: window.sessionStorage.length })`, &storageState)
-
-	if storageState.LocalLen != 0 || storageState.SessionLen != 0 {
-		t.Fatalf("expected zero web storage, got %+v", storageState)
-	}
-
-	if len(cdp.cspErrs) > 0 {
-		t.Fatalf("unexpected Chrome CSP violations: %v", cdp.cspErrs)
-	}
-
-	if len(cdp.consoleErrs) > 0 {
-		t.Fatalf("unexpected Chrome console/JS errors: %v", cdp.consoleErrs)
-	}
-
-	// Inspect ALL captured browser HTTP requests & responses for Origin/Referer hygiene and ZERO secret leaks!
-	capMu.Lock()
-
-	var (
-		browserMutationCount int
-		sawCreate            bool
-		sawGrantStart        bool
-		sawGrantAck          bool
-		lookupCount          int
-		leaseOfferCount      int
-		leaseApproveCount    int
-	)
-
-	ungroupedRecovery := strings.ReplaceAll(generatedCode, "-", "")
-	chromeNeedles := buildMultiEncodingNeedles([]forensicCanarySpec{
-		{Name: "chromeVaultGoogleRT", Raw: []byte(chromeVaultGoogleRT)},
-		{Name: "chromeLeasedAccessTok", Raw: []byte(chromeLeasedAccessTok)},
-		{Name: "chromeRecoveryCode", Raw: []byte(generatedCode), ExtraStrings: []string{ungroupedRecovery}},
-	})
-
-	for _, req := range capturedReqs {
-		isBrowserVaultMutation := (req.Method == http.MethodPost || req.Method == http.MethodDelete) &&
-			(strings.HasPrefix(req.Path, "/vault/") ||
-				req.Path == "/leases/v1/proposals/lookup" ||
-				req.Path == "/leases/v1/proposals/offer" ||
-				req.Path == "/leases/v1/approve")
-
-		if isBrowserVaultMutation {
-			browserMutationCount++
-
-			if len(req.Origins) != 1 || req.Origins[0] != resourceURL {
-				capMu.Unlock()
-				t.Fatalf("real Chrome %s %s sent Origin=%v, want [%s]", req.Method, req.Path, req.Origins, resourceURL)
-			}
-
-			if req.Referer != "" {
-				capMu.Unlock()
-				t.Fatalf("real Chrome %s %s sent non-empty Referer=%q", req.Method, req.Path, req.Referer)
-			}
-		}
-
-		for _, payload := range []string{req.Body, req.RespBody} {
-			for _, forbidden := range []string{"clientExtensionResults", `"prf"`} {
-				if strings.Contains(payload, forbidden) {
-					capMu.Unlock()
-					t.Fatalf("HTTP %s %s leaked forbidden WebAuthn PRF field %q", req.Method, req.Path, forbidden)
-				}
-			}
-
-			if leaks := scanBytesForCanaries(req.Method+" "+req.Path, []byte(payload), chromeNeedles, nil); len(leaks) > 0 {
-				capMu.Unlock()
-				t.Fatalf("HTTP %s %s leaked encoded canary: %+v", req.Method, req.Path, leaks)
-			}
-		}
-
-		switch req.Path {
-		case "/vault/v1/create":
-			sawCreate = true
-		case "/vault/v1/grants/start":
-			sawGrantStart = true
-		case "/vault/v1/grants/ack":
-			sawGrantAck = true
-		case "/leases/v1/proposals/lookup":
-			lookupCount++
-		case "/leases/v1/proposals/offer":
-			leaseOfferCount++
-		case "/leases/v1/approve":
-			leaseApproveCount++
-		}
-	}
-
-	capMu.Unlock()
-
-	if browserMutationCount == 0 || !sawCreate || !sawGrantStart || !sawGrantAck ||
-		lookupCount < 2 || leaseOfferCount < 2 || leaseApproveCount < 2 {
-		t.Fatalf("missing expected real Chrome lease/vault calls: mutations=%d create=%v start=%v ack=%v lookup=%d offer=%d approve=%d",
-			browserMutationCount, sawCreate, sawGrantStart, sawGrantAck, lookupCount, leaseOfferCount, leaseApproveCount)
-	}
-
-	// Cold server restart (srv.Close() + store.Close() + reopen SQLite + fresh NewServer):
+	// Step D: Cold Server Restart + Full Post-Restart Security, Browser Hygiene, & HTTP Audit!
+	// Cold server restart (closeSrv() + closeStore() + reopen SQLite + fresh NewServer):
 	// Active read-only lease (roFamID) MUST be invalidated and next MCP call MUST yield unlock_required!
-	_ = srv.Close()
-	_ = store.Close()
+	closeSrv()
+	closeStore()
 
 	store2, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
 	if err != nil {
 		t.Fatalf("reopen SQLite after Chrome E2E restart: %v", err)
 	}
 
-	t.Cleanup(func() { _ = store2.Close() })
+	_ = registerCleanupCloseOnce(t, store2)
 
 	srv2 := buildServer(store2)
-
-	t.Cleanup(func() { _ = srv2.Close() })
+	_ = registerCleanupCloseOnce(t, srv2)
 
 	activeSrv.Store(srv2)
 
@@ -2196,16 +2325,134 @@ func TestVaultDelegatedLeasesAndSingleWrite_RealHeadlessChromeLoopback(t *testin
 		t.Fatalf("post-restart call triggered extra Gmail read (total=%d), want 1", gmailReadCalls.Load())
 	}
 
-	// Run independent forensic inventory + active server-key unwrap attack on the real Chrome-created SQLite DB!
+	assertZeroWebStorage(t, cdp, "post-restart")
+
+	if len(cdp.cspErrs) > 0 {
+		t.Fatalf("unexpected Chrome CSP violations: %v", cdp.cspErrs)
+	}
+
+	assertNoUnexpectedChromeConsoleErrors(t, cdp, resourceURL)
+
+	// Inspect ALL captured browser & loopback HTTP requests & responses (INCLUDING post-restart exchanges!)
+	// across query string, RequestURI, ALL request headers, ALL response headers, request body, and response body.
+	capMu.Lock()
+
+	reqsSnapshot := append([]capturedBrowserHTTP(nil), capturedReqs...)
+	capMu.Unlock()
+
+	var (
+		browserMutationCount int
+		sawCreate            bool
+		sawGrantStart        bool
+		sawGrantAck          bool
+		lookupCount          int
+		leaseOfferCount      int
+		leaseApproveCount    int
+	)
+
+	ungroupedRecovery := strings.ReplaceAll(generatedCode, "-", "")
+	chromeCanaries := []forensicCanarySpec{
+		{Name: "chromeVaultGoogleRT", Provider: ProviderGoogle, Raw: []byte(chromeVaultGoogleRT)},
+		{Name: "chromeLeasedAccessTok", Provider: ProviderGoogle, Raw: []byte(chromeLeasedAccessTok)},
+		{Name: "chromeRecoveryCode", Raw: []byte(generatedCode), ExtraStrings: []string{ungroupedRecovery}},
+	}
+	chromeNeedles := buildMultiEncodingNeedles(chromeCanaries)
+	forensicTranscript := make([]capturedForensicHTTP, 0, len(reqsSnapshot))
+
+	for _, req := range reqsSnapshot {
+		isBrowserVaultMutation := (req.Method == http.MethodPost || req.Method == http.MethodDelete) &&
+			(strings.HasPrefix(req.Path, "/vault/") ||
+				req.Path == "/leases/v1/proposals/lookup" ||
+				req.Path == "/leases/v1/proposals/offer" ||
+				req.Path == "/leases/v1/approve")
+
+		if isBrowserVaultMutation {
+			browserMutationCount++
+
+			if len(req.Origins) != 1 || req.Origins[0] != resourceURL {
+				t.Fatalf("real Chrome %s %s sent Origin=%v, want [%s]", req.Method, req.Path, req.Origins, resourceURL)
+			}
+
+			if req.Referer != "" {
+				t.Fatalf("real Chrome %s %s sent non-empty Referer=%q", req.Method, req.Path, req.Referer)
+			}
+		}
+
+		reqHdrBytes := serializeForensicHeaders(req.ReqHeaders)
+		respHdrBytes := serializeForensicHeaders(req.RespHeaders)
+		auditFields := []struct {
+			name string
+			data []byte
+		}{
+			{name: "request_uri", data: []byte(req.RequestURI)},
+			{name: "raw_query", data: []byte(req.RawQuery)},
+			{name: "req_headers", data: reqHdrBytes},
+			{name: "resp_headers", data: respHdrBytes},
+			{name: "req_body", data: []byte(req.Body)},
+			{name: "resp_body", data: []byte(req.RespBody)},
+		}
+
+		for _, field := range auditFields {
+			fieldStr := string(field.data)
+			for _, forbidden := range []string{"clientExtensionResults", `"prf"`} {
+				if strings.Contains(fieldStr, forbidden) {
+					t.Fatalf("HTTP %s %s (%s) leaked forbidden WebAuthn PRF field %q", req.Method, req.Path, field.name, forbidden)
+				}
+			}
+
+			if leaks := scanBytesForCanaries(req.Method+" "+req.Path+":"+field.name, field.data, chromeNeedles, nil); len(leaks) > 0 {
+				t.Fatalf("HTTP %s %s (%s) leaked encoded canary: %+v", req.Method, req.Path, field.name, leaks)
+			}
+		}
+
+		forensicTranscript = append(forensicTranscript, capturedForensicHTTP{
+			Leg:         rgLegClientServer,
+			Method:      req.Method,
+			URL:         resourceURL + req.RequestURI,
+			Path:        req.Path,
+			RawQuery:    req.RawQuery,
+			ReqHeaders:  req.ReqHeaders.Clone(),
+			ReqBody:     []byte(req.Body),
+			RespStatus:  req.Status,
+			RespHeaders: req.RespHeaders.Clone(),
+			RespBody:    []byte(req.RespBody),
+		})
+
+		switch req.Path {
+		case "/vault/v1/create":
+			sawCreate = true
+		case "/vault/v1/grants/start":
+			sawGrantStart = true
+		case "/vault/v1/grants/ack":
+			sawGrantAck = true
+		case "/leases/v1/proposals/lookup":
+			lookupCount++
+		case "/leases/v1/proposals/offer":
+			leaseOfferCount++
+		case "/leases/v1/approve":
+			leaseApproveCount++
+		}
+	}
+
+	if browserMutationCount == 0 || !sawCreate || !sawGrantStart || !sawGrantAck ||
+		lookupCount < 2 || leaseOfferCount < 2 || leaseApproveCount < 2 {
+		t.Fatalf("missing expected real Chrome lease/vault calls: mutations=%d create=%v start=%v ack=%v lookup=%d offer=%d approve=%d",
+			browserMutationCount, sawCreate, sawGrantStart, sawGrantAck, lookupCount, leaseOfferCount, leaseApproveCount)
+	}
+
+	// Run independent forensic inventory + active server-key unwrap attack on the real Chrome-created SQLite DB,
+	// captured default slog output, and COMPLETE client-server HTTP transcript (including post-restart exchanges)!
 	chromeVaultRec, err := store2.GetVaultByOwner(ctx, tenant)
 	if err != nil {
 		t.Fatalf("GetVaultByOwner after Chrome E2E: %v", err)
 	}
 
 	chromeForensic := runForensicInventory(t, forensicInventoryInput{
-		Label:        "real_chrome_delegated_lease_e2e",
-		DBPath:       dbPath,
-		ArtifactDirs: []string{artifactDir},
+		Label:          "real_chrome_delegated_lease_e2e",
+		DBPath:         dbPath,
+		ArtifactDirs:   []string{artifactDir},
+		LogBytes:       slogRecorder.snapshotLogs(),
+		HTTPTranscript: forensicTranscript,
 		ServerKeys: forensicServerKeys{
 			MasterKey:       masterKey,
 			GuestSignerPriv: guestPriv,
@@ -2222,11 +2469,7 @@ func TestVaultDelegatedLeasesAndSingleWrite_RealHeadlessChromeLoopback(t *testin
 				RecipientPK: chromeVaultRec.RecipientPK,
 			}},
 		},
-		Canaries: []forensicCanarySpec{
-			{Name: "chromeVaultGoogleRT", Raw: []byte(chromeVaultGoogleRT)},
-			{Name: "chromeLeasedAccessTok", Raw: []byte(chromeLeasedAccessTok)},
-			{Name: "chromeRecoveryCode", Raw: []byte(generatedCode), ExtraStrings: []string{ungroupedRecovery}},
-		},
+		Canaries: chromeCanaries,
 	})
 	if len(chromeForensic.DecryptedProviderTokens) != 0 || len(chromeForensic.Leaks) != 0 ||
 		chromeForensic.TotalWrapAttackAttempts == 0 || chromeForensic.WrapAttackSuccesses != 0 {
