@@ -463,6 +463,7 @@ func TestBrowserLandingHero(t *testing.T) {
 		`href="https://github.com/automagik-si/workit/tree/dev/plugins/workit-dsh"`,
 		`href="https://automagik.si"`,
 		`href="https://id.automagik.si"`,
+		`<a href="https://glama.ai/mcp/connectors/io.github.automagik-si/workit">Glama</a>`,
 		`href="/privacy"`,
 		`href="/terms"`,
 		`href="mailto:`+DefaultSupportEmail+`"`,
