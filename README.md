@@ -6,6 +6,7 @@
   <a href="https://github.com/automagik-si/workit/blob/dev/LICENSE"><img src="https://img.shields.io/github/license/automagik-si/workit" alt="License"></a>
   <a href="https://github.com/automagik-si/workit/releases"><img src="https://img.shields.io/github/v/release/automagik-si/workit" alt="Release"></a>
   <a href="https://golang.org"><img src="https://img.shields.io/github/go-mod/go-version/automagik-si/workit" alt="Go"></a>
+  <a href="https://glama.ai/mcp/connectors/io.github.automagik-si/workit"><img src="https://glama.ai/mcp/connectors/io.github.automagik-si/workit/badges/score.svg" alt="Glama MCP Score"></a>
 </p>
 
 <p align="center">
@@ -494,6 +495,19 @@ Workit implements OAuth 2.1 with RFC 9728 Protected Resource Metadata, RFC 8414 
 
 ### Can I self-host Workit and what license does it use?
 Yes. Workit is licensed under the **Apache License 2.0** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)) and publishes a multi-arch `scratch` OCI image at `ghcr.io/automagik-si/workit` (`linux/amd64` and `linux/arm64`) running unprivileged with a read-only root filesystem.
+
+---
+
+## Glama MCP Directory
+
+<a href="https://glama.ai/mcp/servers/automagik-si/workit">
+  <img width="380" height="200" src="https://glama.ai/mcp/servers/automagik-si/workit/badge" alt="Workit MCP server" />
+</a>
+
+[![Glama MCP Connector Score](https://glama.ai/mcp/connectors/io.github.automagik-si/workit/badges/score.svg)](https://glama.ai/mcp/connectors/io.github.automagik-si/workit)
+
+- Browse Workit's tools, metadata, and quality score on the [Glama Server listing](https://glama.ai/mcp/servers/automagik-si/workit) and [Glama Connector listing](https://glama.ai/mcp/connectors/io.github.automagik-si/workit).
+- Inspect tool schemas and test the server online with [MCP Inspector](https://glama.ai/mcp/inspector).
 
 ---
 
