@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
@@ -40,22 +41,35 @@ var (
 )
 
 type capturedBrowserHTTP struct {
-	Method  string
-	Path    string
-	Status  int
-	Origins []string
-	Referer string
-	Body    string
+	Method   string
+	Path     string
+	Status   int
+	Origins  []string
+	Referer  string
+	Body     string
+	RespBody string
 }
 
 type statusCaptureWriter struct {
 	http.ResponseWriter
-	status int
+	status  int
+	respBuf bytes.Buffer
 }
 
 func (w *statusCaptureWriter) WriteHeader(code int) {
 	w.status = code
 	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Write(p []byte) (int, error) {
+	_, _ = w.respBuf.Write(p)
+
+	n, err := w.ResponseWriter.Write(p)
+	if err != nil {
+		return n, fmt.Errorf("write captured response: %w", err)
+	}
+
+	return n, nil
 }
 
 // minimalLoopbackWS is a zero-dependency RFC 6455 loopback client for talking to Chrome DevTools Protocol in tests.
@@ -993,4 +1007,1246 @@ func TestVaultBrowserE2E_RealHeadlessChromeLoopback(t *testing.T) {
 		t.Fatalf("missing expected real Chrome mutations: postCount=%d create=%v unlockCount=%d addSlot=%v ack=%v executeCount=%d deleteGrant=%v",
 			postCount, sawCreate, unlockCount, sawAddSlot, sawAck, executeCount, sawDeleteGrant)
 	}
+}
+
+func startHeadlessChromeWithPRF(ctx context.Context, t *testing.T) *cdpTestSession {
+	t.Helper()
+
+	profileDir := t.TempDir()
+	chromeCmd := exec.CommandContext(
+		ctx,
+		chromeBinaryPath,
+		"--headless=new",
+		"--no-sandbox",
+		"--disable-gpu",
+		"--remote-debugging-port=0",
+		"--user-data-dir="+profileDir,
+		"about:blank",
+	)
+
+	chromeCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if startErr := chromeCmd.Start(); startErr != nil {
+		t.Fatalf("start headless Chrome: %v", startErr)
+	}
+
+	t.Cleanup(func() {
+		if chromeCmd.Process != nil {
+			_ = syscall.Kill(-chromeCmd.Process.Pid, syscall.SIGKILL)
+			_ = chromeCmd.Wait()
+		}
+	})
+
+	var debugPort string
+
+	portFile := filepath.Join(profileDir, "DevToolsActivePort")
+	for range 100 {
+		if b, rErr := os.ReadFile(portFile); rErr == nil {
+			lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+			if len(lines) > 0 && lines[0] != "" {
+				debugPort = strings.TrimSpace(lines[0])
+				break
+			}
+		}
+
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	if debugPort == "" {
+		t.Fatal("headless Chrome did not publish DevToolsActivePort")
+	}
+
+	var pageWSURL string
+
+	for range 50 {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+debugPort+"/json/list", nil)
+
+		resp, gErr := http.DefaultClient.Do(req)
+		if gErr == nil {
+			var targets []struct {
+				Type                 string `json:"type"`
+				WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&targets)
+			_ = resp.Body.Close()
+
+			for _, tgt := range targets {
+				if tgt.Type == "page" && tgt.WebSocketDebuggerURL != "" {
+					pageWSURL = tgt.WebSocketDebuggerURL
+					break
+				}
+			}
+
+			if pageWSURL != "" {
+				break
+			}
+		}
+
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	if pageWSURL == "" {
+		t.Fatal("failed to discover Chrome page CDP websocket URL")
+	}
+
+	ws, err := dialLoopbackCDP(ctx, pageWSURL)
+	if err != nil {
+		t.Fatalf("dial CDP websocket: %v", err)
+	}
+
+	t.Cleanup(func() { _ = ws.Close() })
+
+	cdp := &cdpTestSession{ws: ws}
+	for _, method := range []string{"Runtime.enable", "Log.enable", "Page.enable", "Network.enable", "WebAuthn.enable"} {
+		if _, err = cdp.call(method, nil); err != nil {
+			t.Fatalf("CDP %s: %v", method, err)
+		}
+	}
+
+	if _, err = cdp.call("WebAuthn.addVirtualAuthenticator", map[string]any{
+		"options": map[string]any{
+			"protocol":                    "ctap2",
+			"ctap2Version":                "ctap2_1",
+			"transport":                   "internal",
+			"hasResidentKey":              true,
+			"hasUserVerification":         true,
+			"hasPrf":                      true,
+			"isUserVerified":              true,
+			"automaticPresenceSimulation": true,
+		},
+	}); err != nil {
+		t.Fatalf("WebAuthn.addVirtualAuthenticator: %v", err)
+	}
+
+	return cdp
+}
+
+func TestVaultDelegatedLeasesAndSingleWrite_RealHeadlessChromeLoopback(t *testing.T) {
+	if _, err := os.Stat(chromeBinaryPath); err != nil {
+		t.Skipf("headless Chrome binary %s not present: %v", chromeBinaryPath, err)
+	}
+
+	ctx := t.Context()
+	startTime := time.Now()
+
+	const (
+		chromeVaultGoogleRT   = "CANARY_CHROME_VAULT_GOOGLE_RT_01"
+		chromeLeasedAccessTok = "CANARY_CHROME_LEASE_AT_01"
+		chromeGoogleAccount   = "chrome-lease@example.test"
+		chromeWriteSentinel   = "SENTINEL_UNTRUNCATED_PAST_3000_BYTES_CHROME_E2E"
+		sub                   = "user-chrome-lease-e2e"
+	)
+
+	// Exact deterministic local/interop guest signer ("guest-v1-signer-01") pinned in committed vault.js!
+	guestSeed, err := hex.DecodeString("5152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f70")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	guestPriv := ed25519.NewKeyFromSeed(guestSeed)
+	guestPub := guestPriv.Public().(ed25519.PublicKey)
+	guestID := []byte("guest-v1-signer-01")
+
+	var (
+		gmailReadCalls   atomic.Int64
+		sheetsWriteCalls atomic.Int64
+		sheetsMu         sync.Mutex
+		lastSheetsMethod string
+		lastSheetsURL    string
+		lastSheetsAuth   string
+		lastSheetsBody   string
+	)
+
+	mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.URL.Path == "/google/token":
+			_ = r.ParseForm()
+			if r.FormValue("grant_type") == "authorization_code" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "chrome-lease-init-at",
+					"refresh_token": chromeVaultGoogleRT,
+					"expires_in":    3600,
+					"scope":         "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/drive.file",
+					"token_type":    "Bearer",
+				})
+
+				return
+			}
+
+			if r.FormValue("refresh_token") != chromeVaultGoogleRT {
+				http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+				return
+			}
+
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": chromeLeasedAccessTok,
+				"expires_in":   3600,
+				"scope":        "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/drive.file",
+				"token_type":   "Bearer",
+			})
+		case r.URL.Path == "/google/userinfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{"email": chromeGoogleAccount})
+		case strings.Contains(r.URL.Path, "/gmail/v1/users/me/messages"):
+			if r.Header.Get("Authorization") != "Bearer "+chromeLeasedAccessTok {
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 401, "message": "invalid_token"}})
+
+				return
+			}
+
+			gmailReadCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"messages": []map[string]any{{"id": "chrome-lease-msg-42", "threadId": "chrome-thr-42"}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(mockGoogle.Close)
+
+	sheetsWriteTransport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		var bodyBytes []byte
+		if req.Body != nil {
+			bodyBytes, _ = io.ReadAll(req.Body)
+			_ = req.Body.Close()
+		}
+
+		sheetsWriteCalls.Add(1)
+
+		sheetsMu.Lock()
+		lastSheetsMethod = req.Method
+		lastSheetsURL = req.URL.String()
+		lastSheetsAuth = req.Header.Get("Authorization")
+		lastSheetsBody = string(bodyBytes)
+		sheetsMu.Unlock()
+
+		return jsonHTTPResponse(http.StatusOK, map[string]any{
+			"spreadsheetId":  "sheet-chrome-e2e-1",
+			"updatedRange":   "Sheet1!A1:A2",
+			"updatedRows":    2,
+			"updatedColumns": 1,
+			"updatedCells":   2,
+		}), nil
+	})
+
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	resourceURL := fmt.Sprintf("http://localhost:%d", port)
+	masterKey := bytes.Repeat([]byte{0x4c}, masterKeyLen)
+	workDir := t.TempDir()
+	dbPath := filepath.Join(workDir, "chrome-lease-e2e.db")
+	artifactDir := filepath.Join(workDir, "artifacts")
+
+	nowFn := time.Now
+	planeA := newMockPlaneAIDServer(t, resourceURL, nowFn)
+	planeA.overrideRPID = "localhost"
+
+	buildServer := func(st *SQLiteTokenStore) *Server {
+		t.Helper()
+
+		s, sErr := NewServer(Config{
+			BaseURL:                    resourceURL,
+			ResourceURL:                resourceURL,
+			Environment:                "staging",
+			UpstreamIssuer:             planeA.issuer,
+			UpstreamAuthURL:            planeA.issuer + "/oauth2/authorize",
+			UpstreamTokenURL:           planeA.issuer + "/oauth2/token",
+			UpstreamJWKSURL:            planeA.issuer + "/jwks",
+			UpstreamClientID:           planeA.clientID,
+			UpstreamClientSecret:       planeA.clientAuth,
+			UpstreamPasskeyLookupURL:   planeA.httpServer.URL + "/api/id/passkeys/v1/lookup",
+			UpstreamPasskeyCounterURL:  planeA.httpServer.URL + "/api/id/passkeys/v1/counter",
+			MasterKey:                  masterKey,
+			TokenStore:                 st,
+			CustodyPolicy:              CustodyPolicy{DefaultMode: CustodyVault, SealedOnly: true},
+			EnableBrowserVault:         true,
+			EnableDelegatedLeases:      true,
+			EnableDelegatedLeaseWrites: true,
+			VaultRPID:                  "localhost",
+			GuestSignerKey:             guestPriv,
+			GuestSignerID:              guestID,
+			GuestTrustSet:              map[string]ed25519.PublicKey{string(guestID): guestPub},
+			GoogleClientID:             "gid-chrome-lease",
+			GoogleClientSecret:         "test",
+			GoogleAuthURL:              mockGoogle.URL + "/google/auth",
+			GoogleTokenURL:             mockGoogle.URL + "/google/token",
+			GoogleUserinfoURL:          mockGoogle.URL + "/google/userinfo",
+			GoogleAPIEndpoint:          mockGoogle.URL,
+			HTTPClient:                 planeA.httpServer.Client(),
+			ArtifactDir:                artifactDir,
+			Now:                        nowFn,
+		})
+		if sErr != nil {
+			t.Fatalf("NewServer: %v", sErr)
+		}
+
+		s.tools.providers.googleWriteBaseTransport = sheetsWriteTransport
+
+		return s
+	}
+
+	store, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
+	if err != nil {
+		_ = ln.Close()
+
+		t.Fatal(err)
+	}
+
+	srv := buildServer(store)
+
+	var activeSrv atomic.Pointer[Server]
+	activeSrv.Store(srv)
+
+	var (
+		capMu        sync.Mutex
+		capturedReqs []capturedBrowserHTTP
+	)
+
+	recordingHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var bodyCopy []byte
+		if r.Body != nil {
+			bodyCopy, _ = io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(bodyCopy))
+		}
+
+		cw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+		activeSrv.Load().Handler().ServeHTTP(cw, r)
+
+		capMu.Lock()
+
+		capturedReqs = append(capturedReqs, capturedBrowserHTTP{
+			Method:   r.Method,
+			Path:     r.URL.Path,
+			Status:   cw.status,
+			Origins:  append([]string(nil), r.Header.Values("Origin")...),
+			Referer:  r.Header.Get("Referer"),
+			Body:     string(bodyCopy),
+			RespBody: cw.respBuf.String(),
+		})
+		capMu.Unlock()
+	})
+
+	httpSrv := &http.Server{Handler: recordingHandler, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = httpSrv.Serve(ln) }()
+
+	t.Cleanup(func() { _ = httpSrv.Close() })
+
+	sessCookie, _ := loginTestVaultBrowserSession(ctx, t, srv, planeA, sub, "/vault")
+
+	cdp := startHeadlessChromeWithPRF(ctx, t)
+
+	if _, err = cdp.call("Page.navigate", map[string]any{"url": resourceURL + "/vault"}); err != nil {
+		t.Fatalf("Page.navigate(/vault): %v", err)
+	}
+
+	for attempt := range 80 {
+		raw, evalErr := cdp.call("Runtime.evaluate", map[string]any{
+			"expression":    fmt.Sprintf(`window.location.origin === %q && document.readyState === "complete" && window.isSecureContext && Boolean(navigator.credentials)`, resourceURL),
+			"returnByValue": true,
+		})
+		if evalErr == nil && strings.Contains(string(raw), `"value":true`) {
+			break
+		}
+
+		if attempt == 79 {
+			t.Fatalf("timeout waiting for %s/vault in Chrome (err=%v raw=%s)", resourceURL, evalErr, string(raw))
+		}
+
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Create real WebAuthn PRF passkey credential in Chrome and register with Plane A.
+	var createdCred struct {
+		RawIDB64 string `json:"rawIdB64"`
+		SPKIB64  string `json:"spkiB64"`
+		PRF      bool   `json:"prf"`
+	}
+	cdp.evalJSON(t, `(async () => {
+		const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+		const c = await navigator.credentials.create({
+			publicKey: {
+				challenge: new Uint8Array(32).fill(7),
+				rp: { name: "Workit Local", id: "localhost" },
+				user: { id: new Uint8Array(4).fill(7), name: "u7", displayName: "u7" },
+				pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+				authenticatorSelection: { residentKey: "required", userVerification: "required" },
+				extensions: { prf: {} },
+			},
+		});
+		const ext = c.getClientExtensionResults();
+		return {
+			rawIdB64: b64(c.rawId),
+			spkiB64: b64(c.response.getPublicKey()),
+			prf: Boolean(ext && ext.prf && ext.prf.enabled),
+		};
+	})()`, &createdCred)
+
+	if !createdCred.PRF {
+		t.Fatalf("expected Chrome virtual authenticator PRF support, got %+v", createdCred)
+	}
+
+	rawID, err := base64.StdEncoding.DecodeString(createdCred.RawIDB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	spki, err := base64.StdEncoding.DecodeString(createdCred.SPKIB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pubAny, err := x509.ParsePKIXPublicKey(spki)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ecPub, ok := pubAny.(*ecdsa.PublicKey)
+	if !ok {
+		t.Fatalf("expected ECDSA P-256 key, got %T", pubAny)
+	}
+
+	cose := encodeTestCOSEEC2(t, ecPub, vaultCOSEAlgES256, vaultCOSECrvP256, 32)
+	planeA.registerPasskeyWithDeviceType(sub, rawID, cose, 0, true, "singleDevice", false)
+
+	// Set real HttpOnly SameSite=Strict session cookie in Chrome and reload /vault.
+	if _, err = cdp.call("Network.setCookie", map[string]any{
+		"name":     sessCookie.Name,
+		"value":    sessCookie.Value,
+		"url":      resourceURL,
+		"path":     "/",
+		"httpOnly": true,
+		"sameSite": "Strict",
+	}); err != nil {
+		t.Fatalf("Network.setCookie: %v", err)
+	}
+
+	// Clear expected pre-login 401 session-check error; preserve all CSP events across the entire run.
+	cdp.consoleErrs = nil
+
+	if _, err = cdp.call("Page.reload", map[string]any{"ignoreCache": true}); err != nil {
+		t.Fatalf("Page.reload: %v", err)
+	}
+
+	waitForDOMReady := func(expr string) {
+		t.Helper()
+
+		for attempt := range 80 {
+			raw, evalErr := cdp.call("Runtime.evaluate", map[string]any{
+				"expression":    expr,
+				"returnByValue": true,
+			})
+			if evalErr == nil && strings.Contains(string(raw), `"value":true`) {
+				return
+			}
+
+			if attempt == 79 {
+				t.Fatalf("timeout waiting for DOM predicate %s (err=%v raw=%s)", expr, evalErr, string(raw))
+			}
+
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+
+	waitForText := func(id, substr string) string {
+		t.Helper()
+
+		var txt string
+		cdp.evalJSON(t, fmt.Sprintf(`(async () => {
+			const deadline = Date.now() + 12000;
+			while (Date.now() < deadline) {
+				const el = document.getElementById(%q);
+				if (el && el.textContent && el.textContent.includes(%q)) return el.textContent;
+				await new Promise((r) => setTimeout(r, 50));
+			}
+			const errEl = document.getElementById("vault-error");
+			const stEl = document.getElementById("vault-status");
+			const el = document.getElementById(%q);
+			throw new Error("timeout waiting for #" + %q + " to contain " + %q + "; got=" + (el ? el.textContent : "<null>") + " status=" + (stEl ? stEl.textContent : "") + " error=" + (errEl ? errEl.textContent : ""));
+		})()`, id, substr, id, id, substr), &txt)
+
+		return txt
+	}
+
+	waitForDOMReady(`document.readyState === "complete" && Boolean(document.getElementById("vault-meta"))`)
+
+	// Step A: Create Browser Vault with Passkey 1 (PRF) + confirm recovery code via real DOM!
+	waitForText("vault-meta", "No vault enrolled yet")
+
+	var generatedCode string
+	cdp.evalJSON(t, `(async () => {
+		document.getElementById("vault-create-btn").click();
+		const deadline = Date.now() + 10000;
+		while (Date.now() < deadline) {
+			const code = document.getElementById("vault-recovery-display").textContent;
+			if (code && code.split("-").length === 13) return code;
+			await new Promise((r) => setTimeout(r, 50));
+		}
+		throw new Error("timeout waiting for recovery code; err=" + document.getElementById("vault-error").textContent);
+	})()`, &generatedCode)
+
+	cdp.evalJSON(t, fmt.Sprintf(`(() => {
+		document.getElementById("vault-recovery-confirm").value = %q;
+		document.getElementById("vault-recovery-confirm-btn").click();
+		return true;
+	})()`, generatedCode), nil)
+	waitForText("vault-status", "Vault created and unlocked")
+
+	// Start Google vault grant with Gmail read + Sheets write scopes via real same-origin Chrome WebAuthn UV ceremony!
+	var googleAuthURL string
+	cdp.evalJSON(t, `(async () => {
+		const b64uEnc = (buf) => {
+			const bytes = new Uint8Array(buf);
+			let bin = "";
+			for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+			return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+		};
+		const b64uDec = (s) => {
+			const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
+			const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/") + pad);
+			const out = new Uint8Array(bin.length);
+			for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+			return out;
+		};
+		const sessResp = await fetch("/vault/v1/session", { credentials: "same-origin", referrerPolicy: "no-referrer" });
+		if (!sessResp.ok) throw new Error("session status " + sessResp.status);
+		const sess = await sessResp.json();
+		const csrf = sess.csrf_token;
+		const post = async (path, payload) => {
+			const resp = await fetch(path, {
+				method: "POST",
+				credentials: "same-origin",
+				referrerPolicy: "no-referrer",
+				headers: { "Content-Type": "application/json", "X-Workit-Vault-CSRF": csrf },
+				body: JSON.stringify(payload),
+			});
+			const data = await resp.json();
+			if (!resp.ok) throw new Error(path + " HTTP " + resp.status + ": " + JSON.stringify(data));
+			return data;
+		};
+		const ch = await post("/vault/v1/challenge", { action: "vault_connect", epoch: 1, revision: 1 });
+		const assertion = await navigator.credentials.get({
+			publicKey: {
+				challenge: b64uDec(ch.challenge),
+				rpId: ch.rp_id || "localhost",
+				userVerification: "required",
+			},
+		});
+		const verifyBody = {
+			challenge_id: ch.challenge_id,
+			raw_id: b64uEnc(assertion.rawId),
+			client_data_json: b64uEnc(assertion.response.clientDataJSON),
+			authenticator_data: b64uEnc(assertion.response.authenticatorData),
+			signature: b64uEnc(assertion.response.signature),
+		};
+		if (assertion.response.userHandle && assertion.response.userHandle.byteLength > 0) {
+			verifyBody.user_handle = b64uEnc(assertion.response.userHandle);
+		}
+		const permit = await post("/vault/v1/verify", verifyBody);
+		const started = await post("/vault/v1/grants/start", {
+			permit_id: permit.permit_id,
+			expected_epoch: 1,
+			expected_revision: 1,
+			provider: "google",
+			services: ["gmail", "drive_file"],
+			readonly: false,
+		});
+		return started.authorize_url;
+	})()`, &googleAuthURL)
+
+	cbRec, _ := runConnectionConsentFlow(ctx, t, srv, ProviderGoogle, googleAuthURL, "code-chrome-lease-e2e")
+	if cbRec.Code != http.StatusOK {
+		t.Fatalf("Google consent callback = %d, body = %s", cbRec.Code, cbRec.Body.String())
+	}
+
+	// Lock & ACK via the REAL Chrome UI (#vault-ack-grant-btn -> WebAuthn PRF unlock + receipt verify + ACK)!
+	cdp.evalJSON(t, `(() => { document.getElementById("vault-lock-btn").click(); return true; })()`, nil)
+	waitForText("vault-status", "Vault locked.")
+	cdp.evalJSON(t, `(() => { document.getElementById("vault-ack-grant-btn").click(); return true; })()`, nil)
+	waitForText("vault-status", "Grant acknowledged (gen 1)")
+	waitForText("vault-grants-list", "current, gen 1, rev 2")
+
+	// Helper to issue a broker OAuth session via the REAL loopback MCP AS /oauth/* endpoints!
+	loopbackHTTP := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	issueLoopbackBrokerJWT := func(clientName string, scopes []string) (string, string) {
+		t.Helper()
+
+		redirectURI := "http://127.0.0.1:49158/cb"
+		regPayload, _ := json.Marshal(map[string]any{
+			"client_name":                clientName,
+			"redirect_uris":              []string{redirectURI},
+			"grant_types":                []string{"authorization_code", "refresh_token"},
+			"response_types":             []string{"code"},
+			"token_endpoint_auth_method": "none",
+			"scope":                      strings.Join(scopes, " "),
+		})
+		regReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, resourceURL+"/oauth/register", bytes.NewReader(regPayload))
+		regReq.Header.Set("Content-Type", "application/json")
+
+		regResp, rErr := loopbackHTTP.Do(regReq)
+		if rErr != nil {
+			t.Fatalf("POST /oauth/register: %v", rErr)
+		}
+
+		regRaw, _ := io.ReadAll(regResp.Body)
+		_ = regResp.Body.Close()
+
+		if regResp.StatusCode != http.StatusCreated {
+			t.Fatalf("POST /oauth/register = %d (%s)", regResp.StatusCode, string(regRaw))
+		}
+
+		var reg struct {
+			ClientID string `json:"client_id"`
+		}
+		_ = json.Unmarshal(regRaw, &reg)
+
+		verifier := "chrome-pkce-verifier-" + clientName + "-0123456789abcdef0123456789"
+		chalSum := sha256Sum32([]byte(verifier))
+		challenge := base64.RawURLEncoding.EncodeToString(chalSum[:])
+
+		authQ := url.Values{
+			"response_type":         {"code"},
+			"client_id":             {reg.ClientID},
+			"redirect_uri":          {redirectURI},
+			"scope":                 {strings.Join(scopes, " ")},
+			"state":                 {"st-" + clientName},
+			"code_challenge":        {challenge},
+			"code_challenge_method": {"S256"},
+			"resource":              {resourceURL},
+		}
+
+		getAuthReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, resourceURL+"/oauth/authorize?"+authQ.Encode(), nil)
+
+		getAuthResp, gaErr := loopbackHTTP.Do(getAuthReq)
+		if gaErr != nil {
+			t.Fatalf("GET /oauth/authorize: %v", gaErr)
+		}
+
+		getAuthRaw, _ := io.ReadAll(getAuthResp.Body)
+		_ = getAuthResp.Body.Close()
+
+		csrfCookie := findCookie(getAuthResp.Cookies(), oauthCSRFCookieName)
+		if getAuthResp.StatusCode != http.StatusOK || csrfCookie == nil {
+			t.Fatalf("GET /oauth/authorize = %d csrf=%v (%s)", getAuthResp.StatusCode, csrfCookie != nil, string(getAuthRaw))
+		}
+
+		consentForm := url.Values{
+			"consent_token": {extractHTMLInputValue(t, string(getAuthRaw), "consent_token")},
+			"csrf_token":    {extractHTMLInputValue(t, string(getAuthRaw), "csrf_token")},
+			"decision":      {"approve"},
+		}
+		postAuthReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, resourceURL+"/oauth/authorize", strings.NewReader(consentForm.Encode()))
+		postAuthReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		postAuthReq.AddCookie(csrfCookie)
+
+		postAuthResp, paErr := loopbackHTTP.Do(postAuthReq)
+		if paErr != nil {
+			t.Fatalf("POST /oauth/authorize: %v", paErr)
+		}
+
+		_ = postAuthResp.Body.Close()
+		if postAuthResp.StatusCode != http.StatusFound {
+			t.Fatalf("POST /oauth/authorize = %d", postAuthResp.StatusCode)
+		}
+
+		upLoc, _ := url.Parse(postAuthResp.Header.Get("Location"))
+		cbURL := fmt.Sprintf(
+			"%s/oauth/callback?code=%s&state=%s&iss=%s",
+			resourceURL,
+			url.QueryEscape("code:"+sub+"|"+upLoc.Query().Get("nonce")),
+			url.QueryEscape(upLoc.Query().Get("state")),
+			url.QueryEscape(planeA.issuer),
+		)
+
+		cbReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, cbURL, nil)
+
+		cbResp, cbErr := loopbackHTTP.Do(cbReq)
+		if cbErr != nil {
+			t.Fatalf("GET /oauth/callback: %v", cbErr)
+		}
+
+		_ = cbResp.Body.Close()
+		if cbResp.StatusCode != http.StatusFound {
+			t.Fatalf("GET /oauth/callback = %d", cbResp.StatusCode)
+		}
+
+		clientLoc, _ := url.Parse(cbResp.Header.Get("Location"))
+		tokForm := url.Values{
+			"grant_type":    {"authorization_code"},
+			"client_id":     {reg.ClientID},
+			"code":          {clientLoc.Query().Get("code")},
+			"redirect_uri":  {redirectURI},
+			"code_verifier": {verifier},
+		}
+		tokReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, resourceURL+"/oauth/token", strings.NewReader(tokForm.Encode()))
+		tokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+		tokResp, tErr := loopbackHTTP.Do(tokReq)
+		if tErr != nil {
+			t.Fatalf("POST /oauth/token: %v", tErr)
+		}
+
+		tokRaw, _ := io.ReadAll(tokResp.Body)
+		_ = tokResp.Body.Close()
+
+		if tokResp.StatusCode != http.StatusOK {
+			t.Fatalf("POST /oauth/token = %d (%s)", tokResp.StatusCode, string(tokRaw))
+		}
+
+		var tok struct {
+			AccessToken string `json:"access_token"`
+		}
+		_ = json.Unmarshal(tokRaw, &tok)
+
+		parts := strings.Split(tok.AccessToken, ".")
+		payloadBytes, _ := base64.RawURLEncoding.DecodeString(parts[1])
+
+		var claims struct {
+			SID string `json:"sid"`
+		}
+		_ = json.Unmarshal(payloadBytes, &claims)
+
+		return tok.AccessToken, claims.SID
+	}
+
+	postLoopbackJSON := func(path, bearer string, body any) (int, []byte) {
+		t.Helper()
+
+		raw, _ := json.Marshal(body)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, resourceURL+path, bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, rErr := loopbackHTTP.Do(req)
+		if rErr != nil {
+			t.Fatalf("POST %s: %v", path, rErr)
+		}
+
+		respBytes, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+
+		return resp.StatusCode, respBytes
+	}
+
+	loopbackMCPInit := func(bearer string) string {
+		t.Helper()
+
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, resourceURL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`))
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+
+		resp, rErr := loopbackHTTP.Do(req)
+		if rErr != nil {
+			t.Fatalf("MCP initialize: %v", rErr)
+		}
+
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("MCP initialize = %d (%s)", resp.StatusCode, string(raw))
+		}
+
+		return resp.Header.Get(headerMCPSessionID)
+	}
+
+	loopbackMCPCall := func(bearer, sessID, toolName string, args any) (int, jsonRPCResponse, []byte) {
+		t.Helper()
+
+		argsJSON, _ := json.Marshal(args)
+		payload, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      toolName,
+				"arguments": json.RawMessage(argsJSON),
+			},
+		})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, resourceURL+"/mcp", bytes.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set(headerMCPSessionID, sessID)
+
+		resp, rErr := loopbackHTTP.Do(req)
+		if rErr != nil {
+			t.Fatalf("MCP tools/call(%s): %v", toolName, rErr)
+		}
+
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+
+		var rpc jsonRPCResponse
+		_ = json.Unmarshal(raw, &rpc)
+
+		return resp.StatusCode, rpc, raw
+	}
+
+	// Step B: Tier 2 Read-Only Delegated Lease via real Chrome /unlock UI!
+	roBrokerJWT, roFamID := issueLoopbackBrokerJWT("chrome-e2e-ro-client", []string{scopeRead, scopeWrite})
+
+	roStatus, roPropBytes := postLoopbackJSON("/leases/v1/proposals", roBrokerJWT, map[string]any{
+		"provider":    "google",
+		"account":     chromeGoogleAccount,
+		"allowed_ops": []string{"gmail.users.messages.list"},
+		"duration_s":  600,
+		"max_calls":   5,
+	})
+	if roStatus != http.StatusCreated {
+		t.Fatalf("POST /leases/v1/proposals(ro) = %d (%s)", roStatus, string(roPropBytes))
+	}
+
+	var roProp leaseProposalCreateHTTPResponse
+	if uErr := json.Unmarshal(roPropBytes, &roProp); uErr != nil || roProp.PairingRef == "" {
+		t.Fatalf("decode roProp: %v (%s)", uErr, string(roPropBytes))
+	}
+
+	// Navigate real headless Chrome to /unlock!
+	if _, err = cdp.call("Page.navigate", map[string]any{"url": resourceURL + "/unlock"}); err != nil {
+		t.Fatalf("Page.navigate(/unlock): %v", err)
+	}
+
+	waitForDOMReady(`window.location.pathname === "/unlock" && document.readyState === "complete" && Boolean(document.querySelector('[data-vault-mode="unlock"]')) && Boolean(document.getElementById("lease-pairing-ref-input"))`)
+	waitForText("vault-meta", "Vault epoch 1")
+
+	// Enter pairing_ref and click Review lease request (#lease-lookup-btn)!
+	cdp.evalJSON(t, fmt.Sprintf(`(() => {
+		const inp = document.getElementById("lease-pairing-ref-input");
+		inp.value = %q;
+		inp.dispatchEvent(new Event("input", { bubbles: true }));
+		document.getElementById("lease-lookup-btn").click();
+		return true;
+	})()`, roProp.PairingRef), nil)
+
+	roSummaryText := waitForText("lease-proposal-summary", "gmail.users.messages.list")
+	for _, wantSubstr := range []string{
+		"Provider: google",
+		"Account: " + chromeGoogleAccount,
+		"Allowed ops: gmail.users.messages.list",
+		"Max duration: 600s",
+		"Max calls: 5",
+		"Broker family (sid): " + roFamID,
+	} {
+		if !strings.Contains(roSummaryText, wantSubstr) {
+			t.Fatalf("/unlock RO review panel missing %q; full text:\n%s", wantSubstr, roSummaryText)
+		}
+	}
+
+	// Check explicit confirmation and click Approve (#lease-approve-btn -> WebAuthn PRF unlock + UV + X-Wing HPKE)!
+	cdp.evalJSON(t, `(() => {
+		document.getElementById("lease-approve-confirm").checked = true;
+		document.getElementById("lease-approve-btn").click();
+		return true;
+	})()`, nil)
+	waitForText("vault-status", "Delegated lease approved and active in RAM")
+	waitForText("lease-active-list", chromeGoogleAccount)
+
+	// Call workit_read (gmail.users.messages.list) via MCP JSON-RPC using the broker bearer token!
+	roSessID := loopbackMCPInit(roBrokerJWT)
+
+	roCallCode, roCallRPC, roCallRaw := loopbackMCPCall(roBrokerJWT, roSessID, toolNameWorkitRead, map[string]any{
+		"account": chromeGoogleAccount,
+		"calls": []map[string]any{
+			{"id": "c1", "op": "gmail.users.messages.list", "args": map[string]any{"maxResults": 5}},
+		},
+	})
+	if roCallCode != http.StatusOK || roCallRPC.Error != nil || !strings.Contains(string(roCallRaw), "chrome-lease-msg-42") {
+		t.Fatalf("workit_read via Chrome-approved RO lease = (%d, %+v, %s)", roCallCode, roCallRPC.Error, string(roCallRaw))
+	}
+
+	if gmailReadCalls.Load() != 1 {
+		t.Fatalf("expected 1 Gmail read call, got %d", gmailReadCalls.Load())
+	}
+
+	// Step C: Tier 2 Gated Single-Write Delegated Lease with > 2,048-Byte Untruncated Payload (~3,200 bytes) via /unlock!
+	writeBrokerJWT, writeFamID := issueLoopbackBrokerJWT("chrome-e2e-write-client", []string{scopeRead, scopeWrite})
+
+	pad3100 := strings.Repeat("w", 3100)
+	writeArgs := map[string]any{
+		"spreadsheetId":    "sheet-chrome-e2e-1",
+		"range":            "Sheet1!A1:A2",
+		"valueInputOption": "RAW",
+	}
+	writeBodyObj := map[string]any{
+		"values": []any{
+			[]any{pad3100},
+			[]any{chromeWriteSentinel},
+		},
+	}
+
+	wStatus, wPropBytes := postLoopbackJSON("/leases/v1/proposals", writeBrokerJWT, map[string]any{
+		"provider":    "google",
+		"account":     chromeGoogleAccount,
+		"allowed_ops": []string{"sheets.spreadsheets.values.update"},
+		"duration_s":  600,
+		"write_request": map[string]any{
+			"op":   "sheets.spreadsheets.values.update",
+			"args": writeArgs,
+			"body": writeBodyObj,
+		},
+	})
+	if wStatus != http.StatusCreated {
+		t.Fatalf("POST /leases/v1/proposals(write) = %d (%s)", wStatus, string(wPropBytes))
+	}
+
+	var wProp leaseProposalCreateHTTPResponse
+	if uErr := json.Unmarshal(wPropBytes, &wProp); uErr != nil || wProp.WritePreview == nil {
+		t.Fatalf("decode write proposal: %v (%s)", uErr, string(wPropBytes))
+	}
+
+	if wProp.WritePreview.BodyBytes <= 3100 || len(wProp.WritePreview.CanonicalBody) != wProp.WritePreview.BodyBytes {
+		t.Fatalf("expected canonical_body > 3100 bytes, got body_bytes=%d len=%d", wProp.WritePreview.BodyBytes, len(wProp.WritePreview.CanonicalBody))
+	}
+
+	sentinelOffset := strings.Index(wProp.WritePreview.CanonicalBody, chromeWriteSentinel)
+	if sentinelOffset <= 3000 {
+		t.Fatalf("expected trailing sentinel past byte 3000, got offset %d", sentinelOffset)
+	}
+
+	// Look up the > 3,100-byte write proposal in real Chrome on /unlock!
+	cdp.evalJSON(t, fmt.Sprintf(`(() => {
+		const inp = document.getElementById("lease-pairing-ref-input");
+		inp.value = %q;
+		inp.dispatchEvent(new Event("input", { bubbles: true }));
+		document.getElementById("lease-lookup-btn").click();
+		return true;
+	})()`, wProp.PairingRef), nil)
+
+	writeSummaryText := waitForText("lease-proposal-summary", chromeWriteSentinel)
+
+	// Verify DOM inspection proves ZERO truncation + full cryptographic SHA-256 & url_template/params verification passed!
+	var domAudit struct {
+		SummaryText string `json:"summaryText"`
+		ErrorText   string `json:"errorText"`
+		StatusText  string `json:"statusText"`
+	}
+	cdp.evalJSON(t, `({
+		summaryText: document.getElementById("lease-proposal-summary").textContent || "",
+		errorText: document.getElementById("vault-error").textContent || "",
+		statusText: document.getElementById("vault-status").textContent || "",
+	})`, &domAudit)
+
+	if domAudit.ErrorText != "" {
+		t.Fatalf("unexpected /unlock write review error: %q", domAudit.ErrorText)
+	}
+
+	if !strings.Contains(domAudit.SummaryText, wProp.WritePreview.CanonicalBody) {
+		t.Fatalf("/unlock review panel truncated or altered canonical_body (want exact %d bytes including %q)", len(wProp.WritePreview.CanonicalBody), chromeWriteSentinel)
+	}
+
+	for _, wantSubstr := range []string{
+		"Mode: EXPLICIT SINGLE GOOGLE WRITE APPROVAL (max 1 call)",
+		"Broker family (sid): " + writeFamID,
+		"Compiled Op ID: sheets.spreadsheets.values.update",
+		"HTTP Method: PUT",
+		"Body Size: " + fmt.Sprintf("%d bytes", wProp.WritePreview.BodyBytes),
+		"Body SHA-256: " + wProp.WritePreview.BodySHA256,
+		"Target SHA-256: " + wProp.WritePreview.TargetSHA256,
+		"Preview SHA-256: " + wProp.WritePreview.PreviewSHA256,
+		chromeWriteSentinel,
+	} {
+		if !strings.Contains(writeSummaryText, wantSubstr) {
+			t.Fatalf("/unlock write review panel missing %q", wantSubstr)
+		}
+	}
+
+	// Check explicit confirmation and click Approve (#lease-approve-btn -> browser-side SHA-256/template verify before opening W + WebAuthn UV + X-Wing HPKE)!
+	cdp.evalJSON(t, `(() => {
+		document.getElementById("lease-approve-confirm").checked = true;
+		document.getElementById("lease-approve-btn").click();
+		return true;
+	})()`, nil)
+	waitForText("vault-status", "Delegated lease approved and active in RAM")
+
+	// Execute workit_apply(dry_run: true) -> succeeds, 0 upstream Sheets write requests!
+	writeSessID := loopbackMCPInit(writeBrokerJWT)
+
+	dryCode, dryRPC, _ := loopbackMCPCall(writeBrokerJWT, writeSessID, toolNameWorkitApply, map[string]any{
+		"op":      "sheets.spreadsheets.values.update",
+		"args":    writeArgs,
+		"body":    writeBodyObj,
+		"dry_run": true,
+	})
+	if dryCode != http.StatusOK {
+		t.Fatalf("workit_apply(dry_run=true) HTTP = %d", dryCode)
+	}
+
+	dryTR, dryPayload := decodeApplyToolResult(t, dryRPC)
+	if dryTR.IsError || dryPayload["authorized"] != true || dryPayload["dry_run"] != true {
+		t.Fatalf("workit_apply(dry_run=true) failed: isError=%v payload=%v", dryTR.IsError, dryPayload)
+	}
+
+	if sheetsWriteCalls.Load() != 0 {
+		t.Fatalf("dry_run dispatched %d Sheets write calls, want 0", sheetsWriteCalls.Load())
+	}
+
+	// Execute workit_apply(dry_run: false) -> 1 upstream Sheets write with exact > 3,100-byte canonical body!
+	liveCode, liveRPC, _ := loopbackMCPCall(writeBrokerJWT, writeSessID, toolNameWorkitApply, map[string]any{
+		"op":      "sheets.spreadsheets.values.update",
+		"args":    writeArgs,
+		"body":    writeBodyObj,
+		"dry_run": false,
+	})
+	if liveCode != http.StatusOK {
+		t.Fatalf("workit_apply(dry_run=false) HTTP = %d", liveCode)
+	}
+
+	liveTR, livePayload := decodeApplyToolResult(t, liveRPC)
+	if liveTR.IsError || livePayload["outcome"] != outcomeApplied {
+		t.Fatalf("workit_apply(dry_run=false) failed: isError=%v payload=%v", liveTR.IsError, livePayload)
+	}
+
+	if sheetsWriteCalls.Load() != 1 {
+		t.Fatalf("expected 1 Sheets write call, got %d", sheetsWriteCalls.Load())
+	}
+
+	sheetsMu.Lock()
+	gotMethod := lastSheetsMethod
+	gotURL := lastSheetsURL
+	gotAuth := lastSheetsAuth
+	gotBody := lastSheetsBody
+	sheetsMu.Unlock()
+
+	if gotMethod != http.MethodPut || gotAuth != "Bearer "+chromeLeasedAccessTok || gotBody != wProp.WritePreview.CanonicalBody {
+		t.Fatalf("captured Sheets write mismatch: method=%q url=%q auth_match=%v body_len=%d want_len=%d",
+			gotMethod, gotURL, gotAuth == "Bearer "+chromeLeasedAccessTok, len(gotBody), len(wProp.WritePreview.CanonicalBody))
+	}
+
+	if !strings.Contains(gotBody, chromeWriteSentinel) || strings.Index(gotBody, chromeWriteSentinel) <= 3000 {
+		t.Fatalf("captured Sheets write body missing trailing sentinel past byte 3000")
+	}
+
+	// Second workit_apply(dry_run: false) MUST be rejected (single-write lease consumed/evicted, Sheets count still 1)!
+	replayCode, replayRPC, _ := loopbackMCPCall(writeBrokerJWT, writeSessID, toolNameWorkitApply, map[string]any{
+		"op":      "sheets.spreadsheets.values.update",
+		"args":    writeArgs,
+		"body":    writeBodyObj,
+		"dry_run": false,
+	})
+	if replayCode != http.StatusOK {
+		t.Fatalf("replay workit_apply HTTP = %d", replayCode)
+	}
+
+	replayTR, replayPayload := decodeApplyToolResult(t, replayRPC)
+	assertApplyErrorCode(t, replayTR, replayPayload, errCodeLeaseUnlockRequired, outcomeNotSent)
+
+	if sheetsWriteCalls.Load() != 1 {
+		t.Fatalf("replay workit_apply dispatched extra write (total=%d), want 1", sheetsWriteCalls.Load())
+	}
+
+	// Step D: Security, Browser Hygiene, & Cold Server Restart Assertions!
+	var storageState struct {
+		LocalLen   int `json:"localLen"`
+		SessionLen int `json:"sessionLen"`
+	}
+	cdp.evalJSON(t, `({ localLen: window.localStorage.length, sessionLen: window.sessionStorage.length })`, &storageState)
+
+	if storageState.LocalLen != 0 || storageState.SessionLen != 0 {
+		t.Fatalf("expected zero web storage, got %+v", storageState)
+	}
+
+	if len(cdp.cspErrs) > 0 {
+		t.Fatalf("unexpected Chrome CSP violations: %v", cdp.cspErrs)
+	}
+
+	if len(cdp.consoleErrs) > 0 {
+		t.Fatalf("unexpected Chrome console/JS errors: %v", cdp.consoleErrs)
+	}
+
+	// Inspect ALL captured browser HTTP requests & responses for Origin/Referer hygiene and ZERO secret leaks!
+	capMu.Lock()
+
+	var (
+		browserMutationCount int
+		sawCreate            bool
+		sawGrantStart        bool
+		sawGrantAck          bool
+		lookupCount          int
+		leaseOfferCount      int
+		leaseApproveCount    int
+	)
+
+	ungroupedRecovery := strings.ReplaceAll(generatedCode, "-", "")
+	chromeNeedles := buildMultiEncodingNeedles([]forensicCanarySpec{
+		{Name: "chromeVaultGoogleRT", Raw: []byte(chromeVaultGoogleRT)},
+		{Name: "chromeLeasedAccessTok", Raw: []byte(chromeLeasedAccessTok)},
+		{Name: "chromeRecoveryCode", Raw: []byte(generatedCode), ExtraStrings: []string{ungroupedRecovery}},
+	})
+
+	for _, req := range capturedReqs {
+		isBrowserVaultMutation := (req.Method == http.MethodPost || req.Method == http.MethodDelete) &&
+			(strings.HasPrefix(req.Path, "/vault/") ||
+				req.Path == "/leases/v1/proposals/lookup" ||
+				req.Path == "/leases/v1/proposals/offer" ||
+				req.Path == "/leases/v1/approve")
+
+		if isBrowserVaultMutation {
+			browserMutationCount++
+
+			if len(req.Origins) != 1 || req.Origins[0] != resourceURL {
+				capMu.Unlock()
+				t.Fatalf("real Chrome %s %s sent Origin=%v, want [%s]", req.Method, req.Path, req.Origins, resourceURL)
+			}
+
+			if req.Referer != "" {
+				capMu.Unlock()
+				t.Fatalf("real Chrome %s %s sent non-empty Referer=%q", req.Method, req.Path, req.Referer)
+			}
+		}
+
+		for _, payload := range []string{req.Body, req.RespBody} {
+			for _, forbidden := range []string{"clientExtensionResults", `"prf"`} {
+				if strings.Contains(payload, forbidden) {
+					capMu.Unlock()
+					t.Fatalf("HTTP %s %s leaked forbidden WebAuthn PRF field %q", req.Method, req.Path, forbidden)
+				}
+			}
+
+			if leaks := scanBytesForCanaries(req.Method+" "+req.Path, []byte(payload), chromeNeedles, nil); len(leaks) > 0 {
+				capMu.Unlock()
+				t.Fatalf("HTTP %s %s leaked encoded canary: %+v", req.Method, req.Path, leaks)
+			}
+		}
+
+		switch req.Path {
+		case "/vault/v1/create":
+			sawCreate = true
+		case "/vault/v1/grants/start":
+			sawGrantStart = true
+		case "/vault/v1/grants/ack":
+			sawGrantAck = true
+		case "/leases/v1/proposals/lookup":
+			lookupCount++
+		case "/leases/v1/proposals/offer":
+			leaseOfferCount++
+		case "/leases/v1/approve":
+			leaseApproveCount++
+		}
+	}
+
+	capMu.Unlock()
+
+	if browserMutationCount == 0 || !sawCreate || !sawGrantStart || !sawGrantAck ||
+		lookupCount < 2 || leaseOfferCount < 2 || leaseApproveCount < 2 {
+		t.Fatalf("missing expected real Chrome lease/vault calls: mutations=%d create=%v start=%v ack=%v lookup=%d offer=%d approve=%d",
+			browserMutationCount, sawCreate, sawGrantStart, sawGrantAck, lookupCount, leaseOfferCount, leaseApproveCount)
+	}
+
+	// Cold server restart (srv.Close() + store.Close() + reopen SQLite + fresh NewServer):
+	// Active read-only lease (roFamID) MUST be invalidated and next MCP call MUST yield unlock_required!
+	_ = srv.Close()
+	_ = store.Close()
+
+	store2, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
+	if err != nil {
+		t.Fatalf("reopen SQLite after Chrome E2E restart: %v", err)
+	}
+
+	t.Cleanup(func() { _ = store2.Close() })
+
+	srv2 := buildServer(store2)
+
+	t.Cleanup(func() { _ = srv2.Close() })
+
+	activeSrv.Store(srv2)
+
+	tenant := TenantKey{Issuer: planeA.issuer, Subject: sub}
+	if activeAfterRestart := srv2.leases.ListOwnerLeases(tenant); len(activeAfterRestart) != 0 {
+		t.Fatalf("cold restart restored %d leases in RAM, want 0", len(activeAfterRestart))
+	}
+
+	bootEvents, err := store2.ListLeaseEvents(ctx, 0)
+	if err != nil {
+		t.Fatalf("ListLeaseEvents after Chrome E2E restart: %v", err)
+	}
+
+	sawInterrupted := false
+
+	for _, ev := range bootEvents {
+		if ev.Event == LeaseEventInterrupted && ev.Reason == leaseReasonBootAbort {
+			sawInterrupted = true
+		}
+	}
+
+	if !sawInterrupted {
+		t.Fatalf("expected interrupted lease audit event after Chrome E2E restart, got %+v", bootEvents)
+	}
+
+	roSess2 := loopbackMCPInit(roBrokerJWT)
+
+	postRestartCode, postRestartRPC, _ := loopbackMCPCall(roBrokerJWT, roSess2, toolNameWorkitRead, map[string]any{
+		"account": chromeGoogleAccount,
+		"calls": []map[string]any{
+			{"id": "c2", "op": "gmail.users.messages.list", "args": map[string]any{"maxResults": 5}},
+		},
+	})
+	if postRestartCode != http.StatusOK || postRestartRPC.Error == nil || !strings.Contains(postRestartRPC.Error.Message, errCodeLeaseUnlockRequired) {
+		t.Fatalf("post-restart MCP workit_read = (%d, %+v), want unlock_required", postRestartCode, postRestartRPC)
+	}
+
+	if gmailReadCalls.Load() != 1 {
+		t.Fatalf("post-restart call triggered extra Gmail read (total=%d), want 1", gmailReadCalls.Load())
+	}
+
+	// Run independent forensic inventory + active server-key unwrap attack on the real Chrome-created SQLite DB!
+	chromeVaultRec, err := store2.GetVaultByOwner(ctx, tenant)
+	if err != nil {
+		t.Fatalf("GetVaultByOwner after Chrome E2E: %v", err)
+	}
+
+	chromeForensic := runForensicInventory(t, forensicInventoryInput{
+		Label:        "real_chrome_delegated_lease_e2e",
+		DBPath:       dbPath,
+		ArtifactDirs: []string{artifactDir},
+		ServerKeys: forensicServerKeys{
+			MasterKey:       masterKey,
+			GuestSignerPriv: guestPriv,
+			GuestSignerPub:  guestPub,
+			GuestSignerID:   guestID,
+			VaultContexts: []forensicVaultContext{{
+				Environment: "staging",
+				ResourceURL: resourceURL,
+				Issuer:      planeA.issuer,
+				Subject:     sub,
+				RPID:        "localhost",
+				VaultID:     chromeVaultRec.VaultID,
+				Epoch:       uint64(chromeVaultRec.Epoch),
+				RecipientPK: chromeVaultRec.RecipientPK,
+			}},
+		},
+		Canaries: []forensicCanarySpec{
+			{Name: "chromeVaultGoogleRT", Raw: []byte(chromeVaultGoogleRT)},
+			{Name: "chromeLeasedAccessTok", Raw: []byte(chromeLeasedAccessTok)},
+			{Name: "chromeRecoveryCode", Raw: []byte(generatedCode), ExtraStrings: []string{ungroupedRecovery}},
+		},
+	})
+	if len(chromeForensic.DecryptedProviderTokens) != 0 || len(chromeForensic.Leaks) != 0 ||
+		chromeForensic.TotalWrapAttackAttempts == 0 || chromeForensic.WrapAttackSuccesses != 0 {
+		t.Fatalf("real Chrome SQLite forensic check failed: decrypted=%d leaks=%+v unwrap=(%d/%d)",
+			len(chromeForensic.DecryptedProviderTokens), chromeForensic.Leaks,
+			chromeForensic.TotalWrapAttackAttempts, chromeForensic.WrapAttackSuccesses)
+	}
+
+	t.Logf("Chrome delegated-lease + single-write E2E passed in %s (canonical_body=%dB, sentinel_offset=%d, browser_mutations=%d, lookups=%d, offers=%d, approves=%d, unwrap_attempts=%d)",
+		time.Since(startTime).Round(time.Millisecond),
+		wProp.WritePreview.BodyBytes,
+		sentinelOffset,
+		browserMutationCount,
+		lookupCount,
+		leaseOfferCount,
+		leaseApproveCount,
+		chromeForensic.TotalWrapAttackAttempts,
+	)
+}
+
+func sha256Sum32(b []byte) [32]byte {
+	return sha256.Sum256(b)
 }
