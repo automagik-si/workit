@@ -18,7 +18,7 @@ import (
 const (
 	serverCardName                 = "io.github.automagik-si/workit"
 	serverCardTitle                = "Workit by Automagik"
-	serverCardVersion              = "2.261214.4"
+	serverCardVersion              = "2.261216.1"
 	serverCardLicense              = "Apache-2.0"
 	workitRepoURL                  = "https://github.com/automagik-si/workit"
 	workitOCIImage                 = "ghcr.io/automagik-si/workit"
@@ -900,9 +900,9 @@ func (s *Server) renderLLMsTxt() string {
 
 	switch {
 	case googleEnabled && !s.cfg.ReadOnly:
-		fmt.Fprintf(&b, "- **Compact Tool Profile (`?profile=core`)**: `%s?profile=core` — recommended for clients with tighter context budgets or models that perform better with a smaller tool list (exposes only the 5 core `workit_*` router/status/catalog tools for `workit:write` callers — 4 without `workit:write` — instead of all dedicated service and DOCX tools, while retaining 51 compiled Google Workspace reads via `workit_read` and 10 compiled writes via `workit_apply`).\n", endpoint)
+		fmt.Fprintf(&b, "- **Compact Tool Profile (`?profile=core`)**: `%s?profile=core` — recommended for clients with tighter context budgets or models that perform better with a smaller tool list (exposes the core `workit_*` router/status/catalog tools — `workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`, plus `workit_apply` when `workit:write` is granted on a non-read-only server — instead of all dedicated service and DOCX tools, while retaining 51 compiled Google Workspace reads via `workit_read` and 10 compiled writes via `workit_apply`).\n", endpoint)
 	case googleEnabled:
-		fmt.Fprintf(&b, "- **Compact Tool Profile (`?profile=core`)**: `%s?profile=core` — recommended for clients with tighter context budgets or models that perform better with a smaller tool list (exposes only the 4 core `workit_*` router/status/catalog tools instead of all dedicated service and DOCX tools, while retaining full read access across all 8 Google Workspace services via `workit_read`).\n", endpoint)
+		fmt.Fprintf(&b, "- **Compact Tool Profile (`?profile=core`)**: `%s?profile=core` — recommended for clients with tighter context budgets or models that perform better with a smaller tool list (read-only server: exposes the 4 core `workit_*` router/status/catalog tools — `workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read` — instead of all dedicated service and DOCX tools, while retaining full read access across all 8 Google Workspace services via `workit_read`).\n", endpoint)
 	default:
 		fmt.Fprintf(&b, "- **Compact Tool Profile (`?profile=core`)**: `%s?profile=core` — recommended for clients with tighter context budgets or models that perform better with a smaller tool list (exposes only the core `workit_*` status and account-linking tools).\n", endpoint)
 	}
@@ -961,9 +961,9 @@ func (s *Server) renderLLMsTxt() string {
 
 	switch {
 	case googleEnabled && !s.cfg.ReadOnly:
-		fmt.Fprintf(&b, "Use `%s?profile=core` for clients with tighter context budgets or models that perform better with a smaller tool list — it exposes only the 5 core `workit_*` tools (`workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`, `workit_apply` for `workit:write` callers; 4 without `workit:write`) while retaining 51 compiled Google Workspace reads via `workit_read` and 10 compiled writes via `workit_apply`.\n\n", endpoint)
+		fmt.Fprintf(&b, "Use `%s?profile=core` for clients with tighter context budgets or models that perform better with a smaller tool list — it exposes the core `workit_*` tools (`workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`, plus `workit_apply` when `workit:write` is granted on a non-read-only server) while retaining 51 compiled Google Workspace reads via `workit_read` and 10 compiled writes via `workit_apply`.\n\n", endpoint)
 	case googleEnabled:
-		fmt.Fprintf(&b, "Use `%s?profile=core` for clients with tighter context budgets or models that perform better with a smaller tool list — it exposes only the 4 core `workit_*` tools (`workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`) while retaining full read access across all 8 Google Workspace services via `workit_read`.\n\n", endpoint)
+		fmt.Fprintf(&b, "Use `%s?profile=core` for clients with tighter context budgets or models that perform better with a smaller tool list — on this read-only server it exposes the 4 core `workit_*` tools (`workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`) while retaining full read access across all 8 Google Workspace services via `workit_read`.\n\n", endpoint)
 	default:
 		fmt.Fprintf(&b, "Use `%s?profile=core` for clients with tighter context budgets or models that perform better with a smaller tool list — it exposes only the core `workit_*` status and account-linking tools (`workit_connection_status`, `workit_connect_provider`).\n\n", endpoint)
 	}

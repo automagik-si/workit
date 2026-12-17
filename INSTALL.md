@@ -10,7 +10,7 @@
 If you only need Workit inside an MCP-compatible AI client (Antigravity, Claude Code, Codex, Cursor), you do not need to install a binary or configure Google Cloud:
 
 - **Endpoint:** `https://workit.automagik.si/mcp` (MCP 2025-03-26+ Streamable HTTP, OAuth 2.1 + RFC 9728)
-- **Compact profile:** `https://workit.automagik.si/mcp?profile=core` — for clients with tighter context budgets or models that perform better with a smaller tool list (exposes only the 4 core `workit_*` tools instead of all dedicated service and DOCX tools, while retaining full read access across all 8 Google Workspace services via `workit_read`).
+- **Compact profile:** `https://workit.automagik.si/mcp?profile=core` — for clients with tighter context budgets or models that perform better with a smaller tool list (exposes the core `workit_*` router/status/catalog tools — `workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`, plus `workit_apply` for the compiled 10-op Google Workspace write catalog with mandatory `dry_run` preview when `workit:write` is granted on a non-read-only server, and `workit_lease_request` when opt-in delegated leases are enabled — instead of all dedicated service and DOCX tools, while retaining full read access across all 8 Google Workspace services via `workit_read`).
 - **Sign-in:** [Automagik ID](https://id.automagik.si)
 
 ```bash
@@ -99,7 +99,7 @@ The Unix installer places the following on your system:
 
 ## 3. Authentication (Zero GCP Setup)
 
-Sign in with Automagik ID at `https://id.automagik.si`, then connect Google Workspace (and optionally Microsoft 365 read-only pilot) through `https://workit.automagik.si`. This flow requires no Google Cloud project. The former shared relay at `auth.automagik.dev` is retired.
+Sign in with Automagik ID at `https://id.automagik.si`, then connect Google Workspace through `https://workit.automagik.si`. This flow requires no Google Cloud project. The former shared relay at `auth.automagik.dev` is retired. (Microsoft 365 read-only pilot is not yet enabled on public hosted `https://workit.automagik.si`; it is available on self-hosted `wk mcp serve` deployments configured with `WK_M365_CLIENT_ID`.)
 
 ### Interactive (default)
 
@@ -110,9 +110,12 @@ wk auth connect google
 
 Follow the browser prompts to sign in and grant Google Workspace access.
 
-### Optional: Microsoft 365 (read-only pilot)
+### Optional: Microsoft 365 (read-only pilot, self-hosted)
+
+Microsoft 365 (read-only pilot) is not yet enabled on public hosted `https://workit.automagik.si`; it is available on self-hosted `wk mcp serve` deployments configured with `WK_M365_CLIENT_ID`. Sign in against your self-hosted server resource first (add `--issuer <url>` if your deployment uses a custom OIDC issuer):
 
 ```bash
+wk auth id-login --resource https://workit.example.org
 wk auth connect m365
 wk m365 outlook search --read-only --query invoice
 ```
