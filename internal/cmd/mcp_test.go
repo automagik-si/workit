@@ -2,15 +2,21 @@ package cmd
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/alecthomas/kong"
 
 	"github.com/automagik-si/workit/internal/mcp"
 )
@@ -1104,6 +1110,1040 @@ func TestMCPServe_ArtifactFlagsPrecedenceDryRunAndEphemeralValidation(t *testing
 					t.Fatalf("timed out waiting for shutdown for %q", tc.dbPath)
 				}
 			})
+		}
+	})
+}
+
+func unsetPhase2MCPFlagEnvs(t *testing.T) {
+	t.Helper()
+
+	unsetEnvForTest(
+		t,
+		"WK_MCP_ENABLE_CLIENT_CUSTODY",
+		"WK_MCP_CUSTODY_ENVIRONMENT",
+		"WK_MCP_CUSTODY_DEFAULT_MODE",
+		"WK_MCP_CUSTODY_SEALED_ONLY",
+		"WK_MCP_ENABLE_BROWSER_VAULT",
+		"WK_MCP_ENABLE_DELEGATED_LEASES",
+		"WK_MCP_ENABLE_DELEGATED_LEASE_WRITES",
+		"WK_MCP_VAULT_RP_ID",
+		"WK_MCP_UPSTREAM_PASSKEY_LOOKUP_URL",
+		"WK_MCP_UPSTREAM_PASSKEY_COUNTER_URL",
+		"WK_MCP_WORKIT_CLIENT_ID",
+		"WK_MCP_WORKIT_CLIENT_SECRET",
+		"WK_MCP_GUEST_SIGNER_KEY",
+		"WK_MCP_GUEST_SIGNER_ID",
+		"WK_MCP_GUEST_TRUST_KEYS",
+	)
+}
+
+func newTestGuestSignerMaterial(t *testing.T) (privB64, signerID, trustSpec string) {
+	t.Helper()
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate guest signer key: %v", err)
+	}
+
+	signerID = "guest-signer-test-1"
+	privB64 = base64.RawURLEncoding.EncodeToString(priv.Seed())
+	trustSpec = base64.RawURLEncoding.EncodeToString([]byte(signerID)) + "=" + base64.RawURLEncoding.EncodeToString(pub)
+
+	return privB64, signerID, trustSpec
+}
+
+func TestMCPServe_Phase2CustodyVaultAndLeaseFlags(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
+	t.Setenv("WK_MCP_MASTER_KEY", testMCPMasterKeyHex)
+	unsetPhase2MCPFlagEnvs(t)
+
+	guestKey, guestID, guestTrust := newTestGuestSignerMaterial(t)
+	upstreamSecret := newSyntheticSecret(t, "upstream")
+
+	t.Run("default zero-config keeps all Phase 2 switches disabled and shared custody", func(t *testing.T) {
+		unsetPhase2MCPFlagEnvs(t)
+
+		cfg, _, err := (&MCPServeCmd{}).buildConfig(&RootFlags{})
+		if err != nil {
+			t.Fatalf("buildConfig default: %v", err)
+		}
+
+		if cfg.EnableClientCustody || cfg.EnableBrowserVault || cfg.EnableDelegatedLeases || cfg.EnableDelegatedLeaseWrites {
+			t.Fatalf("expected all Phase 2 enable flags false by default, got client=%t vault=%t leases=%t leaseWrites=%t",
+				cfg.EnableClientCustody, cfg.EnableBrowserVault, cfg.EnableDelegatedLeases, cfg.EnableDelegatedLeaseWrites)
+		}
+		if cfg.CustodyPolicy.EffectiveDefaultMode() != mcp.CustodyShared {
+			t.Fatalf("EffectiveDefaultMode = %q, want %q", cfg.CustodyPolicy.EffectiveDefaultMode(), mcp.CustodyShared)
+		}
+		if cfg.CustodyPolicy.SealedOnly {
+			t.Fatal("expected CustodyPolicy.SealedOnly=false by default")
+		}
+		if cfg.VaultRPID != "" || cfg.UpstreamPasskeyLookupURL != "" || cfg.UpstreamPasskeyCounterURL != "" {
+			t.Fatalf("expected empty vault overrides by default, got rpid=%q lookup=%q counter=%q",
+				cfg.VaultRPID, cfg.UpstreamPasskeyLookupURL, cfg.UpstreamPasskeyCounterURL)
+		}
+
+		req := runMCPServeDryRunJSON(t)
+		if req["custody_default_mode"] != string(mcp.CustodyShared) {
+			t.Fatalf("dry-run custody_default_mode = %v, want shared", req["custody_default_mode"])
+		}
+		for _, boolKey := range []string{
+			"custody_sealed_only",
+			"enable_client_custody",
+			"enable_browser_vault",
+			"enable_delegated_leases",
+			"enable_delegated_lease_writes",
+		} {
+			if got, ok := req[boolKey].(bool); !ok || got {
+				t.Fatalf("dry-run %s = %v, want false", boolKey, req[boolKey])
+			}
+		}
+
+		// Default NewServer must return 404 for /vault and /leases/v1/proposals.
+		dbPath := filepath.Join(t.TempDir(), "default.db")
+		store, storeErr := mcp.NewSQLiteTokenStore(context.Background(), dbPath, cfg.MasterKey)
+		if storeErr != nil {
+			t.Fatalf("NewSQLiteTokenStore: %v", storeErr)
+		}
+		defer func() { _ = store.Close() }()
+
+		cfg.TokenStore = store
+		srv, srvErr := mcp.NewServer(cfg)
+		if srvErr != nil {
+			t.Fatalf("NewServer(default): %v", srvErr)
+		}
+		defer func() { _ = srv.Close() }()
+
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{method: http.MethodGet, path: "/vault"},
+			{method: http.MethodPost, path: "/leases/v1/proposals"},
+		} {
+			rec := httptest.NewRecorder()
+			reqHTTP := httptest.NewRequestWithContext(context.Background(), tc.method, "https://workit.automagik.si"+tc.path, nil)
+			srv.Handler().ServeHTTP(rec, reqHTTP)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("default server %s %s status = %d, want 404", tc.method, tc.path, rec.Code)
+			}
+		}
+	})
+
+	t.Run("Tier 1A client custody with sealed-only via Kong flags and direct env fallback", func(t *testing.T) {
+		unsetPhase2MCPFlagEnvs(t)
+		t.Setenv("WK_MCP_GUEST_SIGNER_KEY", guestKey)
+		t.Setenv("WK_MCP_GUEST_SIGNER_ID", guestID)
+		t.Setenv("WK_MCP_GUEST_TRUST_KEYS", guestTrust)
+
+		// Kong CLI flags.
+		req := runMCPServeDryRunJSON(
+			t,
+			"--enable-client-custody",
+			"--custody-default-mode", "CLIENT",
+			"--custody-sealed-only",
+			"--custody-environment", "staging",
+		)
+		if req["enable_client_custody"] != true {
+			t.Fatalf("enable_client_custody = %v, want true", req["enable_client_custody"])
+		}
+		if req["custody_default_mode"] != string(mcp.CustodyClient) {
+			t.Fatalf("custody_default_mode = %v, want client", req["custody_default_mode"])
+		}
+		if req["custody_sealed_only"] != true {
+			t.Fatalf("custody_sealed_only = %v, want true", req["custody_sealed_only"])
+		}
+		if req["custody_environment"] != "staging" {
+			t.Fatalf("custody_environment = %v, want staging", req["custody_environment"])
+		}
+
+		// Direct struct env fallback.
+		t.Setenv("WK_MCP_ENABLE_CLIENT_CUSTODY", "true")
+		t.Setenv("WK_MCP_CUSTODY_DEFAULT_MODE", "  Client  ")
+		t.Setenv("WK_MCP_CUSTODY_SEALED_ONLY", "true")
+		t.Setenv("WK_MCP_CUSTODY_ENVIRONMENT", "staging")
+
+		cfg, _, err := (&MCPServeCmd{}).buildConfig(&RootFlags{})
+		if err != nil {
+			t.Fatalf("buildConfig Tier 1A env: %v", err)
+		}
+		if !cfg.EnableClientCustody || !cfg.CustodyPolicy.SealedOnly || cfg.CustodyPolicy.EffectiveDefaultMode() != mcp.CustodyClient {
+			t.Fatalf("unexpected Tier 1A config: enable=%t policy=%+v", cfg.EnableClientCustody, cfg.CustodyPolicy)
+		}
+		if len(cfg.GuestSignerKey) != ed25519.PrivateKeySize || string(cfg.GuestSignerID) != guestID || len(cfg.GuestTrustSet) != 1 {
+			t.Fatalf("unexpected guest signer wiring: keyLen=%d id=%q trustLen=%d", len(cfg.GuestSignerKey), string(cfg.GuestSignerID), len(cfg.GuestTrustSet))
+		}
+	})
+
+	t.Run("Tier 1B browser vault via Kong flags and direct env fallback", func(t *testing.T) {
+		unsetPhase2MCPFlagEnvs(t)
+		t.Setenv("WK_MCP_GUEST_SIGNER_KEY", guestKey)
+		t.Setenv("WK_MCP_GUEST_SIGNER_ID", guestID)
+		t.Setenv("WK_MCP_WORKIT_CLIENT_SECRET", upstreamSecret)
+
+		const (
+			rpID       = "vault.example.org"
+			lookupURL  = "https://id.example.org/api/id/passkeys/v1/lookup"
+			counterURL = "https://id.example.org/api/id/passkeys/v1/counter"
+		)
+
+		req := runMCPServeDryRunJSON(
+			t,
+			"--enable-browser-vault",
+			"--custody-default-mode", "vault",
+			"--custody-sealed-only",
+			"--vault-rp-id", rpID,
+			"--upstream-passkey-lookup-url", lookupURL,
+			"--upstream-passkey-counter-url", counterURL,
+		)
+		if req["enable_browser_vault"] != true || req["custody_default_mode"] != "vault" || req["custody_sealed_only"] != true {
+			t.Fatalf("unexpected Tier 1B dry-run payload: %+v", req)
+		}
+		if req["vault_rp_id"] != rpID || req["upstream_passkey_lookup_url"] != lookupURL || req["upstream_passkey_counter_url"] != counterURL {
+			t.Fatalf("unexpected Tier 1B vault fields: %+v", req)
+		}
+
+		// Direct struct env fallback with explicit loopback HTTP passkey endpoints.
+		t.Setenv("WK_MCP_ENABLE_BROWSER_VAULT", "true")
+		t.Setenv("WK_MCP_CUSTODY_DEFAULT_MODE", "vault")
+		t.Setenv("WK_MCP_CUSTODY_SEALED_ONLY", "true")
+		t.Setenv("WK_MCP_VAULT_RP_ID", "localhost")
+		t.Setenv("WK_MCP_UPSTREAM_PASSKEY_LOOKUP_URL", "http://127.0.0.1:8081/api/id/passkeys/v1/lookup")
+		t.Setenv("WK_MCP_UPSTREAM_PASSKEY_COUNTER_URL", "http://[::1]:8081/api/id/passkeys/v1/counter")
+
+		cfg, _, err := (&MCPServeCmd{}).buildConfig(&RootFlags{})
+		if err != nil {
+			t.Fatalf("buildConfig Tier 1B env: %v", err)
+		}
+		if !cfg.EnableBrowserVault || cfg.CustodyPolicy.EffectiveDefaultMode() != mcp.CustodyVault || !cfg.CustodyPolicy.SealedOnly {
+			t.Fatalf("unexpected Tier 1B env config: vault=%t policy=%+v", cfg.EnableBrowserVault, cfg.CustodyPolicy)
+		}
+		if cfg.VaultRPID != "localhost" || cfg.UpstreamPasskeyLookupURL != "http://127.0.0.1:8081/api/id/passkeys/v1/lookup" || cfg.UpstreamPasskeyCounterURL != "http://[::1]:8081/api/id/passkeys/v1/counter" {
+			t.Fatalf("unexpected Tier 1B loopback overrides: rpid=%q lookup=%q counter=%q", cfg.VaultRPID, cfg.UpstreamPasskeyLookupURL, cfg.UpstreamPasskeyCounterURL)
+		}
+	})
+
+	t.Run("Tier 2 delegated leases read-only allowed with --read-only", func(t *testing.T) {
+		unsetPhase2MCPFlagEnvs(t)
+		t.Setenv("WK_MCP_GUEST_SIGNER_KEY", guestKey)
+		t.Setenv("WK_MCP_GUEST_SIGNER_ID", guestID)
+		t.Setenv("WK_MCP_WORKIT_CLIENT_SECRET", upstreamSecret)
+		t.Setenv("WK_MCP_ENABLE_BROWSER_VAULT", "true")
+		t.Setenv("WK_MCP_ENABLE_DELEGATED_LEASES", "true")
+
+		cfg, _, err := (&MCPServeCmd{}).buildConfig(&RootFlags{ReadOnly: true})
+		if err != nil {
+			t.Fatalf("buildConfig Tier 2 read-only: %v", err)
+		}
+		if !cfg.EnableBrowserVault || !cfg.EnableDelegatedLeases || cfg.EnableDelegatedLeaseWrites || !cfg.ReadOnly {
+			t.Fatalf("unexpected Tier 2 read-only config: vault=%t leases=%t writes=%t ro=%t",
+				cfg.EnableBrowserVault, cfg.EnableDelegatedLeases, cfg.EnableDelegatedLeaseWrites, cfg.ReadOnly)
+		}
+
+		// Also verify via Kong CLI with --read-only.
+		out := captureStdout(t, func() {
+			_ = captureStderr(t, func() {
+				if execErr := Execute([]string{
+					"--json", "--dry-run", "--read-only",
+					"mcp", "serve",
+					"--enable-browser-vault",
+					"--enable-delegated-leases",
+				}); execErr != nil {
+					t.Fatalf("Execute Tier 2 read-only: %v", execErr)
+				}
+			})
+		})
+		var payload struct {
+			Request map[string]any `json:"request"`
+		}
+		if err := json.Unmarshal([]byte(out), &payload); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if payload.Request["read_only"] != true || payload.Request["enable_delegated_leases"] != true || payload.Request["enable_delegated_lease_writes"] != false {
+			t.Fatalf("unexpected dry-run payload: %+v", payload.Request)
+		}
+	})
+
+	t.Run("Tier 2 delegated leases with writes builds real mcp.NewServer serving /vault and /leases/v1/proposals", func(t *testing.T) {
+		unsetPhase2MCPFlagEnvs(t)
+		t.Setenv("WK_MCP_GUEST_SIGNER_KEY", guestKey)
+		t.Setenv("WK_MCP_GUEST_SIGNER_ID", guestID)
+		t.Setenv("WK_MCP_GUEST_TRUST_KEYS", guestTrust)
+		t.Setenv("WK_MCP_WORKIT_CLIENT_SECRET", upstreamSecret)
+
+		dbPath := filepath.Join(t.TempDir(), "phase2.db")
+		cmd := &MCPServeCmd{
+			DBPath:                     dbPath,
+			CustodyDefaultMode:         "vault",
+			CustodySealedOnly:          true,
+			EnableClientCustody:        true,
+			EnableBrowserVault:         true,
+			EnableDelegatedLeases:      true,
+			EnableDelegatedLeaseWrites: true,
+			VaultRPID:                  "automagik.si",
+			UpstreamPasskeyLookupURL:   "https://id.automagik.si/api/id/passkeys/v1/lookup",
+			UpstreamPasskeyCounterURL:  "https://id.automagik.si/api/id/passkeys/v1/counter",
+		}
+
+		cfg, resolvedDB, err := cmd.buildConfig(&RootFlags{ReadOnly: false})
+		if err != nil {
+			t.Fatalf("buildConfig full Phase 2: %v", err)
+		}
+		if !cfg.EnableClientCustody || !cfg.EnableBrowserVault || !cfg.EnableDelegatedLeases || !cfg.EnableDelegatedLeaseWrites {
+			t.Fatalf("expected all Phase 2 flags enabled, got %+v", cfg)
+		}
+
+		store, err := mcp.NewSQLiteTokenStore(context.Background(), resolvedDB, cfg.MasterKey)
+		if err != nil {
+			t.Fatalf("NewSQLiteTokenStore: %v", err)
+		}
+		defer func() { _ = store.Close() }()
+
+		cfg.TokenStore = store
+		srv, err := mcp.NewServer(cfg)
+		if err != nil {
+			t.Fatalf("mcp.NewServer(full Phase 2): %v", err)
+		}
+		defer func() { _ = srv.Close() }()
+
+		// 1. /vault serves isolated shell HTML with pinned SHA-384 CSP.
+		vaultRec := httptest.NewRecorder()
+		vaultReq := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "https://workit.automagik.si/vault", nil)
+		srv.Handler().ServeHTTP(vaultRec, vaultReq)
+		if vaultRec.Code != http.StatusOK {
+			t.Fatalf("GET /vault status = %d, want 200 (body=%q)", vaultRec.Code, vaultRec.Body.String())
+		}
+		if csp := vaultRec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "sha384-") {
+			t.Fatalf("GET /vault CSP = %q, want pinned sha384 hash", csp)
+		}
+
+		// 2. /leases/v1/proposals is mounted (returns 401 without bearer, not 404).
+		leaseRec := httptest.NewRecorder()
+		leaseReq := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "https://workit.automagik.si/leases/v1/proposals", strings.NewReader("{}"))
+		srv.Handler().ServeHTTP(leaseRec, leaseReq)
+		if leaseRec.Code != http.StatusUnauthorized {
+			t.Fatalf("POST /leases/v1/proposals without bearer status = %d, want 401", leaseRec.Code)
+		}
+	})
+
+	t.Run("dry-run outputs new non-secret fields and leaks zero secrets", func(t *testing.T) {
+		unsetPhase2MCPFlagEnvs(t)
+		t.Setenv("WK_MCP_GUEST_SIGNER_KEY", guestKey)
+		t.Setenv("WK_MCP_GUEST_SIGNER_ID", guestID)
+		t.Setenv("WK_MCP_GUEST_TRUST_KEYS", guestTrust)
+		t.Setenv("WK_MCP_WORKIT_CLIENT_SECRET", upstreamSecret)
+
+		var stderr string
+		stdout := captureStdout(t, func() {
+			stderr = captureStderr(t, func() {
+				if err := Execute([]string{
+					"--json", "--dry-run",
+					"mcp", "serve",
+					"--enable-client-custody",
+					"--enable-browser-vault",
+					"--enable-delegated-leases",
+					"--enable-delegated-lease-writes",
+					"--custody-default-mode", "vault",
+					"--custody-sealed-only",
+					"--vault-rp-id", "automagik.si",
+					"--upstream-passkey-lookup-url", "https://id.automagik.si/api/id/passkeys/v1/lookup",
+					"--upstream-passkey-counter-url", "https://id.automagik.si/api/id/passkeys/v1/counter",
+				}); err != nil {
+					t.Fatalf("Execute full Phase 2 dry-run: %v", err)
+				}
+			})
+		})
+
+		var payload struct {
+			DryRun  bool           `json:"dry_run"`
+			Op      string         `json:"op"`
+			Request map[string]any `json:"request"`
+		}
+		if err := json.Unmarshal([]byte(stdout), &payload); err != nil {
+			t.Fatalf("unmarshal dry-run JSON: %v\nstdout=%q", err, stdout)
+		}
+		if !payload.DryRun || payload.Op != "mcp.serve" {
+			t.Fatalf("unexpected dry-run envelope: %+v", payload)
+		}
+		for k, want := range map[string]any{
+			"custody_default_mode":          "vault",
+			"custody_sealed_only":           true,
+			"enable_client_custody":         true,
+			"enable_browser_vault":          true,
+			"enable_delegated_leases":       true,
+			"enable_delegated_lease_writes": true,
+			"vault_rp_id":                   "automagik.si",
+			"upstream_passkey_lookup_url":   "https://id.automagik.si/api/id/passkeys/v1/lookup",
+			"upstream_passkey_counter_url":  "https://id.automagik.si/api/id/passkeys/v1/counter",
+		} {
+			if payload.Request[k] != want {
+				t.Fatalf("dry-run request[%q] = %#v, want %#v", k, payload.Request[k], want)
+			}
+		}
+
+		for _, secret := range []string{testMCPMasterKeyHex, upstreamSecret, guestKey, guestID, guestTrust} {
+			if strings.Contains(stdout, secret) || strings.Contains(stderr, secret) {
+				t.Fatalf("dry-run output leaked secret material")
+			}
+		}
+	})
+}
+
+func TestMCPServe_Phase2FlagsFailClosedMatrix(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
+	t.Setenv("WK_MCP_MASTER_KEY", testMCPMasterKeyHex)
+	unsetPhase2MCPFlagEnvs(t)
+
+	guestKey, guestID, _ := newTestGuestSignerMaterial(t)
+	upstreamSecret := newSyntheticSecret(t, "upstream")
+
+	cases := []struct {
+		name        string
+		env         map[string]string
+		args        []string
+		globalArgs  []string
+		wantContain string
+	}{
+		{
+			name:        "invalid custody default mode",
+			args:        []string{"--custody-default-mode", "bogus"},
+			wantContain: "invalid custody policy",
+		},
+		{
+			name:        "sealed-only with shared default mode",
+			args:        []string{"--custody-sealed-only", "--custody-default-mode", "shared", "--enable-client-custody"},
+			env:         map[string]string{"WK_MCP_GUEST_SIGNER_KEY": guestKey, "WK_MCP_GUEST_SIGNER_ID": guestID},
+			wantContain: "sealed_only cannot use shared default mode",
+		},
+		{
+			name:        "sealed-only without client custody or browser vault",
+			args:        []string{"--custody-sealed-only"},
+			wantContain: "--custody-sealed-only requires --enable-client-custody or --enable-browser-vault",
+		},
+		{
+			name:        "custody default mode client without enable-client-custody",
+			args:        []string{"--custody-default-mode", "client"},
+			wantContain: `custody default mode "client" requires --enable-client-custody`,
+		},
+		{
+			name:        "sealed-only with browser vault but default mode omitted (defaults to client)",
+			args:        []string{"--custody-sealed-only", "--enable-browser-vault"},
+			env:         map[string]string{"WK_MCP_GUEST_SIGNER_KEY": guestKey, "WK_MCP_GUEST_SIGNER_ID": guestID, "WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret},
+			wantContain: `custody default mode "client" requires --enable-client-custody`,
+		},
+		{
+			name:        "custody default mode vault without enable-browser-vault",
+			args:        []string{"--custody-default-mode", "vault"},
+			wantContain: `custody default mode "vault" requires --enable-browser-vault`,
+		},
+		{
+			name:        "enable-browser-vault without guest signer key",
+			args:        []string{"--enable-browser-vault"},
+			env:         map[string]string{"WK_MCP_GUEST_SIGNER_ID": guestID, "WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret},
+			wantContain: "WK_MCP_GUEST_SIGNER_KEY",
+		},
+		{
+			name:        "enable-browser-vault without guest signer id",
+			args:        []string{"--enable-browser-vault"},
+			env:         map[string]string{"WK_MCP_GUEST_SIGNER_KEY": guestKey, "WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret},
+			wantContain: "WK_MCP_GUEST_SIGNER_ID",
+		},
+		{
+			name:        "enable-browser-vault without upstream client secret",
+			args:        []string{"--enable-browser-vault"},
+			env:         map[string]string{"WK_MCP_GUEST_SIGNER_KEY": guestKey, "WK_MCP_GUEST_SIGNER_ID": guestID},
+			wantContain: "--enable-browser-vault requires --upstream-client-id and WK_MCP_WORKIT_CLIENT_SECRET",
+		},
+		{
+			name:        "enable-delegated-leases without enable-browser-vault",
+			args:        []string{"--enable-delegated-leases"},
+			env:         map[string]string{"WK_MCP_GUEST_SIGNER_KEY": guestKey, "WK_MCP_GUEST_SIGNER_ID": guestID, "WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret},
+			wantContain: "--enable-delegated-leases requires --enable-browser-vault",
+		},
+		{
+			name:        "enable-delegated-lease-writes without enable-delegated-leases",
+			args:        []string{"--enable-browser-vault", "--enable-delegated-lease-writes"},
+			env:         map[string]string{"WK_MCP_GUEST_SIGNER_KEY": guestKey, "WK_MCP_GUEST_SIGNER_ID": guestID, "WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret},
+			wantContain: "--enable-delegated-lease-writes requires --enable-delegated-leases",
+		},
+		{
+			name:        "enable-delegated-lease-writes combined with read-only",
+			globalArgs:  []string{"--read-only"},
+			args:        []string{"--enable-browser-vault", "--enable-delegated-leases", "--enable-delegated-lease-writes"},
+			env:         map[string]string{"WK_MCP_GUEST_SIGNER_KEY": guestKey, "WK_MCP_GUEST_SIGNER_ID": guestID, "WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret},
+			wantContain: "--enable-delegated-lease-writes cannot be combined with --read-only",
+		},
+		{
+			name:        "non-https non-loopback passkey lookup url",
+			args:        []string{"--upstream-passkey-lookup-url", "http://id.example.org/api/id/passkeys/v1/lookup"},
+			wantContain: "--upstream-passkey-lookup-url",
+		},
+		{
+			name:        "non-https non-loopback passkey counter url",
+			args:        []string{"--upstream-passkey-counter-url", "http://id.example.org/api/id/passkeys/v1/counter"},
+			wantContain: "--upstream-passkey-counter-url",
+		},
+		{
+			name:        "passkey lookup url with userinfo",
+			args:        []string{"--upstream-passkey-lookup-url", "https://user@id.example.org/lookup"},
+			wantContain: "--upstream-passkey-lookup-url",
+		},
+		{
+			name:        "passkey counter url with fragment",
+			args:        []string{"--upstream-passkey-counter-url", "https://id.example.org/counter#frag"},
+			wantContain: "--upstream-passkey-counter-url",
+		},
+		{
+			name:        "passkey lookup url with ftp scheme",
+			args:        []string{"--upstream-passkey-lookup-url", "ftp://id.example.org/lookup"},
+			wantContain: "--upstream-passkey-lookup-url",
+		},
+		{
+			name:        "vault-rp-id with scheme",
+			args:        []string{"--vault-rp-id", "https://automagik.si"},
+			wantContain: "--vault-rp-id",
+		},
+		{
+			name:        "vault-rp-id with slash",
+			args:        []string{"--vault-rp-id", "automagik.si/vault"},
+			wantContain: "--vault-rp-id",
+		},
+		{
+			name:        "vault-rp-id with whitespace",
+			args:        []string{"--vault-rp-id", "automagik.si extra"},
+			wantContain: "--vault-rp-id",
+		},
+		{
+			name:        "vault-rp-id with control char",
+			args:        []string{"--vault-rp-id", "automagik.si\x00"},
+			wantContain: "--vault-rp-id",
+		},
+		{
+			name:        "vault-rp-id with port",
+			args:        []string{"--vault-rp-id", "automagik.si:443"},
+			wantContain: "--vault-rp-id",
+		},
+		{
+			name:        "vault-rp-id with empty label",
+			args:        []string{"--vault-rp-id", "bad..example"},
+			wantContain: "--vault-rp-id",
+		},
+		{
+			name:        "passkey lookup url with query string",
+			args:        []string{"--upstream-passkey-lookup-url", "https://id.example/api/id/passkeys/v1/lookup?token=TEST_CANARY"},
+			wantContain: "--upstream-passkey-lookup-url",
+		},
+		{
+			name:        "passkey counter url with query string",
+			args:        []string{"--upstream-passkey-counter-url", "https://id.example/api/id/passkeys/v1/counter?token=TEST_CANARY"},
+			wantContain: "--upstream-passkey-counter-url",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			unsetPhase2MCPFlagEnvs(t)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+
+			argv := append([]string{"--dry-run"}, tc.globalArgs...)
+			argv = append(argv, "mcp", "serve")
+			argv = append(argv, tc.args...)
+
+			var err error
+			var stderr string
+			stdout := captureStdout(t, func() {
+				stderr = captureStderr(t, func() {
+					err = Execute(argv)
+				})
+			})
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if ExitCode(err) != 2 {
+				t.Fatalf("ExitCode = %d, want 2 (err=%v)", ExitCode(err), err)
+			}
+			if !strings.Contains(err.Error(), tc.wantContain) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantContain)
+			}
+			if strings.Contains(stdout, "TEST_CANARY") || strings.Contains(stderr, "TEST_CANARY") || strings.Contains(err.Error(), "TEST_CANARY") {
+				t.Fatalf("canary leaked in output or error: stdout=%q stderr=%q err=%q", stdout, stderr, err.Error())
+			}
+		})
+	}
+
+	t.Run("invalid boolean env values rejected cleanly in Kong and direct struct paths", func(t *testing.T) {
+		for _, envName := range []string{
+			"WK_MCP_ENABLE_CLIENT_CUSTODY",
+			"WK_MCP_CUSTODY_SEALED_ONLY",
+			"WK_MCP_ENABLE_BROWSER_VAULT",
+			"WK_MCP_ENABLE_DELEGATED_LEASES",
+			"WK_MCP_ENABLE_DELEGATED_LEASE_WRITES",
+		} {
+			t.Run(envName, func(t *testing.T) {
+				unsetPhase2MCPFlagEnvs(t)
+				t.Setenv(envName, "notabool")
+
+				// Direct struct path (!parsedByKong).
+				_, _, directErr := (&MCPServeCmd{}).buildConfig(&RootFlags{})
+				if directErr == nil {
+					t.Fatalf("expected direct buildConfig error for %s=notabool", envName)
+				}
+				if ExitCode(directErr) != 2 {
+					t.Fatalf("direct ExitCode = %d, want 2 (err=%v)", ExitCode(directErr), directErr)
+				}
+				if !strings.Contains(directErr.Error(), envName) {
+					t.Fatalf("direct error = %q, want env name %q", directErr.Error(), envName)
+				}
+
+				// Kong CLI path.
+				var kongErr error
+				_ = captureStderr(t, func() {
+					kongErr = Execute([]string{"--dry-run", "mcp", "serve"})
+				})
+				if kongErr == nil {
+					t.Fatalf("expected Kong error for %s=notabool", envName)
+				}
+				if ExitCode(kongErr) != 2 {
+					t.Fatalf("Kong ExitCode = %d, want 2 (err=%v)", ExitCode(kongErr), kongErr)
+				}
+			})
+		}
+	})
+}
+
+func TestMCPServe_Phase2BoolEnvParityWithKong(t *testing.T) {
+	const testEnv = "WK_MCP_TEST_BOOL_PARITY"
+
+	type kongProbe struct {
+		Flag bool `name:"flag" env:"WK_MCP_TEST_BOOL_PARITY"`
+	}
+
+	inputs := []struct {
+		name  string
+		set   bool
+		value string
+	}{
+		{name: "unset", set: false},
+		{name: "empty", set: true, value: ""},
+		{name: "true", set: true, value: "true"},
+		{name: "TRUE", set: true, value: "TRUE"},
+		{name: "false", set: true, value: "false"},
+		{name: "FALSE", set: true, value: "FALSE"},
+		{name: "1", set: true, value: "1"},
+		{name: "0", set: true, value: "0"},
+		{name: "yes", set: true, value: "yes"},
+		{name: "YES", set: true, value: "YES"},
+		{name: "no", set: true, value: "no"},
+		{name: "NO", set: true, value: "NO"},
+		{name: "t", set: true, value: "t"},
+		{name: "f", set: true, value: "f"},
+		{name: "T", set: true, value: "T"},
+		{name: "F", set: true, value: "F"},
+		{name: "leading space", set: true, value: " true"},
+		{name: "trailing space", set: true, value: "true "},
+		{name: "padded 1", set: true, value: " 1 "},
+		{name: "on", set: true, value: "on"},
+		{name: "off", set: true, value: "off"},
+		{name: "notabool", set: true, value: "notabool"},
+	}
+
+	for _, tc := range inputs {
+		t.Run(tc.name, func(t *testing.T) {
+			unsetEnvForTest(t, testEnv)
+			if tc.set {
+				t.Setenv(testEnv, tc.value)
+			}
+
+			var probe kongProbe
+			parser, err := kong.New(&probe)
+			if err != nil {
+				t.Fatalf("kong.New: %v", err)
+			}
+			_, kongErr := parser.Parse(nil)
+
+			gotVal, gotErr := resolveBoolFlagEnv(false, false, testEnv)
+
+			if (kongErr != nil) != (gotErr != nil) {
+				t.Fatalf("value=%q (set=%v): kongErr=%v, resolveBoolFlagEnv err=%v", tc.value, tc.set, kongErr, gotErr)
+			}
+			if gotErr == nil && gotVal != probe.Flag {
+				t.Fatalf("value=%q (set=%v): kong=%v, resolveBoolFlagEnv=%v", tc.value, tc.set, probe.Flag, gotVal)
+			}
+			if gotErr != nil && ExitCode(gotErr) != 2 {
+				t.Fatalf("value=%q: resolveBoolFlagEnv ExitCode=%d, want 2 (err=%v)", tc.value, ExitCode(gotErr), gotErr)
+			}
+		})
+	}
+}
+
+func TestMCPServe_Phase2RealStartupValidation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
+	t.Setenv("WK_MCP_MASTER_KEY", testMCPMasterKeyHex)
+	t.Setenv("WK_MCP_SECRETS_DIR", filepath.Join(home, "empty-secrets"))
+	unsetPhase2MCPFlagEnvs(t)
+
+	guestKey, guestID, _ := newTestGuestSignerMaterial(t)
+	upstreamSecret := newSyntheticSecret(t, "upstream")
+
+	masterKeyBytes, err := mcp.ParseMasterKey(testMCPMasterKeyHex)
+	if err != nil {
+		t.Fatalf("ParseMasterKey: %v", err)
+	}
+	masterKeyAsGuestSeed := base64.RawURLEncoding.EncodeToString(masterKeyBytes)
+
+	failCases := []struct {
+		name string
+		env  map[string]string
+		cmd  MCPServeCmd
+		args []string
+	}{
+		{
+			name: "browser vault with non-loopback http issuer",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault: true,
+				Issuer:             "http://id.example/api/auth",
+			},
+			args: []string{"--enable-browser-vault", "--issuer", "http://id.example/api/auth"},
+		},
+		{
+			name: "browser vault with malformed issuer",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault: true,
+				Issuer:             "not-a-url",
+			},
+			args: []string{"--enable-browser-vault", "--issuer", "not-a-url"},
+		},
+		{
+			name: "browser vault with partially supplied override and non-loopback http issuer",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault:       true,
+				Issuer:                   "http://id.example/api/auth",
+				UpstreamPasskeyLookupURL: "https://id.example/lookup",
+			},
+			args: []string{
+				"--enable-browser-vault",
+				"--issuer", "http://id.example/api/auth",
+				"--upstream-passkey-lookup-url", "https://id.example/lookup",
+			},
+		},
+		{
+			name: "browser vault with both overrides and non-loopback http issuer",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault:        true,
+				Issuer:                    "http://id.example/api/auth",
+				UpstreamPasskeyLookupURL:  "https://id.example/lookup",
+				UpstreamPasskeyCounterURL: "https://id.example/counter",
+			},
+			args: []string{
+				"--enable-browser-vault",
+				"--issuer", "http://id.example/api/auth",
+				"--upstream-passkey-lookup-url", "https://id.example/lookup",
+				"--upstream-passkey-counter-url", "https://id.example/counter",
+			},
+		},
+		{
+			name: "browser vault with both overrides and malformed issuer",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault:        true,
+				Issuer:                    "not-a-url",
+				UpstreamPasskeyLookupURL:  "https://id.example/lookup",
+				UpstreamPasskeyCounterURL: "https://id.example/counter",
+			},
+			args: []string{
+				"--enable-browser-vault",
+				"--issuer", "not-a-url",
+				"--upstream-passkey-lookup-url", "https://id.example/lookup",
+				"--upstream-passkey-counter-url", "https://id.example/counter",
+			},
+		},
+		{
+			name: "browser vault with both overrides and issuer query canary",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault:        true,
+				Issuer:                    "https://id.example/api/auth?token=TEST_CANARY",
+				UpstreamPasskeyLookupURL:  "https://id.example/lookup",
+				UpstreamPasskeyCounterURL: "https://id.example/counter",
+			},
+			args: []string{
+				"--enable-browser-vault",
+				"--issuer", "https://id.example/api/auth?token=TEST_CANARY",
+				"--upstream-passkey-lookup-url", "https://id.example/lookup",
+				"--upstream-passkey-counter-url", "https://id.example/counter",
+			},
+		},
+		{
+			name: "browser vault with non-loopback http resource url",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault: true,
+				ResourceURL:        "http://workit.example",
+			},
+			args: []string{"--enable-browser-vault", "--resource-url", "http://workit.example"},
+		},
+		{
+			name: "browser vault with vault-rp-id port",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault: true,
+				VaultRPID:          "automagik.si:443",
+			},
+			args: []string{"--enable-browser-vault", "--vault-rp-id", "automagik.si:443"},
+		},
+		{
+			name: "browser vault with vault-rp-id empty label",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault: true,
+				VaultRPID:          "bad..example",
+			},
+			args: []string{"--enable-browser-vault", "--vault-rp-id", "bad..example"},
+		},
+		{
+			name: "129-byte guest signer id",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      strings.Repeat("x", 129),
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault: true,
+			},
+			args: []string{"--enable-browser-vault"},
+		},
+		{
+			name: "guest signer key seed equal to master key",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     masterKeyAsGuestSeed,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault: true,
+			},
+			args: []string{"--enable-browser-vault"},
+		},
+		{
+			name: "passkey lookup url with query canary",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault:       true,
+				UpstreamPasskeyLookupURL: "https://id.example/api/id/passkeys/v1/lookup?token=TEST_CANARY",
+			},
+			args: []string{
+				"--enable-browser-vault",
+				"--upstream-passkey-lookup-url", "https://id.example/api/id/passkeys/v1/lookup?token=TEST_CANARY",
+			},
+		},
+	}
+
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			unsetPhase2MCPFlagEnvs(t)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+
+			// 1. Direct MCPServeCmd.Run startup check (no --dry-run!).
+			caseDir := t.TempDir()
+			dbPath := filepath.Join(caseDir, "nested", "should-not-exist.db")
+
+			listened := false
+			cmd := tc.cmd
+			cmd.Addr = "127.0.0.1:0"
+			cmd.DBPath = dbPath
+			cmd.onListen = func(net.Addr) {
+				listened = true
+			}
+
+			runErr := cmd.Run(context.Background(), &RootFlags{})
+			if runErr == nil {
+				t.Fatalf("direct Run(%s): expected error, got nil", tc.name)
+			}
+			if ExitCode(runErr) != 2 {
+				t.Fatalf("direct Run(%s): ExitCode = %d, want 2 (err=%v)", tc.name, ExitCode(runErr), runErr)
+			}
+			if listened {
+				t.Fatalf("direct Run(%s): bound listener on invalid config", tc.name)
+			}
+			if _, statErr := os.Stat(dbPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("direct Run(%s): SQLite DB file should not exist (statErr=%v)", tc.name, statErr)
+			}
+			if _, dirStatErr := os.Stat(filepath.Dir(dbPath)); !errors.Is(dirStatErr, os.ErrNotExist) {
+				t.Fatalf("direct Run(%s): SQLite parent dir should not have been created (statErr=%v)", tc.name, dirStatErr)
+			}
+			if strings.Contains(runErr.Error(), "TEST_CANARY") {
+				t.Fatalf("direct Run(%s): leaked query canary in error %q", tc.name, runErr.Error())
+			}
+
+			// 2. Full CLI Execute startup check (no --dry-run!).
+			cliDBPath := filepath.Join(t.TempDir(), "cli-nested", "should-not-exist.db")
+			argv := append([]string{"mcp", "serve", "--addr", "127.0.0.1:0", "--db-path", cliDBPath}, tc.args...)
+
+			var cliErr error
+			var stderr string
+			stdout := captureStdout(t, func() {
+				stderr = captureStderr(t, func() {
+					cliErr = Execute(argv)
+				})
+			})
+			if cliErr == nil {
+				t.Fatalf("CLI Execute(%s): expected error, got nil", tc.name)
+			}
+			if ExitCode(cliErr) != 2 {
+				t.Fatalf("CLI Execute(%s): ExitCode = %d, want 2 (err=%v)", tc.name, ExitCode(cliErr), cliErr)
+			}
+			if _, statErr := os.Stat(cliDBPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("CLI Execute(%s): SQLite DB file should not exist (statErr=%v)", tc.name, statErr)
+			}
+			if _, dirStatErr := os.Stat(filepath.Dir(cliDBPath)); !errors.Is(dirStatErr, os.ErrNotExist) {
+				t.Fatalf("CLI Execute(%s): SQLite parent dir should not have been created (statErr=%v)", tc.name, dirStatErr)
+			}
+			if strings.Contains(stdout, "TEST_CANARY") || strings.Contains(stderr, "TEST_CANARY") || strings.Contains(cliErr.Error(), "TEST_CANARY") {
+				t.Fatalf("CLI Execute(%s): leaked query canary", tc.name)
+			}
+
+			// 3. Full CLI Execute --dry-run --json check.
+			dryDBPath := filepath.Join(t.TempDir(), "dry-nested", "should-not-exist.db")
+			dryArgv := append([]string{"--dry-run", "--json", "mcp", "serve", "--addr", "127.0.0.1:0", "--db-path", dryDBPath}, tc.args...)
+
+			var dryErr error
+			var dryStderr string
+			dryStdout := captureStdout(t, func() {
+				dryStderr = captureStderr(t, func() {
+					dryErr = Execute(dryArgv)
+				})
+			})
+			if dryErr == nil {
+				t.Fatalf("CLI dry-run(%s): expected error, got nil (stdout=%q)", tc.name, dryStdout)
+			}
+			if ExitCode(dryErr) != 2 {
+				t.Fatalf("CLI dry-run(%s): ExitCode = %d, want 2 (err=%v)", tc.name, ExitCode(dryErr), dryErr)
+			}
+			if _, statErr := os.Stat(dryDBPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("CLI dry-run(%s): SQLite DB file should not exist (statErr=%v)", tc.name, statErr)
+			}
+			if _, dirStatErr := os.Stat(filepath.Dir(dryDBPath)); !errors.Is(dirStatErr, os.ErrNotExist) {
+				t.Fatalf("CLI dry-run(%s): SQLite parent dir should not have been created (statErr=%v)", tc.name, dirStatErr)
+			}
+			if strings.Contains(dryStdout, "TEST_CANARY") || strings.Contains(dryStderr, "TEST_CANARY") || strings.Contains(dryErr.Error(), "TEST_CANARY") {
+				t.Fatalf("CLI dry-run(%s): leaked query canary", tc.name)
+			}
+		})
+	}
+
+	t.Run("browser vault with loopback http issuer starts and shuts down cleanly", func(t *testing.T) {
+		unsetPhase2MCPFlagEnvs(t)
+		t.Setenv("WK_MCP_GUEST_SIGNER_KEY", guestKey)
+		t.Setenv("WK_MCP_GUEST_SIGNER_ID", guestID)
+		t.Setenv("WK_MCP_WORKIT_CLIENT_SECRET", upstreamSecret)
+
+		dbPath := filepath.Join(t.TempDir(), "loopback-issuer.db")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var listenedAddr net.Addr
+		cmd := &MCPServeCmd{
+			Addr:               "127.0.0.1:0",
+			DBPath:             dbPath,
+			EnableBrowserVault: true,
+			Issuer:             "http://127.0.0.1:9999/api/auth",
+			onListen: func(addr net.Addr) {
+				listenedAddr = addr
+				cancel()
+			},
+		}
+
+		if runErr := cmd.Run(ctx, &RootFlags{}); runErr != nil {
+			t.Fatalf("loopback issuer Run failed: %v", runErr)
+		}
+		if listenedAddr == nil {
+			t.Fatal("expected server with loopback http issuer to bind listener")
+		}
+	})
+
+	t.Run("browser vault with loopback http issuer and both overrides starts and shuts down cleanly", func(t *testing.T) {
+		unsetPhase2MCPFlagEnvs(t)
+		t.Setenv("WK_MCP_GUEST_SIGNER_KEY", guestKey)
+		t.Setenv("WK_MCP_GUEST_SIGNER_ID", guestID)
+		t.Setenv("WK_MCP_WORKIT_CLIENT_SECRET", upstreamSecret)
+
+		dbPath := filepath.Join(t.TempDir(), "loopback-issuer-both-overrides.db")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var listenedAddr net.Addr
+		cmd := &MCPServeCmd{
+			Addr:                      "127.0.0.1:0",
+			DBPath:                    dbPath,
+			EnableBrowserVault:        true,
+			Issuer:                    "http://127.0.0.1:9999/api/auth",
+			UpstreamPasskeyLookupURL:  "https://id.example/lookup",
+			UpstreamPasskeyCounterURL: "https://id.example/counter",
+			onListen: func(addr net.Addr) {
+				listenedAddr = addr
+				cancel()
+			},
+		}
+
+		if runErr := cmd.Run(ctx, &RootFlags{}); runErr != nil {
+			t.Fatalf("loopback issuer with both overrides Run failed: %v", runErr)
+		}
+		if listenedAddr == nil {
+			t.Fatal("expected server with loopback http issuer and both overrides to bind listener")
 		}
 	})
 }

@@ -105,23 +105,31 @@ func parseArtifactMaxTotalBytes(raw string) (int64, error) {
 }
 
 type MCPServeCmd struct {
-	Addr                      string          `name:"addr" env:"WK_MCP_ADDR" help:"HTTP listen address" default:":8080"`
-	ResourceURL               string          `name:"resource-url" env:"WK_MCP_RESOURCE_URL" help:"Canonical public MCP resource URL" default:"https://workit.automagik.si"`
-	BaseURL                   string          `name:"base-url" env:"WK_MCP_BASE_URL" help:"Public base URL for OAuth endpoints and metadata (defaults to --resource-url)"`
-	Issuer                    string          `name:"issuer" env:"WK_MCP_ISSUER" help:"Upstream Automagik ID OIDC issuer URL" default:"https://id.automagik.si/api/auth"`
-	DBPath                    string          `name:"db-path" env:"WK_MCP_DB_PATH" help:"SQLite token store path (default: <config_dir>/mcp_tokens.db)"`
-	AllowedOrigins            string          `name:"allowed-origins" env:"WK_MCP_ALLOWED_ORIGINS" help:"Comma-separated allowed browser Origin URLs"`
-	AppName                   string          `name:"app-name" env:"WK_MCP_APP_NAME" help:"Application name shown on verification and legal pages" default:"Workit MCP"`
-	SupportEmail              string          `name:"support-email" env:"WK_MCP_SUPPORT_EMAIL" help:"Support email shown on verification and legal pages" default:"support@automagik.dev"`
-	OperatorName              string          `name:"operator-name" env:"WK_MCP_OPERATOR_NAME" help:"Operator name shown on verification and legal pages" default:"Automagik"`
-	UpstreamClientID          string          `name:"upstream-client-id" env:"WK_MCP_WORKIT_CLIENT_ID" help:"Upstream Automagik ID OAuth client ID" default:"workit-mcp"`
-	UpstreamClientSecret      string          `name:"upstream-client-secret" help:"Upstream Automagik ID OAuth client secret (overrides the WK_MCP_WORKIT_CLIENT_SECRET secret file and environment variable)"`
-	SecretsDir                string          `name:"secrets-dir" env:"WK_MCP_SECRETS_DIR" help:"Directory holding one file per secret, named by its key; a present file wins over the environment variable of the same name" default:"/run/arca-secrets"`
-	ArtifactDir               string          `name:"artifact-dir" env:"WK_ARTIFACT_DIR" help:"Directory for ephemeral MCP artifacts (default: sibling artifacts dir of --db-path, or temp dir for in-memory DB)"`
-	ArtifactMaxTotalBytes     decimalByteSize `name:"artifact-max-total-bytes" env:"WK_ARTIFACT_MAX_TOTAL_BYTES" help:"Global artifact store capacity budget in bytes across all tenants (0 uses default 96 MiB)" default:"0"`
-	RequireEphemeralArtifacts bool            `name:"require-ephemeral-artifacts" env:"WK_MCP_REQUIRE_EPHEMERAL_ARTIFACTS" help:"Require --artifact-dir/WK_ARTIFACT_DIR to be a pre-existing 0700 dedicated tmpfs mount with nodev,nosuid,noexec (Linux only)"`
-	EnableClientCustody       bool            `name:"enable-client-custody" env:"WK_MCP_ENABLE_CLIENT_CUSTODY" help:"Enable Tier 1A /custody/v1/* client-custody endpoints (requires dedicated guest signer identity)"`
-	CustodyEnvironment        string          `name:"custody-environment" env:"WK_MCP_CUSTODY_ENVIRONMENT" help:"Environment label bound into sealed client grants" default:"production"`
+	Addr                       string          `name:"addr" env:"WK_MCP_ADDR" help:"HTTP listen address" default:":8080"`
+	ResourceURL                string          `name:"resource-url" env:"WK_MCP_RESOURCE_URL" help:"Canonical public MCP resource URL" default:"https://workit.automagik.si"`
+	BaseURL                    string          `name:"base-url" env:"WK_MCP_BASE_URL" help:"Public base URL for OAuth endpoints and metadata (defaults to --resource-url)"`
+	Issuer                     string          `name:"issuer" env:"WK_MCP_ISSUER" help:"Upstream Automagik ID OIDC issuer URL" default:"https://id.automagik.si/api/auth"`
+	DBPath                     string          `name:"db-path" env:"WK_MCP_DB_PATH" help:"SQLite token store path (default: <config_dir>/mcp_tokens.db)"`
+	AllowedOrigins             string          `name:"allowed-origins" env:"WK_MCP_ALLOWED_ORIGINS" help:"Comma-separated allowed browser Origin URLs"`
+	AppName                    string          `name:"app-name" env:"WK_MCP_APP_NAME" help:"Application name shown on verification and legal pages" default:"Workit MCP"`
+	SupportEmail               string          `name:"support-email" env:"WK_MCP_SUPPORT_EMAIL" help:"Support email shown on verification and legal pages" default:"support@automagik.dev"`
+	OperatorName               string          `name:"operator-name" env:"WK_MCP_OPERATOR_NAME" help:"Operator name shown on verification and legal pages" default:"Automagik"`
+	UpstreamClientID           string          `name:"upstream-client-id" env:"WK_MCP_WORKIT_CLIENT_ID" help:"Upstream Automagik ID OAuth client ID" default:"workit-mcp"`
+	UpstreamClientSecret       string          `name:"upstream-client-secret" help:"Upstream Automagik ID OAuth client secret (overrides the WK_MCP_WORKIT_CLIENT_SECRET secret file and environment variable)"`
+	SecretsDir                 string          `name:"secrets-dir" env:"WK_MCP_SECRETS_DIR" help:"Directory holding one file per secret, named by its key; a present file wins over the environment variable of the same name" default:"/run/arca-secrets"`
+	ArtifactDir                string          `name:"artifact-dir" env:"WK_ARTIFACT_DIR" help:"Directory for ephemeral MCP artifacts (default: sibling artifacts dir of --db-path, or temp dir for in-memory DB)"`
+	ArtifactMaxTotalBytes      decimalByteSize `name:"artifact-max-total-bytes" env:"WK_ARTIFACT_MAX_TOTAL_BYTES" help:"Global artifact store capacity budget in bytes across all tenants (0 uses default 96 MiB)" default:"0"`
+	RequireEphemeralArtifacts  bool            `name:"require-ephemeral-artifacts" env:"WK_MCP_REQUIRE_EPHEMERAL_ARTIFACTS" help:"Require --artifact-dir/WK_ARTIFACT_DIR to be a pre-existing 0700 dedicated tmpfs mount with nodev,nosuid,noexec (Linux only)"`
+	EnableClientCustody        bool            `name:"enable-client-custody" env:"WK_MCP_ENABLE_CLIENT_CUSTODY" help:"Enable Tier 1A /custody/v1/* client-custody endpoints (requires dedicated guest signer identity)"`
+	CustodyEnvironment         string          `name:"custody-environment" env:"WK_MCP_CUSTODY_ENVIRONMENT" help:"Environment label bound into sealed client grants" default:"production"`
+	CustodyDefaultMode         string          `name:"custody-default-mode" env:"WK_MCP_CUSTODY_DEFAULT_MODE" help:"Default credential custody mode (shared, client, or vault; defaults to shared, or client when --custody-sealed-only is set)"`
+	CustodySealedOnly          bool            `name:"custody-sealed-only" env:"WK_MCP_CUSTODY_SEALED_ONLY" help:"Disable shared custody reads and writes; require sealed client or vault custody"`
+	EnableBrowserVault         bool            `name:"enable-browser-vault" env:"WK_MCP_ENABLE_BROWSER_VAULT" help:"Enable Tier 1B /vault and /unlock WebAuthn Passkey-PRF browser vault endpoints (requires guest signer identity and upstream client secret)"`
+	EnableDelegatedLeases      bool            `name:"enable-delegated-leases" env:"WK_MCP_ENABLE_DELEGATED_LEASES" help:"Enable Tier 2 RAM-only /leases/v1/* delegated lease endpoints (requires --enable-browser-vault and guest signer identity)"`
+	EnableDelegatedLeaseWrites bool            `name:"enable-delegated-lease-writes" env:"WK_MCP_ENABLE_DELEGATED_LEASE_WRITES" help:"Enable gated single-write approvals on delegated leases for the compiled Google write catalog (requires --enable-delegated-leases and non-read-only mode)"`
+	VaultRPID                  string          `name:"vault-rp-id" env:"WK_MCP_VAULT_RP_ID" help:"WebAuthn Relying Party ID for Browser Vault verification (defaults to automagik.si)"`
+	UpstreamPasskeyLookupURL   string          `name:"upstream-passkey-lookup-url" env:"WK_MCP_UPSTREAM_PASSKEY_LOOKUP_URL" help:"Override upstream passkey lookup endpoint URL (defaults to <issuer-origin>/api/id/passkeys/v1/lookup)"`
+	UpstreamPasskeyCounterURL  string          `name:"upstream-passkey-counter-url" env:"WK_MCP_UPSTREAM_PASSKEY_COUNTER_URL" help:"Override upstream passkey counter CAS endpoint URL (defaults to <issuer-origin>/api/id/passkeys/v1/counter)"`
 
 	parsedByKong        bool
 	artifactDirFromFlag bool
@@ -202,16 +210,83 @@ func (c *MCPServeCmd) buildConfig(flags *RootFlags) (mcp.Config, string, error) 
 		}
 	}
 
-	enableClientCustody := c.EnableClientCustody
-	if !c.parsedByKong && !enableClientCustody {
-		if raw := strings.TrimSpace(os.Getenv("WK_MCP_ENABLE_CLIENT_CUSTODY")); raw != "" {
-			parsed, parseErr := strconv.ParseBool(raw)
-			if parseErr != nil {
-				return mcp.Config{}, "", usagef("invalid WK_MCP_ENABLE_CLIENT_CUSTODY %q: %w", raw, parseErr)
-			}
+	enableClientCustody, err := resolveBoolFlagEnv(c.EnableClientCustody, c.parsedByKong, "WK_MCP_ENABLE_CLIENT_CUSTODY")
+	if err != nil {
+		return mcp.Config{}, "", err
+	}
 
-			enableClientCustody = parsed
-		}
+	custodySealedOnly, err := resolveBoolFlagEnv(c.CustodySealedOnly, c.parsedByKong, "WK_MCP_CUSTODY_SEALED_ONLY")
+	if err != nil {
+		return mcp.Config{}, "", err
+	}
+
+	enableBrowserVault, err := resolveBoolFlagEnv(c.EnableBrowserVault, c.parsedByKong, "WK_MCP_ENABLE_BROWSER_VAULT")
+	if err != nil {
+		return mcp.Config{}, "", err
+	}
+
+	enableDelegatedLeases, err := resolveBoolFlagEnv(c.EnableDelegatedLeases, c.parsedByKong, "WK_MCP_ENABLE_DELEGATED_LEASES")
+	if err != nil {
+		return mcp.Config{}, "", err
+	}
+
+	enableDelegatedLeaseWrites, err := resolveBoolFlagEnv(c.EnableDelegatedLeaseWrites, c.parsedByKong, "WK_MCP_ENABLE_DELEGATED_LEASE_WRITES")
+	if err != nil {
+		return mcp.Config{}, "", err
+	}
+
+	custodyDefaultMode := strings.ToLower(mcpFirstNonEmpty(c.CustodyDefaultMode, os.Getenv("WK_MCP_CUSTODY_DEFAULT_MODE")))
+	custodyPolicy := mcp.CustodyPolicy{
+		DefaultMode: mcp.CustodyMode(custodyDefaultMode),
+		SealedOnly:  custodySealedOnly,
+	}
+	if policyErr := custodyPolicy.Validate(); policyErr != nil {
+		return mcp.Config{}, "", usagef("invalid custody policy: %w", policyErr)
+	}
+
+	readOnly := flags != nil && flags.ReadOnly
+
+	if enableDelegatedLeaseWrites && !enableDelegatedLeases {
+		return mcp.Config{}, "", usage("--enable-delegated-lease-writes requires --enable-delegated-leases")
+	}
+
+	if enableDelegatedLeaseWrites && readOnly {
+		return mcp.Config{}, "", usage("--enable-delegated-lease-writes cannot be combined with --read-only")
+	}
+
+	if enableDelegatedLeases && !enableBrowserVault {
+		return mcp.Config{}, "", usage("--enable-delegated-leases requires --enable-browser-vault")
+	}
+
+	if custodyPolicy.SealedOnly && !enableClientCustody && !enableBrowserVault {
+		return mcp.Config{}, "", usage("--custody-sealed-only requires --enable-client-custody or --enable-browser-vault")
+	}
+
+	if custodyPolicy.EffectiveDefaultMode() == mcp.CustodyClient && !enableClientCustody {
+		return mcp.Config{}, "", usage(`custody default mode "client" requires --enable-client-custody`)
+	}
+
+	if custodyPolicy.EffectiveDefaultMode() == mcp.CustodyVault && !enableBrowserVault {
+		return mcp.Config{}, "", usage(`custody default mode "vault" requires --enable-browser-vault`)
+	}
+
+	if enableBrowserVault && (strings.TrimSpace(upstreamClientID) == "" || strings.TrimSpace(upstreamClientSecret) == "") {
+		return mcp.Config{}, "", usage("--enable-browser-vault requires --upstream-client-id and WK_MCP_WORKIT_CLIENT_SECRET")
+	}
+
+	vaultRPID := mcpFirstNonEmpty(c.VaultRPID, os.Getenv("WK_MCP_VAULT_RP_ID"))
+	if rpErr := mcp.ValidateVaultRPID(vaultRPID); rpErr != nil {
+		return mcp.Config{}, "", usagef("invalid --vault-rp-id %q: %w", vaultRPID, rpErr)
+	}
+
+	upstreamPasskeyLookupURL := mcpFirstNonEmpty(c.UpstreamPasskeyLookupURL, os.Getenv("WK_MCP_UPSTREAM_PASSKEY_LOOKUP_URL"))
+	if lookupErr := mcp.ValidateVaultPasskeyURL(upstreamPasskeyLookupURL); lookupErr != nil {
+		return mcp.Config{}, "", usagef("invalid --upstream-passkey-lookup-url: %w", lookupErr)
+	}
+
+	upstreamPasskeyCounterURL := mcpFirstNonEmpty(c.UpstreamPasskeyCounterURL, os.Getenv("WK_MCP_UPSTREAM_PASSKEY_COUNTER_URL"))
+	if counterErr := mcp.ValidateVaultPasskeyURL(upstreamPasskeyCounterURL); counterErr != nil {
+		return mcp.Config{}, "", usagef("invalid --upstream-passkey-counter-url: %w", counterErr)
 	}
 
 	var (
@@ -220,15 +295,15 @@ func (c *MCPServeCmd) buildConfig(flags *RootFlags) (mcp.Config, string, error) 
 		guestTrustSet  map[string]ed25519.PublicKey
 	)
 
-	if enableClientCustody {
+	if enableClientCustody || enableBrowserVault || enableDelegatedLeases {
 		guestSignerKey, err = parseGuestSignerPrivateKey(secrets[mcpEnvGuestSignerKey])
 		if err != nil {
-			return mcp.Config{}, "", usagef("WK_MCP_GUEST_SIGNER_KEY is required when client custody is enabled: %w", err)
+			return mcp.Config{}, "", usagef("WK_MCP_GUEST_SIGNER_KEY is required when client custody, browser vault, or delegated leases are enabled: %w", err)
 		}
 
 		guestSignerID = []byte(strings.TrimSpace(secrets[mcpEnvGuestSignerID]))
 		if len(guestSignerID) == 0 {
-			return mcp.Config{}, "", usage("WK_MCP_GUEST_SIGNER_ID is required when client custody is enabled")
+			return mcp.Config{}, "", usage("WK_MCP_GUEST_SIGNER_ID is required when client custody, browser vault, or delegated leases are enabled")
 		}
 
 		if rawTrust := strings.TrimSpace(secrets[mcpEnvGuestTrustKeys]); rawTrust != "" {
@@ -239,34 +314,43 @@ func (c *MCPServeCmd) buildConfig(flags *RootFlags) (mcp.Config, string, error) 
 		}
 	}
 
-	readOnly := flags != nil && flags.ReadOnly
-
 	cfg := mcp.Config{
-		Addr:                      addr,
-		BaseURL:                   baseURL,
-		ResourceURL:               resourceURL,
-		UpstreamIssuer:            issuer,
-		UpstreamClientID:          upstreamClientID,
-		UpstreamClientSecret:      upstreamClientSecret,
-		GoogleClientID:            secrets[mcpEnvGoogleClientID],
-		GoogleClientSecret:        secrets[mcpEnvGoogleClientSecret],
-		M365ClientID:              secrets[mcpEnvM365ClientID],
-		M365TenantID:              secrets[mcpEnvM365TenantID],
-		MasterKey:                 masterKey,
-		EnableClientCustody:       enableClientCustody,
-		Environment:               mcpFirstNonEmpty(c.CustodyEnvironment, os.Getenv("WK_MCP_CUSTODY_ENVIRONMENT"), "production"),
-		GuestSignerKey:            guestSignerKey,
-		GuestSignerID:             guestSignerID,
-		GuestTrustSet:             guestTrustSet,
-		AllowedOrigins:            splitCommaList(allowedOriginsRaw),
-		ReadOnly:                  readOnly,
-		AppName:                   appName,
-		ServerVersion:             mcpServerVersion(),
-		SupportEmail:              supportEmail,
-		OperatorName:              operatorName,
-		ArtifactDir:               artifactDir,
-		ArtifactMaxTotalBytes:     artifactMaxTotalBytes,
-		RequireEphemeralArtifacts: requireEphemeral,
+		Addr:                       addr,
+		BaseURL:                    baseURL,
+		ResourceURL:                resourceURL,
+		UpstreamIssuer:             issuer,
+		UpstreamClientID:           upstreamClientID,
+		UpstreamClientSecret:       upstreamClientSecret,
+		GoogleClientID:             secrets[mcpEnvGoogleClientID],
+		GoogleClientSecret:         secrets[mcpEnvGoogleClientSecret],
+		M365ClientID:               secrets[mcpEnvM365ClientID],
+		M365TenantID:               secrets[mcpEnvM365TenantID],
+		MasterKey:                  masterKey,
+		CustodyPolicy:              custodyPolicy,
+		EnableClientCustody:        enableClientCustody,
+		EnableBrowserVault:         enableBrowserVault,
+		EnableDelegatedLeases:      enableDelegatedLeases,
+		EnableDelegatedLeaseWrites: enableDelegatedLeaseWrites,
+		VaultRPID:                  vaultRPID,
+		UpstreamPasskeyLookupURL:   upstreamPasskeyLookupURL,
+		UpstreamPasskeyCounterURL:  upstreamPasskeyCounterURL,
+		Environment:                mcpFirstNonEmpty(c.CustodyEnvironment, os.Getenv("WK_MCP_CUSTODY_ENVIRONMENT"), "production"),
+		GuestSignerKey:             guestSignerKey,
+		GuestSignerID:              guestSignerID,
+		GuestTrustSet:              guestTrustSet,
+		AllowedOrigins:             splitCommaList(allowedOriginsRaw),
+		ReadOnly:                   readOnly,
+		AppName:                    appName,
+		ServerVersion:              mcpServerVersion(),
+		SupportEmail:               supportEmail,
+		OperatorName:               operatorName,
+		ArtifactDir:                artifactDir,
+		ArtifactMaxTotalBytes:      artifactMaxTotalBytes,
+		RequireEphemeralArtifacts:  requireEphemeral,
+	}
+
+	if valErr := mcp.ValidateServerConfig(cfg); valErr != nil {
+		return mcp.Config{}, "", usagef("invalid mcp server config: %w", valErr)
 	}
 
 	return cfg, dbPath, nil
@@ -292,15 +376,9 @@ func (c *MCPServeCmd) resolveArtifactSettings(diskDBPath string, dbInMemory bool
 		maxTotalBytes = mcp.DefaultArtifactMaxTotalBytes
 	}
 
-	requireEphemeral := c.RequireEphemeralArtifacts
-	if !c.parsedByKong && !requireEphemeral {
-		if raw := strings.TrimSpace(os.Getenv("WK_MCP_REQUIRE_EPHEMERAL_ARTIFACTS")); raw != "" {
-			parsed, err := strconv.ParseBool(raw)
-			if err != nil {
-				return "", "", 0, false, usagef("invalid WK_MCP_REQUIRE_EPHEMERAL_ARTIFACTS %q: %w", raw, err)
-			}
-			requireEphemeral = parsed
-		}
+	requireEphemeral, err := resolveBoolFlagEnv(c.RequireEphemeralArtifacts, c.parsedByKong, "WK_MCP_REQUIRE_EPHEMERAL_ARTIFACTS")
+	if err != nil {
+		return "", "", 0, false, err
 	}
 
 	flagVal := strings.TrimSpace(c.ArtifactDir)
@@ -709,22 +787,32 @@ func (c *MCPServeCmd) Run(ctx context.Context, flags *RootFlags) error {
 	}
 
 	if dryRunErr := dryRunExit(ctx, flags, "mcp.serve", map[string]any{
-		"addr":                        cfg.Addr,
-		"base_url":                    cfg.BaseURL,
-		"resource_url":                cfg.ResourceURL,
-		"issuer":                      cfg.UpstreamIssuer,
-		"db_path":                     dbPath,
-		"secrets_dir":                 secretsDir,
-		"artifact_dir":                cfg.ArtifactDir,
-		"artifact_dir_source":         artifactDirSource,
-		"artifact_max_total_bytes":    cfg.ArtifactMaxTotalBytes,
-		"require_ephemeral_artifacts": cfg.RequireEphemeralArtifacts,
-		"read_only":                   cfg.ReadOnly,
-		"allowed_origins":             cfg.AllowedOrigins,
-		"app_name":                    cfg.AppName,
-		"support_email":               cfg.SupportEmail,
-		"operator_name":               cfg.OperatorName,
-		"upstream_client_id":          cfg.UpstreamClientID,
+		"addr":                          cfg.Addr,
+		"base_url":                      cfg.BaseURL,
+		"resource_url":                  cfg.ResourceURL,
+		"issuer":                        cfg.UpstreamIssuer,
+		"db_path":                       dbPath,
+		"secrets_dir":                   secretsDir,
+		"artifact_dir":                  cfg.ArtifactDir,
+		"artifact_dir_source":           artifactDirSource,
+		"artifact_max_total_bytes":      cfg.ArtifactMaxTotalBytes,
+		"require_ephemeral_artifacts":   cfg.RequireEphemeralArtifacts,
+		"read_only":                     cfg.ReadOnly,
+		"allowed_origins":               cfg.AllowedOrigins,
+		"app_name":                      cfg.AppName,
+		"support_email":                 cfg.SupportEmail,
+		"operator_name":                 cfg.OperatorName,
+		"upstream_client_id":            cfg.UpstreamClientID,
+		"custody_default_mode":          string(cfg.CustodyPolicy.EffectiveDefaultMode()),
+		"custody_sealed_only":           cfg.CustodyPolicy.SealedOnly,
+		"custody_environment":           cfg.Environment,
+		"enable_client_custody":         cfg.EnableClientCustody,
+		"enable_browser_vault":          cfg.EnableBrowserVault,
+		"enable_delegated_leases":       cfg.EnableDelegatedLeases,
+		"enable_delegated_lease_writes": cfg.EnableDelegatedLeaseWrites,
+		"vault_rp_id":                   cfg.VaultRPID,
+		"upstream_passkey_lookup_url":   cfg.UpstreamPasskeyLookupURL,
+		"upstream_passkey_counter_url":  cfg.UpstreamPasskeyCounterURL,
 	}); dryRunErr != nil {
 		return dryRunErr
 	}
@@ -829,6 +917,26 @@ func mcpFirstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func resolveBoolFlagEnv(val, parsedByKong bool, envName string) (bool, error) {
+	if parsedByKong || val {
+		return val, nil
+	}
+
+	raw, ok := os.LookupEnv(envName)
+	if !ok {
+		return false, nil
+	}
+
+	switch strings.ToLower(raw) {
+	case "true", "1", "yes": //nolint:goconst // Matches Kong boolMapper literal grammar.
+		return true, nil
+	case "false", "0", "no":
+		return false, nil
+	default:
+		return false, usagef("invalid %s %q: bool value must be true, 1, yes, false, 0 or no", envName, raw)
+	}
 }
 
 func parseGuestSignerPrivateKey(raw string) (ed25519.PrivateKey, error) {

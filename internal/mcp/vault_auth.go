@@ -20,6 +20,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -92,6 +93,9 @@ const (
 	vaultLookupPath           = "/api/id/passkeys/v1/lookup"
 	vaultCounterPath          = "/api/id/passkeys/v1/counter"
 	vaultHTTPScheme           = "http"
+	vaultLocalhostHost        = "localhost"
+	vaultRPIDMaxLen           = 253
+	vaultRPIDMaxLabelLen      = 63
 	jwtTypeAppAccessToken     = "application/at+jwt"
 	jwtAlgEdDSA               = "EdDSA"
 	errCodeVaultUnauthorized  = "unauthorized"
@@ -120,6 +124,8 @@ var (
 	errVaultCOSEInvalid        = errors.New("mcp: invalid cose public key")
 	errVaultCBORInvalid        = errors.New("mcp: invalid cbor encoding")
 	errVaultClientAuthMissing  = errors.New("mcp: browser vault requires upstream confidential client credentials")
+	errVaultRPIDInvalid        = errors.New("mcp: invalid browser vault rp_id")
+	errVaultPasskeyURLInvalid  = errors.New("mcp: invalid browser vault passkey endpoint URL")
 )
 
 var vaultAllowedActions = map[string]bool{
@@ -277,9 +283,13 @@ func newVaultAuthManager(cfg vaultAuthConfig) (*vaultAuthManager, error) {
 		return nil, errMissingVaultStore
 	}
 
-	rpID := strings.TrimSpace(cfg.RPID)
+	rpID := cfg.RPID
 	if rpID == "" {
 		rpID = defaultVaultRPID
+	}
+
+	if rpErr := ValidateVaultRPID(rpID); rpErr != nil {
+		return nil, rpErr
 	}
 
 	httpClient := cfg.HTTPClient
@@ -302,18 +312,13 @@ func newVaultAuthManager(cfg vaultAuthConfig) (*vaultAuthManager, error) {
 
 	upstreamIssuer := strings.TrimRight(strings.TrimSpace(cfg.UpstreamIssuer), "/")
 
-	lookupURL := strings.TrimSpace(cfg.PasskeyLookupURL)
-	if lookupURL == "" {
-		if idOrigin := originFromBaseURL(upstreamIssuer); idOrigin != "" {
-			lookupURL = idOrigin + vaultLookupPath
-		}
-	}
-
-	counterURL := strings.TrimSpace(cfg.PasskeyCounterURL)
-	if counterURL == "" {
-		if idOrigin := originFromBaseURL(upstreamIssuer); idOrigin != "" {
-			counterURL = idOrigin + vaultCounterPath
-		}
+	lookupURL, counterURL, passkeyURLErr := ResolveAndValidateVaultPasskeyURLs(
+		upstreamIssuer,
+		cfg.PasskeyLookupURL,
+		cfg.PasskeyCounterURL,
+	)
+	if passkeyURLErr != nil {
+		return nil, passkeyURLErr
 	}
 
 	return &vaultAuthManager{
@@ -367,8 +372,7 @@ func classifyVaultResourceURL(raw string) (bool, bool, string, error) {
 	case httpsScheme:
 		return true, false, origin, nil
 	case vaultHTTPScheme:
-		host := strings.ToLower(u.Hostname())
-		if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+		if isLoopbackVaultHost(u.Hostname()) {
 			return false, true, origin, nil
 		}
 
@@ -376,6 +380,160 @@ func classifyVaultResourceURL(raw string) (bool, bool, string, error) {
 	default:
 		return false, false, "", errVaultHTTPSRequired
 	}
+}
+
+// ValidateVaultRPID validates a WebAuthn Relying Party ID domain identifier.
+// An empty string is allowed to indicate the default RP ID (automagik.si).
+func ValidateVaultRPID(rpID string) error {
+	if rpID == "" {
+		return nil
+	}
+
+	if len(rpID) > vaultRPIDMaxLen {
+		return fmt.Errorf("%w: exceeds %d bytes", errVaultRPIDInvalid, vaultRPIDMaxLen)
+	}
+
+	if rpID[0] == '.' || rpID[len(rpID)-1] == '.' {
+		return fmt.Errorf("%w: must not start or end with a dot", errVaultRPIDInvalid)
+	}
+
+	if net.ParseIP(rpID) != nil {
+		return fmt.Errorf("%w: IP addresses are not valid RP IDs", errVaultRPIDInvalid)
+	}
+
+	labels := strings.Split(rpID, ".")
+	if len(labels) == 1 && rpID != vaultLocalhostHost {
+		return fmt.Errorf("%w: must be a multi-label domain or localhost", errVaultRPIDInvalid)
+	}
+
+	for _, label := range labels {
+		if !isValidVaultRPIDLabel(label) {
+			return fmt.Errorf("%w: invalid DNS label", errVaultRPIDInvalid)
+		}
+	}
+
+	if len(labels) > 1 && isAllASCIIDigits(labels[len(labels)-1]) {
+		return fmt.Errorf("%w: top-level label must not be all numeric", errVaultRPIDInvalid)
+	}
+
+	return nil
+}
+
+func isValidVaultRPIDLabel(label string) bool {
+	if len(label) == 0 || len(label) > vaultRPIDMaxLabelLen {
+		return false
+	}
+
+	if label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+
+	for i := range len(label) {
+		b := label[i]
+		if (b < 'a' || b > 'z') && (b < '0' || b > '9') && b != '-' {
+			return false
+		}
+	}
+
+	return true
+}
+
+func isLoopbackVaultHost(host string) bool {
+	lower := strings.ToLower(host)
+	return lower == "127.0.0.1" || lower == vaultLocalhostHost || lower == "::1"
+}
+
+func parseStrictVaultHTTPURL(label, raw string) (*url.URL, string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, "", fmt.Errorf("%w: %s is required", errVaultPasskeyURLInvalid, label)
+	}
+
+	if strings.Contains(trimmed, "?") {
+		return nil, "", fmt.Errorf("%w: %s must not contain a query string", errVaultPasskeyURLInvalid, label)
+	}
+
+	if strings.Contains(trimmed, "#") {
+		return nil, "", fmt.Errorf("%w: %s must not contain a fragment", errVaultPasskeyURLInvalid, label)
+	}
+
+	for i := range len(trimmed) {
+		if trimmed[i] <= 0x20 || trimmed[i] >= 0x7f {
+			return nil, "", fmt.Errorf("%w: %s must not contain whitespace or control characters", errVaultPasskeyURLInvalid, label)
+		}
+	}
+
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery {
+		return nil, "", fmt.Errorf("%w: %s must be an https URL (or loopback http URL) with a non-empty host and no userinfo, query, or fragment", errVaultPasskeyURLInvalid, label)
+	}
+
+	if strings.HasSuffix(u.Host, ":") {
+		return nil, "", fmt.Errorf("%w: %s must not have an empty port", errVaultPasskeyURLInvalid, label)
+	}
+
+	switch strings.ToLower(u.Scheme) {
+	case httpsScheme:
+		return u, trimmed, nil
+	case vaultHTTPScheme:
+		if isLoopbackVaultHost(u.Hostname()) {
+			return u, trimmed, nil
+		}
+
+		return nil, "", fmt.Errorf("%w: %s http scheme is only allowed for loopback hosts (127.0.0.1, ::1, localhost)", errVaultPasskeyURLInvalid, label)
+	default:
+		return nil, "", fmt.Errorf("%w: %s scheme must be https (or loopback http)", errVaultPasskeyURLInvalid, label)
+	}
+}
+
+// ValidateVaultPasskeyURL validates an explicit upstream passkey endpoint URL.
+// An empty string is allowed to indicate issuer-derived defaults.
+func ValidateVaultPasskeyURL(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+
+	_, _, err := parseStrictVaultHTTPURL("passkey endpoint URL", raw)
+
+	return err
+}
+
+// ResolveAndValidateVaultPasskeyURLs validates the normalized upstream issuer
+// unconditionally, derives any empty passkey override from the issuer origin,
+// and strictly validates both effective upstream passkey endpoints.
+func ResolveAndValidateVaultPasskeyURLs(issuer, lookupOverride, counterOverride string) (string, string, error) {
+	issuerRaw := strings.TrimRight(strings.TrimSpace(issuer), "/")
+
+	u, _, err := parseStrictVaultHTTPURL("upstream issuer URL", issuerRaw)
+	if err != nil {
+		return "", "", err
+	}
+
+	lookupURL := strings.TrimSpace(lookupOverride)
+	counterURL := strings.TrimSpace(counterOverride)
+
+	if lookupURL == "" || counterURL == "" {
+		origin := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+		if lookupURL == "" {
+			lookupURL = origin + vaultLookupPath
+		}
+
+		if counterURL == "" {
+			counterURL = origin + vaultCounterPath
+		}
+	}
+
+	_, validLookup, err := parseStrictVaultHTTPURL("passkey lookup URL", lookupURL)
+	if err != nil {
+		return "", "", err
+	}
+
+	_, validCounter, err := parseStrictVaultHTTPURL("passkey counter URL", counterURL)
+	if err != nil {
+		return "", "", err
+	}
+
+	return validLookup, validCounter, nil
 }
 
 func (m *vaultAuthManager) now() time.Time {

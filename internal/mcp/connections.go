@@ -163,8 +163,9 @@ type connectionPendingState struct {
 }
 
 type startConnectionRequest struct {
-	Services []string `json:"services,omitempty"`
-	Readonly *bool    `json:"readonly,omitempty"`
+	Services    []string    `json:"services,omitempty"`
+	Readonly    *bool       `json:"readonly,omitempty"`
+	CustodyMode CustodyMode `json:"custody_mode,omitempty"`
 }
 
 type startConnectionResponse struct {
@@ -787,6 +788,36 @@ func (m *connectionManager) startConnection(
 		return startConnectionResponse{}, errSharedCustodyDisabled
 	}
 
+	effectiveMode := m.policy.EffectiveDefaultMode()
+
+	if rawMode := strings.ToLower(strings.TrimSpace(string(req.CustodyMode))); rawMode != "" {
+		mode := CustodyMode(rawMode)
+		if err := mode.Validate(); err != nil {
+			return startConnectionResponse{}, err
+		}
+
+		effectiveMode = mode
+	}
+
+	if effectiveMode != CustodyShared {
+		switch effectiveMode {
+		case CustodyClient:
+			return startConnectionResponse{}, fmt.Errorf(
+				"%w: custody mode %q requires the sealed client connection flow (/custody/v1/grants/start) and does not write to shared storage; pass custody_mode=\"shared\" only to opt in to shared custody",
+				errCustodyModeConflict,
+				string(effectiveMode),
+			)
+		case CustodyVault:
+			return startConnectionResponse{}, fmt.Errorf(
+				"%w: custody mode %q requires the browser vault connection flow (/vault) and does not write to shared storage; pass custody_mode=\"shared\" only to opt in to shared custody",
+				errCustodyModeConflict,
+				string(effectiveMode),
+			)
+		default:
+			return startConnectionResponse{}, fmt.Errorf("%w: %q", ErrInvalidCustodyMode, string(effectiveMode))
+		}
+	}
+
 	if err := tenant.normalized().Validate(); err != nil {
 		return startConnectionResponse{}, err
 	}
@@ -994,6 +1025,8 @@ func (m *connectionManager) handleStartConnection(
 		switch {
 		case errors.Is(err, errSharedCustodyDisabled):
 			writeOAuthError(w, http.StatusForbidden, "shared_custody_disabled", err.Error())
+		case errors.Is(err, errCustodyModeConflict):
+			writeOAuthError(w, http.StatusForbidden, "custody_mode_conflict", err.Error())
 		case errors.Is(err, errProviderNotConfigured):
 			writeOAuthError(w, http.StatusServiceUnavailable, errCodeInvalidRequest, err.Error())
 		default:
