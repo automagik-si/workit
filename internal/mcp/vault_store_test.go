@@ -1446,7 +1446,7 @@ func TestVaultStoreParityAtomicPendingAndRotationReplacement(t *testing.T) {
 
 		dbPath := filepath.Join(t.TempDir(), "atomic-f7-reopen.db")
 		masterKey := bytes.Repeat([]byte{0x7a}, masterKeyLen)
-		fixedNow := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+		fixedNow := time.Now().UTC().Truncate(time.Second)
 
 		st1, err := NewSQLiteTokenStore(ctx, dbPath, masterKey)
 		if err != nil {
@@ -1532,6 +1532,8 @@ func TestVaultStoreParityAtomicPendingAndRotationReplacement(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = st2.Close() }()
+
+		st2.nowFn = func() time.Time { return fixedNow }
 
 		reopenedHead, err := st2.GetGrant(ctx, alice, gid)
 		if err != nil {

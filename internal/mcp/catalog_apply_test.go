@@ -1681,6 +1681,146 @@ func TestWorkitApply_VisibilityMatrixDescribeInstructionsAndPublicDiscovery(t *t
 			t.Errorf("RO /llms-full.txt missing read-only writes notice")
 		}
 	})
+
+	// Public discovery (?profile=core summaries in /llms.txt and /llms-full.txt) matches
+	// s.tools.list(mcpProfileCore) across read-only/writable x leases off/on combinations.
+	t.Run("public discovery compact core profile matches registered core tools across read-only and lease modes", func(t *testing.T) {
+		t.Parallel()
+
+		extractCompactSummaries := func(t *testing.T, path, body string) (string, string) {
+			t.Helper()
+
+			prose := body
+			if path == "/llms-full.txt" {
+				before, _, found := strings.Cut(body, "\n## Registered MCP Tools\n")
+				if !found {
+					t.Fatalf("%s missing Registered MCP Tools section", path)
+				}
+
+				prose = before
+			}
+
+			var bulletLine string
+
+			for _, line := range strings.Split(prose, "\n") {
+				if strings.HasPrefix(line, "- **Compact Tool Profile (`?profile=core`)**:") {
+					bulletLine = line
+					break
+				}
+			}
+
+			if bulletLine == "" {
+				t.Fatalf("%s missing Compact Tool Profile bullet summary", path)
+			}
+
+			_, afterHeading, found := strings.Cut(prose, "### Compact Tool Profile (`?profile=core`)\n\n")
+			if !found {
+				t.Fatalf("%s missing Compact Tool Profile section heading", path)
+			}
+
+			sectionPara, _, _ := strings.Cut(afterHeading, "\n\n")
+			if sectionPara == "" {
+				t.Fatalf("%s missing Compact Tool Profile section paragraph", path)
+			}
+
+			return bulletLine, sectionPara
+		}
+
+		cases := []struct {
+			name          string
+			readOnly      bool
+			leasesOn      bool
+			wantCoreCount int
+			wantROLabel   string
+		}{
+			{name: "rw_leases_off", readOnly: false, leasesOn: false, wantCoreCount: 5},
+			{name: "rw_leases_on", readOnly: false, leasesOn: true, wantCoreCount: 6},
+			{name: "ro_leases_off", readOnly: true, leasesOn: false, wantCoreCount: 4, wantROLabel: "4 core"},
+			{name: "ro_leases_on", readOnly: true, leasesOn: true, wantCoreCount: 5, wantROLabel: "5 core"},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				pub, _, _ := generateTestEdDSAKey(t, "test-k1")
+
+				store, err := NewMemoryTokenStore(nil)
+				if err != nil {
+					t.Fatalf("NewMemoryTokenStore: %v", err)
+				}
+
+				srv, err := NewServer(Config{
+					BaseURL:               DefaultResourceURL,
+					ResourceURL:           DefaultResourceURL,
+					UpstreamIssuer:        DefaultUpstreamIssuer,
+					GoogleClientID:        "cid-1",
+					GoogleClientSecret:    "val-1",
+					M365ClientID:          "m365-cid-1",
+					ReadOnly:              tc.readOnly,
+					EnableDelegatedLeases: tc.leasesOn,
+					MasterKey:             testMasterKey(t),
+					TokenStore:            store,
+					UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+						StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+					}),
+				})
+				if err != nil {
+					t.Fatalf("NewServer: %v", err)
+				}
+
+				t.Cleanup(func() { _ = srv.Close() })
+
+				coreDefs := srv.tools.list(mcpProfileCore)
+				if len(coreDefs) != tc.wantCoreCount {
+					t.Fatalf("s.tools.list(mcpProfileCore) count = %d, want %d", len(coreDefs), tc.wantCoreCount)
+				}
+
+				for _, path := range []string{"/llms.txt", "/llms-full.txt"} {
+					rec := tokenBrokerRequest(srv, http.MethodGet, path, "")
+					if rec.Code != http.StatusOK {
+						t.Fatalf("GET %s = %d, want 200", path, rec.Code)
+					}
+
+					body := rec.Body.String()
+					bulletLine, sectionPara := extractCompactSummaries(t, path, body)
+
+					for _, summary := range []string{bulletLine, sectionPara} {
+						for _, def := range coreDefs {
+							if !strings.Contains(summary, "`"+def.Name+"`") {
+								t.Errorf("%s compact summary missing registered core tool %q: %s", path, def.Name, summary)
+							}
+						}
+
+						hasLeaseMention := strings.Contains(summary, "`workit_lease_request`")
+						if hasLeaseMention != tc.leasesOn {
+							t.Errorf("%s compact summary mentions workit_lease_request = %v, want %v: %s", path, hasLeaseMention, tc.leasesOn, summary)
+						}
+
+						if tc.wantROLabel != "" && !strings.Contains(summary, tc.wantROLabel) {
+							t.Errorf("%s compact summary missing %q: %s", path, tc.wantROLabel, summary)
+						}
+					}
+
+					if tc.readOnly {
+						for _, wt := range writeTools {
+							if strings.Contains(body, "`"+wt+"`") {
+								t.Errorf("RO %s leaked write tool %q", path, wt)
+							}
+						}
+					} else {
+						if strings.Contains(strings.ToLower(body), "mandatory `dry_run` preview") || strings.Contains(strings.ToLower(body), "mandatory dry_run preview") {
+							t.Errorf("%s must not claim mandatory dry_run preview", path)
+						}
+
+						if !strings.Contains(body, "without a server-side check requiring a prior preview") {
+							t.Errorf("%s missing accurate dry_run note", path)
+						}
+					}
+				}
+			})
+		}
+	})
 }
 
 func TestWorkitApply_TasksDueStrictRFC3339Validation(t *testing.T) {

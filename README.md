@@ -72,7 +72,7 @@ Connect any MCP 2025-03-26+ client to **`https://workit.automagik.si/mcp`**. The
 ### Automagik (Built-in Connector & Visual Plugin)
 
 - **Built-in connector:** Open **Settings > Apps** in [Automagik](https://automagik.si) and enable **Workit** (`https://workit.automagik.si/mcp`, OAuth 2.1 via Automagik ID).
-- **Visual DSH 0.3 plugin (`@automagik/workit-dsh`):** Included in [`plugins/workit-dsh/`](plugins/workit-dsh/) for rich Gmail, Calendar, Drive, Microsoft 365, tracked-change DOCX diff, and `workit_apply` dry-run preview cards, plus native DSH sidebar preview for workspace-mirrored `.workit/docs/` files.
+- **Visual DSH 0.3 plugin (`@automagik/workit-dsh`):** Included in [`plugins/workit-dsh/`](plugins/workit-dsh/) and listed in the official Automagik Global Marketplace (`automagik-si/automagik`) for rich Gmail, Calendar, Drive, Microsoft 365, tracked-change DOCX diff, and `workit_apply` dry-run preview cards, plus native DSH sidebar preview for workspace-mirrored `.workit/docs/` files.
 
 ### Claude Code
 
@@ -149,7 +149,7 @@ Add to `.vscode/mcp.json`:
 
 ### Compact Tool Profile (`?profile=core`)
 
-For clients with tighter context budgets or models that perform better with a smaller tool list, append `?profile=core` to the MCP URL (`https://workit.automagik.si/mcp?profile=core`). It exposes only the 4 core `workit_*` router/status/catalog tools (`workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`) instead of all dedicated service and DOCX tools, while retaining full read access across all 8 Google Workspace services via `workit_read`:
+For clients with tighter context budgets or models that perform better with a smaller tool list, append `?profile=core` to the MCP URL (`https://workit.automagik.si/mcp?profile=core`). It exposes the core `workit_*` router/status/catalog tools (`workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`, plus `workit_apply` for the compiled 10-op Google Workspace write catalog when `workit:write` is granted on a non-read-only server, and `workit_lease_request` when opt-in delegated leases are enabled) instead of all dedicated service and DOCX tools, while retaining full read access across all 8 Google Workspace services via `workit_read`. `workit_apply` requires an explicit `dry_run` boolean (`true` to preview, `false` to execute; callers should preview and confirm before setting `dry_run: false`, without a server-side check requiring a prior preview — separate from Tier 2 delegated single-write approvals):
 
 ```bash
 # Claude Code (compact tool profile)
@@ -469,11 +469,11 @@ Full details: [docs/configuration.md](docs/configuration.md) and [docs/headless-
 
 ## Security & Privacy
 
-- Cloud provider refresh tokens are encrypted at rest per `(issuer, subject)` tenant using AES-256-GCM; the CLI receives short-lived access tokens only.
+- On live hosted `https://workit.automagik.si`, cloud provider refresh tokens are encrypted at rest per `(issuer, subject)` tenant using server-held AES-256-GCM custody; the CLI receives short-lived access tokens only. For self-hosted `wk mcp serve` deployments today, Tier 1A client-held post-quantum hybrid HPKE grants are available behind `--enable-client-custody` / `WK_MCP_ENABLE_CLIENT_CUSTODY` (requiring guest signer configuration). Tier 1B Browser Passkey-PRF Vault (`EnableBrowserVault`), Tier 2 RAM-only delegated leases and single-write approvals (`EnableDelegatedLeases`, `EnableDelegatedLeaseWrites`), and `CustodyPolicy` (zero value selects shared custody) are implemented in Go `mcp.Config` (disabled by default) and are not yet wired to `wk mcp serve` CLI/env flags pending staged rollout (see [SECURITY.md](SECURITY.md)).
 - Local CLI tokens are stored via [99designs/keyring](https://github.com/99designs/keyring) (OS keychain or encrypted file backend).
 - OAuth scopes are least-privilege and per-service; use `--read-only` to enforce read-only execution at runtime.
 - Revoke all active MCP OAuth refresh sessions across clients at any time with `wk auth sessions revoke` (`DELETE /oauth/sessions`, requiring a direct Automagik ID token with `workit:write`). Once revocation commits, Workit rejects new requests using those broker sessions. Work already accepted may finish. Normal broker access JWTs remain bounded to 5 minutes (`300s` plus `30s` clock skew). Disconnect a workspace account separately via `wk auth connections disconnect <provider> <account>` (`DELETE /connections/{provider}/{account}`).
-- Run the built-in Blue-Team security mutation suite locally: `go test -race -shuffle=on -run '^TestSecurityMutation' ./internal/mcp`.
+- Run the built-in 29-test Blue-Team security mutation suite locally: `go test -race -shuffle=on -run '^TestSecurityMutation' ./internal/mcp`.
 - Never commit OAuth client credential JSON files or secret files to version control.
 - Security & legal policies: [Security Policy](SECURITY.md) &middot; [Workit Privacy Policy](https://workit.automagik.si/privacy) &middot; [Automagik Privacy Policy](https://automagik.si/privacy/) &middot; [Automagik Terms of Service](https://automagik.si/terms/).
 

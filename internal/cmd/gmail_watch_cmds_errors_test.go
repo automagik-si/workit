@@ -216,6 +216,7 @@ func TestGmailWatchStatusCmd_MissingAccount(t *testing.T) {
 func TestGmailWatchStatusCmd_LoadError(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	u, uiErr := ui.New(ui.Options{Stdout: io.Discard, Stderr: io.Discard, Color: "never"})
 	if uiErr != nil {
@@ -231,6 +232,7 @@ func TestGmailWatchStatusCmd_LoadError(t *testing.T) {
 func TestGmailWatchRenewCmd_MissingTopic(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 
 	store, err := newGmailWatchStore("a@b.com")
 	if err != nil {

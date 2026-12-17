@@ -2,7 +2,7 @@
   "id": "workit",
   "name": "Workit — Google Workspace & M365 MCP + CLI",
   "description": "Agent-native Go CLI (wk) and hosted Streamable HTTP MCP server (OAuth 2.1, zero GCP setup) for Google Workspace, Microsoft 365 (read-only pilot), and local DOCX editing.",
-  "version": "2.261214.4",
+  "version": "2.261216.1",
   "configSchema": {
     "type": "object",
     "additionalProperties": false,

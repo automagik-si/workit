@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.automagik-si/workit",
   "title": "Workit by Automagik",
-  "description": "Hosted Streamable HTTP MCP (OAuth 2.1, zero GCP) for Google Workspace & Microsoft 365 read-only.",
+  "description": "Hosted Streamable HTTP MCP (OAuth 2.1, zero GCP) for Google Workspace (self-hosted M365 pilot).",
   "websiteUrl": "https://workit.automagik.si",
   "icons": [
     {
@@ -17,7 +17,7 @@
     "url": "https://github.com/automagik-si/workit",
     "source": "github"
   },
-  "version": "2.261214.4",
+  "version": "2.261216.1",
   "remotes": [
     {
       "type": "streamable-http",

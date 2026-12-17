@@ -1,6 +1,6 @@
 {
   "name": "workit",
-  "version": "2.261214.4",
+  "version": "2.261216.1",
   "description": "Agent-native Go CLI (wk) and hosted Streamable HTTP MCP server for Google Workspace (18+ services), Microsoft 365 (read-only pilot), and local DOCX editing. Zero GCP setup, OAuth 2.1, JSON-first output.",
   "author": { "name": "Automagik" },
   "repository": "https://github.com/automagik-si/workit",
