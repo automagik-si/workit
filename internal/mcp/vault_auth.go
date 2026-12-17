@@ -498,20 +498,21 @@ func ValidateVaultPasskeyURL(raw string) error {
 	return err
 }
 
-// ResolveAndValidateVaultPasskeyURLs resolves both effective upstream passkey
-// endpoints (deriving any empty override from issuer) and strictly validates both.
+// ResolveAndValidateVaultPasskeyURLs validates the normalized upstream issuer
+// unconditionally, derives any empty passkey override from the issuer origin,
+// and strictly validates both effective upstream passkey endpoints.
 func ResolveAndValidateVaultPasskeyURLs(issuer, lookupOverride, counterOverride string) (string, string, error) {
+	issuerRaw := strings.TrimRight(strings.TrimSpace(issuer), "/")
+
+	u, _, err := parseStrictVaultHTTPURL("upstream issuer URL", issuerRaw)
+	if err != nil {
+		return "", "", err
+	}
+
 	lookupURL := strings.TrimSpace(lookupOverride)
 	counterURL := strings.TrimSpace(counterOverride)
 
 	if lookupURL == "" || counterURL == "" {
-		issuerRaw := strings.TrimRight(strings.TrimSpace(issuer), "/")
-
-		u, _, err := parseStrictVaultHTTPURL("upstream issuer URL", issuerRaw)
-		if err != nil {
-			return "", "", err
-		}
-
 		origin := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
 		if lookupURL == "" {
 			lookupURL = origin + vaultLookupPath

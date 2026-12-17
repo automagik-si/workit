@@ -2548,6 +2548,21 @@ func TestValidateVaultRPIDAndPasskeyURLsAndServerConfig(t *testing.T) {
 			}
 		}
 
+		// Positive control: loopback HTTP issuer with both HTTPS passkey overrides set.
+		const (
+			explicitLookup  = "https://id.example/lookup"
+			explicitCounter = "https://id.example/counter"
+		)
+
+		gotL, gotC, bothLoopErr := ResolveAndValidateVaultPasskeyURLs("http://127.0.0.1:9999/api/auth", explicitLookup, explicitCounter)
+		if bothLoopErr != nil {
+			t.Fatalf("loopback issuer with both overrides failed: %v", bothLoopErr)
+		}
+
+		if gotL != explicitLookup || gotC != explicitCounter {
+			t.Fatalf("loopback issuer with both overrides = (%q, %q), want (%q, %q)", gotL, gotC, explicitLookup, explicitCounter)
+		}
+
 		badCases := []struct {
 			name    string
 			issuer  string
@@ -2558,6 +2573,9 @@ func TestValidateVaultRPIDAndPasskeyURLsAndServerConfig(t *testing.T) {
 			{"malformed issuer", "not-a-url", "", ""},
 			{"partial override lookup with bad issuer", "http://id.example/api/auth", "https://id.example/lookup", ""},
 			{"partial override counter with bad issuer", "not-a-url", "", "https://id.example/counter"},
+			{"both overrides with non-loopback http issuer", "http://id.example/api/auth", explicitLookup, explicitCounter},
+			{"both overrides with malformed issuer", "not-a-url", explicitLookup, explicitCounter},
+			{"both overrides with issuer query canary", "https://id.example/api/auth?token=TEST_CANARY", explicitLookup, explicitCounter},
 			{"lookup with query canary", "https://id.example/api/auth", "https://id.example/lookup?token=TEST_CANARY", ""},
 			{"counter with trailing query mark", "https://id.example/api/auth", "", "https://id.example/counter?"},
 			{"issuer with query canary", "https://id.example/api/auth?token=TEST_CANARY", "", ""},
@@ -2644,6 +2662,37 @@ func TestValidateVaultRPIDAndPasskeyURLsAndServerConfig(t *testing.T) {
 		missingSecret.UpstreamClientSecret = ""
 		if valErr := ValidateServerConfig(missingSecret); !errors.Is(valErr, errVaultClientAuthMissing) {
 			t.Fatalf("missing upstream client secret = %v, want errVaultClientAuthMissing", valErr)
+		}
+
+		// Invalid issuers fail closed even when BOTH HTTPS passkey overrides are set.
+		for _, badIssuer := range []string{
+			"http://id.example/api/auth",
+			"not-a-url",
+			"https://id.example/api/auth?token=TEST_CANARY",
+		} {
+			badIssCfg := validVaultCfg
+			badIssCfg.UpstreamIssuer = badIssuer
+			badIssCfg.UpstreamPasskeyLookupURL = "https://id.example/lookup"
+			badIssCfg.UpstreamPasskeyCounterURL = "https://id.example/counter"
+
+			valErr := ValidateServerConfig(badIssCfg)
+			if !errors.Is(valErr, errVaultPasskeyURLInvalid) {
+				t.Fatalf("ValidateServerConfig(issuer=%q with both overrides) = %v, want errVaultPasskeyURLInvalid", badIssuer, valErr)
+			}
+
+			if strings.Contains(valErr.Error(), "TEST_CANARY") {
+				t.Fatalf("ValidateServerConfig(issuer=%q) leaked query canary: %q", badIssuer, valErr.Error())
+			}
+		}
+
+		// Loopback HTTP issuer with both HTTPS passkey overrides remains allowed.
+		loopIssCfg := validVaultCfg
+		loopIssCfg.UpstreamIssuer = "http://127.0.0.1:9999/api/auth"
+		loopIssCfg.UpstreamPasskeyLookupURL = "https://id.example/lookup"
+		loopIssCfg.UpstreamPasskeyCounterURL = "https://id.example/counter"
+
+		if valErr := ValidateServerConfig(loopIssCfg); valErr != nil {
+			t.Fatalf("ValidateServerConfig(loopback issuer with both overrides) = %v, want nil", valErr)
 		}
 	})
 }

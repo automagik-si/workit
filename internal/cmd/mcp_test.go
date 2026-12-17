@@ -1850,6 +1850,66 @@ func TestMCPServe_Phase2RealStartupValidation(t *testing.T) {
 			},
 		},
 		{
+			name: "browser vault with both overrides and non-loopback http issuer",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault:        true,
+				Issuer:                    "http://id.example/api/auth",
+				UpstreamPasskeyLookupURL:  "https://id.example/lookup",
+				UpstreamPasskeyCounterURL: "https://id.example/counter",
+			},
+			args: []string{
+				"--enable-browser-vault",
+				"--issuer", "http://id.example/api/auth",
+				"--upstream-passkey-lookup-url", "https://id.example/lookup",
+				"--upstream-passkey-counter-url", "https://id.example/counter",
+			},
+		},
+		{
+			name: "browser vault with both overrides and malformed issuer",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault:        true,
+				Issuer:                    "not-a-url",
+				UpstreamPasskeyLookupURL:  "https://id.example/lookup",
+				UpstreamPasskeyCounterURL: "https://id.example/counter",
+			},
+			args: []string{
+				"--enable-browser-vault",
+				"--issuer", "not-a-url",
+				"--upstream-passkey-lookup-url", "https://id.example/lookup",
+				"--upstream-passkey-counter-url", "https://id.example/counter",
+			},
+		},
+		{
+			name: "browser vault with both overrides and issuer query canary",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault:        true,
+				Issuer:                    "https://id.example/api/auth?token=TEST_CANARY",
+				UpstreamPasskeyLookupURL:  "https://id.example/lookup",
+				UpstreamPasskeyCounterURL: "https://id.example/counter",
+			},
+			args: []string{
+				"--enable-browser-vault",
+				"--issuer", "https://id.example/api/auth?token=TEST_CANARY",
+				"--upstream-passkey-lookup-url", "https://id.example/lookup",
+				"--upstream-passkey-counter-url", "https://id.example/counter",
+			},
+		},
+		{
 			name: "browser vault with non-loopback http resource url",
 			env: map[string]string{
 				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
@@ -1989,8 +2049,38 @@ func TestMCPServe_Phase2RealStartupValidation(t *testing.T) {
 			if _, statErr := os.Stat(cliDBPath); !errors.Is(statErr, os.ErrNotExist) {
 				t.Fatalf("CLI Execute(%s): SQLite DB file should not exist (statErr=%v)", tc.name, statErr)
 			}
+			if _, dirStatErr := os.Stat(filepath.Dir(cliDBPath)); !errors.Is(dirStatErr, os.ErrNotExist) {
+				t.Fatalf("CLI Execute(%s): SQLite parent dir should not have been created (statErr=%v)", tc.name, dirStatErr)
+			}
 			if strings.Contains(stdout, "TEST_CANARY") || strings.Contains(stderr, "TEST_CANARY") || strings.Contains(cliErr.Error(), "TEST_CANARY") {
 				t.Fatalf("CLI Execute(%s): leaked query canary", tc.name)
+			}
+
+			// 3. Full CLI Execute --dry-run --json check.
+			dryDBPath := filepath.Join(t.TempDir(), "dry-nested", "should-not-exist.db")
+			dryArgv := append([]string{"--dry-run", "--json", "mcp", "serve", "--addr", "127.0.0.1:0", "--db-path", dryDBPath}, tc.args...)
+
+			var dryErr error
+			var dryStderr string
+			dryStdout := captureStdout(t, func() {
+				dryStderr = captureStderr(t, func() {
+					dryErr = Execute(dryArgv)
+				})
+			})
+			if dryErr == nil {
+				t.Fatalf("CLI dry-run(%s): expected error, got nil (stdout=%q)", tc.name, dryStdout)
+			}
+			if ExitCode(dryErr) != 2 {
+				t.Fatalf("CLI dry-run(%s): ExitCode = %d, want 2 (err=%v)", tc.name, ExitCode(dryErr), dryErr)
+			}
+			if _, statErr := os.Stat(dryDBPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("CLI dry-run(%s): SQLite DB file should not exist (statErr=%v)", tc.name, statErr)
+			}
+			if _, dirStatErr := os.Stat(filepath.Dir(dryDBPath)); !errors.Is(dirStatErr, os.ErrNotExist) {
+				t.Fatalf("CLI dry-run(%s): SQLite parent dir should not have been created (statErr=%v)", tc.name, dirStatErr)
+			}
+			if strings.Contains(dryStdout, "TEST_CANARY") || strings.Contains(dryStderr, "TEST_CANARY") || strings.Contains(dryErr.Error(), "TEST_CANARY") {
+				t.Fatalf("CLI dry-run(%s): leaked query canary", tc.name)
 			}
 		})
 	}
@@ -2022,6 +2112,38 @@ func TestMCPServe_Phase2RealStartupValidation(t *testing.T) {
 		}
 		if listenedAddr == nil {
 			t.Fatal("expected server with loopback http issuer to bind listener")
+		}
+	})
+
+	t.Run("browser vault with loopback http issuer and both overrides starts and shuts down cleanly", func(t *testing.T) {
+		unsetPhase2MCPFlagEnvs(t)
+		t.Setenv("WK_MCP_GUEST_SIGNER_KEY", guestKey)
+		t.Setenv("WK_MCP_GUEST_SIGNER_ID", guestID)
+		t.Setenv("WK_MCP_WORKIT_CLIENT_SECRET", upstreamSecret)
+
+		dbPath := filepath.Join(t.TempDir(), "loopback-issuer-both-overrides.db")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var listenedAddr net.Addr
+		cmd := &MCPServeCmd{
+			Addr:                      "127.0.0.1:0",
+			DBPath:                    dbPath,
+			EnableBrowserVault:        true,
+			Issuer:                    "http://127.0.0.1:9999/api/auth",
+			UpstreamPasskeyLookupURL:  "https://id.example/lookup",
+			UpstreamPasskeyCounterURL: "https://id.example/counter",
+			onListen: func(addr net.Addr) {
+				listenedAddr = addr
+				cancel()
+			},
+		}
+
+		if runErr := cmd.Run(ctx, &RootFlags{}); runErr != nil {
+			t.Fatalf("loopback issuer with both overrides Run failed: %v", runErr)
+		}
+		if listenedAddr == nil {
+			t.Fatal("expected server with loopback http issuer and both overrides to bind listener")
 		}
 	})
 }
