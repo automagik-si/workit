@@ -270,6 +270,15 @@ h1 {
   text-wrap: pretty;
 }
 
+pre.note {
+  max-width: 100%;
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  overflow-x: auto;
+}
+
 .button {
   appearance: none;
   display: flex;

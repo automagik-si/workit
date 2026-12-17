@@ -384,29 +384,400 @@ func (s *cdpTestSession) recordEvent(method string, params json.RawMessage) {
 	}
 }
 
-func assertNoUnexpectedChromeConsoleErrors(t *testing.T, cdp *cdpTestSession, resourceURL string) {
-	t.Helper()
+func isExpectedPreLoginSessionProbe401(entry cdpConsoleError, resourceURL string) bool {
+	return !entry.PostLogin &&
+		entry.Kind == "Log.entryAdded" &&
+		entry.Source == "network" &&
+		entry.Level == "error" &&
+		entry.URL == resourceURL+"/vault/v1/session" &&
+		strings.Contains(entry.Text, "status of 401")
+}
 
-	wantProbeURL := resourceURL + "/vault/v1/session"
+func unexpectedChromeConsoleErrors(entries []cdpConsoleError, resourceURL string) []cdpConsoleError {
 	var unexpected []cdpConsoleError
 
-	for _, entry := range cdp.consoleErrs {
-		isExpectedPreLoginProbe401 := !entry.PostLogin &&
-			entry.Kind == "Log.entryAdded" &&
-			entry.Source == "network" &&
-			entry.Level == "error" &&
-			entry.URL == wantProbeURL &&
-			strings.Contains(entry.Text, "401")
-		if isExpectedPreLoginProbe401 {
+	for _, entry := range entries {
+		if isExpectedPreLoginSessionProbe401(entry, resourceURL) {
 			continue
 		}
 
 		unexpected = append(unexpected, entry)
 	}
 
-	if len(unexpected) > 0 {
-		t.Fatalf("unexpected Chrome console/JS errors (only pre-login 401 on %s is permitted): %+v", wantProbeURL, unexpected)
+	return unexpected
+}
+
+func assertNoUnexpectedChromeConsoleErrors(t *testing.T, cdp *cdpTestSession, resourceURL string) {
+	t.Helper()
+
+	wantProbeURL := resourceURL + "/vault/v1/session"
+	if unexpected := unexpectedChromeConsoleErrors(cdp.consoleErrs, resourceURL); len(unexpected) > 0 {
+		t.Fatalf("unexpected Chrome console/JS errors (only pre-login status of 401 on %s is permitted): %+v", wantProbeURL, unexpected)
 	}
+}
+
+func TestVaultChromePreLoginConsoleErrorFilter(t *testing.T) {
+	t.Parallel()
+
+	const resourceURL = "http://localhost:18443"
+	probeURL := resourceURL + "/vault/v1/session"
+
+	validPreLogin401 := cdpConsoleError{
+		Kind:      "Log.entryAdded",
+		Source:    "network",
+		Level:     "error",
+		Text:      "Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+		URL:       probeURL,
+		PostLogin: false,
+	}
+	if unexpected := unexpectedChromeConsoleErrors([]cdpConsoleError{validPreLogin401}, resourceURL); len(unexpected) != 0 {
+		t.Fatalf("expected valid pre-login 401 probe to be exempted, got unexpected: %+v", unexpected)
+	}
+
+	disguised500 := cdpConsoleError{
+		Kind:      "Log.entryAdded",
+		Source:    "network",
+		Level:     "error",
+		Text:      "Failed to load resource: the server responded with a status of 500 (trace 401)",
+		URL:       probeURL,
+		PostLogin: false,
+	}
+	if unexpected := unexpectedChromeConsoleErrors([]cdpConsoleError{disguised500}, resourceURL); len(unexpected) != 1 {
+		t.Fatalf("status of 500 (trace 401) must NOT be exempted, got unexpected=%+v", unexpected)
+	}
+
+	postLogin401 := validPreLogin401
+	postLogin401.PostLogin = true
+
+	if unexpected := unexpectedChromeConsoleErrors([]cdpConsoleError{postLogin401}, resourceURL); len(unexpected) != 1 {
+		t.Fatalf("post-login 401 must NOT be exempted, got unexpected=%+v", unexpected)
+	}
+
+	wrongURL401 := validPreLogin401
+	wrongURL401.URL = resourceURL + "/vault/v1/create"
+
+	if unexpected := unexpectedChromeConsoleErrors([]cdpConsoleError{wrongURL401}, resourceURL); len(unexpected) != 1 {
+		t.Fatalf("401 on non-session URL must NOT be exempted, got unexpected=%+v", unexpected)
+	}
+
+	wrongSource401 := validPreLogin401
+	wrongSource401.Source = "javascript"
+
+	if unexpected := unexpectedChromeConsoleErrors([]cdpConsoleError{wrongSource401}, resourceURL); len(unexpected) != 1 {
+		t.Fatalf("non-network 401 console error must NOT be exempted, got unexpected=%+v", unexpected)
+	}
+}
+
+func auditCapturedChromeHTTP(
+	t *testing.T,
+	reqs []capturedBrowserHTTP,
+	resourceURL string,
+	needles []encodedCanaryNeedle,
+	isBrowserMutation func(req capturedBrowserHTTP) bool,
+) (int, []capturedForensicHTTP) {
+	t.Helper()
+
+	mutationCount := 0
+	forensicTranscript := make([]capturedForensicHTTP, 0, len(reqs))
+
+	for _, req := range reqs {
+		if isBrowserMutation != nil && isBrowserMutation(req) {
+			mutationCount++
+
+			if len(req.Origins) != 1 || req.Origins[0] != resourceURL {
+				t.Fatalf("real Chrome %s %s sent Origin=%v, want [%s] (must NOT be Origin: null!)", req.Method, req.Path, req.Origins, resourceURL)
+			}
+
+			if req.Referer != "" {
+				t.Fatalf("real Chrome %s %s sent non-empty Referer=%q", req.Method, req.Path, req.Referer)
+			}
+		}
+
+		reqHdrBytes := serializeForensicHeaders(req.ReqHeaders)
+		respHdrBytes := serializeForensicHeaders(req.RespHeaders)
+		auditFields := []struct {
+			name string
+			data []byte
+		}{
+			{name: "request_uri", data: []byte(req.RequestURI)},
+			{name: "raw_query", data: []byte(req.RawQuery)},
+			{name: "req_headers", data: reqHdrBytes},
+			{name: "resp_headers", data: respHdrBytes},
+			{name: "req_body", data: []byte(req.Body)},
+			{name: "resp_body", data: []byte(req.RespBody)},
+		}
+
+		for _, field := range auditFields {
+			fieldStr := string(field.data)
+			for _, forbidden := range []string{"clientExtensionResults", `"prf"`} {
+				if strings.Contains(fieldStr, forbidden) {
+					t.Fatalf("HTTP %s %s (%s) leaked forbidden WebAuthn PRF field %q", req.Method, req.Path, field.name, forbidden)
+				}
+			}
+
+			if leaks := scanBytesForCanaries(req.Method+" "+req.Path+":"+field.name, field.data, needles, nil); len(leaks) > 0 {
+				t.Fatalf("HTTP %s %s (%s) leaked encoded canary: %+v", req.Method, req.Path, field.name, leaks)
+			}
+		}
+
+		forensicTranscript = append(forensicTranscript, capturedForensicHTTP{
+			Leg:         rgLegClientServer,
+			Method:      req.Method,
+			URL:         resourceURL + req.RequestURI,
+			Path:        req.Path,
+			RawQuery:    req.RawQuery,
+			ReqHeaders:  req.ReqHeaders.Clone(),
+			ReqBody:     []byte(req.Body),
+			RespStatus:  req.Status,
+			RespHeaders: req.RespHeaders.Clone(),
+			RespBody:    []byte(req.RespBody),
+		})
+	}
+
+	return mutationCount, forensicTranscript
+}
+
+type chromeSentinelVisibilityAudit struct {
+	Visible              bool     `json:"visible"`
+	AncestorsChecked     int      `json:"ancestorsChecked"`
+	InvisibleAncestors   []string `json:"invisibleAncestors"`
+	InnerTextHasSentinel bool     `json:"innerTextHasSentinel"`
+	InnerTextHasBody     bool     `json:"innerTextHasBody"`
+	FontSizePx           float64  `json:"fontSizePx"`
+	TextNodeFound        bool     `json:"textNodeFound"`
+	SentinelOffsetInText int      `json:"sentinelOffsetInText"`
+	RangeRectCount       int      `json:"rangeRectCount"`
+	RangeWidth           float64  `json:"rangeWidth"`
+	RangeHeight          float64  `json:"rangeHeight"`
+	AllRectsPositive     bool     `json:"allRectsPositive"`
+	AllRectsInViewport   bool     `json:"allRectsInViewport"`
+	AllRectsUnclipped    bool     `json:"allRectsUnclipped"`
+	ClippingAncestors    int      `json:"clippingAncestors"`
+	FailureReasons       []string `json:"failureReasons"`
+}
+
+func verifyChromeSentinelVisibility(
+	t *testing.T,
+	cdp *cdpTestSession,
+	elementID string,
+	sentinel string,
+	canonicalBody string,
+) chromeSentinelVisibilityAudit {
+	t.Helper()
+
+	var audit chromeSentinelVisibilityAudit
+	cdp.evalJSON(t, fmt.Sprintf(`(() => {
+		const el = document.getElementById(%q);
+		if (!el) throw new Error("#" + %q + " missing");
+		const sentinel = %q;
+		const canonicalBody = %q;
+		const tol = 1.0;
+
+		const invisibleAncestors = [];
+		const failureReasons = [];
+		let ancestorsChecked = 0;
+		let cur = el;
+		while (cur) {
+			ancestorsChecked += 1;
+			const cs = window.getComputedStyle(cur);
+			const rect = cur.getBoundingClientRect();
+			const rects = cur.getClientRects();
+			const opacity = parseFloat(cs.opacity);
+			const fontSize = parseFloat(cs.fontSize);
+			if (cs.display === "none" || cs.visibility !== "visible" || !(opacity > 0) ||
+				rects.length === 0 || !(rect.width > 0 && rect.height > 0) || !(fontSize > 0)) {
+				invisibleAncestors.push(
+					cur.tagName + (cur.id ? "#" + cur.id : "") +
+					": display=" + cs.display + " visibility=" + cs.visibility +
+					" opacity=" + cs.opacity + " rects=" + rects.length +
+					" box=" + rect.width + "x" + rect.height + " font=" + cs.fontSize
+				);
+			}
+			if (cur === document.body) break;
+			cur = cur.parentElement;
+		}
+		if (invisibleAncestors.length > 0) {
+			failureReasons.push("invisible_ancestors:" + invisibleAncestors.join(";"));
+		}
+
+		const elStyle = window.getComputedStyle(el);
+		const fontSizePx = parseFloat(elStyle.fontSize) || 0;
+		const innerText = el.innerText || "";
+		const innerTextHasSentinel = innerText.includes(sentinel);
+		const innerTextHasBody = canonicalBody === "" || innerText.includes(canonicalBody);
+		if (!innerTextHasSentinel) failureReasons.push("innerText_missing_sentinel");
+		if (!innerTextHasBody) failureReasons.push("innerText_missing_body");
+
+		const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+		let foundNode = null;
+		let foundOffset = -1;
+		while (walker.nextNode()) {
+			const tn = walker.currentNode;
+			const val = tn.nodeValue || "";
+			const idx = val.indexOf(sentinel);
+			if (idx >= 0) {
+				foundNode = tn;
+				foundOffset = idx;
+				break;
+			}
+		}
+
+		let rangeRectCount = 0;
+		let rangeWidth = 0;
+		let rangeHeight = 0;
+		let allRectsPositive = false;
+		let allRectsInViewport = false;
+		let allRectsUnclipped = false;
+		let clippingAncestors = 0;
+
+		if (!foundNode) {
+			failureReasons.push("text_node_not_found");
+		} else {
+			const range = document.createRange();
+			range.setStart(foundNode, foundOffset);
+			range.setEnd(foundNode, foundOffset + sentinel.length);
+
+			const isClipOverflow = (v) => v === "hidden" || v === "clip" || v === "scroll" || v === "auto";
+			const isScrollableOverflow = (v) => v === "scroll" || v === "auto";
+
+			// Scroll the Range center into every scrollable container first, then into the viewport.
+			let scrollNode = el;
+			while (scrollNode && scrollNode !== document.documentElement && scrollNode !== document.body) {
+				const scs = window.getComputedStyle(scrollNode);
+				const rBox0 = range.getBoundingClientRect();
+				const sBox = scrollNode.getBoundingClientRect();
+				if (isScrollableOverflow(scs.overflowY) && scrollNode.scrollHeight > scrollNode.clientHeight) {
+					scrollNode.scrollTop += (rBox0.top + rBox0.height / 2) - (sBox.top + sBox.height / 2);
+				}
+				if (isScrollableOverflow(scs.overflowX) && scrollNode.scrollWidth > scrollNode.clientWidth) {
+					scrollNode.scrollLeft += (rBox0.left + rBox0.width / 2) - (sBox.left + sBox.width / 2);
+				}
+				scrollNode = scrollNode.parentElement;
+			}
+
+			const rBoxPreScroll = range.getBoundingClientRect();
+			window.scrollBy(
+				(rBoxPreScroll.left + rBoxPreScroll.width / 2) - window.innerWidth / 2,
+				(rBoxPreScroll.top + rBoxPreScroll.height / 2) - window.innerHeight / 2
+			);
+
+			const rRects = Array.from(range.getClientRects());
+			rangeRectCount = rRects.length;
+			const rBox = range.getBoundingClientRect();
+			rangeWidth = rBox.width;
+			rangeHeight = rBox.height;
+
+			// Compute the intersection of the viewport and EVERY clipping container from el up to documentElement.
+			let clipLeft = 0;
+			let clipTop = 0;
+			let clipRight = window.innerWidth;
+			let clipBottom = window.innerHeight;
+
+			let clipNode = el;
+			while (clipNode) {
+				const ccs = window.getComputedStyle(clipNode);
+				const clipsX = isClipOverflow(ccs.overflow) || isClipOverflow(ccs.overflowX);
+				const clipsY = isClipOverflow(ccs.overflow) || isClipOverflow(ccs.overflowY);
+				if (clipsX || clipsY) {
+					clippingAncestors += 1;
+					if (clipNode === document.documentElement) {
+						if (clipsX) {
+							clipLeft = Math.max(clipLeft, 0);
+							clipRight = Math.min(clipRight, document.documentElement.clientWidth);
+						}
+						if (clipsY) {
+							clipTop = Math.max(clipTop, 0);
+							clipBottom = Math.min(clipBottom, document.documentElement.clientHeight);
+						}
+					} else {
+						const box = clipNode.getBoundingClientRect();
+						const isInline = ccs.display === "inline";
+						if (clipsX) {
+							const cLeft = isInline ? box.left : (box.left + clipNode.clientLeft);
+							const cRight = isInline ? box.right : (cLeft + clipNode.clientWidth);
+							clipLeft = Math.max(clipLeft, cLeft);
+							clipRight = Math.min(clipRight, cRight);
+						}
+						if (clipsY) {
+							const cTop = isInline ? box.top : (box.top + clipNode.clientTop);
+							const cBottom = isInline ? box.bottom : (cTop + clipNode.clientHeight);
+							clipTop = Math.max(clipTop, cTop);
+							clipBottom = Math.min(clipBottom, cBottom);
+						}
+					}
+				}
+				if (clipNode === document.documentElement) break;
+				clipNode = clipNode.parentElement;
+			}
+
+			if (rRects.length === 0) {
+				failureReasons.push("empty_client_rects");
+			} else {
+				allRectsPositive = true;
+				allRectsInViewport = true;
+				allRectsUnclipped = clipRight > clipLeft && clipBottom > clipTop;
+				if (!allRectsUnclipped) {
+					failureReasons.push("empty_clip_intersection:x=[" + clipLeft.toFixed(1) + "," + clipRight.toFixed(1) + "],y=[" + clipTop.toFixed(1) + "," + clipBottom.toFixed(1) + "]");
+				}
+				for (let i = 0; i < rRects.length; i++) {
+					const r = rRects[i];
+					if (!(r.width > 0 && r.height > 0)) {
+						allRectsPositive = false;
+						failureReasons.push("zero_rect[" + i + "]:" + r.width + "x" + r.height);
+					}
+					if (r.left < -tol || r.top < -tol || r.right > window.innerWidth + tol || r.bottom > window.innerHeight + tol) {
+						allRectsInViewport = false;
+						failureReasons.push(
+							"outside_viewport[" + i + "]:(" + r.left.toFixed(1) + "," + r.top.toFixed(1) + "," + r.right.toFixed(1) + "," + r.bottom.toFixed(1) +
+							")_vp=(" + window.innerWidth + "x" + window.innerHeight + ")"
+						);
+					}
+					if (r.left < clipLeft - tol || r.top < clipTop - tol || r.right > clipRight + tol || r.bottom > clipBottom + tol) {
+						allRectsUnclipped = false;
+						failureReasons.push(
+							"clipped_by_ancestor[" + i + "]:(" + r.left.toFixed(1) + "," + r.top.toFixed(1) + "," + r.right.toFixed(1) + "," + r.bottom.toFixed(1) +
+							")_clip=(" + clipLeft.toFixed(1) + "," + clipTop.toFixed(1) + "," + clipRight.toFixed(1) + "," + clipBottom.toFixed(1) + ")"
+						);
+					}
+				}
+			}
+		}
+
+		const visible =
+			ancestorsChecked >= 2 &&
+			invisibleAncestors.length === 0 &&
+			fontSizePx > 0 &&
+			innerTextHasSentinel &&
+			innerTextHasBody &&
+			Boolean(foundNode) &&
+			rangeRectCount > 0 &&
+			rangeWidth > 0 &&
+			rangeHeight > 0 &&
+			allRectsPositive &&
+			allRectsInViewport &&
+			allRectsUnclipped;
+
+		return {
+			visible,
+			ancestorsChecked,
+			invisibleAncestors,
+			innerTextHasSentinel,
+			innerTextHasBody,
+			fontSizePx,
+			textNodeFound: Boolean(foundNode),
+			sentinelOffsetInText: foundOffset,
+			rangeRectCount,
+			rangeWidth,
+			rangeHeight,
+			allRectsPositive,
+			allRectsInViewport,
+			allRectsUnclipped,
+			clippingAncestors,
+			failureReasons,
+		};
+	})()`, elementID, elementID, sentinel, canonicalBody), &audit)
+
+	return audit
 }
 
 func assertZeroWebStorage(t *testing.T, cdp *cdpTestSession, phase string) {
@@ -1029,36 +1400,31 @@ func TestVaultBrowserE2E_RealHeadlessChromeLoopback(t *testing.T) {
 
 	assertNoUnexpectedChromeConsoleErrors(t, cdp, resourceURL)
 
-	// Verify REAL Chrome HTTP headers & zero secret leakage across ALL captured server requests!
+	// Verify REAL Chrome HTTP headers & multi-encoding zero secret leakage across ALL captured requests/responses!
 	capMu.Lock()
-	defer capMu.Unlock()
 
-	var postCount, unlockCount, executeCount int
+	reqsSnapshot := append([]capturedBrowserHTTP(nil), capturedReqs...)
+	capMu.Unlock()
+
+	ungroupedRecovery := strings.ReplaceAll(generatedCode, "-", "")
+	browserCanaries := []forensicCanarySpec{
+		{Name: "chromeGoogleRT1", Provider: ProviderGoogle, Raw: []byte("chrome-google-rt-1")},
+		{Name: "chromeGoogleRT2", Provider: ProviderGoogle, Raw: []byte("chrome-google-rt-2")},
+		{Name: "chromeGoogleAT1", Provider: ProviderGoogle, Raw: []byte("chrome-google-at-1")},
+		{Name: "chromeGoogleAT2", Provider: ProviderGoogle, Raw: []byte("chrome-google-at-2")},
+		{Name: "chromeGoogleAT3", Provider: ProviderGoogle, Raw: []byte("chrome-google-at-3")},
+		{Name: "chromeRecoveryCode", Raw: []byte(generatedCode), ExtraStrings: []string{ungroupedRecovery}},
+	}
+	browserNeedles := buildMultiEncodingNeedles(browserCanaries)
+
+	postCount, _ := auditCapturedChromeHTTP(t, reqsSnapshot, resourceURL, browserNeedles, func(req capturedBrowserHTTP) bool {
+		return (req.Method == http.MethodPost || req.Method == http.MethodDelete) && strings.HasPrefix(req.Path, "/vault/")
+	})
+
+	var unlockCount, executeCount int
 	var sawCreate, sawAddSlot, sawAck, sawDeleteGrant bool
 
-	for _, req := range capturedReqs {
-		if req.Method == http.MethodPost || req.Method == http.MethodDelete {
-			if strings.HasPrefix(req.Path, "/vault/") {
-				postCount++
-
-				if len(req.Origins) != 1 || req.Origins[0] != resourceURL {
-					t.Fatalf("real Chrome %s %s sent Origin=%v, want [%s] (must NOT be Origin: null!)", req.Method, req.Path, req.Origins, resourceURL)
-				}
-
-				if req.Referer != "" {
-					t.Fatalf("real Chrome %s %s sent non-empty Referer=%q", req.Method, req.Path, req.Referer)
-				}
-			}
-		}
-
-		if strings.Contains(req.Body, generatedCode) || strings.Contains(req.Body, strings.ReplaceAll(generatedCode, "-", "")) {
-			t.Fatalf("network request %s %s leaked raw recovery code", req.Method, req.Path)
-		}
-
-		if strings.Contains(req.Body, "clientExtensionResults") || strings.Contains(req.Body, `"prf"`) {
-			t.Fatalf("network request %s %s leaked WebAuthn PRF/extension data", req.Method, req.Path)
-		}
-
+	for _, req := range reqsSnapshot {
 		switch {
 		case req.Path == "/vault/v1/create":
 			sawCreate = true
@@ -2050,114 +2416,41 @@ func TestVaultDelegatedLeasesAndSingleWrite_RealHeadlessChromeLoopback(t *testin
 		}
 	}
 
-	// Verify rendered visibility of #lease-proposal-summary + every ancestor up to document.body,
-	// locate the exact DOM Text node containing the trailing sentinel past byte 3,000, scroll it into
-	// view, and prove non-zero rendered Range client rects & innerText visibility BEFORE clicking Approve!
-	var renderAudit struct {
-		AncestorsChecked     int      `json:"ancestorsChecked"`
-		InvisibleAncestors   []string `json:"invisibleAncestors"`
-		InnerTextHasSentinel bool     `json:"innerTextHasSentinel"`
-		InnerTextHasBody     bool     `json:"innerTextHasBody"`
-		FontSizePx           float64  `json:"fontSizePx"`
-		TextNodeFound        bool     `json:"textNodeFound"`
-		SentinelOffsetInText int      `json:"sentinelOffsetInText"`
-		RangeRectCount       int      `json:"rangeRectCount"`
-		RangeWidth           float64  `json:"rangeWidth"`
-		RangeHeight          float64  `json:"rangeHeight"`
-		HasPositiveRangeRect bool     `json:"hasPositiveRangeRect"`
-	}
-	cdp.evalJSON(t, fmt.Sprintf(`(() => {
+	// Retained clipped negative control BEFORE clicking Approve:
+	// Force #lease-proposal-summary into a clipped 1px box, assert our visibility verifier FAILS (detects clipping),
+	// then restore the unmodified layout and assert the EXACT same verifier PASSES with EVERY Range rect inside
+	// both the viewport and EVERY clipping ancestor!
+	cdp.evalJSON(t, `(() => {
 		const el = document.getElementById("lease-proposal-summary");
 		if (!el) throw new Error("#lease-proposal-summary missing");
-		const sentinel = %q;
-		const canonicalBody = %q;
-
-		const invisibleAncestors = [];
-		let ancestorsChecked = 0;
-		let cur = el;
-		while (cur) {
-			ancestorsChecked += 1;
-			const cs = window.getComputedStyle(cur);
-			const rect = cur.getBoundingClientRect();
-			const rects = cur.getClientRects();
-			const opacity = parseFloat(cs.opacity);
-			const fontSize = parseFloat(cs.fontSize);
-			if (cs.display === "none" || cs.visibility !== "visible" || !(opacity > 0) ||
-				rects.length === 0 || !(rect.width > 0 && rect.height > 0) || !(fontSize > 0)) {
-				invisibleAncestors.push(
-					cur.tagName + (cur.id ? "#" + cur.id : "") +
-					": display=" + cs.display + " visibility=" + cs.visibility +
-					" opacity=" + cs.opacity + " rects=" + rects.length +
-					" box=" + rect.width + "x" + rect.height + " font=" + cs.fontSize
-				);
-			}
-			if (cur === document.body) break;
-			cur = cur.parentElement;
+		el.style.height = "1px";
+		el.style.overflow = "clip";
+		const cs = window.getComputedStyle(el);
+		if (cs.height !== "1px" || cs.overflow !== "clip") {
+			throw new Error("failed to apply clipped negative control style: height=" + cs.height + " overflow=" + cs.overflow);
 		}
+		return true;
+	})()`, nil)
 
-		const elStyle = window.getComputedStyle(el);
-		const innerText = el.innerText || "";
-		const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-		let foundNode = null;
-		let foundOffset = -1;
-		while (walker.nextNode()) {
-			const tn = walker.currentNode;
-			const val = tn.nodeValue || "";
-			const idx = val.indexOf(sentinel);
-			if (idx >= 0) {
-				foundNode = tn;
-				foundOffset = idx;
-				break;
-			}
-		}
-
-		let rangeRectCount = 0;
-		let rangeWidth = 0;
-		let rangeHeight = 0;
-		let hasPositiveRangeRect = false;
-		if (foundNode) {
-			const targetEl = foundNode.parentElement || el;
-			targetEl.scrollIntoView({ block: "center" });
-			const range = document.createRange();
-			range.setStart(foundNode, foundOffset);
-			range.setEnd(foundNode, foundOffset + sentinel.length);
-			const rRects = Array.from(range.getClientRects());
-			rangeRectCount = rRects.length;
-			for (const r of rRects) {
-				if (r.width > 0 && r.height > 0) {
-					hasPositiveRangeRect = true;
-				}
-			}
-			const rBox = range.getBoundingClientRect();
-			rangeWidth = rBox.width;
-			rangeHeight = rBox.height;
-		}
-
-		return {
-			ancestorsChecked,
-			invisibleAncestors,
-			innerTextHasSentinel: innerText.includes(sentinel),
-			innerTextHasBody: innerText.includes(canonicalBody),
-			fontSizePx: parseFloat(elStyle.fontSize) || 0,
-			textNodeFound: Boolean(foundNode),
-			sentinelOffsetInText: foundOffset,
-			rangeRectCount,
-			rangeWidth,
-			rangeHeight,
-			hasPositiveRangeRect,
-		};
-	})()`, chromeWriteSentinel, wProp.WritePreview.CanonicalBody), &renderAudit)
-
-	if renderAudit.AncestorsChecked < 2 || len(renderAudit.InvisibleAncestors) > 0 || renderAudit.FontSizePx <= 0 {
-		t.Fatalf("#lease-proposal-summary visibility audit failed: %+v", renderAudit)
+	clippedNegativeAudit := verifyChromeSentinelVisibility(t, cdp, "lease-proposal-summary", chromeWriteSentinel, wProp.WritePreview.CanonicalBody)
+	if clippedNegativeAudit.Visible || clippedNegativeAudit.AllRectsUnclipped {
+		t.Fatalf("clipped negative control unexpectedly passed visibility verifier: %+v", clippedNegativeAudit)
 	}
 
-	if !renderAudit.InnerTextHasSentinel || !renderAudit.InnerTextHasBody {
-		t.Fatalf("#lease-proposal-summary innerText missing rendered sentinel or canonical body: %+v", renderAudit)
-	}
+	cdp.evalJSON(t, `(() => {
+		const el = document.getElementById("lease-proposal-summary");
+		if (!el) throw new Error("#lease-proposal-summary missing");
+		el.style.height = "";
+		el.style.overflow = "";
+		return true;
+	})()`, nil)
 
-	if !renderAudit.TextNodeFound || renderAudit.SentinelOffsetInText <= 3000 ||
-		renderAudit.RangeRectCount == 0 || !renderAudit.HasPositiveRangeRect ||
+	renderAudit := verifyChromeSentinelVisibility(t, cdp, "lease-proposal-summary", chromeWriteSentinel, wProp.WritePreview.CanonicalBody)
+	if !renderAudit.Visible || renderAudit.AncestorsChecked < 2 || len(renderAudit.InvisibleAncestors) > 0 ||
+		renderAudit.FontSizePx <= 0 || !renderAudit.InnerTextHasSentinel || !renderAudit.InnerTextHasBody ||
+		!renderAudit.TextNodeFound || renderAudit.SentinelOffsetInText <= 3000 ||
+		renderAudit.RangeRectCount == 0 || !renderAudit.AllRectsPositive ||
+		!renderAudit.AllRectsInViewport || !renderAudit.AllRectsUnclipped ||
 		renderAudit.RangeWidth <= 0 || renderAudit.RangeHeight <= 0 {
 		t.Fatalf("DOM Range rendered visibility check for trailing sentinel failed: %+v", renderAudit)
 	}
@@ -2340,16 +2633,6 @@ func TestVaultDelegatedLeasesAndSingleWrite_RealHeadlessChromeLoopback(t *testin
 	reqsSnapshot := append([]capturedBrowserHTTP(nil), capturedReqs...)
 	capMu.Unlock()
 
-	var (
-		browserMutationCount int
-		sawCreate            bool
-		sawGrantStart        bool
-		sawGrantAck          bool
-		lookupCount          int
-		leaseOfferCount      int
-		leaseApproveCount    int
-	)
-
 	ungroupedRecovery := strings.ReplaceAll(generatedCode, "-", "")
 	chromeCanaries := []forensicCanarySpec{
 		{Name: "chromeVaultGoogleRT", Provider: ProviderGoogle, Raw: []byte(chromeVaultGoogleRT)},
@@ -2357,67 +2640,25 @@ func TestVaultDelegatedLeasesAndSingleWrite_RealHeadlessChromeLoopback(t *testin
 		{Name: "chromeRecoveryCode", Raw: []byte(generatedCode), ExtraStrings: []string{ungroupedRecovery}},
 	}
 	chromeNeedles := buildMultiEncodingNeedles(chromeCanaries)
-	forensicTranscript := make([]capturedForensicHTTP, 0, len(reqsSnapshot))
 
-	for _, req := range reqsSnapshot {
-		isBrowserVaultMutation := (req.Method == http.MethodPost || req.Method == http.MethodDelete) &&
+	browserMutationCount, forensicTranscript := auditCapturedChromeHTTP(t, reqsSnapshot, resourceURL, chromeNeedles, func(req capturedBrowserHTTP) bool {
+		return (req.Method == http.MethodPost || req.Method == http.MethodDelete) &&
 			(strings.HasPrefix(req.Path, "/vault/") ||
 				req.Path == "/leases/v1/proposals/lookup" ||
 				req.Path == "/leases/v1/proposals/offer" ||
 				req.Path == "/leases/v1/approve")
+	})
 
-		if isBrowserVaultMutation {
-			browserMutationCount++
+	var (
+		sawCreate         bool
+		sawGrantStart     bool
+		sawGrantAck       bool
+		lookupCount       int
+		leaseOfferCount   int
+		leaseApproveCount int
+	)
 
-			if len(req.Origins) != 1 || req.Origins[0] != resourceURL {
-				t.Fatalf("real Chrome %s %s sent Origin=%v, want [%s]", req.Method, req.Path, req.Origins, resourceURL)
-			}
-
-			if req.Referer != "" {
-				t.Fatalf("real Chrome %s %s sent non-empty Referer=%q", req.Method, req.Path, req.Referer)
-			}
-		}
-
-		reqHdrBytes := serializeForensicHeaders(req.ReqHeaders)
-		respHdrBytes := serializeForensicHeaders(req.RespHeaders)
-		auditFields := []struct {
-			name string
-			data []byte
-		}{
-			{name: "request_uri", data: []byte(req.RequestURI)},
-			{name: "raw_query", data: []byte(req.RawQuery)},
-			{name: "req_headers", data: reqHdrBytes},
-			{name: "resp_headers", data: respHdrBytes},
-			{name: "req_body", data: []byte(req.Body)},
-			{name: "resp_body", data: []byte(req.RespBody)},
-		}
-
-		for _, field := range auditFields {
-			fieldStr := string(field.data)
-			for _, forbidden := range []string{"clientExtensionResults", `"prf"`} {
-				if strings.Contains(fieldStr, forbidden) {
-					t.Fatalf("HTTP %s %s (%s) leaked forbidden WebAuthn PRF field %q", req.Method, req.Path, field.name, forbidden)
-				}
-			}
-
-			if leaks := scanBytesForCanaries(req.Method+" "+req.Path+":"+field.name, field.data, chromeNeedles, nil); len(leaks) > 0 {
-				t.Fatalf("HTTP %s %s (%s) leaked encoded canary: %+v", req.Method, req.Path, field.name, leaks)
-			}
-		}
-
-		forensicTranscript = append(forensicTranscript, capturedForensicHTTP{
-			Leg:         rgLegClientServer,
-			Method:      req.Method,
-			URL:         resourceURL + req.RequestURI,
-			Path:        req.Path,
-			RawQuery:    req.RawQuery,
-			ReqHeaders:  req.ReqHeaders.Clone(),
-			ReqBody:     []byte(req.Body),
-			RespStatus:  req.Status,
-			RespHeaders: req.RespHeaders.Clone(),
-			RespBody:    []byte(req.RespBody),
-		})
-
+	for _, req := range reqsSnapshot {
 		switch req.Path {
 		case "/vault/v1/create":
 			sawCreate = true
