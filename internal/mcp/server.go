@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/automagik-si/workit/internal/grantseal"
 )
 
 const (
@@ -162,12 +164,10 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, errMissingTokenStore
 	}
 
-	if err := cfg.CustodyPolicy.Validate(); err != nil {
+	// Run shared pure configuration checks before mutating any persistent store
+	// state (such as locking exchanging grants or lease audit hygiene).
+	if err := validateServerConfig(cfg, false); err != nil {
 		return nil, err
-	}
-
-	if cfg.BaseURL == cfg.UpstreamIssuer {
-		return nil, errEqualTokenIssuers
 	}
 
 	oauthState, ok := cfg.TokenStore.(oauthStateStore)
@@ -1879,4 +1879,110 @@ func normalizeOrigin(raw string) string {
 	}
 
 	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+}
+
+// ValidateServerConfig runs all pure (non-I/O) server configuration checks
+// before storage initialization or socket binding.
+func ValidateServerConfig(cfg Config) error {
+	return validateServerConfig(cfg, true)
+}
+
+func validateServerConfig(cfg Config, requireVaultClientCreds bool) error {
+	cfg = normalizeServerConfig(cfg)
+
+	if len(cfg.MasterKey) != masterKeyLen {
+		return ErrInvalidMasterKey
+	}
+
+	if err := cfg.CustodyPolicy.Validate(); err != nil {
+		return err
+	}
+
+	if cfg.BaseURL == cfg.UpstreamIssuer {
+		return errEqualTokenIssuers
+	}
+
+	needCustodyEngine := cfg.EnableClientCustody || ((cfg.EnableBrowserVault || cfg.EnableDelegatedLeases) && len(cfg.GuestSignerKey) > 0)
+	if needCustodyEngine || len(cfg.GuestSignerKey) > 0 {
+		var brokerKeys []ed25519.PrivateKey
+		if len(cfg.BrokerSigningKey) > 0 {
+			brokerKeys = append(brokerKeys, cfg.BrokerSigningKey)
+		} else {
+			seed, seedErr := deriveSubkey(cfg.MasterKey, subkeyDomainBrokerEd25519)
+			if seedErr != nil {
+				return seedErr
+			}
+
+			derived := ed25519.NewKeyFromSeed(seed)
+			defer clear(derived)
+
+			brokerKeys = append(brokerKeys, derived)
+		}
+
+		validatedKey, _, err := validateGuestSignerIdentity(
+			cfg.GuestSignerKey,
+			cfg.GuestSignerID,
+			cfg.GuestTrustSet,
+			brokerKeys,
+			cfg.MasterKey,
+			needCustodyEngine,
+		)
+		if err != nil {
+			return err
+		}
+
+		clear(validatedKey)
+
+		if needCustodyEngine {
+			env := strings.TrimSpace(cfg.Environment)
+			if env == "" {
+				env = defaultCustodyEnvironment
+			}
+
+			if err := validateCustodyEnvLabel(env); err != nil {
+				return err
+			}
+
+			if len(cfg.BootID) != 0 && len(cfg.BootID) != grantseal.IDSize {
+				return errInvalidBootID
+			}
+		}
+	}
+
+	if err := ValidateVaultRPID(cfg.VaultRPID); err != nil {
+		return err
+	}
+
+	if cfg.EnableBrowserVault {
+		isHTTPS, isLoopbackHTTP, _, urlErr := classifyVaultResourceURL(cfg.ResourceURL)
+		if urlErr != nil {
+			return urlErr
+		}
+
+		if !isHTTPS && !isLoopbackHTTP {
+			return errVaultHTTPSRequired
+		}
+
+		if requireVaultClientCreds && (strings.TrimSpace(cfg.UpstreamClientID) == "" || strings.TrimSpace(cfg.UpstreamClientSecret) == "") {
+			return errVaultClientAuthMissing
+		}
+
+		if _, _, err := ResolveAndValidateVaultPasskeyURLs(
+			cfg.UpstreamIssuer,
+			cfg.UpstreamPasskeyLookupURL,
+			cfg.UpstreamPasskeyCounterURL,
+		); err != nil {
+			return err
+		}
+	} else {
+		if err := ValidateVaultPasskeyURL(cfg.UpstreamPasskeyLookupURL); err != nil {
+			return err
+		}
+
+		if err := ValidateVaultPasskeyURL(cfg.UpstreamPasskeyCounterURL); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }

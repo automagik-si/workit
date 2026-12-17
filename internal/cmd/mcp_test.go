@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alecthomas/kong"
+
 	"github.com/automagik-si/workit/internal/mcp"
 )
 
@@ -1620,6 +1622,26 @@ func TestMCPServe_Phase2FlagsFailClosedMatrix(t *testing.T) {
 			args:        []string{"--vault-rp-id", "automagik.si\x00"},
 			wantContain: "--vault-rp-id",
 		},
+		{
+			name:        "vault-rp-id with port",
+			args:        []string{"--vault-rp-id", "automagik.si:443"},
+			wantContain: "--vault-rp-id",
+		},
+		{
+			name:        "vault-rp-id with empty label",
+			args:        []string{"--vault-rp-id", "bad..example"},
+			wantContain: "--vault-rp-id",
+		},
+		{
+			name:        "passkey lookup url with query string",
+			args:        []string{"--upstream-passkey-lookup-url", "https://id.example/api/id/passkeys/v1/lookup?token=TEST_CANARY"},
+			wantContain: "--upstream-passkey-lookup-url",
+		},
+		{
+			name:        "passkey counter url with query string",
+			args:        []string{"--upstream-passkey-counter-url", "https://id.example/api/id/passkeys/v1/counter?token=TEST_CANARY"},
+			wantContain: "--upstream-passkey-counter-url",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1634,8 +1656,11 @@ func TestMCPServe_Phase2FlagsFailClosedMatrix(t *testing.T) {
 			argv = append(argv, tc.args...)
 
 			var err error
-			_ = captureStderr(t, func() {
-				err = Execute(argv)
+			var stderr string
+			stdout := captureStdout(t, func() {
+				stderr = captureStderr(t, func() {
+					err = Execute(argv)
+				})
 			})
 			if err == nil {
 				t.Fatalf("expected error for %s, got nil", tc.name)
@@ -1645,6 +1670,9 @@ func TestMCPServe_Phase2FlagsFailClosedMatrix(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.wantContain) {
 				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantContain)
+			}
+			if strings.Contains(stdout, "TEST_CANARY") || strings.Contains(stderr, "TEST_CANARY") || strings.Contains(err.Error(), "TEST_CANARY") {
+				t.Fatalf("canary leaked in output or error: stdout=%q stderr=%q err=%q", stdout, stderr, err.Error())
 			}
 		})
 	}
@@ -1685,6 +1713,315 @@ func TestMCPServe_Phase2FlagsFailClosedMatrix(t *testing.T) {
 					t.Fatalf("Kong ExitCode = %d, want 2 (err=%v)", ExitCode(kongErr), kongErr)
 				}
 			})
+		}
+	})
+}
+
+func TestMCPServe_Phase2BoolEnvParityWithKong(t *testing.T) {
+	const testEnv = "WK_MCP_TEST_BOOL_PARITY"
+
+	type kongProbe struct {
+		Flag bool `name:"flag" env:"WK_MCP_TEST_BOOL_PARITY"`
+	}
+
+	inputs := []struct {
+		name  string
+		set   bool
+		value string
+	}{
+		{name: "unset", set: false},
+		{name: "empty", set: true, value: ""},
+		{name: "true", set: true, value: "true"},
+		{name: "TRUE", set: true, value: "TRUE"},
+		{name: "false", set: true, value: "false"},
+		{name: "FALSE", set: true, value: "FALSE"},
+		{name: "1", set: true, value: "1"},
+		{name: "0", set: true, value: "0"},
+		{name: "yes", set: true, value: "yes"},
+		{name: "YES", set: true, value: "YES"},
+		{name: "no", set: true, value: "no"},
+		{name: "NO", set: true, value: "NO"},
+		{name: "t", set: true, value: "t"},
+		{name: "f", set: true, value: "f"},
+		{name: "T", set: true, value: "T"},
+		{name: "F", set: true, value: "F"},
+		{name: "leading space", set: true, value: " true"},
+		{name: "trailing space", set: true, value: "true "},
+		{name: "padded 1", set: true, value: " 1 "},
+		{name: "on", set: true, value: "on"},
+		{name: "off", set: true, value: "off"},
+		{name: "notabool", set: true, value: "notabool"},
+	}
+
+	for _, tc := range inputs {
+		t.Run(tc.name, func(t *testing.T) {
+			unsetEnvForTest(t, testEnv)
+			if tc.set {
+				t.Setenv(testEnv, tc.value)
+			}
+
+			var probe kongProbe
+			parser, err := kong.New(&probe)
+			if err != nil {
+				t.Fatalf("kong.New: %v", err)
+			}
+			_, kongErr := parser.Parse(nil)
+
+			gotVal, gotErr := resolveBoolFlagEnv(false, false, testEnv)
+
+			if (kongErr != nil) != (gotErr != nil) {
+				t.Fatalf("value=%q (set=%v): kongErr=%v, resolveBoolFlagEnv err=%v", tc.value, tc.set, kongErr, gotErr)
+			}
+			if gotErr == nil && gotVal != probe.Flag {
+				t.Fatalf("value=%q (set=%v): kong=%v, resolveBoolFlagEnv=%v", tc.value, tc.set, probe.Flag, gotVal)
+			}
+			if gotErr != nil && ExitCode(gotErr) != 2 {
+				t.Fatalf("value=%q: resolveBoolFlagEnv ExitCode=%d, want 2 (err=%v)", tc.value, ExitCode(gotErr), gotErr)
+			}
+		})
+	}
+}
+
+func TestMCPServe_Phase2RealStartupValidation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
+	t.Setenv("WK_MCP_MASTER_KEY", testMCPMasterKeyHex)
+	t.Setenv("WK_MCP_SECRETS_DIR", filepath.Join(home, "empty-secrets"))
+	unsetPhase2MCPFlagEnvs(t)
+
+	guestKey, guestID, _ := newTestGuestSignerMaterial(t)
+	upstreamSecret := newSyntheticSecret(t, "upstream")
+
+	masterKeyBytes, err := mcp.ParseMasterKey(testMCPMasterKeyHex)
+	if err != nil {
+		t.Fatalf("ParseMasterKey: %v", err)
+	}
+	masterKeyAsGuestSeed := base64.RawURLEncoding.EncodeToString(masterKeyBytes)
+
+	failCases := []struct {
+		name string
+		env  map[string]string
+		cmd  MCPServeCmd
+		args []string
+	}{
+		{
+			name: "browser vault with non-loopback http issuer",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault: true,
+				Issuer:             "http://id.example/api/auth",
+			},
+			args: []string{"--enable-browser-vault", "--issuer", "http://id.example/api/auth"},
+		},
+		{
+			name: "browser vault with malformed issuer",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault: true,
+				Issuer:             "not-a-url",
+			},
+			args: []string{"--enable-browser-vault", "--issuer", "not-a-url"},
+		},
+		{
+			name: "browser vault with partially supplied override and non-loopback http issuer",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault:       true,
+				Issuer:                   "http://id.example/api/auth",
+				UpstreamPasskeyLookupURL: "https://id.example/lookup",
+			},
+			args: []string{
+				"--enable-browser-vault",
+				"--issuer", "http://id.example/api/auth",
+				"--upstream-passkey-lookup-url", "https://id.example/lookup",
+			},
+		},
+		{
+			name: "browser vault with non-loopback http resource url",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault: true,
+				ResourceURL:        "http://workit.example",
+			},
+			args: []string{"--enable-browser-vault", "--resource-url", "http://workit.example"},
+		},
+		{
+			name: "browser vault with vault-rp-id port",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault: true,
+				VaultRPID:          "automagik.si:443",
+			},
+			args: []string{"--enable-browser-vault", "--vault-rp-id", "automagik.si:443"},
+		},
+		{
+			name: "browser vault with vault-rp-id empty label",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault: true,
+				VaultRPID:          "bad..example",
+			},
+			args: []string{"--enable-browser-vault", "--vault-rp-id", "bad..example"},
+		},
+		{
+			name: "129-byte guest signer id",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      strings.Repeat("x", 129),
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault: true,
+			},
+			args: []string{"--enable-browser-vault"},
+		},
+		{
+			name: "guest signer key seed equal to master key",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     masterKeyAsGuestSeed,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault: true,
+			},
+			args: []string{"--enable-browser-vault"},
+		},
+		{
+			name: "passkey lookup url with query canary",
+			env: map[string]string{
+				"WK_MCP_GUEST_SIGNER_KEY":     guestKey,
+				"WK_MCP_GUEST_SIGNER_ID":      guestID,
+				"WK_MCP_WORKIT_CLIENT_SECRET": upstreamSecret,
+			},
+			cmd: MCPServeCmd{
+				EnableBrowserVault:       true,
+				UpstreamPasskeyLookupURL: "https://id.example/api/id/passkeys/v1/lookup?token=TEST_CANARY",
+			},
+			args: []string{
+				"--enable-browser-vault",
+				"--upstream-passkey-lookup-url", "https://id.example/api/id/passkeys/v1/lookup?token=TEST_CANARY",
+			},
+		},
+	}
+
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			unsetPhase2MCPFlagEnvs(t)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+
+			// 1. Direct MCPServeCmd.Run startup check (no --dry-run!).
+			caseDir := t.TempDir()
+			dbPath := filepath.Join(caseDir, "nested", "should-not-exist.db")
+
+			listened := false
+			cmd := tc.cmd
+			cmd.Addr = "127.0.0.1:0"
+			cmd.DBPath = dbPath
+			cmd.onListen = func(net.Addr) {
+				listened = true
+			}
+
+			runErr := cmd.Run(context.Background(), &RootFlags{})
+			if runErr == nil {
+				t.Fatalf("direct Run(%s): expected error, got nil", tc.name)
+			}
+			if ExitCode(runErr) != 2 {
+				t.Fatalf("direct Run(%s): ExitCode = %d, want 2 (err=%v)", tc.name, ExitCode(runErr), runErr)
+			}
+			if listened {
+				t.Fatalf("direct Run(%s): bound listener on invalid config", tc.name)
+			}
+			if _, statErr := os.Stat(dbPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("direct Run(%s): SQLite DB file should not exist (statErr=%v)", tc.name, statErr)
+			}
+			if _, dirStatErr := os.Stat(filepath.Dir(dbPath)); !errors.Is(dirStatErr, os.ErrNotExist) {
+				t.Fatalf("direct Run(%s): SQLite parent dir should not have been created (statErr=%v)", tc.name, dirStatErr)
+			}
+			if strings.Contains(runErr.Error(), "TEST_CANARY") {
+				t.Fatalf("direct Run(%s): leaked query canary in error %q", tc.name, runErr.Error())
+			}
+
+			// 2. Full CLI Execute startup check (no --dry-run!).
+			cliDBPath := filepath.Join(t.TempDir(), "cli-nested", "should-not-exist.db")
+			argv := append([]string{"mcp", "serve", "--addr", "127.0.0.1:0", "--db-path", cliDBPath}, tc.args...)
+
+			var cliErr error
+			var stderr string
+			stdout := captureStdout(t, func() {
+				stderr = captureStderr(t, func() {
+					cliErr = Execute(argv)
+				})
+			})
+			if cliErr == nil {
+				t.Fatalf("CLI Execute(%s): expected error, got nil", tc.name)
+			}
+			if ExitCode(cliErr) != 2 {
+				t.Fatalf("CLI Execute(%s): ExitCode = %d, want 2 (err=%v)", tc.name, ExitCode(cliErr), cliErr)
+			}
+			if _, statErr := os.Stat(cliDBPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("CLI Execute(%s): SQLite DB file should not exist (statErr=%v)", tc.name, statErr)
+			}
+			if strings.Contains(stdout, "TEST_CANARY") || strings.Contains(stderr, "TEST_CANARY") || strings.Contains(cliErr.Error(), "TEST_CANARY") {
+				t.Fatalf("CLI Execute(%s): leaked query canary", tc.name)
+			}
+		})
+	}
+
+	t.Run("browser vault with loopback http issuer starts and shuts down cleanly", func(t *testing.T) {
+		unsetPhase2MCPFlagEnvs(t)
+		t.Setenv("WK_MCP_GUEST_SIGNER_KEY", guestKey)
+		t.Setenv("WK_MCP_GUEST_SIGNER_ID", guestID)
+		t.Setenv("WK_MCP_WORKIT_CLIENT_SECRET", upstreamSecret)
+
+		dbPath := filepath.Join(t.TempDir(), "loopback-issuer.db")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var listenedAddr net.Addr
+		cmd := &MCPServeCmd{
+			Addr:               "127.0.0.1:0",
+			DBPath:             dbPath,
+			EnableBrowserVault: true,
+			Issuer:             "http://127.0.0.1:9999/api/auth",
+			onListen: func(addr net.Addr) {
+				listenedAddr = addr
+				cancel()
+			},
+		}
+
+		if runErr := cmd.Run(ctx, &RootFlags{}); runErr != nil {
+			t.Fatalf("loopback issuer Run failed: %v", runErr)
+		}
+		if listenedAddr == nil {
+			t.Fatal("expected server with loopback http issuer to bind listener")
 		}
 	})
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -1719,6 +1720,264 @@ func TestConnections_GoogleConfirmedGrantsCallbackFlows(t *testing.T) {
 				if err != nil || gotCleared.ConfirmedScopes != nil || gotCleared.RefreshToken != "rt-8" {
 					t.Fatalf("reopened cleared credential = %+v (err=%v), want nil ConfirmedScopes and RefreshToken %q", gotCleared, err, "rt-8")
 				}
+			}
+		})
+	}
+}
+
+func TestConnections_CustodyDefaultModeAndExplicitSharedOptIn(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	newMockGoogle := func(t *testing.T) *httptest.Server {
+		t.Helper()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+
+			switch r.URL.Path {
+			case "/token":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "acc-custody-default",
+					"refresh_token": "rt-custody-default",
+					"token_type":    "Bearer",
+					"expires_in":    3600,
+					"scope":         "openid email https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/drive.readonly",
+				})
+			case "/userinfo":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"email": "alice@example.test",
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		return srv
+	}
+
+	modes := []struct {
+		name              string
+		defaultMode       CustodyMode
+		sealedOnly        bool
+		enableClient      bool
+		enableBrowserVolt bool
+		wantDefaultCode   string
+		wantSharedAllowed bool
+	}{
+		{
+			name:              "client default non-sealed rejects unspecified and allows explicit shared",
+			defaultMode:       CustodyClient,
+			sealedOnly:        false,
+			enableClient:      true,
+			wantDefaultCode:   "custody_mode_conflict",
+			wantSharedAllowed: true,
+		},
+		{
+			name:              "vault default non-sealed rejects unspecified and allows explicit shared",
+			defaultMode:       CustodyVault,
+			sealedOnly:        false,
+			enableBrowserVolt: true,
+			wantDefaultCode:   "custody_mode_conflict",
+			wantSharedAllowed: true,
+		},
+		{
+			name:              "client default sealed-only rejects both unspecified and explicit shared",
+			defaultMode:       CustodyClient,
+			sealedOnly:        true,
+			enableClient:      true,
+			wantDefaultCode:   "shared_custody_disabled",
+			wantSharedAllowed: false,
+		},
+		{
+			name:              "vault default sealed-only rejects both unspecified and explicit shared",
+			defaultMode:       CustodyVault,
+			sealedOnly:        true,
+			enableBrowserVolt: true,
+			wantDefaultCode:   "shared_custody_disabled",
+			wantSharedAllowed: false,
+		},
+	}
+
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			key := testMasterKey(t)
+			pub, priv, _ := generateTestEdDSAKey(t, "test-k1")
+
+			_, guestPriv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatalf("GenerateKey(guest): %v", err)
+			}
+
+			dbPath := filepath.Join(t.TempDir(), "custody-default.db")
+
+			store, err := NewSQLiteTokenStore(ctx, dbPath, key)
+			if err != nil {
+				t.Fatalf("NewSQLiteTokenStore: %v", err)
+			}
+
+			defer func() { _ = store.Close() }()
+
+			googleSrv := newMockGoogle(t)
+
+			cfg := Config{
+				BaseURL:            "https://workit.automagik.si",
+				ResourceURL:        "https://workit.automagik.si",
+				UpstreamIssuer:     DefaultUpstreamIssuer,
+				GoogleClientID:     "g-cid",
+				GoogleClientSecret: "g-csec",
+				GoogleTokenURL:     googleSrv.URL + "/token",
+				GoogleUserinfoURL:  googleSrv.URL + "/userinfo",
+				MasterKey:          key,
+				TokenStore:         store,
+				CustodyPolicy: CustodyPolicy{
+					DefaultMode: tc.defaultMode,
+					SealedOnly:  tc.sealedOnly,
+				},
+				EnableClientCustody: tc.enableClient,
+				EnableBrowserVault:  tc.enableBrowserVolt,
+				GuestSignerKey:      guestPriv,
+				GuestSignerID:       []byte("signer-custody-default"),
+				UpstreamJWKS: NewEdDSAJWKSValidator(EdDSAJWKSConfig{
+					StaticKeys: map[string]ed25519.PublicKey{"test-k1": pub},
+				}),
+			}
+			if tc.enableBrowserVolt {
+				cfg.UpstreamClientID = "workit-mcp"
+				cfg.UpstreamClientSecret = "test"
+			}
+
+			srv, err := NewServer(cfg)
+			if err != nil {
+				t.Fatalf("NewServer: %v", err)
+			}
+			defer func() { _ = srv.Close() }()
+
+			tokWrite := mintTestDirectToken(t, priv, "alice", DefaultResourceURL, "workit:read workit:write")
+			tenant := TenantKey{Issuer: DefaultUpstreamIssuer, Subject: "alice"}
+
+			postStart := func(body string) *httptest.ResponseRecorder {
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/connections/google/start", strings.NewReader(body))
+				req.Header.Set("Authorization", "Bearer "+tokWrite)
+				rec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(rec, req)
+
+				return rec
+			}
+
+			// 1. Unspecified start MUST fail closed with 403 and write ZERO shared credentials.
+			unspecRec := postStart(`{"services":["drive"],"readonly":true}`)
+			if unspecRec.Code != http.StatusForbidden {
+				t.Fatalf("unspecified POST /connections/google/start status = %d, want 403 (body=%s)", unspecRec.Code, unspecRec.Body.String())
+			}
+
+			var errBody map[string]string
+			if decErr := json.Unmarshal(unspecRec.Body.Bytes(), &errBody); decErr != nil {
+				t.Fatalf("decode error JSON: %v", decErr)
+			}
+
+			if errBody["error"] != tc.wantDefaultCode {
+				t.Fatalf("unspecified error code = %q, want %q (body=%s)", errBody["error"], tc.wantDefaultCode, unspecRec.Body.String())
+			}
+
+			// 2. MCP workit_connect_provider tool without custody_mode MUST also fail closed.
+			toolRes, rpcCode, rpcErr := srv.tools.call(
+				ctx,
+				TokenClaims{Issuer: DefaultUpstreamIssuer, Subject: "alice", Scopes: []string{scopeRead, scopeWrite}},
+				mcpProfileFull,
+				"workit_connect_provider",
+				json.RawMessage(`{"provider":"google","services":["drive"],"readonly":true}`),
+			)
+			if rpcErr != nil || rpcCode != 0 || !toolRes.IsError {
+				t.Fatalf("unspecified workit_connect_provider = (isError=%v, rpcCode=%d, rpcErr=%v), want IsError=true", toolRes.IsError, rpcCode, rpcErr)
+			}
+
+			// 3. Unknown custody_mode fails cleanly (400 when !sealedOnly, 403 when sealedOnly).
+			bogusRec := postStart(`{"services":["drive"],"readonly":true,"custody_mode":"bogus"}`)
+
+			wantBogusStatus := http.StatusBadRequest
+			if tc.sealedOnly {
+				wantBogusStatus = http.StatusForbidden
+			}
+
+			if bogusRec.Code != wantBogusStatus {
+				t.Fatalf("bogus custody_mode status = %d, want %d (body=%s)", bogusRec.Code, wantBogusStatus, bogusRec.Body.String())
+			}
+
+			// Verify zero shared credentials exist in SQLite so far.
+			credsBefore, err := store.List(ctx, tenant)
+			if err != nil {
+				t.Fatalf("store.List before explicit shared: %v", err)
+			}
+
+			if len(credsBefore) != 0 {
+				t.Fatalf("expected 0 shared credentials after rejected starts, got %d", len(credsBefore))
+			}
+
+			// 4. Explicit {"custody_mode": "shared"}: succeeds ONLY when !sealedOnly; rejected (403) when sealedOnly.
+			sharedRec := postStart(`{"services":["drive"],"readonly":true,"custody_mode":"shared"}`)
+			if !tc.wantSharedAllowed {
+				if sharedRec.Code != http.StatusForbidden {
+					t.Fatalf("explicit shared start under sealedOnly status = %d, want 403 (body=%s)", sharedRec.Code, sharedRec.Body.String())
+				}
+
+				var sealedErr map[string]string
+				if decErr := json.Unmarshal(sharedRec.Body.Bytes(), &sealedErr); decErr != nil {
+					t.Fatalf("decode sealed error JSON: %v", decErr)
+				}
+
+				if sealedErr["error"] != "shared_custody_disabled" {
+					t.Fatalf("sealed explicit shared error = %q, want shared_custody_disabled", sealedErr["error"])
+				}
+
+				credsAfter, listErr := store.List(ctx, tenant)
+				if listErr != nil {
+					t.Fatalf("store.List after sealed reject: %v", listErr)
+				}
+
+				if len(credsAfter) != 0 {
+					t.Fatalf("expected 0 shared credentials under sealedOnly, got %d", len(credsAfter))
+				}
+
+				return
+			}
+
+			if sharedRec.Code != http.StatusOK {
+				t.Fatalf("explicit shared POST /connections/google/start status = %d, want 200 (body=%s)", sharedRec.Code, sharedRec.Body.String())
+			}
+
+			var startResp startConnectionResponse
+			if decErr := json.Unmarshal(sharedRec.Body.Bytes(), &startResp); decErr != nil {
+				t.Fatalf("decode start response: %v", decErr)
+			}
+
+			authParsed, bindCookie := completeBeginFlow(t, srv, startResp.AuthURL)
+
+			cbReq := httptest.NewRequestWithContext(
+				ctx,
+				http.MethodGet,
+				"/connections/google/callback?code=code-explicit-shared&state="+url.QueryEscape(authParsed.Query().Get("state")),
+				nil,
+			)
+			cbReq.AddCookie(bindCookie)
+			cbRec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(cbRec, cbReq)
+
+			if cbRec.Code != http.StatusOK {
+				t.Fatalf("explicit shared callback status = %d, want 200 (body=%s)", cbRec.Code, cbRec.Body.String())
+			}
+
+			stored, err := store.Get(ctx, tenant, ProviderGoogle, "alice@example.test")
+			if err != nil {
+				t.Fatalf("store.Get after explicit shared callback: %v", err)
+			}
+
+			if stored.RefreshToken != "rt-custody-default" {
+				t.Fatalf("stored RefreshToken = %q, want %q", stored.RefreshToken, "rt-custody-default")
 			}
 		})
 	}

@@ -12,7 +12,6 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -276,18 +275,18 @@ func (c *MCPServeCmd) buildConfig(flags *RootFlags) (mcp.Config, string, error) 
 	}
 
 	vaultRPID := mcpFirstNonEmpty(c.VaultRPID, os.Getenv("WK_MCP_VAULT_RP_ID"))
-	if rpErr := validateVaultRPID(vaultRPID); rpErr != nil {
-		return mcp.Config{}, "", rpErr
+	if rpErr := mcp.ValidateVaultRPID(vaultRPID); rpErr != nil {
+		return mcp.Config{}, "", usagef("invalid --vault-rp-id %q: %w", vaultRPID, rpErr)
 	}
 
 	upstreamPasskeyLookupURL := mcpFirstNonEmpty(c.UpstreamPasskeyLookupURL, os.Getenv("WK_MCP_UPSTREAM_PASSKEY_LOOKUP_URL"))
-	if lookupErr := validateVaultUpstreamEndpointURL("--upstream-passkey-lookup-url", upstreamPasskeyLookupURL); lookupErr != nil {
-		return mcp.Config{}, "", lookupErr
+	if lookupErr := mcp.ValidateVaultPasskeyURL(upstreamPasskeyLookupURL); lookupErr != nil {
+		return mcp.Config{}, "", usagef("invalid --upstream-passkey-lookup-url: %w", lookupErr)
 	}
 
 	upstreamPasskeyCounterURL := mcpFirstNonEmpty(c.UpstreamPasskeyCounterURL, os.Getenv("WK_MCP_UPSTREAM_PASSKEY_COUNTER_URL"))
-	if counterErr := validateVaultUpstreamEndpointURL("--upstream-passkey-counter-url", upstreamPasskeyCounterURL); counterErr != nil {
-		return mcp.Config{}, "", counterErr
+	if counterErr := mcp.ValidateVaultPasskeyURL(upstreamPasskeyCounterURL); counterErr != nil {
+		return mcp.Config{}, "", usagef("invalid --upstream-passkey-counter-url: %w", counterErr)
 	}
 
 	var (
@@ -348,6 +347,10 @@ func (c *MCPServeCmd) buildConfig(flags *RootFlags) (mcp.Config, string, error) 
 		ArtifactDir:                artifactDir,
 		ArtifactMaxTotalBytes:      artifactMaxTotalBytes,
 		RequireEphemeralArtifacts:  requireEphemeral,
+	}
+
+	if valErr := mcp.ValidateServerConfig(cfg); valErr != nil {
+		return mcp.Config{}, "", usagef("invalid mcp server config: %w", valErr)
 	}
 
 	return cfg, dbPath, nil
@@ -921,60 +924,19 @@ func resolveBoolFlagEnv(val, parsedByKong bool, envName string) (bool, error) {
 		return val, nil
 	}
 
-	raw := strings.TrimSpace(os.Getenv(envName))
-	if raw == "" {
+	raw, ok := os.LookupEnv(envName)
+	if !ok {
 		return false, nil
 	}
 
-	parsed, err := strconv.ParseBool(raw)
-	if err != nil {
-		return false, usagef("invalid %s %q: %w", envName, raw, err)
-	}
-
-	return parsed, nil
-}
-
-func validateVaultUpstreamEndpointURL(flagName, raw string) error {
-	if raw == "" {
-		return nil
-	}
-
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
-		return usagef("invalid %s: must be an https URL (or loopback http URL) with a non-empty host and no userinfo or fragment", flagName)
-	}
-
-	switch strings.ToLower(u.Scheme) {
-	case "https":
-		return nil
-	case "http":
-		host := strings.ToLower(u.Hostname())
-		if host == "127.0.0.1" || host == "localhost" || host == "::1" {
-			return nil
-		}
-
-		return usagef("invalid %s: http scheme is only allowed for loopback hosts (127.0.0.1, ::1, localhost)", flagName)
+	switch strings.ToLower(raw) {
+	case "true", "1", "yes": //nolint:goconst // Matches Kong boolMapper literal grammar.
+		return true, nil
+	case "false", "0", "no":
+		return false, nil
 	default:
-		return usagef("invalid %s: scheme must be https (or loopback http)", flagName)
+		return false, usagef("invalid %s %q: bool value must be true, 1, yes, false, 0 or no", envName, raw)
 	}
-}
-
-func validateVaultRPID(raw string) error {
-	if raw == "" {
-		return nil
-	}
-
-	if strings.Contains(raw, "://") || strings.ContainsAny(raw, "/\\") {
-		return usagef("invalid --vault-rp-id %q: must not contain a scheme or slash", raw)
-	}
-
-	for _, r := range raw {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
-			return usagef("invalid --vault-rp-id %q: must not contain whitespace or control characters", raw)
-		}
-	}
-
-	return nil
 }
 
 func parseGuestSignerPrivateKey(raw string) (ed25519.PrivateKey, error) {

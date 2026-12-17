@@ -50,6 +50,7 @@ const (
 	doctorWritesDisabledReadOnly = "disabled_readonly_server"
 	doctorWritesMissingScope     = "missing_write_scope"
 	doctorWritesAllowedUntested  = "allowed, not tested"
+	schemaKeyEnum                = "enum"
 )
 
 var (
@@ -254,6 +255,11 @@ func newToolRegistry(
 				"readonly": map[string]any{
 					"type":        paramTypeBoolean,
 					"description": "Controls Google OAuth scope mode. When omitted, standard Google services (such as \"drive\", \"gmail\", \"calendar\") use read-only scopes, while omitted services or \"drive_file\" request the write-capable drive.file scope. When explicitly true, enforces strictly read-only scopes and rejects \"drive_file\" (including omitted services); for example {\"provider\":\"google\",\"services\":[\"drive\"],\"readonly\":true}. Set false for Google read-write scopes (rejected for m365).",
+				},
+				"custody_mode": map[string]any{
+					"type":        paramTypeString,
+					schemaKeyEnum: []string{string(CustodyShared), string(CustodyClient), string(CustodyVault)},
+					"description": "Optional credential custody mode override (\"shared\", \"client\", or \"vault\"). When the server default custody mode is \"client\" or \"vault\" without sealed-only enabled, ordinary shared connection starts fail closed unless \"shared\" is passed explicitly; sealed custody flows must use /custody/v1/grants/start or /vault.",
 				},
 			}, "provider"),
 			Annotations: toolAnnotations(false, false, false, true),
@@ -1872,9 +1878,10 @@ func doctorNextStep(googleResult, m365Result any, canWriteScope, readOnly bool, 
 
 func (r *toolRegistry) toolConnectProvider(_ context.Context, claims TokenClaims, rawArgs json.RawMessage) (any, error) {
 	args, err := decodeToolArgs[struct {
-		Provider string   `json:"provider"`
-		Services []string `json:"services"`
-		Readonly *bool    `json:"readonly"`
+		Provider    string   `json:"provider"`
+		Services    []string `json:"services"`
+		Readonly    *bool    `json:"readonly"`
+		CustodyMode string   `json:"custody_mode"`
 	}](rawArgs)
 	if err != nil {
 		return nil, err
@@ -1883,8 +1890,9 @@ func (r *toolRegistry) toolConnectProvider(_ context.Context, claims TokenClaims
 	provider := Provider(strings.ToLower(strings.TrimSpace(args.Provider)))
 
 	return r.connections.startConnection(claims.TenantKey(), provider, startConnectionRequest{
-		Services: args.Services,
-		Readonly: args.Readonly,
+		Services:    args.Services,
+		Readonly:    args.Readonly,
+		CustodyMode: CustodyMode(args.CustodyMode),
 	})
 }
 

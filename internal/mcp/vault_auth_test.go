@@ -2467,3 +2467,183 @@ func TestVaultAuthInsertionClockReadsUnderMutex(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateVaultRPIDAndPasskeyURLsAndServerConfig(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ValidateVaultRPID", func(t *testing.T) {
+		t.Parallel()
+
+		valid := []string{
+			"",
+			"automagik.si",
+			"workit.example.test",
+			"localhost",
+			"sub.localhost",
+			"a-1.b-2.example",
+		}
+		for _, rpID := range valid {
+			if err := ValidateVaultRPID(rpID); err != nil {
+				t.Fatalf("ValidateVaultRPID(%q) = %v, want nil", rpID, err)
+			}
+		}
+
+		invalid := []string{
+			"automagik.si:443",
+			"bad..example",
+			".example.com",
+			"example.com.",
+			"-bad.com",
+			"bad-.com",
+			"Example.com",
+			"https://automagik.si",
+			"automagik.si/vault",
+			"automagik.si?foo=1",
+			"automagik.si#frag",
+			"automagik.si extra",
+			"automagik.si\x00",
+			"   ",
+			"127.0.0.1",
+			"::1",
+			"[::1]",
+			"singlelabel",
+			"foo.123",
+			strings.Repeat("a", 64) + ".example",
+			strings.Repeat("a.", 127) + "com",
+		}
+		for _, rpID := range invalid {
+			if err := ValidateVaultRPID(rpID); !errors.Is(err, errVaultRPIDInvalid) {
+				t.Fatalf("ValidateVaultRPID(%q) = %v, want errVaultRPIDInvalid", rpID, err)
+			}
+		}
+	})
+
+	t.Run("ResolveAndValidateVaultPasskeyURLs", func(t *testing.T) {
+		t.Parallel()
+
+		lookup, counter, err := ResolveAndValidateVaultPasskeyURLs("https://id.automagik.si/api/auth", "", "")
+		if err != nil {
+			t.Fatalf("HTTPS issuer derivation failed: %v", err)
+		}
+
+		if lookup != "https://id.automagik.si/api/id/passkeys/v1/lookup" || counter != "https://id.automagik.si/api/id/passkeys/v1/counter" {
+			t.Fatalf("derived HTTPS URLs = (%q, %q)", lookup, counter)
+		}
+
+		for _, loopIssuer := range []struct {
+			issuer     string
+			wantOrigin string
+		}{
+			{"http://127.0.0.1:9999/api/auth", "http://127.0.0.1:9999"},
+			{"http://[::1]:9999/api/auth", "http://[::1]:9999"},
+			{"http://localhost:9999/api/auth", "http://localhost:9999"},
+		} {
+			gotL, gotC, loopErr := ResolveAndValidateVaultPasskeyURLs(loopIssuer.issuer, "", "")
+			if loopErr != nil {
+				t.Fatalf("loopback issuer %q failed: %v", loopIssuer.issuer, loopErr)
+			}
+
+			if gotL != loopIssuer.wantOrigin+vaultLookupPath || gotC != loopIssuer.wantOrigin+vaultCounterPath {
+				t.Fatalf("loopback derived = (%q, %q)", gotL, gotC)
+			}
+		}
+
+		badCases := []struct {
+			name    string
+			issuer  string
+			lookup  string
+			counter string
+		}{
+			{"non-loopback http issuer", "http://id.example/api/auth", "", ""},
+			{"malformed issuer", "not-a-url", "", ""},
+			{"partial override lookup with bad issuer", "http://id.example/api/auth", "https://id.example/lookup", ""},
+			{"partial override counter with bad issuer", "not-a-url", "", "https://id.example/counter"},
+			{"lookup with query canary", "https://id.example/api/auth", "https://id.example/lookup?token=TEST_CANARY", ""},
+			{"counter with trailing query mark", "https://id.example/api/auth", "", "https://id.example/counter?"},
+			{"issuer with query canary", "https://id.example/api/auth?token=TEST_CANARY", "", ""},
+			{"lookup with userinfo", "https://id.example/api/auth", "https://u@id.example/lookup", ""},
+			{"counter with fragment", "https://id.example/api/auth", "", "https://id.example/counter#x"},
+			{"lookup non-loopback spoof host", "https://id.example/api/auth", "http://127.0.0.1.evil.test/lookup", ""},
+		}
+		for _, tc := range badCases {
+			_, _, badErr := ResolveAndValidateVaultPasskeyURLs(tc.issuer, tc.lookup, tc.counter)
+			if !errors.Is(badErr, errVaultPasskeyURLInvalid) {
+				t.Fatalf("%s: err = %v, want errVaultPasskeyURLInvalid", tc.name, badErr)
+			}
+
+			if strings.Contains(badErr.Error(), "TEST_CANARY") {
+				t.Fatalf("%s: error leaked query canary: %q", tc.name, badErr.Error())
+			}
+		}
+	})
+
+	t.Run("ValidateServerConfig", func(t *testing.T) {
+		t.Parallel()
+
+		masterKey := bytes.Repeat([]byte{0x42}, masterKeyLen)
+
+		_, guestPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		validVaultCfg := Config{
+			ResourceURL:          "https://workit.example.test",
+			UpstreamIssuer:       "https://id.example.test/api/auth",
+			UpstreamClientID:     "workit-mcp",
+			UpstreamClientSecret: "test",
+			MasterKey:            masterKey,
+			EnableBrowserVault:   true,
+			GuestSignerKey:       guestPriv,
+			GuestSignerID:        []byte("signer-1"),
+		}
+		if valErr := ValidateServerConfig(validVaultCfg); valErr != nil {
+			t.Fatalf("ValidateServerConfig(valid) = %v", valErr)
+		}
+
+		// Non-loopback HTTP ResourceURL fails before SQLite.
+		badRes := validVaultCfg
+
+		badRes.ResourceURL = "http://workit.example"
+		if valErr := ValidateServerConfig(badRes); !errors.Is(valErr, errVaultHTTPSRequired) {
+			t.Fatalf("non-loopback HTTP ResourceURL = %v, want errVaultHTTPSRequired", valErr)
+		}
+
+		// 129-byte GuestSignerID fails before SQLite.
+		badID := validVaultCfg
+
+		badID.GuestSignerID = bytes.Repeat([]byte("a"), 129)
+		if valErr := ValidateServerConfig(badID); !errors.Is(valErr, errInvalidGuestIdentity) {
+			t.Fatalf("129-byte GuestSignerID = %v, want errInvalidGuestIdentity", valErr)
+		}
+
+		// GuestSignerKey seed == MasterKey fails before SQLite.
+		masterSeedCollision := validVaultCfg
+
+		masterSeedCollision.GuestSignerKey = ed25519.NewKeyFromSeed(masterKey)
+		if valErr := ValidateServerConfig(masterSeedCollision); !errors.Is(valErr, errGuestKeySharesMasterKey) {
+			t.Fatalf("master seed collision = %v, want errGuestKeySharesMasterKey", valErr)
+		}
+
+		// GuestSignerKey == derived broker signing key fails before SQLite.
+		derivedSeed, seedErr := deriveSubkey(masterKey, subkeyDomainBrokerEd25519)
+		if seedErr != nil {
+			t.Fatal(seedErr)
+		}
+
+		brokerCollision := validVaultCfg
+
+		brokerCollision.GuestSignerKey = ed25519.NewKeyFromSeed(derivedSeed)
+		if valErr := ValidateServerConfig(brokerCollision); !errors.Is(valErr, errGuestKeySharesBrokerKey) {
+			t.Fatalf("derived broker collision = %v, want errGuestKeySharesBrokerKey", valErr)
+		}
+
+		// Missing upstream client credentials fails when Browser Vault is enabled.
+		missingSecret := validVaultCfg
+
+		missingSecret.UpstreamClientSecret = ""
+		if valErr := ValidateServerConfig(missingSecret); !errors.Is(valErr, errVaultClientAuthMissing) {
+			t.Fatalf("missing upstream client secret = %v, want errVaultClientAuthMissing", valErr)
+		}
+	})
+}
