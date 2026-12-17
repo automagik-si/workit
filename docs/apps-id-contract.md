@@ -217,6 +217,8 @@ Each secret is one file named exactly after its key inside the secrets directory
 | `WK_MCP_WORKIT_CLIENT_SECRET` | Secret of the confidential `workit-mcp` client on `id.automagik.si` | for the broker flow |
 | `WK_CLIENT_ID`, `WK_CLIENT_SECRET` | Server-side Google OAuth client | for Google connections |
 | `WK_M365_CLIENT_ID`, `WK_M365_TENANT_ID` | Server-side Microsoft 365 OAuth client | for Microsoft 365 connections |
+| `WK_MCP_GUEST_SIGNER_KEY`, `WK_MCP_GUEST_SIGNER_ID` | Dedicated Ed25519 guest signer private key (32-byte seed or 64-byte key, base64url/base64/hex) and key ID | when client custody, Browser Vault, or delegated leases are enabled |
+| `WK_MCP_GUEST_TRUST_KEYS` | Optional comma-separated `<signer_id_b64url>=<ed25519_pubkey_b64url>` trust set for guest signer rotation | optional (sealed custody) |
 
 Resolution rules, applied per key:
 
@@ -241,6 +243,23 @@ Mount the directory read-only, preferably from memory-backed storage, with files
 - The container listens on `:8080` (plain HTTP). Terminate TLS in front of it as described in section 5.1 and forward to port `8080`.
 - Default command: `wk mcp serve` with no flags, which listens on `:8080` and uses `https://workit.automagik.si` as the resource URL. Set `WK_MCP_ADDR`, `WK_MCP_RESOURCE_URL` or `WK_MCP_BASE_URL` (or pass the matching flags) to serve under a different address or public URL. Self-hosted deployments must set `WK_MCP_RESOURCE_URL` to their own public origin and register that origin's OAuth callback URLs (`/oauth/callback` and `/connections/{provider}/callback`) with Automagik ID and the configured provider OAuth apps.
 - Liveness/readiness: `GET /healthz` returns `200 {"status":"ok"}` without authentication.
+
+### 6.4 Opt-In Sealed Custody, Browser Vault & Delegated Lease Switches
+
+All Phase 2 custody, Browser Vault, and delegated lease switches default to disabled / shared custody so existing deployments observe zero behavior change when unset. Startup validation fails closed before opening SQLite or binding a listener if required dependencies, secrets, or URL formats are missing or inconsistent:
+
+| CLI Flag | Environment Variable | Default | Purpose / Dependencies |
+| :--- | :--- | :--- | :--- |
+| `--custody-default-mode` | `WK_MCP_CUSTODY_DEFAULT_MODE` | `shared` (`client` if `--custody-sealed-only`) | Default credential custody mode (`shared`, `client`, or `vault`). `client` requires `--enable-client-custody`; `vault` requires `--enable-browser-vault`. |
+| `--custody-sealed-only` | `WK_MCP_CUSTODY_SEALED_ONLY` | `false` | Disable all shared-custody reads and writes. Requires `--enable-client-custody` or `--enable-browser-vault` and cannot be combined with `--custody-default-mode=shared`. |
+| `--custody-environment` | `WK_MCP_CUSTODY_ENVIRONMENT` | `production` | Environment label bound into sealed grants and vault/lease domain separation. |
+| `--enable-client-custody` | `WK_MCP_ENABLE_CLIENT_CUSTODY` | `false` | Enable Tier 1A `/custody/v1/*` client-custody endpoints. Requires `WK_MCP_GUEST_SIGNER_KEY` and `WK_MCP_GUEST_SIGNER_ID`. |
+| `--enable-browser-vault` | `WK_MCP_ENABLE_BROWSER_VAULT` | `false` | Enable Tier 1B `/vault` and `/unlock` WebAuthn Passkey-PRF browser vault endpoints. Requires `WK_MCP_GUEST_SIGNER_KEY`, `WK_MCP_GUEST_SIGNER_ID`, `--upstream-client-id`, and `WK_MCP_WORKIT_CLIENT_SECRET`. |
+| `--enable-delegated-leases` | `WK_MCP_ENABLE_DELEGATED_LEASES` | `false` | Enable Tier 2 RAM-only `/leases/v1/*` delegated lease endpoints. Requires `--enable-browser-vault` and guest signer identity. |
+| `--enable-delegated-lease-writes` | `WK_MCP_ENABLE_DELEGATED_LEASE_WRITES` | `false` | Enable gated single-write approvals on delegated leases for the compiled Google Workspace write catalog. Requires `--enable-delegated-leases` and non-read-only mode (cannot combine with `--read-only`). |
+| `--vault-rp-id` | `WK_MCP_VAULT_RP_ID` | `automagik.si` | WebAuthn Relying Party ID for Browser Vault verification (domain identifier only; no scheme, slash, whitespace, or control characters). |
+| `--upstream-passkey-lookup-url` | `WK_MCP_UPSTREAM_PASSKEY_LOOKUP_URL` | `<issuer-origin>/api/id/passkeys/v1/lookup` | Override upstream passkey lookup endpoint URL (`https://`, or explicit loopback `http://` on `127.0.0.1`/`::1`/`localhost`; no userinfo or fragment). |
+| `--upstream-passkey-counter-url` | `WK_MCP_UPSTREAM_PASSKEY_COUNTER_URL` | `<issuer-origin>/api/id/passkeys/v1/counter` | Override upstream passkey counter CAS endpoint URL (`https://`, or explicit loopback `http://` on `127.0.0.1`/`::1`/`localhost`; no userinfo or fragment). |
 
 Example with a generic container runtime (use `:dev` or a `v*` release tag, or pin an immutable `@sha256:...` digest in production):
 
