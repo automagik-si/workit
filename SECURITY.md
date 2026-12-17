@@ -57,10 +57,12 @@ The following reflects the verified posture of the current codebase (`internal/m
 
 In the current live hosted deployment (`https://workit.automagik.si`), the Workit server holds the master key (`WK_MCP_MASTER_KEY`) used with AES-256-GCM to encrypt and decrypt stored workspace refresh tokens while an account remains linked. Organizations requiring direct control over encryption keys, logs, backups, or data residency can self-host the Apache-2.0 binary or OCI container.
 
-Optional sealed custody modes are implemented in the codebase behind explicit opt-in configuration flags (`CustodyPolicy`, `EnableClientCustody`, `EnableBrowserVault`, `EnableDelegatedLeases`, `EnableDelegatedLeaseWrites`, all disabled by default) pending staged rollout validation:
-- **Tier 1A client-held sealed grants:** Post-quantum hybrid HPKE (`MLKEM768-X25519 + HKDF-SHA384 + AES-256-GCM`) sealed grant custody where clients hold the sealed blob rather than persisting plaintext provider refresh tokens on the server.
-- **Tier 1B Browser WebAuthn Passkey-PRF Vault:** Opt-in browser vault (`/vault`, `/unlock`) wrapping credentials with WebAuthn Passkey-PRF derived keys.
-- **Tier 2 RAM-only delegated leases:** Time-bounded, single-account, in-memory delegated leases with explicit user approval, including gated single-write approvals for the compiled 10-op Google Workspace write catalog.
+Optional sealed custody modes are implemented in the codebase, split between what is CLI/env-wired in `wk mcp serve` today and internal `mcp.Config` settings pending staged rollout validation:
+- **CLI/env-wired in `wk mcp serve` today — Tier 1A client-held sealed grants (`--enable-client-custody` / `WK_MCP_ENABLE_CLIENT_CUSTODY`, disabled by default; requires guest signer configuration `WK_MCP_GUEST_SIGNER_KEY` and `WK_MCP_GUEST_SIGNER_ID`, plus optional `--custody-environment` / `WK_MCP_CUSTODY_ENVIRONMENT` and `WK_MCP_GUEST_TRUST_KEYS`):** Post-quantum hybrid HPKE (`MLKEM768-X25519 + HKDF-SHA384 + AES-256-GCM`) sealed grant custody where clients hold the sealed blob rather than persisting plaintext provider refresh tokens on the server.
+- **Internal Go `mcp.Config` settings (implemented, disabled by default, not yet wired to `wk mcp serve` CLI/env flags pending staged rollout):**
+  - **`CustodyPolicy`:** Custody enforcement policy struct whose zero value selects shared custody.
+  - **Tier 1B Browser WebAuthn Passkey-PRF Vault (`EnableBrowserVault`):** Opt-in browser vault (`/vault`, `/unlock`) wrapping credentials with WebAuthn Passkey-PRF derived keys.
+  - **Tier 2 RAM-only delegated leases (`EnableDelegatedLeases`, `EnableDelegatedLeaseWrites`):** Time-bounded, single-account, in-memory delegated leases with explicit user approval, including gated single-write approvals for the compiled 10-op Google Workspace write catalog.
 
 ## Self-Service Revocation
 
@@ -69,7 +71,7 @@ Optional sealed custody modes are implemented in the codebase behind explicit op
 
 ## Local Security Verification (Blue-Team Mutation Suite)
 
-Workit ships with a 29-case automated Blue-Team security mutation test suite (`Cases 01–29` in `internal/mcp/security_mutations_test.go`) covering cross-tenant AAD substitution, refresh-token transplantation, cross-tenant session revocation isolation, broker-token isolation, `RS256`/non-`at+jwt` rejection, loopback redirect validation, replay/reuse across restarts, fail-closed error handling, raw refresh-token non-persistence, post-quantum hybrid HPKE (`internal/grantseal`), custody boundaries, Tier 1A client custody, Browser Passkey-PRF Vault isolation and lifecycle, and Tier 2 delegated leases & gated single-write approvals.
+Workit ships with an automated 29-test Blue-Team security mutation suite (`internal/mcp/security_mutations_test.go`) covering cross-tenant AAD substitution, refresh-token transplantation, cross-tenant session revocation isolation, broker-token isolation, `RS256`/non-`at+jwt` rejection, loopback redirect validation, replay/reuse across restarts, fail-closed error handling, raw refresh-token non-persistence, post-quantum hybrid HPKE (`internal/grantseal`), custody boundaries, Tier 1A client custody, Browser Passkey-PRF Vault isolation and lifecycle, and Tier 2 delegated leases & gated single-write approvals.
 
 Run it locally against your checkout:
 

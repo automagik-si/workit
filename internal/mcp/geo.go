@@ -868,6 +868,7 @@ func (s *Server) renderLLMsTxt() string {
 	loginCmd, deviceLoginCmd, connectCmd, connectNote := s.cliAuthCommands()
 	googleEnabled := s.providerConfigured(ProviderGoogle)
 	m365Enabled := s.providerConfigured(ProviderM365)
+	leasesEnabled := s.cfg.EnableDelegatedLeases && s.leases != nil
 
 	var b strings.Builder
 
@@ -899,10 +900,16 @@ func (s *Server) renderLLMsTxt() string {
 	fmt.Fprintf(&b, "- **Endpoint**: `%s`\n", endpoint)
 
 	switch {
+	case googleEnabled && !s.cfg.ReadOnly && leasesEnabled:
+		fmt.Fprintf(&b, "- **Compact Tool Profile (`?profile=core`)**: `%s?profile=core` — recommended for clients with tighter context budgets or models that perform better with a smaller tool list (exposes the core `workit_*` router/status/catalog/lease tools — `workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`, `workit_lease_request`, plus `workit_apply` for eligible `workit:write` callers on this non-read-only server — instead of all dedicated service and DOCX tools, while retaining 51 compiled Google Workspace reads via `workit_read` and 10 compiled writes via `workit_apply`).\n", endpoint)
 	case googleEnabled && !s.cfg.ReadOnly:
-		fmt.Fprintf(&b, "- **Compact Tool Profile (`?profile=core`)**: `%s?profile=core` — recommended for clients with tighter context budgets or models that perform better with a smaller tool list (exposes the core `workit_*` router/status/catalog tools — `workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`, plus `workit_apply` when `workit:write` is granted on a non-read-only server — instead of all dedicated service and DOCX tools, while retaining 51 compiled Google Workspace reads via `workit_read` and 10 compiled writes via `workit_apply`).\n", endpoint)
+		fmt.Fprintf(&b, "- **Compact Tool Profile (`?profile=core`)**: `%s?profile=core` — recommended for clients with tighter context budgets or models that perform better with a smaller tool list (exposes the core `workit_*` router/status/catalog tools — `workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`, plus `workit_apply` for eligible `workit:write` callers on this non-read-only server — instead of all dedicated service and DOCX tools, while retaining 51 compiled Google Workspace reads via `workit_read` and 10 compiled writes via `workit_apply`).\n", endpoint)
+	case googleEnabled && leasesEnabled:
+		fmt.Fprintf(&b, "- **Compact Tool Profile (`?profile=core`)**: `%s?profile=core` — recommended for clients with tighter context budgets or models that perform better with a smaller tool list (read-only server: exposes the 5 core `workit_*` router/status/catalog/lease tools — `workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`, `workit_lease_request` — instead of all dedicated service and DOCX tools, while retaining full read access across all 8 Google Workspace services via `workit_read`).\n", endpoint)
 	case googleEnabled:
 		fmt.Fprintf(&b, "- **Compact Tool Profile (`?profile=core`)**: `%s?profile=core` — recommended for clients with tighter context budgets or models that perform better with a smaller tool list (read-only server: exposes the 4 core `workit_*` router/status/catalog tools — `workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read` — instead of all dedicated service and DOCX tools, while retaining full read access across all 8 Google Workspace services via `workit_read`).\n", endpoint)
+	case leasesEnabled:
+		fmt.Fprintf(&b, "- **Compact Tool Profile (`?profile=core`)**: `%s?profile=core` — recommended for clients with tighter context budgets or models that perform better with a smaller tool list (exposes only the 3 core `workit_*` status, account-linking, and lease tools — `workit_connection_status`, `workit_connect_provider`, `workit_lease_request`).\n", endpoint)
 	default:
 		fmt.Fprintf(&b, "- **Compact Tool Profile (`?profile=core`)**: `%s?profile=core` — recommended for clients with tighter context budgets or models that perform better with a smaller tool list (exposes only the core `workit_*` status and account-linking tools).\n", endpoint)
 	}
@@ -960,10 +967,16 @@ func (s *Server) renderLLMsTxt() string {
 	b.WriteString("### Compact Tool Profile (`?profile=core`)\n\n")
 
 	switch {
+	case googleEnabled && !s.cfg.ReadOnly && leasesEnabled:
+		fmt.Fprintf(&b, "Use `%s?profile=core` for clients with tighter context budgets or models that perform better with a smaller tool list — it exposes the core `workit_*` tools (`workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`, `workit_lease_request`, plus `workit_apply` for eligible `workit:write` callers on this non-read-only server) while retaining 51 compiled Google Workspace reads via `workit_read` and 10 compiled writes via `workit_apply`.\n\n", endpoint)
 	case googleEnabled && !s.cfg.ReadOnly:
-		fmt.Fprintf(&b, "Use `%s?profile=core` for clients with tighter context budgets or models that perform better with a smaller tool list — it exposes the core `workit_*` tools (`workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`, plus `workit_apply` when `workit:write` is granted on a non-read-only server) while retaining 51 compiled Google Workspace reads via `workit_read` and 10 compiled writes via `workit_apply`.\n\n", endpoint)
+		fmt.Fprintf(&b, "Use `%s?profile=core` for clients with tighter context budgets or models that perform better with a smaller tool list — it exposes the core `workit_*` tools (`workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`, plus `workit_apply` for eligible `workit:write` callers on this non-read-only server) while retaining 51 compiled Google Workspace reads via `workit_read` and 10 compiled writes via `workit_apply`.\n\n", endpoint)
+	case googleEnabled && leasesEnabled:
+		fmt.Fprintf(&b, "Use `%s?profile=core` for clients with tighter context budgets or models that perform better with a smaller tool list — on this read-only server it exposes the 5 core `workit_*` tools (`workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`, `workit_lease_request`) while retaining full read access across all 8 Google Workspace services via `workit_read`.\n\n", endpoint)
 	case googleEnabled:
 		fmt.Fprintf(&b, "Use `%s?profile=core` for clients with tighter context budgets or models that perform better with a smaller tool list — on this read-only server it exposes the 4 core `workit_*` tools (`workit_connection_status`, `workit_connect_provider`, `workit_describe`, `workit_read`) while retaining full read access across all 8 Google Workspace services via `workit_read`.\n\n", endpoint)
+	case leasesEnabled:
+		fmt.Fprintf(&b, "Use `%s?profile=core` for clients with tighter context budgets or models that perform better with a smaller tool list — it exposes only the 3 core `workit_*` status, account-linking, and lease tools (`workit_connection_status`, `workit_connect_provider`, `workit_lease_request`).\n\n", endpoint)
 	default:
 		fmt.Fprintf(&b, "Use `%s?profile=core` for clients with tighter context budgets or models that perform better with a smaller tool list — it exposes only the core `workit_*` status and account-linking tools (`workit_connection_status`, `workit_connect_provider`).\n\n", endpoint)
 	}
@@ -1012,7 +1025,7 @@ func (s *Server) renderLLMsTxt() string {
 
 	switch {
 	case googleEnabled && !s.cfg.ReadOnly:
-		b.WriteString("- **Hosted MCP — Remote Workspace Writes (10 compiled Google Workspace ops + 3 dedicated tools; requires `workit:write`, non-read-only server, and confirmed Google write consent)**: `workit_apply` (preview with `dry_run: true`, execute with `dry_run: false`) for 10 compiled Slides, Docs, Sheets, and Tasks write operations, plus dedicated tools `gmail_send`, `calendar_create_event`, and `workit_artifact_upload` (creates a NEW Google Drive file; never overwrites). Microsoft 365 remains read-only. Use the native `wk` CLI for extended services and additional write operations.\n")
+		b.WriteString("- **Hosted MCP — Remote Workspace Writes (10 compiled Google Workspace ops + 3 dedicated tools; requires `workit:write`, non-read-only server, and confirmed Google write consent)**: `workit_apply` (requires the explicit `dry_run` boolean — `true` to preview, `false` to execute; callers should preview and confirm before setting `dry_run: false`, without a server-side check requiring a prior preview) for 10 compiled Slides, Docs, Sheets, and Tasks write operations, plus dedicated tools `gmail_send`, `calendar_create_event`, and `workit_artifact_upload` (creates a NEW Google Drive file; never overwrites). Microsoft 365 remains read-only. Use the native `wk` CLI for extended services and additional write operations.\n")
 	case googleEnabled:
 		b.WriteString("- **Hosted MCP — Remote Workspace Writes**: Disabled on this server (running in read-only mode).\n")
 	default:
