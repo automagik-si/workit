@@ -1032,8 +1032,9 @@ func TestVaultBrowserE2E_RealHeadlessChromeLoopback(t *testing.T) {
 
 	var debugPort string
 
+	// The first start of Chrome on a fresh CI machine can take more than 5 seconds.
 	portFile := filepath.Join(profileDir, "DevToolsActivePort")
-	for range 100 {
+	for range 600 {
 		if b, rErr := os.ReadFile(portFile); rErr == nil {
 			lines := strings.Split(strings.TrimSpace(string(b)), "\n")
 			if len(lines) > 0 && lines[0] != "" {
@@ -1480,8 +1481,9 @@ func startHeadlessChromeWithPRF(ctx context.Context, t *testing.T) *cdpTestSessi
 
 	var debugPort string
 
+	// The first start of Chrome on a fresh CI machine can take more than 5 seconds.
 	portFile := filepath.Join(profileDir, "DevToolsActivePort")
-	for range 100 {
+	for range 600 {
 		if b, rErr := os.ReadFile(portFile); rErr == nil {
 			lines := strings.Split(strings.TrimSpace(string(b)), "\n")
 			if len(lines) > 0 && lines[0] != "" {
