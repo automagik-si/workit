@@ -3,6 +3,7 @@ package mcp
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -14,7 +15,7 @@ func TestMain(m *testing.M) {
 }
 
 func runInOwnTempDir(m *testing.M) int {
-	dir, err := os.MkdirTemp("", "wk-*")
+	dir, err := os.MkdirTemp("", "workit-mcp-tests-*")
 	if err != nil {
 		panic(err)
 	}
@@ -24,6 +25,11 @@ func runInOwnTempDir(m *testing.M) int {
 			fmt.Fprintf(os.Stderr, "remove test temp dir: %v\n", rmErr)
 		}
 	}()
+
+	// Chrome runs in its profile folder, so a relative path would not hold there.
+	if dir, err = filepath.Abs(dir); err != nil {
+		panic(err)
+	}
 
 	if err := os.Setenv("TMPDIR", dir); err != nil {
 		panic(err)
