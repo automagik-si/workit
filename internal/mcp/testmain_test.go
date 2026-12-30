@@ -7,9 +7,8 @@ import (
 )
 
 // TestMain gives the package's tests one temporary folder and removes it when
-// they are over. A Server that a test never closes keeps its artifact folder,
-// and Chrome leaves its lock folder in TMPDIR, outside --user-data-dir. The
-// name stays short because a socket path may have at most 108 characters.
+// they are over, because a Server that a test never closes keeps its artifact
+// folder.
 func TestMain(m *testing.M) {
 	os.Exit(runInOwnTempDir(m))
 }

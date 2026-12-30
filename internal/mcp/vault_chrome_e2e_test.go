@@ -1018,6 +1018,8 @@ func TestVaultBrowserE2E_RealHeadlessChromeLoopback(t *testing.T) {
 		"about:blank",
 	)
 
+	keepChromeTempInProfile(chromeCmd, profileDir)
+
 	chromeCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if startErr := chromeCmd.Start(); startErr != nil {
 		t.Fatalf("start headless Chrome: %v", startErr)
@@ -1451,6 +1453,15 @@ func TestVaultBrowserE2E_RealHeadlessChromeLoopback(t *testing.T) {
 	}
 }
 
+// keepChromeTempInProfile makes Chrome put its lock folder inside the profile,
+// so that it goes with it. The relative TMPDIR keeps Chrome's socket path short
+// (at most 107 characters), however long the profile's own path is.
+func keepChromeTempInProfile(cmd *exec.Cmd, profileDir string) {
+	cmd.Dir = profileDir
+
+	cmd.Env = append(os.Environ(), "TMPDIR=.")
+}
+
 func startHeadlessChromeWithPRF(ctx context.Context, t *testing.T) *cdpTestSession {
 	t.Helper()
 
@@ -1465,6 +1476,8 @@ func startHeadlessChromeWithPRF(ctx context.Context, t *testing.T) *cdpTestSessi
 		"--user-data-dir="+profileDir,
 		"about:blank",
 	)
+
+	keepChromeTempInProfile(chromeCmd, profileDir)
 
 	chromeCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if startErr := chromeCmd.Start(); startErr != nil {
