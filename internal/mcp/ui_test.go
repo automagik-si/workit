@@ -969,8 +969,7 @@ func TestRepoSecurityPolicyFile(t *testing.T) {
 
 	content := string(raw)
 	for _, want := range []string{
-		"privacidade@namastex.ai",
-		"https://github.com/automagik-si/workit/security/advisories/new",
+		"[privacidade@namastex.ai](mailto:privacidade@namastex.ai)",
 		"Rules of Engagement",
 		"MUST be performed against a local instance",
 		"NEVER",
@@ -1010,6 +1009,7 @@ func TestRepoSecurityPolicyFile(t *testing.T) {
 	}
 
 	for _, forbidden := range []string{
+		"automagik.dev",
 		"/home/",
 		"/Users/",
 		"/var/tmp/",

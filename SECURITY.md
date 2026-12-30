@@ -15,7 +15,6 @@ Security fixes are maintained for the latest `v2.x` release and the active `dev`
 Please report suspected security vulnerabilities privately rather than opening a public GitHub issue:
 
 - **Email:** [privacidade@namastex.ai](mailto:privacidade@namastex.ai)
-- **GitHub Security Advisories:** [https://github.com/automagik-si/workit/security/advisories/new](https://github.com/automagik-si/workit/security/advisories/new)
 
 Please include:
 - A clear description of the issue and affected component or endpoint.
